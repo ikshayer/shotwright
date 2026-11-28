@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,64 @@ def test_registry_holds_scene_realism() -> None:
     assert entries["scene-realism"].description
     assert _resource_uri(entries["scene-realism"]) == SCENE_REALISM_URI
     assert len({r.slug for r in mcp.REFERENCE_RESOURCES}) == len(mcp.REFERENCE_RESOURCES)
+
+
+CRAFT_RESOURCES = {
+    "horror-direction": ("horror_direction.md", ("planning", "horror")),
+    "cinematography": ("cinematography.md", ("framing", "lighting")),
+    "sound-design": ("sound_design.md", ("spotting", "sound")),
+    "preview-review": ("preview_review.md", ("judging", "preview")),
+}
+
+
+def test_registry_holds_craft_resources_in_contract_order() -> None:
+    assert [r.slug for r in mcp.REFERENCE_RESOURCES] == ["scene-realism", *CRAFT_RESOURCES]
+    entries = {r.slug: r for r in mcp.REFERENCE_RESOURCES}
+    for slug, (file, _) in CRAFT_RESOURCES.items():
+        assert entries[slug].file == file
+        assert entries[slug].title
+        assert entries[slug].description.startswith("Read this before")
+
+
+def test_initialize_says_when_to_read_each_craft_resource(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+) -> None:
+    server, transport = offline
+    result = _result(
+        server.handle(_rpc("initialize", params={"protocolVersion": "2025-06-18", "capabilities": {}}))
+    )
+    guidance = result["instructions"].split("Read scene-realism", 1)[1].lower()  # past the URI list
+    first = min(CRAFT_RESOURCES, key=guidance.index)
+    assert f"read {first} before " in guidance  # one directive governs the listed clauses
+    starts = sorted((guidance.index(slug), slug) for slug in CRAFT_RESOURCES)
+    for (start, slug), (end, _) in zip(starts, [*starts[1:], (len(guidance), "")], strict=True):
+        clause = guidance[start:end]  # bounded by the next resource's name
+        assert clause.startswith(f"{slug} before "), (slug, clause)
+        assert all(word in clause for word in CRAFT_RESOURCES[slug][1]), (slug, clause)
+    assert transport.calls == []
+
+
+def test_craft_resources_depend_only_on_served_documents(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+) -> None:
+    """A client without the repository can follow them: they name other guidance only by
+    served slug, use no relative links, and cite only the evidence register by file."""
+    server, transport = offline
+    served = {r.slug for r in mcp.REFERENCE_RESOURCES}
+    for slug in CRAFT_RESOURCES:
+        result = _result(
+            server.handle(_rpc("resources/read", params={"uri": mcp.RESOURCE_URI_PREFIX + slug}))
+        )
+        text = result["contents"][0]["text"]
+        assert text.startswith("# "), slug
+        assert "../" not in text and "](" not in text, slug  # no links a client cannot follow
+        assert set(re.findall(r"[\w./-]+\.md\b", text)) == {
+            "spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md"
+        }, slug
+        for named in re.findall(r"`([a-z]+(?:-[a-z]+)+)`", text):
+            assert named in served, (slug, named)
+        assert not re.findall(r"\bT-\d{2}\b", text), slug  # technique cards are not served
+    assert transport.calls == []
 
 
 def test_initialize_advertises_resources_and_names_scene_realism(

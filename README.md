@@ -95,7 +95,9 @@ the virtualenv, so give the command's full path:
 ```
 
 Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The adapter also
-serves reference documents as MCP resources, including `cctv-pipeline://references/scene-realism`.
+serves reference documents as MCP resources, including `cctv-pipeline://references/scene-realism`
+and the horror craft guidance (`horror-direction`, `cinematography`, `sound-design`,
+`preview-review` under the same prefix).
 
 Run the tests with `pytest`.
 

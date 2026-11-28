@@ -354,16 +354,26 @@ class ReferenceResource:
 REFERENCE_RESOURCES: tuple[ReferenceResource, ...]   # the single source; order = list order
 ```
 
-`REFERENCE_RESOURCES` holds exactly one entry for now:
-`ReferenceResource("scene-realism", "scene_realism.md", "Scene realism",
-"<one sentence: read before building, dressing or lighting a 3D scene>")`. A resource's URI
-is `RESOURCE_URI_PREFIX + slug`.
+`REFERENCE_RESOURCES` holds these entries, in this order:
+
+| Slug | File | Read before |
+|---|---|---|
+| `scene-realism` | `scene_realism.md` | building, dressing or lighting a 3D scene |
+| `horror-direction` | `horror_direction.md` | planning a horror scene or sequence (tension plan, viewer knowledge, escalation, scares) |
+| `cinematography` | `cinematography.md` | framing, moving or lighting a shot, or emulating a recording device |
+| `sound-design` | `sound_design.md` | spotting, designing, mixing or revising sound |
+| `preview-review` | `preview_review.md` | judging a preview, take or edit |
+
+Each entry's description is one sentence saying when to read it. A resource's URI is
+`RESOURCE_URI_PREFIX + slug`. The craft documents are the packaged, self-contained guidance.
+The Claude Code skills under `.claude/skills/` point to them, and their evidence IDs trace to
+`spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`.
 
 ### D3. Protocol additions to `McpServer.handle`
 
 | Message | Response |
 |---|---|
-| `initialize` | as B5, plus `capabilities.resources = {"subscribe": false, "listChanged": false}` and a top-level `instructions` string that names every resource URI and says to read `scene-realism` before building, dressing or lighting a 3D scene |
+| `initialize` | as B5, plus `capabilities.resources = {"subscribe": false, "listChanged": false}` and a top-level `instructions` string that names every resource URI and says when to read each one: `scene-realism` before building, dressing or lighting a 3D scene; `horror-direction` before planning a horror scene or sequence; `cinematography` before framing, moving or lighting a shot; `sound-design` before spotting or mixing sound; `preview-review` before judging a preview, take or edit |
 | `resources/list` | `{"resources": [{"uri", "name": slug, "title", "description", "mimeType": "text/markdown"}, ...]}` in registry order. Static: needs no manifest and makes **no** transport request. No pagination. |
 | `resources/templates/list` | `{"resourceTemplates": []}` |
 | `resources/read` | params must be an object with a string `uri`, else `-32602`. A URI not in the registry is error `-32002` (the MCP "resource not found" code) whose message quotes the URI. Otherwise `{"contents": [{"uri", "mimeType": "text/markdown", "text": <file text>}]}`. |

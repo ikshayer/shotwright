@@ -71,6 +71,31 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "Scene realism",
         "Read this before building, dressing or lighting a 3D scene.",
     ),
+    ReferenceResource(
+        "horror-direction",
+        "horror_direction.md",
+        "Horror direction",
+        "Read this before planning a horror scene or sequence: tension plan, viewer knowledge, "
+        "escalation and scares.",
+    ),
+    ReferenceResource(
+        "cinematography",
+        "cinematography.md",
+        "Cinematography",
+        "Read this before framing, moving or lighting a shot or emulating a recording device.",
+    ),
+    ReferenceResource(
+        "sound-design",
+        "sound_design.md",
+        "Sound design",
+        "Read this before spotting, designing, mixing or revising sound.",
+    ),
+    ReferenceResource(
+        "preview-review",
+        "preview_review.md",
+        "Preview review",
+        "Read this before judging a preview, take or edit, or reporting on one.",
+    ),
 )
 
 
@@ -364,7 +389,11 @@ class McpServer:
                 "serverInfo": {"name": "cctv-pipeline", "version": _package_version()},
                 "instructions": (
                     f"Available reference resources: {resource_uris}. "
-                    "Read scene-realism before building, dressing or lighting a 3D scene."
+                    "Read scene-realism before building, dressing or lighting a 3D scene. "
+                    "Read horror-direction before planning a horror scene or sequence, "
+                    "cinematography before framing, moving or lighting a shot, sound-design "
+                    "before spotting or mixing sound, and preview-review before judging a "
+                    "preview, take or edit."
                 ),
             }
         if method == "ping":
