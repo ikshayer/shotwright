@@ -105,7 +105,7 @@ Use these notes when they solve a specific creative or technical problem. Each e
 - **Creative.** Write down the visual and audible events that carry the beat. Decide which may move without changing cause, reaction or readability. Reserve hard synchronization for cues whose apparent source matters.
 - **Execution.** Verify selected frames and scratch audio in an inexpensive preview first. For captured narrative, local H3 refines a bound eligible master under approved look and budget. Compare the candidate at the named events, then import chosen video and aligned audio as separately editable material in FilmCraft. An audio-only adjustment can reuse selected picture. Keep directly authored inserts in the editor when useful.
 - **Evaluate.** Probe timestamps and inspect onset against the visual event during playback. Check whether the candidate preserved geometry, timing and camera response. Record the artifact and version rather than inferring approval from a successful preview. Authored/H3/editor end-to-end creative efficacy remains a separate evaluation.
-- **Evidence.** Product requirement plus prior source-receipt and editor spike evidence. Performance metrics or new frame grids must be measured under the current adapter controls. [Execution X-07–X-11](EXECUTION.md#x-07) · [Production plan](../../PRODUCTION_PLAN.md).
+- **Evidence.** Product requirement plus prior source-receipt and editor spike evidence. Performance metrics or new frame grids must be measured under the current adapter controls. [Execution X-07–X-11](EXECUTION.md#x-07) · Production plan (`../../PRODUCTION_PLAN.md`).
 
 ## T-13 Plan escalation as an intensity curve
 

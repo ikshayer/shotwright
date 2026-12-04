@@ -5,7 +5,7 @@ you are. Claude Code reads `CLAUDE.md`, which points here. Codex reads this file
 
 Shotwright is a local-first virtual filmmaking backend with horror-specialized creative
 guidance. For agreed product requirements and the first milestone, read the
-[production plan](PRODUCTION_PLAN.md) before proposing or changing production behavior.
+production plan (`PRODUCTION_PLAN.md`) before proposing or changing production behavior.
 
 **Authoritative spec:** `Shotwright_PRD_v1.2.md`. Start with its
 current requirements section. It supersedes conflicting historical CCTV requirements.

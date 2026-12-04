@@ -309,7 +309,7 @@ Optional sound replacement: Film Riot [Storytelling with Cinematic Sound Design]
 
 ### Educational extraction attempt
 
-The bounded extractor issued one public-URL request for V01, using the same Gemini transport as Spike 31 with a separate prompt and schema. Gemini returned HTTP 400 `FAILED_PRECONDITION` with the explanation that the user's location was unsupported. It returned no video observations or timestamps. V02 and V03 remain on the acquisition list. The existing corpus and professional text findings stand on their own source records. [Extractor](education.py) · [Attempt receipt](../../_work/filmmaking-knowledge/education/ED-V01-8q4X2vDRfRk-20261127T152412.481216Z-ef83241b.json).
+The bounded extractor issued one public-URL request for V01, using the same Gemini transport as Spike 31 with a separate prompt and schema. Gemini returned HTTP 400 `FAILED_PRECONDITION` with the explanation that the user's location was unsupported. It returned no video observations or timestamps. V02 and V03 remain on the acquisition list. The existing corpus and professional text findings stand on their own source records. [Extractor](education.py) · Attempt receipt (`../../_work/filmmaking-knowledge/education/ED-V01-8q4X2vDRfRk-20261127T152412.481216Z-ef83241b.json`).
 
 ## Coverage and remaining gaps
 

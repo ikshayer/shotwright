@@ -8,9 +8,9 @@ The existing generated entity was registered through FR-03, bound to a figure an
 
 Successful full run: `_work/20261107T212741_9657c86e`.
 
-- [Delivered clip](_work/20261107T212741_9657c86e/projects/asset_roundtrip/post/s1/v0001/e0e0e9cd14d24c6f81dafaa4b6555518/degraded.mp4)
-- [Review sheet](_work/20261107T212741_9657c86e/review-sheet.png), actual decoded delivery frames with SAR 12:11 display correction; untouched native samples and decoded RGB hashes remain under that run.
-- [Evidence](_work/20261107T212741_9657c86e/evidence.json) and [independent verification log](_work/20261107T212741_9657c86e/verification.log).
+- Delivered clip (`_work/20261107T212741_9657c86e/projects/asset_roundtrip/post/s1/v0001/e0e0e9cd14d24c6f81dafaa4b6555518/degraded.mp4`)
+- Review sheet (`_work/20261107T212741_9657c86e/review-sheet.png`), actual decoded delivery frames with SAR 12:11 display correction; untouched native samples and decoded RGB hashes remain under that run.
+- Evidence (`_work/20261107T212741_9657c86e/evidence.json`) and independent verification log (`_work/20261107T212741_9657c86e/verification.log`).
 
 | CLI stage | Measured elapsed |
 |---|---:|

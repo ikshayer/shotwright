@@ -14,8 +14,8 @@ the figure against the bright window to match the reference's silhouette contras
 
 | Surface | Before | After |
 |---|---|---|
-| Master, 1280×960 | [before-master-1280x960.png](before-master-1280x960.png) | [after-master-1280x960.png](after-master-1280x960.png) |
-| Low-light output, 352×288 | [before-delivered-352x288.png](before-delivered-352x288.png) | [after-delivered-352x288.png](after-delivered-352x288.png) |
+| Master, 1280×960 | withheld | withheld |
+| Low-light output, 352×288 | withheld | withheld |
 
 The matched sample is frame 211 (3.5 s), the midpoint of a two-second `linear_walk_path`
 beginning at 2.5 s in the low-key living room. The declared envelope is 1.8 m high,

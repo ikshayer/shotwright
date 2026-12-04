@@ -30,10 +30,10 @@ in the pilot. [Cross-pair timing](#cross-pair-timing-caveat) and
 The pair is Liminal Files: breakout **Y3KdMKHKCbI** (238 s actual metadata) and control
 **xoC06C069QM** (235 s actual metadata). The fresh records report runtime 237/234 s and pass their
 saved timeline checks through 237/238 and 234/235 s, respectively. Both records have `valid: true`
-and the same expanded prompt/schema hashes: [breakout record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/craft-validation/Y3KdMKHKCbI.json),
-[control record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/craft-validation/xoC06C069QM.json).
-Actual durations and pair identity are from the saved [discovery metadata](../../_work/viral-study/discovery/discovery.json)
-and [curated selection](../../_work/viral-study/selection.json).
+and the same expanded prompt/schema hashes: breakout record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/craft-validation/Y3KdMKHKCbI.json`),
+control record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/craft-validation/xoC06C069QM.json`).
+Actual durations and pair identity are from the saved discovery metadata (`../../_work/viral-study/discovery/discovery.json`)
+and curated selection (`../../_work/viral-study/selection.json`).
 
 - **Geography and viewpoint.** Gemini describes a steady, symmetrical hallway in the breakout,
   then a blind turn at 0:25 and a pan across a large indoor courtyard at 0:51. It describes the
@@ -65,14 +65,14 @@ expanded record logs 00:52 and `slow_real_time`. Both retain first scare at 03:2
 estimate shifts 89 to 90 s, near-silent share 0.68 to 0.65, and cut estimate remains 12. The saved
 actual duration is 238 s. Even within the expanded record, a corridor note at 2:00–2:15 overlaps
 beats describing the courtyard lobby. Use the approximate intervals for review and treat the opening
-and anomaly labels as uncertain. [Historical v3 record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/v3/Y3KdMKHKCbI.json).
+and anomaly labels as uncertain. Historical v3 record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/v3/Y3KdMKHKCbI.json`).
 
 ## C3 camcorder pair
 
 The expanded study records are valid; the breakout **d85Yn97lSD0** passes its timeline check at
 408 s against 409 s actual metadata, and the control **moMVFruX764** passes at 482/482 s. See the
-[breakout record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/study/d85Yn97lSD0.json) and
-[control record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/study/moMVFruX764.json).
+breakout record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/study/d85Yn97lSD0.json`) and
+control record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/study/moMVFruX764.json`).
 
 - **Opening:** [00:26](https://www.youtube.com/watch?v=d85Yn97lSD0&t=26s) the breakout's logged
   startle comes after a flashlight-lit approach and a voice sighing about returning to the site;
@@ -98,7 +98,7 @@ The expanded study records are valid; the breakout **d85Yn97lSD0** passes its ti
 The historical v3 record logs first scare at 173 s, identifying a close Toy Chica encounter; the
 expanded study logs 197 s, identifying Toy Bonnie at the vent with Toy Freddy in the hall before
 the mask sequence. This is a disagreement about event identification and the scare definition,
-not a settled correction. [V3 record](../../_work/viral-study/breakdowns/gemini-4-hydrogen/v3/d85Yn97lSD0.json).
+not a settled correction. V3 record (`../../_work/viral-study/breakdowns/gemini-4-hydrogen/v3/d85Yn97lSD0.json`).
 These observations support possible framing and sound-image pilot experiments; they establish
 neither creator intent, production gear, nor why the video spread.
 
@@ -243,7 +243,7 @@ different points in longer videos. [Breakout opening](https://www.youtube.com/wa
 The selection marks the control as possibly a compilation. Its title and abrupt transitions among
 distinct environments limit direct comparison of pacing and continuity with the breakout. The
 shared motif is one observation from this pair and does not establish a broader pattern.
-[Curated L3 selection](../../_work/viral-study/selection.json),
+Curated L3 selection (`../../_work/viral-study/selection.json`),
 [control transition](https://www.youtube.com/watch?v=kMGDs-wVBow&t=54s).
 
 ## Cross-pair timing caveat
@@ -354,18 +354,18 @@ motifs. These five pairs supply examples for discussion, not generalizations. [L
 
 Offline counts use breakout/control/unpaired order across 20/20/5 titles. VHS appears 2/2/0;
 found footage appears 5/4/0 when spelling variants and optional whitespace or hyphen are included;
-the strictly singular phrase appears 4/4/0. [Curated selection](../../_work/viral-study/selection.json),
-[discovery metadata](../../_work/viral-study/discovery/discovery.json).
+the strictly singular phrase appears 4/4/0. Curated selection (`../../_work/viral-study/selection.json`),
+discovery metadata (`../../_work/viral-study/discovery/discovery.json`).
 
 Analog horror appears 6/4/1, with two breakout-only title-label differences in A2 and A5. Backrooms
 appears 5/5/1 and is shared across both sides of C4 and L1-L4; Poolrooms appears 1/2/1. FNAF appears
 2/2/0, and both sides of C2 and C3 include VHS and FNAF. L3's control may be a compilation, so that
-pair's packaging count remains provisional. [Curated selection](../../_work/viral-study/selection.json),
-[discovery metadata](../../_work/viral-study/discovery/discovery.json).
+pair's packaging count remains provisional. Curated selection (`../../_work/viral-study/selection.json`),
+discovery metadata (`../../_work/viral-study/discovery/discovery.json`).
 
 These are descriptive title counts, with no performance interpretation. Thumbnail and comment
-results remain pending. [Curated selection](../../_work/viral-study/selection.json),
-[discovery metadata](../../_work/viral-study/discovery/discovery.json).
+results remain pending. Curated selection (`../../_work/viral-study/selection.json`),
+discovery metadata (`../../_work/viral-study/discovery/discovery.json`).
 
 ## Coverage and limits
 

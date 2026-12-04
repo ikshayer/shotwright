@@ -1,6 +1,6 @@
 # MiniMax H3 candidate adapter (opt-in)
 
-This adapter generates an audiovisual **candidate** from a project-local video and prompt using the pinned local MiniMax H3 Easy route. The [Shotwright production plan](../../../PRODUCTION_PLAN.md) requires H3 for captured narrative footage. The current adapter is disabled until configured. Generation creates a candidate with its own receipt and leaves the source and approvals intact.
+This adapter generates an audiovisual **candidate** from a project-local video and prompt using the pinned local MiniMax H3 Easy route. The Shotwright production plan (`../../../PRODUCTION_PLAN.md`) requires H3 for captured narrative footage. The current adapter is disabled until configured. Generation creates a candidate with its own receipt and leaves the source and approvals intact.
 
 The supported input mode is video plus prompt only. Source audio is not reused: the adapter builds a silent video proxy, generates audio, and writes a native-rate float WAV decoded from the generated MP4's AAC track without gain, normalization, or retiming.
 
