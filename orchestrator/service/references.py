@@ -288,6 +288,14 @@ def revise_reference(
         raise ReferenceRequestError("changing a Reference media source requires a new reference_id")
     if reference.sha256 != current.sha256:
         raise ReferenceRequestError("a Reference media digest is immutable")
+    # Creation alone decides inspection access, retention and measured duration, under
+    # its upload checks (hosted URLs stay tier 1; tier 3 needs an attested local video
+    # stored under authorized_samples). A revision only annotates.
+    for field in ("inspection_tier", "attestation", "copy_retained", "media_duration_sec"):
+        if getattr(reference, field) != getattr(current, field):
+            raise ReferenceRequestError(
+                f"a Reference {field} is fixed at creation; create a new reference_id to change it"
+            )
     if reference.version == current.version:
         reference = reference.model_copy(update=current.next_version())
     elif reference.version != current.version + 1 or reference.supersedes != current.version:

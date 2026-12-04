@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from orchestrator.api.app import TOKEN_GATED_READS
 from orchestrator.platform.settings import ServerSettings, Settings
 
 from .conftest import (
@@ -99,6 +100,10 @@ def test_read_without_token_is_not_auth_refused(client: TestClient, app, op: Op)
     if op.mutating:
         pytest.skip("mutating operation")
     resp = client.request(op.method, op.url(), **valid_request_kwargs(app, op))
+    if op.name in TOKEN_GATED_READS:
+        # Doctor spawns local probes, so a cross-site GET must not trigger it.
+        assert resp.status_code == 401, resp.text
+        return
     assert resp.status_code not in (401, 403)
 
 

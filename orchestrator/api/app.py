@@ -173,6 +173,22 @@ _LOOPBACK_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
 #: Verbs that require the loopback token. Kept in step with Operation.mutating by a
 #: startup check in create_app, because the middleware cannot consult the table.
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+#: Read operations that are authenticated like writes; see _read_spawns_processes.
+TOKEN_GATED_READS = frozenset({"doctor"})
+
+
+def _read_spawns_processes(request: Request) -> bool:
+    """Reads that launch local probes (doctor, detailed health) also need the token.
+
+    A cross-site page can fire a simple GET at loopback with a valid Host and no
+    Origin. It cannot read the answer, but it would still make the server spawn
+    Blender, ffmpeg and GPU probes, so these reads are authenticated like writes.
+    """
+    if request.url.path in {f"/{name}" for name in TOKEN_GATED_READS}:
+        return True
+    return request.url.path == "/health" and "detailed" in request.query_params
 _REFERENCE_OPERATIONS = frozenset({
     "create_reference", "upload_reference", "list_references", "get_reference",
     "revise_reference", "remove_reference", "sample_references", "get_style_bible",
@@ -1425,7 +1441,7 @@ def create_app(
         # after the framework has already read and parsed the body, so an unauthenticated
         # request with a malformed body answered 422 instead of 401, and an
         # unauthenticated multipart request got its parts spooled to disk first.
-        if request.method in _MUTATING_METHODS:
+        if request.method in _MUTATING_METHODS or _read_spawns_processes(request):
             supplied = request.headers.get("X-Loopback-Token", "")
             # Compared as bytes: compare_digest rejects a str containing non-ASCII,
             # which a client controls, and that would be a 500 instead of a 401.

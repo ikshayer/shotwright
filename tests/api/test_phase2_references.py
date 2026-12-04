@@ -187,6 +187,28 @@ def test_revision_is_append_only_and_stale_writers_get_409(
     assert store.load(Reference, "r1").version == 2
 
 
+@pytest.mark.parametrize("change", [
+    {"inspection_tier": 3,
+     "attestation": {"authorised_by": "creator", "method": "cli", "recorded_at": "2026-12-04"}},
+    {"copy_retained": True},
+    {"media_duration_sec": 12.0},
+])
+def test_revision_cannot_change_creation_decided_fields(
+    client: TestClient, store: ProjectStore, change: dict,
+) -> None:
+    first = _create(client)
+    assert first.status_code == 200, first.text
+    before = _records(store)
+    revised = {**first.json()["reference"], **change}
+    result = _post(client, BASE + "/r1/revise", {"reference": revised, "expected_version": 1})
+    assert 400 <= result.status_code < 500, result.text
+    if "inspection_tier" in change:
+        # The entity accepts an attested tier 3, so only the revision rule stops it.
+        assert "fixed at creation" in result.text
+    assert _records(store) == before
+    assert store.load(Reference, "r1").version == 1
+
+
 def test_duplicate_create_cannot_replace_reference(client: TestClient, store: ProjectStore) -> None:
     assert _create(client).status_code == 200
     before = _records(store)

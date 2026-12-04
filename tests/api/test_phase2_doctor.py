@@ -108,6 +108,23 @@ def test_detailed_health_returns_dependency_failures(
     assert calls == [(settings, False)]
 
 
+@pytest.mark.parametrize("path", ["/doctor", "/doctor?deep=true", "/health?detailed=true",
+                                  "/health?detailed=false"])
+def test_process_spawning_reads_require_the_loopback_token(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    calls = _patch_doctor(monkeypatch, _report())
+    response = client.get(path)
+    assert response.status_code == 401, response.text
+    assert calls == []
+
+
+def test_plain_liveness_stays_open_without_a_token(client: TestClient) -> None:
+    response = client.get("/health")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+
 @pytest.mark.parametrize("blocked,exit_code", [(False, 0), (True, 1)])
 def test_doctor_cli_emits_the_report_and_a_useful_exit_status(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, blocked: bool, exit_code: int,
