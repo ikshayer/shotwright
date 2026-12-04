@@ -15,7 +15,8 @@ the flat Piper references every earlier test cloned?
   pinned to revision `2eb8d37`; `ming-3.0-tts-0.5b-bf16.gguf` (2.86 GiB, SHA-256
   `43f108a4…5312`) verified.
 - Runtime: the audio.cpp v0.9.5 build from spike 26 (family `ming3_tts`: TTS, Clone,
-  Design, Ctrl). No Python and no upstream `custom_code` runs.
+  Design, Ctrl), now kept under this spike's `_work/runtime/`, with spike 26's synthetic
+  reference clips in `_work/refs/`. No Python and no upstream `custom_code` runs.
 - About 7–8 s per take on the RTX 5070 Ti, model load included.
 
 Its own stated limits matter here: emotion control is weaker "when the words carry no

@@ -28,6 +28,7 @@ from orchestrator.platform.containment import ContainmentError, UploadRejected
 from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
 from orchestrator.service.dependencies import ShotProposalWriteFailure
+from orchestrator.service.references import ReferenceRequestError
 from orchestrator.store.json_store import RecordNotFound, VersionConflict
 
 
@@ -92,6 +93,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     TransitionError, ReviewApprovalError, JobError, MissingAdapter, RequestMismatch,
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
     AssetRegistrationInvalid,
+    ReferenceRequestError,
     ProviderConfigurationError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
@@ -120,6 +122,8 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
     ``None`` means "this is not a request failure" and must not be turned into a tidy
     response: over HTTP it stays an unhandled error, which is a 500 and a bug to fix.
     """
+    if isinstance(exc, ReferenceRequestError):
+        return 422, error_body("validation_error", str(exc), field="reference")
     if isinstance(exc, TtsRequestError):
         return 422, error_body("validation_error", str(exc), field="speech_request")
     if isinstance(exc, AudioPostRequestError):

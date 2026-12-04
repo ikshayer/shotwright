@@ -1,20 +1,10 @@
-# shotwright
+# Shotwright
 
-Local, agent-operated production pipeline for CCTV-style analog horror: it plans episodes and
-shots, builds and renders scenes, generates audiovisual candidates, degrades them to look like
-tape, and keeps a provenance receipt for everything it made.
+Shotwright is a local-first virtual filmmaking backend with creative guidance for horror. It gives an agent tools for scene production, audiovisual generation, and versioned review. The production design supports found footage, analog horror, and conventional cinematic horror, with the creator directing the work.
 
-```
-FLUX  ──►  TRELLIS + Blender  ──►  MiniMax H3  ──►  post profile  ──►  cut
-stills      3D assets, scenes      video + audio     tape degrade      episode
-                                        │
-                                        ▼
-                              Qwen2.5-Omni (local)
-                           joint audio + video review
-```
+Blender owns the scene and performance. Local MiniMax H3 is the required audiovisual production stage for captured narrative footage. FilmCraft is the primary editor for picture and sound. Shotwright manages production receipts, job resources, approvals, and portable delivery.
 
-Everything runs on one machine. The orchestrator binds to loopback only and requires a token, so
-nothing is exposed to the network.
+See the [production plan](PRODUCTION_PLAN.md) for the agreed 4:3 elevator pilot and the work needed for the authored Blender and FilmCraft handoff. The authoritative local requirements are in `Shotwright_PRD_v1.2.md`. The orchestrator binds to loopback and requires a token.
 
 ## Why it is built this way
 
@@ -29,18 +19,16 @@ nothing is exposed to the network.
   submitted to a job queue and answered with a job record; the rest of the API stays responsive.
 - **Review is advisory, never automatic.** A local Qwen2.5-Omni helper watches a take and writes
   notes on it — `joint` audio-and-video together, or `audio` alone — judged against a creator's
-  stated intent rather than against clean studio fidelity, so deliberate hiss and distortion read
-  as intended rather than as faults. Its output is text for a person to weigh: it cannot approve a
-  shot or change any project entity, and it runs outside the API, the job queue and the production
-  GPU lease so a review can never contend with a render.
+  stated intent. Reports are advisory. The managed review operation queues behind production GPU
+  work. A standalone helper also exists for local analysis.
 - **Determinism where it matters.** Post profiles and timeline assembly are reproducible so a shot
   can be re-derived rather than remembered.
 
 ## Status
 
-Phase 1 is complete and scored against a rubric (`PHASE1_RUBRIC_SCORE.md`,
-`PHASE1_TRACEABILITY.md`). The `spikes/` directory holds 23 dated investigations, each with a
-contract and findings — they are the research record behind the design, not supported surface.
+Phase 1 was completed under the earlier requirements and scored against its rubric (`PHASE1_RUBRIC_SCORE.md`,
+`PHASE1_TRACEABILITY.md`). The `spikes/` directory records historical investigations and measured findings. The
+[production plan](PRODUCTION_PLAN.md) defines acceptance for the next milestone.
 
 ## Install
 

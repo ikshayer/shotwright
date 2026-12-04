@@ -9,7 +9,7 @@ import re
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from PIL import ImageFont
 
@@ -17,6 +17,7 @@ from orchestrator.adapters.postprofile.profile import PostProfileSpec
 from orchestrator.adapters.timeline.runner import TimelineAssemblyResult
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
+    Asset,
     Episode,
     EpisodeOutput,
     Script,
@@ -53,10 +54,13 @@ class TimelineEncoder(Protocol):
         narrative_duration_sec: float | None = None,
         shot_profiles: dict[str, PostProfileSpec] | None = None,
         clock_offset_seconds: float = 0.0,
+        audio_sources: Sequence[str] = (),
     ) -> TimelineAssemblyResult: ...
 
 
-def compose_timeline(store: ProjectStore, *, episode_id: str) -> Timeline:
+def compose_timeline(
+    store: ProjectStore, *, episode_id: str, audio_tracks: Sequence[str] = (),
+) -> Timeline:
     """Build an ordered shot-only cut from the current Episode and Script manifests."""
     episode = store.load(Episode, episode_id)
     shot_ids = tuple(episode.shot_ids)
@@ -82,7 +86,9 @@ def compose_timeline(store: ProjectStore, *, episode_id: str) -> Timeline:
             type="shot", ref=shot_id, start_sec=cursor, duration_sec=duration_sec,
         ))
         cursor += duration_sec
-    return Timeline(episode_id=episode_id, entries=entries)
+    selected_audio_tracks = list(audio_tracks)
+    _audio_asset_bindings(store, selected_audio_tracks)
+    return Timeline(episode_id=episode_id, entries=entries, audio_tracks=selected_audio_tracks)
 
 
 def assemble_episode(
@@ -96,10 +102,15 @@ def assemble_episode(
     credit_card_duration_sec: float = 5.0,
     output_id: str | None = None,
     clock_offset_seconds: float = 0.0,
+    audio_tracks: Sequence[str] | None = None,
 ) -> EpisodeOutput:
     """Persist the narrative cut and rights snapshot, encode appended credit cards, then receipt."""
     episode, episode_token = store.load_with_version(Episode, episode_id)
-    cut = timeline or compose_timeline(store, episode_id=episode_id)
+    cut = timeline or compose_timeline(
+        store, episode_id=episode_id, audio_tracks=audio_tracks or (),
+    )
+    if timeline is not None and audio_tracks is not None:
+        cut = cut.model_copy(update={"audio_tracks": list(audio_tracks)})
     cut = Timeline.model_validate(cut.model_dump(mode="python"))
     if cut.episode_id != episode_id:
         raise _invalid(
@@ -107,6 +118,7 @@ def assemble_episode(
         )
     _validate_timeline_shape(cut)
     outputs = _outputs_for_timeline(store, episode, cut)
+    audio_asset_bindings = _audio_asset_bindings(store, cut.audio_tracks)
     profile = compose_post_profile_spec(store)
     font_relative = (
         profile.identity.overlay.font_relative
@@ -139,6 +151,7 @@ def assemble_episode(
         store, selected_shots, shot_profiles=shot_profiles,
     )
     credits = collect_credits_for_shots(store, selected_shots)
+    credits = _include_audio_credits(store, credits, audio_asset_bindings)
     if credits["publication_blockers"]:
         raise _invalid("episode has publication-blocking rights metadata: " + "; ".join(credits["publication_blockers"]))
 
@@ -242,6 +255,10 @@ def assemble_episode(
         "font_relative": font_relative,
         "budget_seconds": budget_seconds,
     }
+    if audio_asset_bindings:
+        encode_kwargs["audio_sources"] = tuple(
+            row["path"] for row in audio_asset_bindings
+        )
     if any(
         shot_profile.overlay is not None
         and shot_profile.overlay.placement == "on_playback"
@@ -263,8 +280,10 @@ def assemble_episode(
         store, selected_shots, shot_profiles=shot_profiles,
     ) != playback_overlay_fonts:
         raise _invalid("a playback overlay font changed during cut assembly; reassemble the cut")
+    if _audio_asset_bindings(store, cut.audio_tracks) != audio_asset_bindings:
+        raise _invalid("an episode audio Asset changed during cut assembly; reassemble the cut")
     input_manifest = {
-        "schema_version": 2,
+        "schema_version": 3 if audio_asset_bindings else 2,
         "episode_id": episode_id,
         "cut_output_id": output_id,
         "cut_path": result.relative_path,
@@ -278,6 +297,8 @@ def assemble_episode(
             for shot_id, delivered in sorted(outputs.items())
         ],
     }
+    if audio_asset_bindings:
+        input_manifest["audio_assets"] = audio_asset_bindings
     input_manifest_relative = cut_input_manifest_path(episode_id, output_id)
     input_manifest_text = (
         json.dumps(input_manifest, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
@@ -338,8 +359,6 @@ def _outputs_for_timeline(
 def _validate_timeline_shape(timeline: Timeline) -> None:
     if not timeline.entries:
         raise _invalid(f"Timeline for episode {timeline.episode_id!r} has no entries")
-    if timeline.audio_tracks:
-        raise _invalid("Timeline.audio_tracks is out of scope; episode audio is planned for Phase 2")
     cursor = 0.0
     for entry in timeline.entries:
         if not math.isfinite(entry.start_sec) or not math.isfinite(entry.duration_sec):
@@ -388,6 +407,164 @@ def _shot_output_binding(shot_id: str, output: ShotOutput) -> dict[str, object]:
         "content_sha256": output.content_sha256,
         "postprofile_spec_sha256": output.postprofile_spec_sha256,
     }
+
+
+def _audio_asset_bindings(
+    store: ProjectStore, paths: Sequence[str],
+) -> list[dict[str, str]]:
+    """Resolve ordered Timeline paths to verified, rights-cleared audio assets."""
+    if not paths:
+        return []
+    registry = store._root.resolve("assets/registry")
+    registry_files = sorted(registry.glob("*.json")) if registry.is_dir() else []
+    allowed_scopes = {"project", "commercial", "commercial_use", "public"}
+    bindings: list[dict[str, str]] = []
+    for path in paths:
+        if not isinstance(path, str) or not path.strip():
+            raise _invalid("Timeline.audio_tracks entries must be non-empty registered asset paths")
+        matching_ids: list[str] = []
+        for registry_file in registry_files:
+            try:
+                raw = json.loads(store._root.read_text(
+                    f"assets/registry/{registry_file.name}", encoding="utf-8",
+                ))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                raise _invalid(
+                    f"Asset registry record {registry_file.name!r} is unreadable while "
+                    f"resolving audio tracks: {exc}", cause=exc,
+                ) from exc
+            if not isinstance(raw, dict):
+                raise _invalid(
+                    f"Asset registry record {registry_file.name!r} is not a JSON object"
+                )
+            if isinstance(raw, dict) and raw.get("file_path") == path:
+                matching_ids.append(registry_file.stem)
+        matches = [store.load(Asset, asset_id) for asset_id in matching_ids]
+        if len(matches) != 1:
+            raise _invalid(
+                f"Timeline audio path {path!r} resolves to {len(matches)} registered Assets; "
+                "each track must resolve to exactly one Asset"
+            )
+        asset = matches[0]
+        normalized_path = asset.file_path.replace("\\", "/").casefold()
+        if normalized_path.startswith("references/") or "/references/" in normalized_path:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} points into a private references directory"
+            )
+        if asset.type not in {"audio", "voice"}:
+            raise _invalid(
+                f"Timeline audio path {path!r} resolves to Asset {asset.asset_id!r} "
+                f"with unsupported type {asset.type!r}"
+            )
+        if asset.type == "voice" and asset.voice_consent not in {
+            "synthetic", "creator_own_voice", "licensed_for_cloning", "licensed_recording",
+        }:
+            raise _invalid(
+                f"voice Asset {asset.asset_id!r} lacks consent to include the recorded voice"
+            )
+        license_name = _canonical_audio_license(asset.license)
+        if asset.generated and license_name in {"procedural", "synthetic"}:
+            pass
+        elif license_name not in {"cc0-1.0", "cc-by-4.0"}:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} has unsupported or unverified license "
+                f"{asset.license!r}"
+            )
+        if asset.reuse_scope not in allowed_scopes:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} reuse_scope {asset.reuse_scope!r} "
+                "does not permit use in this project"
+            )
+        if not asset.file_path or not asset.checksum:
+            raise _invalid(f"audio Asset {asset.asset_id!r} has no registered file hash")
+        if Path(asset.file_path).suffix.casefold() != ".wav":
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} uses an unsupported format; registered episode "
+                "audio tracks must be WAV files"
+            )
+        try:
+            source = store._root.resolve(asset.file_path)
+            if not source.is_file():
+                raise _invalid(f"audio Asset {asset.asset_id!r} file is missing: {asset.file_path}")
+            digest_hash = hashlib.sha256()
+            with source.open("rb") as stream:
+                header = stream.read(12)
+                if len(header) != 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                    raise _invalid(f"audio Asset {asset.asset_id!r} is not a RIFF/WAVE file")
+                digest_hash.update(header)
+                while block := stream.read(1024 * 1024):
+                    digest_hash.update(block)
+            digest = digest_hash.hexdigest()
+        except (ContainmentError, OSError, ValueError) as exc:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} cannot be read inside the project: {exc}",
+                cause=exc,
+            ) from exc
+        if digest != asset.checksum:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} bytes do not match its registered checksum"
+            )
+        bindings.append({
+            "asset_id": asset.asset_id,
+            "path": asset.file_path,
+            "sha256": asset.checksum,
+            "license": asset.license,
+            "reuse_scope": asset.reuse_scope,
+            "attribution": (asset.attribution or "").strip(),
+            "source_url": (asset.source_url or "").strip(),
+        })
+    return bindings
+
+
+def _canonical_audio_license(value: str) -> str:
+    normalized = re.sub(r"\s+", "", value).upper().replace("CREATIVECOMMONS", "CC-")
+    if normalized in {"CC0-1.0", "CC0", "CC-ZERO", "PUBLICDOMAIN"}:
+        return "cc0-1.0"
+    if normalized in {"CC-BY-4.0", "CCBY4.0", "CC-BY4.0", "CC-BY-4.0-INTERNATIONAL"}:
+        return "cc-by-4.0"
+    return value.strip().casefold()
+
+
+def _include_audio_credits(
+    store: ProjectStore,
+    credits: dict[str, Any],
+    bindings: Sequence[dict[str, str]],
+) -> dict[str, Any]:
+    """Add required CC-BY audio attribution to the cut's existing credit surface."""
+    existing = {
+        row["asset_id"] for row in credits["entries"]
+        if isinstance(row, dict) and isinstance(row.get("asset_id"), str)
+    }
+    entries = credits["entries"]
+    plain_text = str(credits["plain_text"])
+    for binding in bindings:
+        asset = store.load(Asset, binding["asset_id"])
+        if _canonical_audio_license(asset.license) != "cc-by-4.0" or asset.asset_id in existing:
+            continue
+        attribution = (asset.attribution or "").strip()
+        source_url = (asset.source_url or "").strip()
+        if not attribution or not source_url:
+            raise _invalid(
+                f"CC-BY audio Asset {asset.asset_id!r} needs attribution and a source URL"
+            )
+        entry = {
+            "asset_id": asset.asset_id,
+            "attribution": attribution,
+            "source_url": source_url,
+            "license": asset.license,
+            "license_url": "https://creativecommons.org/licenses/by/4.0/",
+            "publication_required": True,
+            "reuse_scope": asset.reuse_scope,
+        }
+        entries.append(entry)
+        plain_text += (
+            f"Asset: {asset.asset_id}\n{attribution}\nSource: {source_url}\n"
+            f"License: {asset.license}\n{entry['license_url']}\n"
+            "Publication credit required: yes\n"
+            f"Reuse scope: {asset.reuse_scope}\n\n"
+        )
+        existing.add(asset.asset_id)
+    return {**credits, "entries": entries, "plain_text": plain_text.rstrip() + ("\n" if plain_text.strip() else "")}
 
 
 def _playback_overlay_font_bindings(
@@ -484,11 +661,23 @@ def validate_cut_input_manifest(
                 f"cut {cut.output_id!r} predates playback overlay dependencies; "
                 "reassemble it with assemble_cut"
             )
-    elif manifest["playback_overlay_fonts"] != playback_overlay_fonts:
-        raise _invalid(
-            f"cut {cut.output_id!r} playback overlay font dependencies changed; "
-            "reassemble and approve the current cut"
-        )
+    elif manifest["schema_version"] == 2:
+        if manifest["playback_overlay_fonts"] != playback_overlay_fonts:
+            raise _invalid(
+                f"cut {cut.output_id!r} playback overlay font dependencies changed; "
+                "reassemble and approve the current cut"
+            )
+    elif manifest["schema_version"] == 3:
+        if manifest["playback_overlay_fonts"] != playback_overlay_fonts:
+            raise _invalid(
+                f"cut {cut.output_id!r} playback overlay font dependencies changed; "
+                "reassemble and approve the current cut"
+            )
+        expected_audio = _audio_asset_bindings(store, timeline.audio_tracks)
+        if manifest["audio_assets"] != expected_audio:
+            raise _invalid(
+                f"cut {cut.output_id!r} audio inputs changed; reassemble and approve the current cut"
+            )
     return tuple(shots), relative, digest
 
 
@@ -550,12 +739,17 @@ def _read_cut_input_manifest(
             "schema_version", *identity, "shot_outputs", "clock_offset_seconds",
             "playback_overlay_fonts",
         }
+    elif schema_version == 3:
+        expected_fields = {
+            "schema_version", *identity, "shot_outputs", "clock_offset_seconds",
+            "playback_overlay_fonts", "audio_assets",
+        }
     else:
         raise _invalid(f"cut {cut.output_id!r} Shot input manifest has an unsupported schema_version")
     if (set(manifest) != expected_fields
             or any(manifest.get(key) != value for key, value in identity.items())):
         raise _invalid(f"cut {cut.output_id!r} Shot input manifest does not match its receipt")
-    if schema_version == 2:
+    if schema_version in {2, 3}:
         offset = manifest["clock_offset_seconds"]
         if (type(offset) not in (int, float) or not math.isfinite(offset) or offset < 0):
             raise _invalid(
@@ -575,6 +769,23 @@ def _read_cut_input_manifest(
             raise _invalid(
                 f"cut {cut.output_id!r} Shot input manifest has invalid playback_overlay_fonts"
             )
+    if schema_version == 3:
+        audio_assets = manifest["audio_assets"]
+        if (not isinstance(audio_assets, list)
+                or any(not isinstance(row, dict) for row in audio_assets)
+                or any(
+                    set(row) != {
+                        "asset_id", "path", "sha256", "license", "reuse_scope",
+                        "attribution", "source_url",
+                    }
+                    or not all(isinstance(row.get(key), str) and row[key]
+                               for key in ("asset_id", "path", "license", "reuse_scope"))
+                    or not all(isinstance(row.get(key), str)
+                               for key in ("attribution", "source_url"))
+                    or re.fullmatch(r"[0-9a-f]{64}", row.get("sha256", "")) is None
+                    for row in audio_assets
+                )):
+            raise _invalid(f"cut {cut.output_id!r} Shot input manifest has invalid audio_assets")
     rows = manifest["shot_outputs"]
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise _invalid(f"cut {cut.output_id!r} Shot input manifest has invalid shot_outputs")

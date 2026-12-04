@@ -1,16 +1,15 @@
-# CCTV Analog Horror Production Pipeline
+# Shotwright
 
 **Shared contract for every agent working in this repository**, whichever model or tool
-you are. Claude Code reads `CLAUDE.md`, which points here; Codex reads this file
-directly. There is deliberately one copy of these rules.
+you are. Claude Code reads `CLAUDE.md`, which points here. Codex reads this file directly.
 
-A local, agent-operated pipeline that produces short analog-horror episodes shot as if
-through cheap security cameras. Blender renders a neutral master; a versioned FFmpeg
-profile degrades it; a creator approves shot by shot.
+Shotwright is a local-first virtual filmmaking backend with horror-specialized creative
+guidance. For agreed product requirements and the first milestone, read the
+[production plan](PRODUCTION_PLAN.md) before proposing or changing production behavior.
 
-**Authoritative spec:** `CCTV_Analog_Horror_Production_Pipeline_PRD_v1.2.md`. Section and
-FR numbers below refer to it. Where this file and the PRD disagree, the PRD wins — tell
-the human rather than resolving it yourself.
+**Authoritative spec:** `Shotwright_PRD_v1.2.md`. Start with its
+current requirements section. It supersedes conflicting historical CCTV requirements.
+Where this file and the PRD disagree, tell the human. The PRD governs.
 
 **Measured facts live in §8.4 and `spikes/*/FINDINGS.md`.** Five Phase 0 spikes measured
 this machine. Do not re-derive those numbers from documentation, and do not invent one:
@@ -88,7 +87,7 @@ Cycles enables the iGPU by default).
 ## Layout
 
 ```
-CCTV_..._PRD_v1.2.md    the spec
+Shotwright_PRD_v1.2.md    the spec
 references/             REF-001 and the style bible (frames are gitignored, third-party)
 spikes/0N_*/            Phase 0 measurements; each has FINDINGS.md and is reproducible
   01 determinism  02 render budget  03 flux fit  04 geometry conditioning  05 voice
@@ -161,12 +160,13 @@ From this checkout, use the existing orchestrator Python with `-B -m orchestrato
 
 Defaults are 25-second windows, 2-second minimum overlap and 500 output tokens per window. End-anchored windows may overlap more. Inputs/reports stay inside this repository; the real backend uses the already isolated spike23 runtime, not the orchestrator/ComfyUI environment for model loading. Do not start competing GPU work, install into existing environments, stop unrelated apps, bypass admission guards or retry automatically.
 
-Read the saved JSON/Markdown paths returned by the CLI. Retain raw Qwen text, window/source times, intent brief, signal metrics, EOS/cap and partial-coverage/error flags. Distinguish creator direction, model claims and measured facts. Qwen advice is supplementary and does not approve versions or establish semantic truth. The helper is separate from the production job/API registry; its lock does not serialize the production scheduler or other GPU apps.
+Read the saved JSON/Markdown paths returned by the CLI. Retain raw Qwen text, window/source times, intent brief, signal metrics, EOS/cap and partial-coverage/error flags. Distinguish creator direction, model claims and measured facts. Qwen advice is supplementary and does not approve versions or establish semantic truth. The standalone helper and managed review operation share the repository GPU execution slot with other wired jobs. Foreign GPU apps remain outside that slot.
 
-## MiniMax H3 candidate adapter (opt-in)
+## MiniMax H3 production requirements and adapter controls
 
 - Before using H3, read `orchestrator/adapters/minimax_h3/README.md`, the adapter contract, and `spikes/22_minimax_h3_workflows/CREATOR_PROMPT_RUN.md`. Preserve the creator prompt byte-for-byte after UTF-8 decoding and keep the mode video-plus-prompt only.
 - Bind the source to a hash-matching MASTER or DEGRADED receipt for the requested historical Shot version; never use references or unbound video. `expected_version` is the current mutation token, separate from `shot_version`.
-- Keep H3 disabled unless explicit positive operator VRAM/RAM/disk reservations and throughput floor are configured. Defaults are 8 seconds, 384x288, 24 fps, 20 steps; non-default settings require `experimental=true` and must still satisfy the live schema and all existing guards.
+- H3 is required for captured narrative footage in the agreed production design. The adapter stays disabled until positive operator VRAM/RAM/disk reservations and throughput floor are configured. Check the live schema and `_BASELINE_SHAPES` in `orchestrator/adapters/minimax_h3/core.py`. Other shapes require `experimental=true` and all existing guards. The pilot handoff uses the 8-second, 384x288, 24 fps, 20-step baseline.
+- Obtain creator approval of the first representative look and the episode H3 budget. Within that budget, Claude can proceed when the preview validates the shot. Escalate material look changes, a key event that cannot be preserved, or a request exceeding the budget.
 - Do not add automatic H3 retries. Do not install, download, or mutate pinned model/runtime environments. H3 and the default wired GPU queues share the repository-root execution slot with the Qwen native helper; foreign applications and standalone historical spikes are not covered.
-- Treat outputs as immutable, unapproved candidates with provenance and relative bundle links. Never change Shot/Episode approvals, replace a master, or promote H3 automatically. Inspect remains model-free.
+- Treat outputs as immutable, unapproved candidates with provenance and relative bundle links. Candidate generation preserves existing masters and approvals. Promotion is an explicit, version-bound action requiring a matching review and the configured approver permissions. Inspect remains model-free.

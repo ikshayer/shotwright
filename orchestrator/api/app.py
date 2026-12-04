@@ -33,15 +33,19 @@ from orchestrator.domain.entities import (
     Location,
     PostProfile,
     Project,
+    Reference,
     RubricScores,
     Script,
     Shot,
+    StyleBible,
+    Timeline,
 )
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot
 from orchestrator.jobs.journal import TERMINAL_STATES, read_job as read_job_record, read_job_records
 from orchestrator.jobs.lease import GpuLease, PynvmlProbe
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
-from orchestrator.platform.containment import ProjectRoot, validate_upload
+from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, validate_upload
+from orchestrator.platform.doctor import run_doctor
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.service.assets import (
@@ -62,11 +66,23 @@ from orchestrator.service.perfedit import (
 )
 from orchestrator.service.compose import compose_render_request
 from orchestrator.service.credits import collect_credits_for_shots
+from orchestrator.service.episode_sound import EpisodeSoundRequest, generate_episode_sound
+from orchestrator.service.references import (
+    ReferenceRequestError,
+    create_reference,
+    get_reference,
+    list_references,
+    remove_reference,
+    revise_reference,
+    sample_reference,
+    write_style_bible,
+)
 from orchestrator.service.timeline import compose_timeline
 from orchestrator.service.approval import (
     approve_episode,
     approve_framing,
     approve_shot,
+    approve_style_bible,
     record_review,
 )
 from orchestrator.service.inspect import FrameUnavailable, inspect_output as inspect_project_output
@@ -107,6 +123,7 @@ from orchestrator.service.minimax_h3 import (
     compose_h3_request,
     effective_h3_settings,
 )
+from orchestrator.service.master_import import MasterImportBody, register_external_master
 from orchestrator.service.runner import (
     AdapterKind,
     AdapterRegistry,
@@ -145,6 +162,7 @@ from .routes import (
     OPERATIONS,
     AssetRegistration,
     Operation,
+    ReferenceUpload,
     UploadedFile,
 )
 
@@ -155,6 +173,11 @@ _LOOPBACK_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
 #: Verbs that require the loopback token. Kept in step with Operation.mutating by a
 #: startup check in create_app, because the middleware cannot consult the table.
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_REFERENCE_OPERATIONS = frozenset({
+    "create_reference", "upload_reference", "list_references", "get_reference",
+    "revise_reference", "remove_reference", "sample_references", "get_style_bible",
+    "write_style_bible", "approve_style_bible",
+})
 
 
 def _annotate_recorded_review_failure(exc: Exception, review_id: str) -> None:
@@ -217,7 +240,18 @@ class OperationContext:
         ):
             raise CreatorOnly()
         if operation == "health":
-            return {"status": "ok"}
+            return run_doctor(self.settings, deep=False) if data.get("detailed") else {"status": "ok"}
+        if operation == "doctor":
+            return run_doctor(self.settings, deep=data.get("deep", False))
+        if operation == "generate_episode_sound":
+            store = self._store(data["project_id"])
+            store.load(Project)
+            request = EpisodeSoundRequest.model_validate({
+                key: value for key, value in data.items() if key != "project_id"
+            })
+            return generate_episode_sound(store, request).model_dump(mode="json")
+        if operation in _REFERENCE_OPERATIONS:
+            return self._reference_operation(operation, data)
         if operation == "create_project":
             project = Project.model_validate(data)
             store = self._store(project.project_id, create=True)
@@ -496,6 +530,17 @@ class OperationContext:
                 kind=data.get("kind"),
             )
             return [output.model_dump(mode="json") for output in outputs]
+        if operation == "register_external_master":
+            body = MasterImportBody.model_validate({
+                key: value for key, value in data.items()
+                if key in MasterImportBody.model_fields
+            })
+            output, token = register_external_master(
+                self._store(data["project_id"]), episode_id=data["episode_id"],
+                shot_id=data["shot_id"], body=body,
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
+            return {"output": output.model_dump(mode="json"), "output_version": token}
         if operation == "list_cuts":
             outputs = self._store(data["project_id"]).list_episode_outputs(data["episode_id"])
             return [output.model_dump(mode="json") for output in outputs]
@@ -807,7 +852,13 @@ class OperationContext:
             # Fail before creating a job id when the current manifest cannot form a cut:
             # the timeline must compose, and the rights collection assembly runs (each
             # shot's built scene, licences, publication blockers) must pass as well.
-            cut = compose_timeline(store, episode_id=episode_id)
+            audio_tracks = data.get("audio_tracks")
+            if audio_tracks is None:
+                try:
+                    audio_tracks = store.load(Timeline, episode_id).audio_tracks
+                except RecordNotFound:
+                    audio_tracks = []
+            cut = compose_timeline(store, episode_id=episode_id, audio_tracks=audio_tracks)
             selected = [
                 store.load(Shot, shot_id, episode_id=episode_id)
                 for shot_id in dict.fromkeys(
@@ -823,7 +874,10 @@ class OperationContext:
                 )
             request = AdapterRequest(
                 kind=AdapterKind.ASSEMBLE,
-                payload={"credit_card_duration_sec": data.get("credit_card_duration_sec", 5.0)},
+                payload={
+                    "credit_card_duration_sec": data.get("credit_card_duration_sec", 5.0),
+                    **({"audio_tracks": audio_tracks} if audio_tracks else {}),
+                },
                 record_id=episode_id,
                 record_version=episode_token,
                 episode_id=episode_id,
@@ -942,6 +996,89 @@ class OperationContext:
         if item is None:
             raise MissingAdapter(operation)
         raise MissingAdapter(item.adapter)
+
+    def _validated_reference_upload(self, data: dict[str, Any]) -> tuple[UploadedFile, ValidatedUpload]:
+        """Reject a bad reference file before touching the project, as every upload route does."""
+        uploads = data.get("uploads", [])
+        if len(uploads) != 1:
+            raise ReferenceRequestError("upload_reference requires exactly one image or video file")
+        upload = uploads[0]
+        validated = validate_upload(upload.filename, upload.head, upload.size_bytes, self.settings.upload)
+        if validated.kind not in {"image", "video"}:
+            raise ReferenceRequestError("reference uploads must contain an image or a video")
+        return upload, validated
+
+    def _reference_operation(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+        checked_upload = self._validated_reference_upload(data) if operation == "upload_reference" else None
+        store = self._store(data["project_id"])
+        project = store.load(Project)
+        if operation == "list_references":
+            return {"references": [
+                {"reference": reference.model_dump(mode="json"), "expected_version": token}
+                for reference, token in list_references(store, owner_scope=data.get("owner_scope"))
+            ]}
+        if operation == "sample_references":
+            return sample_reference(
+                store, reference_id=data["reference_id"],
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe, max_frames=data.get("max_frames", 6),
+            )
+        if operation == "get_style_bible":
+            bible, token = store.load_with_version(
+                StyleBible, project.project_id, version=data.get("version"),
+            )
+            return {"style_bible": bible.model_dump(mode="json"), "expected_version": token}
+        if operation == "write_style_bible":
+            bible = StyleBible.model_validate(data["style_bible"])
+            _require_path_match(data, "project_id", bible.project_id)
+            bible, token = write_style_bible(store, bible=bible, expected_version=data["expected_version"])
+            return {"style_bible": bible.model_dump(mode="json"), "expected_version": token}
+        if operation == "approve_style_bible":
+            bible = approve_style_bible(
+                store, project.project_id, review_id=data["review_id"],
+                expected_version=data["expected_version"],
+                agent_may_approve=self.settings.approvals.agent_may_approve,
+            )
+            return bible.model_dump(mode="json")
+        if operation == "get_reference":
+            reference, token = get_reference(
+                store, reference_id=data["reference_id"], version=data.get("version"),
+            )
+        elif operation == "remove_reference":
+            reference, token = remove_reference(
+                store, reference_id=data["reference_id"], expected_version=data["expected_version"],
+            )
+        elif operation == "upload_reference":
+            if checked_upload is None:
+                raise RuntimeError("upload_reference reached the store without a validated upload")
+            upload, validated = checked_upload
+            request = ReferenceUpload.model_validate({
+                "reference_json": data["reference_json"],
+                "expected_version": data.get("expected_version", 0),
+            })
+            reference = Reference.model_validate_json(request.reference_json)
+            if reference.inspection_tier == 3 and self.settings.hosted_video_tier != 3:
+                raise ReferenceRequestError("tier 3 reference uploads require hosted_video_tier=3 in settings")
+            source = upload.stream if upload.stream is not None else upload.source_path
+            if source is None:
+                raise ReferenceRequestError("reference upload has no readable media source")
+            reference, token = create_reference(
+                store, reference=reference, expected_version=request.expected_version,
+                source=source, source_size=upload.size_bytes, source_head=upload.head,
+                filename=validated.safe_filename,
+                upload_limits=self.settings.upload, ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
+        elif operation == "revise_reference":
+            reference = Reference.model_validate(data["reference"])
+            _require_path_match(data, "reference_id", reference.reference_id)
+            reference, token = revise_reference(
+                store, reference=reference, expected_version=data["expected_version"],
+            )
+        else:
+            reference, token = create_reference(
+                store, reference=Reference.model_validate(data["reference"]),
+                expected_version=data.get("expected_version", 0),
+            )
+        return {"reference": reference.model_dump(mode="json"), "expected_version": token}
 
     def _submit_speech(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
         """Validate a speech request, then submit it as a job bound to its Shot."""
@@ -1343,8 +1480,10 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         data.update({key: value for key, value in values.items() if value is not None})
         if files:
             data["uploads"] = [await _describe_upload(item) for item in files]
-        if operation.name == "export":
-            # Packaging runs off the event loop.
+        if operation.name in {"export", "doctor", "sample_references", "upload_reference",
+                              "register_external_master",
+                              "generate_episode_sound"} or (operation.name == "health" and data.get("detailed")):
+            # Media and environment probes must leave the API event loop responsive.
             return await run_in_threadpool(operation.invoke, context, data)
         if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
             # Frame decoding runs off the event loop.
@@ -1407,7 +1546,8 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                     default=default,
                     annotation=Annotated[model_field.annotation, Form()],
                 ))
-    elif operation.name in {"search_assets", "asset_browser", "list_asset_categories",
+    elif operation.name in {"health", "doctor", "get_reference", "list_references", "get_style_bible",
+                            "search_assets", "asset_browser", "list_asset_categories",
                             "asset_preview", "inspect_take_pauses", "list_reviews",
                             "list_shot_outputs", "inspect_output", "contact_sheet",
                                 "measure_output", "list_audio_reviews"}:

@@ -23,16 +23,20 @@ from orchestrator.domain.entities import (
     Location,
     PostProfile,
     Project,
+    Reference,
     ReviewTargetKind,
     RubricScores,
     Script,
     Shot,
     ShotOutputKind,
+    StyleBible,
     VoiceConsent,
 )
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.service.audiopost import AudioPostApplyBody, AudioPostProfileCreation
+from orchestrator.service.episode_sound import EpisodeSoundRequest
 from orchestrator.service.minimax_h3 import H3CancelBody, H3GenerateBody, H3PromoteBody
+from orchestrator.service.master_import import MasterImportBody
 from orchestrator.service.perfedit import PerformanceEditBody
 from orchestrator.service.tts import IndexTts2SpeechBody, PiperSpeechBody
 
@@ -204,6 +208,64 @@ class CutAssemblyRequest(BaseModel):
 
     credit_card_duration_sec: float = Field(5.0, gt=0, allow_inf_nan=False)
     required_disk_gb: float = Field(0.0, ge=0, allow_inf_nan=False)
+    audio_tracks: list[str] | None = Field(None, max_length=32)
+
+
+class DoctorQuery(BaseModel):
+    deep: bool = False
+
+
+class HealthQuery(BaseModel):
+    detailed: bool = False
+
+
+class ReferenceCreation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference: Reference
+    expected_version: Literal[0] = 0
+
+
+class ReferenceUpload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference_json: str = Field(max_length=32768)
+    expected_version: int = Field(0, ge=0, le=0)
+
+
+class ReferenceRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference: Reference
+    expected_version: int = Field(ge=1)
+
+
+class ReferenceRemoval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(ge=1)
+
+
+class ReferenceListQuery(BaseModel):
+    owner_scope: str | None = None
+
+
+class HistoryQuery(BaseModel):
+    version: int | None = Field(None, ge=1)
+
+
+class ReferenceSampling(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference_id: str
+    max_frames: int = Field(6, ge=1, le=6)
+
+
+class StyleBibleWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    style_bible: StyleBible
+    expected_version: int = Field(ge=0)
+
+
+class StyleBibleApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_id: str = Field(min_length=1)
+    expected_version: int = Field(ge=1)
 
 
 class CameraProfileRevision(BaseModel):
@@ -430,7 +492,8 @@ def path_parameters(path: str) -> list[str]:
 # This is the sole operation list. OpenAPI, CLI commands, and tool definitions
 # are generated from these entries.
 OPERATIONS = (
-    Operation("health", "GET", "/health", "Check that the pipeline API is up; answers {status: ok} and changes nothing.", False, "api", None, _call("health")),
+    Operation("health", "GET", "/health", "Check API liveness. Set detailed=true for environment readiness checks.", False, "api", HealthQuery, _call("health")),
+    Operation("doctor", "GET", "/doctor", "Check local pipeline binaries, ComfyUI availability and machine resources. Set deep=true for additional diagnostics.", False, "platform.doctor", DoctorQuery, _call("doctor")),
     Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name) and title are required; story_brief, style_defaults, default_duration_sec (default 180) and output_profile (default dvr-2005) are optional. Seeds the dvr-2005, low-light-bw and consumer-2002 camera and post profiles, and installs the pinned DejaVu Sans Mono font and licence. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
     Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", "Create a CameraProfile (version 1) for camera_id. payload {camera_profile: CameraProfile}: camera_id must match the path and profile_name is required. " + _CAMERA_PROFILE_FIELDS_GUIDANCE + " Existing Shots using this camera are checked against their PostProfiles when the project overlay font is available; on_playback overlays are measured at cut resolution. The response includes overlay_fit status and undecidable checks. Every project already has dvr-2005, low-light-bw and consumer-2002; an existing camera_id answers 409." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_camera_profile", CameraProfileCreation, _call("create_camera_profile")),
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned CCTV video degradation chain (FFmpeg stages, pinned binaries, output fps and resolution, overlay, encode). payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
@@ -456,10 +519,21 @@ OPERATIONS = (
     Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the shot's Blender scene from its Shot, CameraProfile and Location, without rendering. payload {} (the shot comes from the path). The shot needs a positive duration_sec and a resolvable camera_profile; a draft shot moves to blocking on success (a rebuild of a shot already building stays building). Run this before render_preview, render_master and list_episode_credits.", True, "scene builder adapter", OpenRequest, _call("build_scene")),
     Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick framing preview (Blender Workbench, flat grey) from the built scene, so framing can be checked before the full render. payload {}. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", OpenRequest, _call("render_preview")),
     Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. payload {}. Requires shot status blocking (or building, or failed for a retry), a build_scene output that still matches the shot's Location version, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", OpenRequest, _call("render_master")),
+    Operation("register_external_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register", "Register a contained, hash-verified external Blender master and retain its .blend source as provenance. Provide expected_version as the ShotOutput ledger token (0 when empty), shot_version, project-relative video_path and source_scene_path, their lowercase SHA-256 digests, blender_version, and rights_basis. The video must be one readable MKV, MP4, or MOV video stream. This appends a MASTER receipt without changing Shot lifecycle state.", True, "service.master_import.register_external_master", MasterImportBody, _call("register_external_master")),
     Operation("generate_media", "POST", "/projects/{project_id}/media/generate", "Generate still media. Omitting request.models uses the pinned default profile (Z-Image Base + RealGen V2 at 0.6); profile may be z_image_realgen, z_image, or flux2_klein (FLUX.2 klein 4B), and request.prompt is required.", True, "media generation adapter", OpenRequest, _call("generate_media")),
     Operation("degrade_media", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/degrade", "Apply the CCTV degradation (an FFmpeg PostProfile composed from the shot and its CameraProfile) to the shot's latest master. payload {}; the request is rebuilt from stored state. Requires a render_master output for the current shot version and shot status building or post_stale; post_stale moves to building before FFmpeg, reuses the existing master without rendering, and success moves the shot to review. Active analog_artifacts runs the pinned, single-threaded ntsc-rs (ntscrs) stage after camera effects and before encode; a missing or mismatched binary fails before the run starts. In-recording overlays fit storage_resolution and pass through tape; on_playback clocks stay crisp and are drawn during assemble_cut at cut resolution. Install a missing default font with install_default_overlay_font." + _NTSC_PIPE_PIN_GUIDANCE, True, "PostProfile adapter", OpenRequest, _call("degrade_media")),
-    Operation("assemble_cut", "POST", "/projects/{project_id}/episodes/{episode_id}/cut/assemble", "Assemble an Episode cut as a queued CPU FFmpeg job; assembly records a SHA-256-bound sidecar for the exact Shot outputs used and does not approve the cut. Send credit_card_duration_sec (positive, default 5.0) and required_disk_gb (default 0). Every Shot must be in review or approved and have a degraded output for its current version; a post_stale Shot must be degraded again before assembly. A cut that predates output binding cannot be approved or exported; reassemble it with assemble_cut. Returns job_id and state; after completion the cut is in list_cuts and can be viewed with inspect_output. The creator approves the cut afterward with approve_cut." + _PLAYBACK_OVERLAY_GUIDANCE, True, "episode cut assembly adapter", CutAssemblyRequest, _call("assemble_cut")),
-    Operation("sample_references", "POST", "/projects/{project_id}/references/sample", "Not implemented yet: always answers 501 missing_adapter. Do not call it.", True, "reference sampling adapter", OpenRequest, _call("sample_references")),
+    Operation("assemble_cut", "POST", "/projects/{project_id}/episodes/{episode_id}/cut/assemble", "Assemble an Episode cut as a queued CPU FFmpeg job. The cut binds the exact Shot outputs and optional audio Assets by SHA-256. Send audio_tracks as an ordered list of registered project-relative WAV paths aligned to cut time zero. Omit audio_tracks to keep the current Timeline tracks or send an empty list for a video-only cut. Use generate_episode_sound to prepare ambience or effects. Send credit_card_duration_sec (positive, default 5.0) and required_disk_gb (default 0). Every Shot must be in review or approved with a degraded output for its current version. Returns job_id and state. Find the completed cut in list_cuts, inspect it with inspect_output, and approve it with approve_cut." + _PLAYBACK_OVERLAY_GUIDANCE, True, "episode cut assembly adapter", CutAssemblyRequest, _call("assemble_cut")),
+    Operation("create_reference", "POST", "/projects/{project_id}/references", "Add a private hosted-video reference for annotation. Supply a Reference and expected_version=0. Hosted links are stored without fetching.", True, "service.references", ReferenceCreation, _call("create_reference")),
+    Operation("upload_reference", "POST", "/projects/{project_id}/references/upload", "Add one private image or video using multipart files and a JSON-encoded reference_json. Use expected_version=0.", True, "service.references", ReferenceUpload, _call("upload_reference"), upload=True),
+    Operation("list_references", "GET", "/projects/{project_id}/references", "List active private references and their mutation tokens. Optionally filter by owner_scope.", False, "service.references", ReferenceListQuery, _call("list_references")),
+    Operation("get_reference", "GET", "/projects/{project_id}/references/{reference_id}", "Read one private reference. Supply version to read retained history.", False, "service.references", HistoryQuery, _call("get_reference")),
+    Operation("revise_reference", "POST", "/projects/{project_id}/references/{reference_id}/revise", "Append a reference annotation version using the current expected_version. Retains the bound media bytes.", True, "service.references", ReferenceRevision, _call("revise_reference")),
+    Operation("remove_reference", "POST", "/projects/{project_id}/references/{reference_id}/remove", "Remove a reference from the active board with the current expected_version. Retains its history.", True, "service.references", ReferenceRemoval, _call("remove_reference")),
+    Operation("sample_references", "POST", "/projects/{project_id}/references/sample", "Return a bounded sample of frames and measured media traits from a private mood reference. Hosted annotations have no inspected frames.", True, "service.references", ReferenceSampling, _call("sample_references")),
+    Operation("get_style_bible", "GET", "/projects/{project_id}/style-bible", "Read the editable project style bible. Supply version to read retained history.", False, "service.references", HistoryQuery, _call("get_style_bible")),
+    Operation("write_style_bible", "POST", "/projects/{project_id}/style-bible", "Create or append an editable style bible and its mood-reference evidence. Supply the current expected_version, or zero for creation.", True, "service.references", StyleBibleWrite, _call("write_style_bible")),
+    Operation("approve_style_bible", "POST", "/projects/{project_id}/style-bible/approve", "Creator-only approval of the current style bible. Use record_review with target_kind style_bible, then supply its review_id and the current expected_version.", True, "service.approval.approve_style_bible", StyleBibleApproval, _call("approve_style_bible"), creator_only=True),
+    Operation("generate_episode_sound", "POST", "/projects/{project_id}/assets/audio/procedural", "Generate a seeded procedural ambience or effect stem as a registered mono 48 kHz WAV. Add its file_path to assemble_cut audio_tracks.", True, "service.episode_sound", EpisodeSoundRequest, _call("generate_episode_sound")),
     Operation("generate_h3_candidate", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates", "Generate an opt-in MiniMax H3 audiovisual candidate", True, "service.minimax_h3", H3GenerateBody, _call("generate_h3_candidate")),
     Operation("list_h3_candidates", "GET", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates", "List immutable H3 candidate receipts", False, "store", None, _call("list_h3_candidates")),
     Operation("promote_h3_candidate", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates/{candidate_id}/promote", "Promote an approved H3 candidate to a production output", True, "service.minimax_h3", H3PromoteBody, _call("promote_h3_candidate")),

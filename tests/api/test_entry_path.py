@@ -24,7 +24,6 @@ from .test_parity import _cli
 
 ENTRY_NAMES = {"create_episode", "draft_script", "propose_shots"}
 DELIBERATE_501 = {
-    "sample_references",
     "apply_typed_feedback",
 }
 

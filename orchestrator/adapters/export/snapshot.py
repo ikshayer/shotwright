@@ -413,6 +413,9 @@ class _Snapshot:
     def shot_output(self, output: ShotOutput) -> None:
         relative = self.add(output.relative_path, output.content_sha256)
         assert relative is not None
+        if output.external_master is not None:
+            source = output.external_master
+            self.add(source.source_scene_path, source.source_scene_sha256)
         if output.kind is ShotOutputKind.SCENE:
             self.scene_bindings(relative)
         if output.kind is ShotOutputKind.DEGRADED:

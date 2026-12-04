@@ -185,6 +185,8 @@ def _command_callback(operation_name: str):
             raise click.exceptions.Exit(1) from exc
         click.echo(json.dumps(result, ensure_ascii=False, default=_json_default,
                               indent=None if json_output else 2))
+        if operation_name == "doctor" and result["status"] == "blocked":
+            raise click.exceptions.Exit(1)
 
     return run
 
@@ -228,7 +230,10 @@ def _build_command(operation: Any, name: str) -> click.Command:
 def _configure_cli(context: click.Context, project_root: Path | None, settings_file: Path | None) -> None:
     existing = context.obj if isinstance(context.obj, dict) else {}
     if existing.get("settings") is None:
-        configured = load_settings(settings_file) if settings_file is not None else Settings()
+        configured = (
+            load_settings(settings_file, verify_paths=context.invoked_subcommand != "doctor")
+            if settings_file is not None else Settings()
+        )
         if project_root is not None:
             configured = configured.model_copy(update={"project_root": project_root})
         existing["settings"] = configured

@@ -163,7 +163,7 @@ def test_manifest_is_derived_from_the_route_table(app: FastAPI, op: Op) -> None:
     names = {str(t.get("name", "")).lower().replace("-", "_") for t in _manifest(app)}
     # Named independently of the production flag, so marking any other operation
     # creator-only (and so hiding it from MCP) fails here.
-    creator_only = {"approve_framing", "approve_shot", "approve_cut"}
+    creator_only = {"approve_framing", "approve_shot", "approve_cut", "approve_style_bible"}
     expected = op.name not in creator_only or app.state.settings.approvals.agent_may_approve
     assert (op.name.lower() in names) is expected, (
         f"{op.key} manifest presence should be {expected}; tools are {sorted(names)}"

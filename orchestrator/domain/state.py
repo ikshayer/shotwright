@@ -24,6 +24,7 @@ from .entities import (
     Location,
     Review,
     ReviewTargetKind,
+    Reference,
     Script,
     Shot,
     StyleBible,
@@ -190,6 +191,7 @@ def check_revision(before: VersionedEntity, after: VersionedEntity) -> None:
         Location: ("location_id",),
         CameraProfile: ("camera_id",),
         Shot: ("shot_id", "episode_id"),
+        Reference: ("reference_id",),
         StyleBible: ("project_id",),
     }
     fields = identity_fields.get(type(before))

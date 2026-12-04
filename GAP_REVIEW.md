@@ -1,6 +1,6 @@
 # Shotwright Gap Review
 
-**Date:** 2026-11-21 · **Code:** `main` @ `df57bbd` · **Spec:** `CCTV_Analog_Horror_Production_Pipeline_PRD_v1.2.md`
+**Date:** 2026-11-21 · **Code:** `main` @ `df57bbd` · **Spec:** `Shotwright_PRD_v1.2.md`
 
 The code is healthy: the full suite passes (**2910 passed, 0 failed**; the 70 skips are
 parameter combinations that do not apply, plus one symlink test this machine cannot run),

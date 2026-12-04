@@ -69,6 +69,7 @@ from orchestrator.domain.entities import (
     Location,
     PostProfile,
     Project,
+    Reference,
     Review,
     Script,
     Shot,
@@ -169,6 +170,7 @@ _LAYOUTS: dict[type[Entity], _Layout] = {
     PostProfile: _Layout(False, "name", lambda i, _e: f"post_profiles/{i}.json"),
     AudioPostProfile: _Layout(False, "name", lambda i, _e: f"audio_post_profiles/{i}.json"),
     StyleBible: _Layout(True, "project_id", lambda _i, _e: "references/style_bible"),
+    Reference: _Layout(True, "reference_id", lambda i, _e: f"references/entries/{i}"),
     # Review is the only writer of approval state (10.1), so it must be
     # persistable: without a layout here every production approval failed with
     # INTERNAL while tests passed against a patched lookup. Unversioned - a
@@ -213,6 +215,10 @@ def _declared_paths(data: dict[str, Any], entity_type: type[Entity]) -> list[tup
             found.extend(
                 (f"{name}[{i}]", v) for i, v in enumerate(value) if isinstance(v, str) and v
             )
+    if entity_type is Reference and data.get("input_kind") != "hosted_url":
+        value = data.get("path_or_url")
+        if isinstance(value, str) and value:
+            found.append(("path_or_url", value))
     # PostProfileOverlay is nested in PostProfile JSON rather than having its own
     # store layout. Keep the nested path on this same ProjectRoot validation route.
     if entity_type is PostProfile:
@@ -1099,21 +1105,26 @@ class ProjectStore:
         return output, metadata
 
     def _verify_shot_output_artifact(self, output: ShotOutput) -> None:
-        try:
-            artifact = self._root.resolve(output.relative_path)
-        except ContainmentError as exc:
-            raise _invalid(f"ShotOutput artifact path escapes the project: {exc}", cause=exc) from exc
-        if not artifact.is_file():
-            raise _invalid(f"ShotOutput artifact is missing or not a file: {output.relative_path}")
-        digest = hashlib.sha256()
-        try:
-            with artifact.open("rb") as stream:
-                while block := stream.read(1024 * 1024):
-                    digest.update(block)
-        except OSError as exc:
-            raise _invalid(f"cannot hash ShotOutput artifact {output.relative_path}: {exc}", cause=exc) from exc
-        if digest.hexdigest() != output.content_sha256:
-            raise _invalid(f"ShotOutput artifact hash mismatch: {output.relative_path}")
+        files = [(output.relative_path, output.content_sha256)]
+        if output.external_master is not None:
+            source = output.external_master
+            files.append((source.source_scene_path, source.source_scene_sha256))
+        for relative, expected_sha256 in files:
+            try:
+                artifact = self._root.resolve(relative)
+            except ContainmentError as exc:
+                raise _invalid(f"ShotOutput artifact path escapes the project: {exc}", cause=exc) from exc
+            if not artifact.is_file():
+                raise _invalid(f"ShotOutput artifact is missing or not a file: {relative}")
+            digest = hashlib.sha256()
+            try:
+                with artifact.open("rb") as stream:
+                    while block := stream.read(1024 * 1024):
+                        digest.update(block)
+            except OSError as exc:
+                raise _invalid(f"cannot hash ShotOutput artifact {relative}: {exc}", cause=exc) from exc
+            if digest.hexdigest() != expected_sha256:
+                raise _invalid(f"ShotOutput artifact hash mismatch: {relative}")
 
     def _verify_asset_artifact(
         self, asset: Asset, *, usage: Literal["geometry", "texture", "environment"] = "geometry"

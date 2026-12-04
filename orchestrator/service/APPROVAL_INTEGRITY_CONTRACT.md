@@ -5,7 +5,7 @@ operation yet (step 2 exposes them). This contract closes the defects that would
 those approvals untrustworthy the moment they are exposed. It changes no MCP/HTTP
 operation except `revise_location`'s request body (R8).
 
-Spec: `CCTV_Analog_Horror_Production_Pipeline_PRD_v1.2.md` §10.1 ("Review is the only
+Spec: `Shotwright_PRD_v1.2.md` §10.1 ("Review is the only
 writer of approval state"), §10.2 / line 872 ("any shot moving to `stale` or `draft`
 revokes that cut approval"), §16 risk table ("agent recommends but cannot redefine
 artistic intent"), AT-12.

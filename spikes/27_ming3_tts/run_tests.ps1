@@ -3,9 +3,9 @@
 # m3/m4: the "emotion" template with label 恐惧 (fearful), cloning the male synthetic reference.
 # Not "Stop": PowerShell 5.1 turns a native program's stderr lines into error records.
 $ErrorActionPreference = "Continue"
-$cli = "D:\work\shotwright\spikes\26_drama3_small\_work\runtime\bin\audiocpp_cli.exe"
+$cli = "D:\work\shotwright\spikes\27_ming3_tts\_work\runtime\bin\audiocpp_cli.exe"
 $model = "D:\work\shotwright\spikes\27_ming3_tts\_work\model\ming-3.0-tts-0.5b-bf16.gguf"
-$refs = "D:\work\shotwright\spikes\26_drama3_small\_work\refs"
+$refs = "D:\work\shotwright\spikes\27_ming3_tts\_work\refs"
 $refText = Get-Content -Raw "$refs\male_ref.txt"
 $out = "D:\work\shotwright\_work\listen\ming3"
 New-Item -ItemType Directory -Force $out | Out-Null

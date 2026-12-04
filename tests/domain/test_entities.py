@@ -153,9 +153,13 @@ def test_tier_three_with_attestation_is_accepted():
     assert make_ref(inspection_tier=3, attestation=att).inspection_tier == 3
 
 
-@pytest.mark.parametrize("tier", [1, 2])
-def test_lower_tiers_need_no_attestation(tier):
-    assert make_ref(inspection_tier=tier).attestation is None
+def test_tier_one_needs_no_attestation():
+    assert make_ref(inspection_tier=1).attestation is None
+
+
+def test_tier_two_is_refused_until_hosted_inspection_exists():
+    with pytest.raises(ValidationError, match="inspection_tier 2 is disabled"):
+        make_ref(inspection_tier=2)
 
 
 @pytest.mark.parametrize("tier", [0, 4])

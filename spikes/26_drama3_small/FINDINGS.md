@@ -29,6 +29,10 @@ The CUDA 12.4 build would not support sm_120. Drama 3 has been in mainline audio
 v0.9.3; nothing had to be compiled. Model pinned to revision `4a3078e`, every file
 checksum-verified. Everything lives under the gitignored `_work/`.
 
+*On 2026-11-20 the Drama 3 model (9.7 GB) was deleted. The audio.cpp runtime and the
+synthetic reference clips moved to `spikes/27_ming3_tts/_work/`, which still uses them;
+`run_tests.ps1` here now needs the model re-downloaded and its paths updated.*
+
 `run_tests.ps1` (this folder) reproduces the takes. Reference voice: a 13.5 s
 `en_US-ryan-high` Piper clip with its exact transcript (`--voice-ref` plus
 `reference_text`). `moe_cpu_expert_layers=8` left headroom on the card.

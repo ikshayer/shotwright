@@ -88,7 +88,7 @@ def test_mutation_with_correct_token_passes_auth(client: TestClient, app, op: Op
     # A valid token passes authentication. The creator-only approvals then refuse an
     # HTTP (agent) caller by design (FINISHING_STEPS_CONTRACT R2); that 403 is a
     # permission decision with its own error code, never an auth failure.
-    creator_only = {"approve_framing", "approve_shot", "approve_cut"}
+    creator_only = {"approve_framing", "approve_shot", "approve_cut", "approve_style_bible"}
     if resp.status_code == 403:
         assert op.name in creator_only, f"{op.key} answered 403 with a valid token"
         assert resp.json()["error"] == "creator_only"

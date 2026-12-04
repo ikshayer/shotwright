@@ -27,6 +27,9 @@ mandatory PerTh watermark with no documented opt-out.
 
 ## Setup
 
+*The `_work/` environment (about 9.6 GB) was deleted on 2026-11-20 after the spike was
+rejected; the steps below rebuild it.*
+
 Under the gitignored `spikes/25_voice_conversion/_work/`:
 
 - `seed-vc` cloned at commit `51383ef`.

@@ -1,6 +1,6 @@
 # MiniMax H3 candidate adapter (opt-in)
 
-This adapter generates an audiovisual **candidate** from a project-local video and prompt using the pinned local MiniMax H3 Easy route. It is an opt-in addition to the pipeline. The default image/video routing and production master/degraded outputs are unchanged.
+This adapter generates an audiovisual **candidate** from a project-local video and prompt using the pinned local MiniMax H3 Easy route. The [Shotwright production plan](../../../PRODUCTION_PLAN.md) requires H3 for captured narrative footage. The current adapter is disabled until configured. Generation creates a candidate with its own receipt and leaves the source and approvals intact.
 
 The supported input mode is video plus prompt only. Source audio is not reused: the adapter builds a silent video proxy, generates audio, and writes a native-rate float WAV decoded from the generated MP4's AAC track without gain, normalization, or retiming.
 
@@ -30,9 +30,15 @@ Do not install packages, download weights, or modify the ComfyUI/model environme
 - Supply exactly one of `prompt` or `prompt_file`. `prompt_file` is a UTF-8 file relative to the project root. Its text, including whitespace and line endings after UTF-8 decoding, is preserved; the nonblank prompt limit is 65,536 UTF-8 bytes.
 - `expected_version` is the current Shot mutation token used for concurrency control. `shot_version` is the historical Shot content version whose output receipt is used as the source. They are separate values.
 - Defaults are 8 seconds, 384x288, 24 fps, and 20 steps. The graph uses the `simple` scheduler, `res_multistep` sampler, and denoise 1.0. The seed is derived from `(shot_id, degrade_seed, "minimax_h3_ambience")` and bounded by the live RandomNoise schema.
-- Any non-default duration, dimensions, fps, or steps requires `experimental = true`. The adapter also checks installed schema bounds, exact frame-grid arithmetic, resources, and normal job budgets. Experimental settings are labeled in receipts; they are not treated as tested.
+- The recorded baseline shapes are 8 s at 384x288, 8 s at 352x288, and 16.5 s at 352x288, all at 24 fps and 20 steps. Other shapes require `experimental = true`. The adapter also checks installed schema bounds, exact frame-grid arithmetic, resources, and normal job budgets. Experimental settings are labeled in receipts; they are not treated as tested.
 
 Duration is limited to 0.2 through 30 seconds in 0.1-second increments; dimensions must be multiples of 32 from 32 through 16384; fps is 1 through 120; steps are 1 through 10000. Duration times fps must be an exact integer of at least five frames. These input bounds do not promise that the installed runtime or hardware can complete a setting.
+
+## Register a render made directly in Blender
+
+Use `pipeline_register_external_master` over MCP or `register-external-master` through the CLI. Stage the rendered MP4, MOV, or MKV and its source `.blend` inside the project. Supply `shot_version`, `video_path`, `video_sha256`, `source_scene_path`, `source_scene_sha256`, `blender_version`, `rights_basis`, and `expected_version`. This operation's `expected_version` is the current **output ledger token**. Use zero for a Shot with no outputs, or count its outputs from an unfiltered `list_shot_outputs` call.
+
+Registration probes the video and retains a byte-for-byte copy of it and the named Blender source. It returns a `MASTER` receipt and the updated output token. Use the receipt's `output.relative_path` for subsequent H3 generation. H3's `expected_version` is still the current **Shot mutation token**. Supply rights evidence for the scene and video. Registration leaves Shot state and existing approvals intact.
 
 ## CLI
 

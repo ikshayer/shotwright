@@ -63,6 +63,14 @@ class CutAssemblyAdapter:
         del queue
         episode_id = request.episode_id or request.record_id
         credit_card_duration_sec = request.payload.get("credit_card_duration_sec", 5.0)
+        audio_tracks = request.payload.get("audio_tracks", ())
+        if not isinstance(audio_tracks, (list, tuple)) or any(
+            not isinstance(path, str) for path in audio_tracks
+        ):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "assemble_cut audio_tracks must be an ordered list of project-relative Asset paths",
+            )
         control = CpuProcessSupervisor()
         finished = threading.Event()
         watcher_errors: list[JobError] = []
@@ -127,6 +135,7 @@ class CutAssemblyAdapter:
                 run_id=job.run_id,
                 budget_seconds=self.settings.budget.cut_assembly_wall_clock_seconds,
                 credit_card_duration_sec=credit_card_duration_sec,
+                audio_tracks=audio_tracks,
                 # The cut is named after the job, so the CLI and callers can find
                 # exactly this job's cut rather than the newest one.
                 output_id=job.run_id,

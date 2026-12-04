@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -18,6 +19,10 @@ from orchestrator.adapters.postprofile.profile import (
     PostProfileSpec,
     clock_pts_expression,
     serialize_clock_drawtext_filter,
+)
+from orchestrator.adapters.audiopost.profile import (
+    LoudnessMeasurementError,
+    parse_loudnorm_report,
 )
 from orchestrator.domain.entities import ShotOutput, ShotOutputKind, Timeline
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
@@ -48,6 +53,7 @@ class MediaInfo:
     sample_aspect_ratio: Fraction
     frame_rate: Fraction
     duration: Fraction
+    start_time: Fraction = Fraction(0)
 
     @property
     def display_aspect_ratio(self) -> Fraction:
@@ -89,6 +95,8 @@ def build_assembly_command(
     output: Path,
     font_path: Path | None = None,
     card_text_files: Mapping[int, tuple[Path, int]] | None = None,
+    audio_sources: Sequence[Path] = (),
+    audio_loudnorm_filter: str | None = None,
 ) -> list[str]:
     """Build a deterministic CFR concat-filter command for one persisted Timeline."""
     width, height = profile.storage_resolution
@@ -96,8 +104,8 @@ def build_assembly_command(
     target_sar = _parse_ratio(profile.sample_aspect_ratio, "delivery sample aspect ratio")
     if width <= 0 or height <= 0 or fps <= 0:
         raise _invalid("delivery resolution and frame rate must be positive")
-    if timeline.audio_tracks:
-        raise _invalid("Timeline.audio_tracks is out of scope; episode audio is planned for Phase 2")
+    if len(audio_sources) != len(timeline.audio_tracks):
+        raise _invalid("audio_sources must bind every ordered Timeline.audio_tracks entry")
     if not timeline.entries:
         raise _invalid(f"Timeline for episode {timeline.episode_id!r} has no entries")
     if not math.isfinite(clock_offset_seconds) or clock_offset_seconds < 0:
@@ -172,6 +180,11 @@ def build_assembly_command(
             color = f"color=c=black:s={width}x{height}:r={fps}:d={_format_seconds(segment.duration)}"
             arguments.extend(("-f", "lavfi", "-i", color))
 
+    for source in audio_sources:
+        if not source.is_file():
+            raise _invalid(f"registered audio source is missing: {source}")
+        arguments.extend(("-i", str(source)))
+
     filter_parts: list[str] = []
     labels: list[str] = []
     for index, segment in enumerate(segments):
@@ -242,8 +255,20 @@ def build_assembly_command(
         labels.append(f"[{label}]")
 
     filter_parts.append(f"{''.join(labels)}concat=n={len(segments)}:v=1:a=0[outv]")
+    if audio_sources:
+        duration = _format_seconds(Fraction(str(timeline.total_duration_sec)))
+        filter_parts.extend(_audio_filter_parts(
+            len(audio_sources), len(segments), duration,
+            audio_loudnorm_filter or "loudnorm=I=-18:TP=-2:LRA=11:linear=false",
+        ))
+    audio_mapping = (
+        ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "1",
+         "-threads:a", "1", "-flags:a", "+bitexact"]
+        if audio_sources else ["-an"]
+    )
     arguments.extend((
-        "-filter_complex", ";".join(filter_parts), "-map", "[outv]", "-an", "-sn", "-dn",
+        "-filter_complex", ";".join(filter_parts), "-map", "[outv]", *audio_mapping,
+        "-sn", "-dn",
         "-fps_mode", "cfr", "-r", str(fps), "-c:v", profile.encode.codec,
         "-preset", profile.encode.preset, "-crf", str(profile.encode.crf),
         "-pix_fmt", profile.encode.pix_fmt, "-threads", str(profile.encode.threads),
@@ -258,6 +283,28 @@ def build_assembly_command(
         "-flags", "+bitexact", str(output),
     ))
     return arguments
+
+
+def _audio_filter_parts(
+    audio_count: int, first_input: int, duration: str, loudnorm_filter: str,
+) -> list[str]:
+    labels: list[str] = []
+    filters: list[str] = []
+    for offset in range(audio_count):
+        label = f"a{offset}"
+        filters.append(
+            f"[{first_input + offset}:a:0]aresample=48000:async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,"
+            f"asetpts=PTS-STARTPTS,apad,atrim=duration={duration},asetpts=PTS-STARTPTS"
+            f"[{label}]"
+        )
+        labels.append(f"[{label}]")
+    filters.append(
+        f"{''.join(labels)}amix=inputs={audio_count}:duration=longest:normalize=0,"
+        f"{loudnorm_filter},aresample=48000,"
+        "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono[outa]"
+    )
+    return filters
 
 
 def _conform_filters(
@@ -381,6 +428,7 @@ class TimelineAssembler:
         budget_seconds: float | None = None,
         card_text_files: Mapping[int, tuple[str, int]] | None = None,
         narrative_duration_sec: float | None = None,
+        audio_sources: Sequence[str] = (),
     ) -> TimelineAssemblyResult:
         validated = Timeline.model_validate(timeline.model_dump(mode="python"))
         profile = PostProfileSpec.model_validate(profile.model_dump(mode="python"))
@@ -472,6 +520,17 @@ class TimelineAssembler:
             source_paths[entry.ref] = source_path
             media[entry.ref] = self._probe(source_path, deadline, entry.ref)
 
+        resolved_audio_sources: list[Path] = []
+        for index, relative in enumerate(audio_sources):
+            try:
+                source_path = self.root.resolve(relative)
+            except ContainmentError as exc:
+                raise _invalid(f"audio source path escapes the project: {relative!r}") from exc
+            if not source_path.is_file():
+                raise _invalid(f"registered audio source is missing: {relative!r}")
+            self._probe_audio(source_path, deadline, f"audio track {index + 1}")
+            resolved_audio_sources.append(source_path)
+
         identity = self._ffmpeg_identity(deadline)
         pinned = profile.identity.pinned_binaries.get("ffmpeg")
         if pinned and normalize_ffmpeg_identity(pinned) != identity:
@@ -479,6 +538,10 @@ class TimelineAssembler:
                 f"PostProfile {profile.identity.name!r} pins FFmpeg {pinned!r}, "
                 f"but the supervised executable reports {identity.splitlines()[0]!r}"
             )
+        audio_loudnorm_filter = (
+            self._measure_loudnorm(resolved_audio_sources, timeline=validated, deadline=deadline)
+            if resolved_audio_sources else None
+        )
         command_box: list[list[str]] = []
 
         def authorize_output(path: Path) -> None:
@@ -487,6 +550,8 @@ class TimelineAssembler:
                 media_info=media, source_paths=source_paths, profile=profile,
                 shot_profiles=shot_profiles, clock_offset_seconds=clock_offset_seconds,
                 output=path, font_path=font_path, card_text_files=resolved_card_files,
+                audio_sources=resolved_audio_sources,
+                audio_loudnorm_filter=audio_loudnorm_filter,
             )
             command_box.append(command)
 
@@ -531,6 +596,49 @@ class TimelineAssembler:
         if final_info.frame_rate != target_fps:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"episode cut frame rate is {_ratio_text(final_info.frame_rate)}; expected {profile.output_fps}")
+        if resolved_audio_sources:
+            audio_info = self._probe_audio(final_path, deadline, "assembled episode audio")
+            if audio_info["sample_rate"] != 48000 or audio_info["channels"] != 1:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "assembled episode audio must be mono at 48 kHz, got "
+                    f"{audio_info['channels']} channel(s) at {audio_info['sample_rate']} Hz",
+                )
+            video_start = float(final_info.start_time)
+            audio_start = audio_info["start_time"]
+            video_end = video_start + float(final_info.duration)
+            audio_end = audio_start + audio_info["duration"]
+            start_delta = abs(audio_start - video_start)
+            end_delta = abs(audio_end - video_end)
+            if max(start_delta, end_delta) > 0.04:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "assembled episode audio is not synchronized to the delivered video "
+                    f"within 40 ms (start {start_delta:.3f}s, end {end_delta:.3f}s)",
+                )
+            integrated, true_peak = self._measure_audio(final_path, deadline)
+            if integrated is None and true_peak is not None:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "assembled episode audio is below the loudness meter gate but contains "
+                    "nonzero samples, so its loudness cannot be verified",
+                )
+            if integrated is not None and true_peak is None:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "assembled episode audio has measurable loudness but no measurable true peak",
+                )
+            if integrated is not None and abs(integrated - (-18.0)) > 0.5:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"assembled episode audio measures {integrated:.1f} LUFS, outside the "
+                    "0.5 LU tolerance around -18 LUFS",
+                )
+            if true_peak is not None and true_peak > -1.0:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"assembled episode audio true peak is {true_peak:.1f} dBTP, above -1 dBTP",
+                )
         expected_duration = Fraction(str(validated.total_duration_sec))
         previous_end = 0.0
         gap_count = 0
@@ -620,12 +728,129 @@ class TimelineAssembler:
             if duration_value in (None, "N/A"):
                 duration_value = data.get("format", {}).get("duration")
             duration = Fraction(str(duration_value))
+            start_value = stream.get("start_time", "0")
+            start_time = Fraction("0") if start_value in (None, "N/A") else Fraction(str(start_value))
             if width <= 0 or height <= 0 or fps <= 0 or duration <= 0:
                 raise ValueError("width, height, frame rate, and duration must be positive")
-            return MediaInfo(width, height, sar, fps, duration)
+            return MediaInfo(width, height, sar, fps, duration, start_time)
         except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError, json.JSONDecodeError) as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"ffprobe returned invalid media metadata for {label}: {exc}", cause=exc) from exc
+
+    def _probe_audio(self, path: Path, deadline: float, label: str) -> dict[str, int | float]:
+        command = [
+            str(self.ffprobe_exe), "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,channels,duration,start_time:format=duration,start_time",
+            "-of", "json", str(path),
+        ]
+        raw = self._capture(
+            command, deadline, failure_kind=JobErrorKind.CORRUPT_ARTIFACT,
+            context=f"ffprobe for {label}",
+        )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            stream = data["streams"][0]
+            rate = int(stream["sample_rate"])
+            channels = int(stream["channels"])
+            duration = stream.get("duration") or data.get("format", {}).get("duration")
+            seconds = float(duration)
+            start_value = stream.get("start_time")
+            if start_value in (None, "N/A"):
+                start_value = data.get("format", {}).get("start_time", 0)
+            start_time = float(start_value)
+            if rate <= 0 or channels <= 0 or not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError("sample rate, channel count and duration must be positive")
+            if not math.isfinite(start_time):
+                raise ValueError("start time must be finite")
+            return {
+                "sample_rate": rate, "channels": channels, "duration": seconds,
+                "start_time": start_time,
+            }
+        except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"ffprobe returned invalid audio metadata for {label}: {exc}", cause=exc,
+            ) from exc
+
+    def _measure_audio(self, path: Path, deadline: float) -> tuple[float | None, float | None]:
+        command = [
+            str(self.ffmpeg_exe), "-hide_banner", "-nostdin", "-loglevel", "info",
+            "-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet",
+            "-f", "null", "-",
+        ]
+        report = self._capture_stderr(command, deadline, "episode audio loudness measurement")
+        summary = report.rsplit("Summary:", 1)[-1]
+        integrated_token = re.search(
+            r"\bI:\s*(-?inf|[-+]?[0-9.]+)\s+LUFS", summary,
+        )
+        peak_token = re.search(
+            r"\bPeak:\s*(-?inf|[-+]?[0-9.]+)\s+dB(?:TP|FS)", summary,
+        )
+        if integrated_token is None or peak_token is None:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "episode audio loudness measurement omitted integrated loudness or true peak",
+            )
+        integrated_text, peak_text = integrated_token.group(1), peak_token.group(1)
+        integrated = None if "inf" in integrated_text else float(integrated_text)
+        peak = None if "inf" in peak_text else float(peak_text)
+        return integrated, peak
+
+    def _measure_loudnorm(
+        self, sources: Sequence[Path], *, timeline: Timeline, deadline: float,
+    ) -> str:
+        inputs = [str(self.ffmpeg_exe), "-hide_banner", "-nostdin", "-loglevel", "info"]
+        for source in sources:
+            inputs.extend(("-i", str(source)))
+        duration = _format_seconds(Fraction(str(timeline.total_duration_sec)))
+        loudnorm_filter = "loudnorm=I=-18:TP=-2:LRA=11:print_format=json"
+        graph = ";".join(_audio_filter_parts(len(sources), 0, duration, loudnorm_filter))
+        command = [
+            *inputs, "-filter_complex", graph, "-map", "[outa]", "-f", "null", "-",
+        ]
+        report = self._capture_stderr(command, deadline, "episode audio loudness pass 1")
+        try:
+            measurement = parse_loudnorm_report(report)
+        except LoudnessMeasurementError as exc:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"episode audio cannot be normalized from a measurable signal: {exc}", cause=exc,
+            ) from exc
+        return (
+            "loudnorm=I=-18:TP=-2:LRA=11:"
+            f"measured_I={measurement.input_i!r}:measured_TP={measurement.input_tp!r}:"
+            f"measured_LRA={measurement.input_lra!r}:"
+            f"measured_thresh={measurement.input_thresh!r}:offset={measurement.target_offset!r}:"
+            "linear=true"
+        )
+
+    def _capture_stderr(self, command: list[str], deadline: float, context: str) -> str:
+        process = self._launch(
+            command, deadline, context,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            while True:
+                self._check_running(deadline, context)
+                try:
+                    _stdout, stderr = process.communicate(timeout=min(0.05, deadline - self.clock()))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except OSError as exc:
+            raise JobError(
+                JobErrorKind.WORKER_UNREACHABLE,
+                f"could not wait for {context}: {exc}", cause=exc,
+            ) from exc
+        self.control.clear_process(process)
+        self._check_running(deadline, context)
+        report = (stderr or b"").decode("utf-8", errors="replace")
+        if process.returncode != 0:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"{context} exited {process.returncode}: {report[-2000:]}",
+            )
+        return report
 
     def _capture(
         self,

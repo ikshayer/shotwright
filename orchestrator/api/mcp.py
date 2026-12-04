@@ -496,6 +496,8 @@ class McpServer:
             response = self._transport.request(method, path, query=query, json_body=body)
         except TransportError as error:
             return _tool_error(str(error))
+        if tool["name"] == "sample_references" and 200 <= response.status < 300:
+            return _render_reference_samples(response)
         return _render(response)
 
 
@@ -555,6 +557,26 @@ def _render(response: HttpResponse) -> dict[str, Any]:
                 pass  # declared JSON but is not: the raw text is the honest answer
         block = {"type": "text", "text": text}
     return {"content": [block], "isError": is_error}
+
+
+def _render_reference_samples(response: HttpResponse) -> dict[str, Any]:
+    """Keep frame timestamps in JSON and expose their images to a multimodal client."""
+    try:
+        body = json.loads(response.body)
+        frames = body["frames"]
+        if not isinstance(frames, list):
+            raise TypeError("frames is not a list")
+        images = []
+        for frame in frames:
+            data = frame.pop("data_base64")
+            mime_type = frame["mime_type"]
+            if not isinstance(data, str) or mime_type not in _IMAGE_TYPES:
+                raise TypeError("frame has invalid data or MIME type")
+            images.append({"type": "image", "data": data, "mimeType": mime_type})
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        return _tool_error(f"Invalid reference sample response: {error}")
+    summary = json.dumps({"http_status": response.status, "body": body}, ensure_ascii=False)
+    return {"content": [{"type": "text", "text": summary}, *images], "isError": False}
 
 
 def _is_id(value: Any) -> bool:

@@ -25,6 +25,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -510,6 +511,21 @@ class ShotOutputKind(StrEnum):
     GENERATED = "generated"
 
 
+class ExternalMasterProvenance(BaseModel):
+    """Retained Blender source and probed timing for an externally rendered master."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_scene_path: str = Field(min_length=1)
+    source_scene_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rights_basis: str = Field(min_length=1, max_length=4096)
+    width: StrictInt = Field(gt=0)
+    height: StrictInt = Field(gt=0)
+    frame_rate: str = Field(pattern=r"^[1-9][0-9]*/[1-9][0-9]*$")
+    duration_sec: float = Field(gt=0, allow_inf_nan=False)
+    frame_count: StrictInt | None = Field(None, gt=0)
+
+
 class ShotOutput(Entity):
     """Immutable receipt binding a retained output file to its source Shot version."""
 
@@ -530,6 +546,7 @@ class ShotOutput(Entity):
     pinned_binaries: dict[str, str] | None = None
     frame_count: StrictInt | None = Field(None, gt=0)
     output_fps: StrictInt | None = Field(None, gt=0)
+    external_master: ExternalMasterProvenance | None = None
 
     @field_validator("relative_path")
     @classmethod
@@ -567,6 +584,14 @@ class ShotOutput(Entity):
             ShotOutputKind.SCENE, ShotOutputKind.MASTER, ShotOutputKind.PREVIEW,
         } and self.camera_profile_id is not None:
             raise ValueError(f"{self.kind.value} output may not carry CameraProfile provenance")
+        if self.external_master is not None:
+            if self.kind is not ShotOutputKind.MASTER or self.engine_id != "blender-external":
+                raise ValueError("external master provenance requires a Blender external MASTER output")
+            source_path = self._relative_artifact_path(self.external_master.source_scene_path)
+            if PurePosixPath(source_path).suffix.lower() != ".blend":
+                raise ValueError("external master source must name a retained .blend")
+        elif self.engine_id == "blender-external":
+            raise ValueError("external Blender masters require retained source provenance")
         if self.kind is ShotOutputKind.SCENE:
             if (self.engine_id is None) != (self.engine_build is None):
                 raise ValueError("scene output must provide both engine_id and engine_build or neither")
@@ -1339,12 +1364,15 @@ class Attestation(Entity):
     recorded_at: date
 
 
-class Reference(Entity):
+class Reference(VersionedEntity):
     reference_id: str
     input_kind: InputKind
     role: ReferenceRole
     owner_scope: str = "project"
     path_or_url: str
+    sha256: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    media_duration_sec: float | None = Field(None, gt=0, allow_inf_nan=False)
+    removed: bool = False
     start_sec: float | None = Field(None, ge=0)
     end_sec: float | None = Field(None, ge=0)
     tags: list[str] = Field(default_factory=list)
@@ -1360,6 +1388,8 @@ class Reference(Entity):
 
     @model_validator(mode="after")
     def _tier_three_requires_attestation(self) -> Reference:
+        if self.inspection_tier == 2:
+            raise ValueError("inspection_tier 2 is disabled until hosted inspection is implemented")
         if self.inspection_tier == 3 and self.attestation is None:
             raise ValueError(
                 "inspection_tier 3 requires a recorded attestation (6.2) - it is an "
@@ -1371,6 +1401,12 @@ class Reference(Entity):
             and self.end_sec <= self.start_sec
         ):
             raise ValueError("end_sec must follow start_sec")
+        if self.input_kind is InputKind.HOSTED_URL:
+            parsed = urlsplit(self.path_or_url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError("hosted references require an https URL with a hostname and no embedded credentials")
+            if self.sha256 is not None or self.copy_retained:
+                raise ValueError("hosted tier 1 references cannot carry a file digest or retained copy")
         return self
 
 
@@ -1378,6 +1414,8 @@ class StyleClaim(Entity):
     claim: str
     evidence_tier: EvidenceTier
     reference_id: str | None = None
+    reference_version: int | None = Field(None, ge=1)
+    inspection_tier: int | None = Field(None, ge=1, le=3)
     timestamp_sec: float | None = Field(None, ge=0)
 
 
