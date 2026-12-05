@@ -27,15 +27,26 @@ jobs:
         os: [windows-latest]
         python: ["3.11"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip
 
       - name: Install FFmpeg
         run: choco install ffmpeg --no-progress -y
+
+      # Chocolatey puts a shim first on PATH that runs ffmpeg.exe as a child. Killing the
+      # shim on a deadline leaves the real FFmpeg holding the pipes, so tests that stop
+      # FFmpeg would hang. Put the real binaries ahead of the shim.
+      - name: Put the real FFmpeg binaries on PATH
+        shell: bash
+        run: |
+          exe=$(find /c/ProgramData/chocolatey/lib/ffmpeg -name ffmpeg.exe | head -n 1)
+          bin=$(dirname "$exe")
+          cygpath -w "$bin" >> "$GITHUB_PATH"
+          "$bin/ffmpeg.exe" -hide_banner -version | head -n 1
 
       - name: Install package
         # pytest-timeout is CI-only: it turns a hung test into a named failure.

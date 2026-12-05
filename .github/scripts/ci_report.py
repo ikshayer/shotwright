@@ -29,10 +29,13 @@ def main(log_path: str) -> None:
     failures = [line for line in lines if re.match(r"^(FAILED|ERROR) ", line)]
     _annotate("error", f"{len(failures)} failing tests", [line[:240] for line in failures[:60]])
 
-    timeout_at = next((i for i, line in enumerate(lines) if "Timeout" in line), None)
+    # pytest-timeout's thread method prints this banner, dumps every thread's stack and exits.
+    banner = re.compile(r"^\++ Timeout \++$")
+    timeout_at = next((i for i, line in enumerate(lines) if banner.match(line.strip())), None)
     if timeout_at is not None:
         before = [line for line in lines[:timeout_at] if line.startswith("tests/") and "::" in line]
-        _annotate("error", "test timed out", [line[:240] for line in before[-3:]])
+        stack = [line[:200] for line in lines[timeout_at + 1:timeout_at + 80]]
+        _annotate("error", "test timed out", [line[:240] for line in before[-2:]] + ["--- stacks ---"] + stack)
 
     durations: list[str] = []
     in_durations = False
