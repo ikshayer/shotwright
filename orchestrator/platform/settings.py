@@ -316,13 +316,15 @@ class StableAudioSettings(_Section):
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
-    # Derived upper bound: the measured 169.3 s run minus the measured 13.3 s
-    # five-second clip. The other two per-clip timings are in the prohibited _work
-    # verification artifact, so this deliberately conservative 156 s retains them.
-    startup_allowance_seconds: float = Field(156.0, gt=0)
+    # Pin hashing (10.4 GB) plus server boot, paid on every take because the worker is
+    # shut down after each one. Measured live on 2026-12-04 (spike 33): a 5 s take ran
+    # 185.75 s wall with 39.0 s of generation, so about 147 s of startup. 220 s is
+    # about 1.5x that, for a cold file cache.
+    startup_allowance_seconds: float = Field(220.0, gt=0)
     execution_timeout_seconds: float = Field(600.0, gt=0)
-    # The model ceiling is unmeasured here. Keep the configured ceiling at the contract's
-    # recorded default until live verification supplies a smaller or larger bound.
+    # Live 0.44.0 /object_info gives EmptyLatentAudio.seconds default 47.6 and max 1000
+    # (a UI bound, not a model limit). Only 5 s takes are verified (spike 33); keep the
+    # ceiling at 30 s until a longer take is measured.
     max_seconds: float = Field(30.0, gt=0, le=30.0)
     checkpoint_path: Path | None = None
     text_encoder_path: Path | None = None

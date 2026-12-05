@@ -23,7 +23,7 @@ paths. It refuses ambient ComfyUI model roots.
 ## Configure and run
 
 Enable the adapter only after the pins are in place and the operator has set positive
-resource reservations. The values below are the contract's measured starting reservations;
+resource reservations. The values below are measured starting reservations;
 they are admission policy, not model guarantees.
 
 ```toml
@@ -31,17 +31,19 @@ they are admission policy, not model guarantees.
 enabled = true
 required_vram_gb = 6.5
 required_ram_gb = 6
-required_disk_gb = 12
-startup_allowance_seconds = 156
+required_disk_gb = 1
+startup_allowance_seconds = 220
 execution_timeout_seconds = 600
 max_seconds = 30
 checkpoint_path = "D:/Work/pipeline-models/stable-audio/stable_audio_3_medium.safetensors"
 text_encoder_path = "D:/Work/pipeline-models/stable-audio/t5gemma_b_b_ul2.safetensors"
 ```
 
-`startup_allowance_seconds` defaults to 156 seconds, the conservative difference between
-the measured 169.3-second three-clip run and the one documented 13.3-second clip. The
-other per-clip timings were not available in the contract text. The worker checks the
+`startup_allowance_seconds` defaults to 220 seconds. Every take hashes the pinned weights
+and boots ComfyUI, and a live 5-second take spent about 147 seconds on that (185.75 s wall,
+39.0 s generating; `spikes/33_audio_sources/FINDINGS.md`). A take wrote 3.5 MB, so 1 GB of
+disk reservation is ample; RAM is the tight resource, because the checkpoint loads into
+host memory. The worker checks the
 live `EmptyLatentAudio.seconds` limit before submitting the ComfyUI graph; keep
 `max_seconds` at or below that live limit. The final WAV must also fit
 `upload.max_audio_bytes`.
