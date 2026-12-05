@@ -815,9 +815,13 @@ server.serve_forever(poll_interval=.05)
         )
         records = [launcher, worker_launcher, worker, server_launcher, listener]
         recorded_parent_pairs = [(int(item["pid"]), int(item["parent_pid"])) for item in records]
-        tree_parent_pairs = [(pid, int(tree_rows[pid]["parent_pid"])) for pid, _parent in recorded_parent_pairs
+        # The owned tree lists the launched root's descendants, not the root. Under a venv
+        # redirector the recorded launcher is a child of the root; on a plain interpreter it is
+        # the root itself, so the tree is compared with the recorded descendants only.
+        descendant_pairs = [pair for pair in recorded_parent_pairs if pair[0] != process.pid]
+        tree_parent_pairs = [(pid, int(tree_rows[pid]["parent_pid"])) for pid, _parent in descendant_pairs
                              if pid in tree_rows and tree_rows[pid].get("parent_pid") is not None]
-        assert observed_parent_pairs == recorded_parent_pairs and tree_parent_pairs == recorded_parent_pairs, (
+        assert observed_parent_pairs == recorded_parent_pairs and tree_parent_pairs == descendant_pairs, (
             f"process ancestry measurements disagreed between fixture, OS, and OwnedProcessTree; "
             f"fixture={recorded_parent_pairs!r}, OS={observed_parent_pairs!r}, tree={tree_parent_pairs!r}"
         )
