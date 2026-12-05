@@ -246,10 +246,34 @@ def _check_disk(store: ProjectStore, raw_bytes: int, wav_bytes: int) -> None:
         )
 
 
+def _input_demuxer(source: Path) -> str:
+    """Name the FFmpeg demuxer for an untrusted original from its magic bytes.
+
+    Never let FFmpeg probe the format itself: a crafted upload could select a playlist or
+    concat demuxer that reads local files or opens network URLs.
+    """
+    with source.open("rb") as handle:
+        head = handle.read(12)
+    if head[:4] in (b"RIFF", b"RF64") and head[8:12] == b"WAVE":
+        return "wav"
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return "aiff"
+    if head[:4] == b"fLaC":
+        return "flac"
+    if head[:4] == b"OggS":
+        return "ogg"
+    if head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
+        return "mp3"
+    if head[4:8] == b"ftyp":
+        return "mov"
+    raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Freesound original is not a supported audio container")
+
+
 def _normalise(settings: Settings, source: Path, output: Path, codec: str,
                samplerate: int, channels: int) -> None:
     command = [
-        str(settings.binaries.ffmpeg_exe), "-nostdin", "-v", "error", "-i", str(source),
+        str(settings.binaries.ffmpeg_exe), "-nostdin", "-v", "error",
+        "-protocol_whitelist", "file", "-f", _input_demuxer(source), "-i", str(source),
         "-map", "0:a:0", "-vn", "-c:a", codec, "-ar", str(samplerate), "-ac", str(channels),
         str(output),
     ]
