@@ -5,6 +5,7 @@ Every constant below is copied from A4.5 / A4.6, not from the implementation.
 
 from __future__ import annotations
 
+import os
 import typing
 from pathlib import Path
 
@@ -225,7 +226,10 @@ def test_composed_requests_build_the_matching_graph(tmp_path: Path) -> None:
 
 def test_settings_defaults_for_image_models_and_comfyui_root() -> None:
     settings = Settings()
-    assert settings.image_models.weights_dir == Path(r"D:\Work\pipeline-models")
+    expected = (
+        Path(r"D:\Work\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
+    )
+    assert settings.image_models.weights_dir == expected
     assert settings.image_models.weights_dir.is_absolute()
     assert settings.image_models.default_profile == "z_image_realgen"
     assert settings.image_models.default_profile == DEFAULT_PROFILE

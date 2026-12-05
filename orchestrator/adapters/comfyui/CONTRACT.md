@@ -354,7 +354,8 @@ changed files as MISSING_MODEL_ARTIFACT/CORRUPT_ARTIFACT). Unknown profile -> Va
 ### A4.6 Settings
 
 New section `[image_models]` -> `ImageModelSettings(_Section)` on `Settings` as
-`image_models`: `weights_dir: Path = D:\Work\pipeline-models` (absolute) and
+`image_models`: `weights_dir: Path = D:\Work\pipeline-models` on Windows, else
+`~/pipeline-models`; absolute either way, so `Settings()` builds on every platform, and
 `default_profile: ProfileName = "z_image_realgen"`. Follow the existing sections' style
 (descriptions, extra-forbid). `verify_paths` reports a missing `weights_dir` like the
 other path checks. No other settings change besides A4.1's default.
