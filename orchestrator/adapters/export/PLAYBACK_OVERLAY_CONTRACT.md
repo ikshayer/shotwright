@@ -1,6 +1,6 @@
 # On-playback overlays and the default font contract (step 3b, 2026-11-23)
 
-Step 3 of `GAP_REVIEW.md` ("stop silent drops"). Two creator decisions of 2026-11-22:
+Step 3 of `docs/history/GAP_REVIEW.md` ("stop silent drops"). Two creator decisions of 2026-11-22:
 
 - Overlays: "Implement them". This reverses the 2026-11-05 deferral of `on_playback`.
 - Font: "DejaVu Sans Mono".

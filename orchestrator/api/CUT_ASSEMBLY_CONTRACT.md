@@ -1,6 +1,6 @@
 # Cut assembly contract, part B of the finishing steps (2026-11-21)
 
-Step 2b of the fix order in `GAP_REVIEW.md`. Part A
+Step 2b of the fix order in `docs/history/GAP_REVIEW.md`. Part A
 (`orchestrator/api/FINISHING_STEPS_CONTRACT.md`) exposed reviews, approvals, recovery
 and output read-back. This exposes **cut assembly**: turning an episode's degraded shots
 into an `EpisodeOutput` cut, as a queued CPU job. Until now

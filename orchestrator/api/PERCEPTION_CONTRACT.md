@@ -1,6 +1,6 @@
 # Perception contract (2026-11-21)
 
-The step after cut assembly in `GAP_REVIEW.md`'s fix order, agreed with the creator on
+The step after cut assembly in `docs/history/GAP_REVIEW.md`'s fix order, agreed with the creator on
 2026-11-21. `inspect_output` (`FINISHING_STEPS_CONTRACT.md` R6) lets an agent see one
 frame. One frame cannot show motion, flicker or loudness, which are exactly what the
 §4.3 rubric (criteria 3 and 4) and FR-08's audio targets test. This contract adds

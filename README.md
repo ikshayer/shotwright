@@ -33,8 +33,8 @@ The requirements document and production plan are kept private. The public speci
 
 ## Status
 
-Phase 1 was completed under the earlier requirements and scored against its rubric (`PHASE1_RUBRIC_SCORE.md`,
-`PHASE1_TRACEABILITY.md`). The `spikes/` directory records historical investigations and measured findings. The
+Phase 1 was completed under the earlier requirements and scored against its rubric. The scores, the
+traceability note and a later gap review are kept in [`docs/history/`](docs/history/). The `spikes/` directory records historical investigations and measured findings. The
 current milestone is a 4:3 found-footage elevator pilot, authored in Blender and handed off to FilmCraft.
 
 ## Install

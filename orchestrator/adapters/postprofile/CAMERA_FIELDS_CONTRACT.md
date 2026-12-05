@@ -1,6 +1,6 @@
 # Camera fields contract (step 3a, 2026-11-22)
 
-Step 3 of `GAP_REVIEW.md`'s fix order ("stop silent drops"). `CameraProfile` declares
+Step 3 of `docs/history/GAP_REVIEW.md`'s fix order ("stop silent drops"). `CameraProfile` declares
 fourteen post-only fields (PRD §4.4), but `postprofile_spec_from_camera`
 (`orchestrator/service/runner.py`) maps only `fps`, `storage_resolution`,
 `display_aspect_ratio`, `frame_drop_schedule` and `codec`. These nine are accepted and then

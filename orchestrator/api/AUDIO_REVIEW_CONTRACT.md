@@ -1,6 +1,6 @@
 # Audio review contract (2026-11-21)
 
-The step after perception in `GAP_REVIEW.md`'s fix order, agreed with the creator on
+The step after perception in `docs/history/GAP_REVIEW.md`'s fix order, agreed with the creator on
 2026-11-21. Claude cannot hear, and the perception step returns only measured numbers
 for audio. The project already has a verified local Qwen2.5-Omni helper
 (`orchestrator/adapters/qwen`, see its `README.md`, `CONTRACT.md`, `VALIDATION.md`) that
@@ -158,7 +158,7 @@ Each operation's summary meets the description standard and says where it fits:
 work and takes minutes (about 2 minutes for 8 s, about 5 minutes for 35 s, measured); and
 that the result is never an approval. The CLI waits like `assemble_cut` and prints
 `{job_id, state, audio_review_id}`. The parent updates the helper `README.md`, PRD §8.2's
-stack table (Qwen2.5-Omni as an advisory reviewer with its VRAM slot) and `GAP_REVIEW.md`.
+stack table (Qwen2.5-Omni as an advisory reviewer with its VRAM slot) and `docs/history/GAP_REVIEW.md`.
 
 ## Adjudications after the test author's questions (2026-11-21)
 
