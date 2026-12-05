@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 
 import pytest
@@ -25,6 +26,7 @@ from orchestrator.domain.entities import (
     ShotOutputKind,
     ShotStatus,
 )
+from orchestrator.jobs.lease import MemoryReading, ProcessUsage
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
@@ -211,6 +213,20 @@ def _wired_request_kwargs(app: FastAPI, op) -> dict:
     return kwargs
 
 
+# `orchestrator.api.app` is shadowed by the CLI group the package exports as `app`.
+app_module = importlib.import_module("orchestrator.api.app")
+
+
+class _IdleGpu:
+    """An idle 24 GiB device with no other GPU processes."""
+
+    def device_memory(self) -> MemoryReading:
+        return MemoryReading(used_mb=0.0, total_mb=24576.0, free_mb=24576.0)
+
+    def process_usage(self) -> list[ProcessUsage]:
+        return []
+
+
 WIRED = {"build scene", "render preview", "render master", "generate media", "degrade", "assemble cut"}
 
 
@@ -221,9 +237,12 @@ def test_adapter_operation_is_routed_not_omitted(app: FastAPI, operation: str) -
 
 @pytest.mark.parametrize("operation", list(ADAPTER_OPERATIONS))
 def test_adapter_operation_returns_contract_status(
-    client: TestClient, app: FastAPI, operation: str
+    client: TestClient, app: FastAPI, operation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The app fixture constructs the default app with only settings and auth token."""
+    # GPU admission measures VRAM. An idle stub keeps this status contract independent of
+    # the host's NVIDIA driver: the jobs contract forbids tests that require a GPU.
+    monkeypatch.setattr(app_module, "PynvmlProbe", _IdleGpu)
     ops = _matches(app, ADAPTER_OPERATIONS[operation])
     assert ops, f"no route for contract operation {operation!r}"
     if operation in WIRED or operation == "create asset":
