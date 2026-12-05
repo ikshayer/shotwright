@@ -18,8 +18,8 @@ freesound_client_secret = "FREESOUND_API"
 [freesound]
 enabled = true
 api_terms_basis = "non_commercial"
-token_file = "C:/Users/<user>/.config/cctv-pipeline/freesound-tokens.json"
-user_agent = "cctv-pipeline/0.1"
+token_file = "C:/Users/<user>/.config/shotwright/freesound-tokens.json"
+user_agent = "shotwright/0.1"
 request_timeout_seconds = 30
 max_attempts = 3
 max_download_bytes = 104857600
@@ -31,7 +31,7 @@ current user's home directory, and outside the repository and every project root
 run the one-time login from the same configured shell:
 
 ```text
-cctv-pipeline freesound-login
+shotwright freesound-login
 ```
 
 The command opens Freesound authorization, reads the one-time code without echoing it,

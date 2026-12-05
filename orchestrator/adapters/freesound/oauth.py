@@ -29,7 +29,7 @@ from .models import FreesoundConfigurationError
 TOKEN_URL = f"{API_BASE}/oauth2/access_token/"
 AUTHORIZE_URL = f"{API_BASE}/oauth2/authorize/"
 _TOKEN_FIELDS = frozenset({"schema_version", "access_token", "refresh_token", "expires_at", "scope"})
-_TOKEN_HINT = "run cctv-pipeline freesound-login"
+_TOKEN_HINT = "run shotwright freesound-login"
 _LOCK_TIMEOUT_SECONDS = 30.0
 _TOKEN_RESPONSE_LIMIT = 64 * 1024
 

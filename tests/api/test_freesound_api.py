@@ -164,7 +164,7 @@ def test_a_configuration_error_from_the_service_maps_to_422(
             super().__init__()
 
         def get_json(self, path, params=None):
-            raise sup.configuration_error_cls()("run cctv-pipeline freesound-login")
+            raise sup.configuration_error_cls()("run shotwright freesound-login")
 
     for name in ("orchestrator.adapters.freesound", "orchestrator.adapters.freesound.http",
                  "orchestrator.service.freesound"):

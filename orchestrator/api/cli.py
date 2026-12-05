@@ -270,8 +270,8 @@ def _configure_cli(context: click.Context, project_root: Path | None, settings_f
 
 
 app = click.Group(
-    name="cctv-pipeline",
-    help="CCTV production pipeline",
+    name="shotwright",
+    help="Shotwright virtual filmmaking backend",
     callback=_configure_cli,
     params=[click.Option(["--project-root"], type=click.Path(path_type=Path),
                          help="Existing project root from Settings."),

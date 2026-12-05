@@ -48,7 +48,7 @@ live `EmptyLatentAudio.seconds` limit before submitting the ComfyUI graph; keep
 `max_seconds` at or below that live limit. The final WAV must also fit
 `upload.max_audio_bytes`.
 
-Inspect readiness with `cctv-pipeline inspect-stable-audio`. Submit a take through
+Inspect readiness with `shotwright inspect-stable-audio`. Submit a take through
 `generate_stable_audio` with `prompt`, `seconds`, an explicit 32-bit-range `seed`, and
 the current Shot mutation token as `expected_version`. The CLI waits for completion by
 default; its process owns worker cleanup.

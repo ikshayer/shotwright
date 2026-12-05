@@ -118,7 +118,7 @@ def test_configuration_error_is_a_provider_configuration_error_mapped_to_422() -
     error_cls = configuration_error_cls()
     assert issubclass(error_cls, ValueError)
     assert issubclass(error_cls, ProviderConfigurationError)
-    error = error_cls("run cctv-pipeline freesound-login")
+    error = error_cls("run shotwright freesound-login")
     assert error.provider == "freesound"
     mapped = describe(error)
     assert mapped is not None

@@ -42,7 +42,7 @@ Registration probes the video and retains a byte-for-byte copy of it and the nam
 
 ## CLI
 
-Run commands from the active repository worktree. Use the repository's existing Python by absolute path so the command imports this checkout; do not rely on an installed `cctv-pipeline` entry point. Put the prompt in a small project-relative UTF-8 file so it does not travel in a shell argument. `video_path` must be copied from the matching ShotOutput receipt.
+Run commands from the active repository worktree. Use the repository's existing Python by absolute path so the command imports this checkout; do not rely on an installed `shotwright` entry point. Put the prompt in a small project-relative UTF-8 file so it does not travel in a shell argument. `video_path` must be copied from the matching ShotOutput receipt.
 
 ```powershell
 D:\Work\video_pipeline\.venv\Scripts\python.exe -B -m orchestrator.api.cli --settings settings.toml --project-root projects generate-h3-candidate --project-id apartment --episode-id ep01 --shot-id s1 --data '{"expected_version":3,"shot_version":2,"video_path":"generated/source/master.mp4","prompt_file":"prompts/h3.txt"}' --wait

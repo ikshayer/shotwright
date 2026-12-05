@@ -1,6 +1,6 @@
-"""``cctv-pipeline-serve``: start the orchestrator API with the token from the environment.
+"""``shotwright-serve``: start the orchestrator API with the token from the environment.
 
-The token is read from ``CCTV_PIPELINE_TOKEN`` through the same module the MCP adapter
+The token is read from ``SHOTWRIGHT_TOKEN`` through the same module the MCP adapter
 uses. It is never generated or printed: a printed token lands in terminal scrollback and
 logs.
 """
@@ -26,7 +26,7 @@ _TOKEN_HINT = (
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="cctv-pipeline-serve",
+        prog="shotwright-serve",
         description=f"Serve the orchestrator API; the token comes from ${TOKEN_ENV}.",
     )
     parser.add_argument("--settings", type=Path, help="settings.toml")

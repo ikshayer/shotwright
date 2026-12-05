@@ -13,7 +13,7 @@ from orchestrator.api import mcp
 
 from .test_mcp_adapter import AppTransport, _rpc, _rpc_error
 
-SCENE_REALISM_URI = "cctv-pipeline://references/scene-realism"
+SCENE_REALISM_URI = "shotwright://references/scene-realism"
 RESOURCES_DIR = Path(mcp.__file__).resolve().parent / "mcp_resources"
 
 
@@ -46,7 +46,7 @@ def _resource_uri(resource: mcp.ReferenceResource) -> str:
 
 
 def test_uri_prefix_is_contracted() -> None:
-    assert mcp.RESOURCE_URI_PREFIX == "cctv-pipeline://references/"
+    assert mcp.RESOURCE_URI_PREFIX == "shotwright://references/"
 
 
 def test_registry_holds_scene_realism() -> None:
@@ -202,8 +202,8 @@ def test_read_is_not_cached(
 @pytest.mark.parametrize(
     "uri",
     [
-        "cctv-pipeline://references/does-not-exist",
-        "cctv-pipeline://references/",
+        "shotwright://references/does-not-exist",
+        "shotwright://references/",
         "https://example.invalid/scene-realism",
         SCENE_REALISM_URI + "/",
     ],

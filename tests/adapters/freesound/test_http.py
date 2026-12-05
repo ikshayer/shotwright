@@ -66,7 +66,7 @@ def test_get_json_sends_bearer_only_to_the_api_base_and_encodes_params(env: sup.
     assert parse_qs(parts.query)["query"] == ["rain"]
     assert parse_qs(parts.query)["page"] == ["2"]
     assert header_of(request, "Authorization") == f"Bearer {ACCESS_TOKEN}"
-    assert "cctv-pipeline" in (header_of(request, "User-Agent") or "")
+    assert "shotwright" in (header_of(request, "User-Agent") or "")
 
 
 @pytest.mark.parametrize("body", [b"not json", b"[1, 2]", b"", b"\xff\xfe"])

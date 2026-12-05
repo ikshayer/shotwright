@@ -6,7 +6,7 @@ description: Plan framing, lens, camera movement and in-world camera behaviour f
 Start with the attention change: what must enter, leave or stay at the edge of the frame, and
 who notices it. Read the packaged reference
 [cinematography](../../../orchestrator/api/mcp_resources/cinematography.md)
-(`cctv-pipeline://references/cinematography`) first. Read `horror-direction` first for the
+(`shotwright://references/cinematography`) first. Read `horror-direction` first for the
 sequence plan, and `scene-realism` first for set building. The technique cards are
 [T-02 to T-05, T-07, T-14, T-16 and T-17](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md).
 

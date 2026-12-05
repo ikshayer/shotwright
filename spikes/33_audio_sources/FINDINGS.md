@@ -53,7 +53,7 @@ and the Asset and `GenerationRun` persistence.
 
 ## Freesound: not yet verified live
 
-The OAuth login is interactive (`cctv-pipeline freesound-login`): the creator authorises in
+The OAuth login is interactive (`shotwright freesound-login`): the creator authorises in
 the browser and pastes the code. It has not been run with the production adapter, so live
 search and acquisition are unverified.
 

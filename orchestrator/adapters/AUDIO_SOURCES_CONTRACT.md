@@ -190,7 +190,7 @@ Run steps:
 | `enabled` | `false` |
 | `api_terms_basis` | `Literal["non_commercial", "commercial_licence"]`. Required when enabled; there is no default. It is recorded in every manifest and result. |
 | `token_file` | `Path \| None`, required when enabled. Must be absolute and outside the repo and any project root. |
-| `user_agent` | `"cctv-pipeline/0.1"`. Must name `cctv-pipeline`; CR/LF are rejected. |
+| `user_agent` | `"shotwright/0.1"`. Must name `shotwright`; CR/LF are rejected. |
 | `request_timeout_seconds` | `30`, positive and finite. |
 | `max_attempts` | `3`, between 1 and 5. |
 | `max_download_bytes` | `100 MiB`, ≥ 1 MiB. |
@@ -200,7 +200,7 @@ Run steps:
 **The token file holds only** `{schema_version, access_token, refresh_token, expires_at, scope}`.
 - It is written atomically (temp file plus replace) with a contained-write helper rooted at the token file's own directory. This is the one sanctioned write outside a project root, and it carries a note citing this contract.
 - Both tokens are registered as runtime secrets when loaded.
-- A missing, malformed or expired-and-unrefreshable token raises `FreesoundConfigurationError` with the hint `run cctv-pipeline freesound-login`.
+- A missing, malformed or expired-and-unrefreshable token raises `FreesoundConfigurationError` with the hint `run shotwright freesound-login`.
 
 ### `[stable_audio]` (`StableAudioSettings`, shaped like `Indextts2Settings`)
 
@@ -537,7 +537,7 @@ The other A1.3 keys are unchanged and already scalar.
 - **`post=`** is a callable `post(url: str, form: dict[str, str]) -> tuple[int, bytes]`, returning the status and a body of at most 64 KiB. `FreesoundTokens(settings, *, now=time.time, post=None)` and `complete_login(settings, start, code, *, post=None)` both accept it.
 - **`now`** returns epoch seconds. `expires_at` is epoch seconds, equal to `now() + expires_in`. The token file has `schema_version: 1`.
 - **A 401 on an API call** triggers one refresh attempt.
-  - If the refresh is refused (400 or 401 from the token endpoint), the result is `FreesoundConfigurationError` with the hint `run cctv-pipeline freesound-login`.
+  - If the refresh is refused (400 or 401 from the token endpoint), the result is `FreesoundConfigurationError` with the hint `run shotwright freesound-login`.
   - If the refresh fails on the network, the result is `WORKER_UNREACHABLE`.
 - **`complete_login`** consumes the `LoginStart` on any attempt, successful or not. A failed exchange requires a new `begin_login`.
 - **When `freesound.enabled` is false,** both services raise `FreesoundConfigurationError("freesound is disabled; set [freesound] enabled = true")` before any network call. When `stable_audio.enabled` is false, `generate_stable_audio` answers 422 naming `stable_audio`, as a disabled IndexTTS-2 does.

@@ -102,7 +102,7 @@ class FreesoundHTTP:
                         _close(response)
                         if refreshed:
                             raise FreesoundConfigurationError(
-                                "Freesound rejected the refreshed token; run cctv-pipeline freesound-login"
+                                "Freesound rejected the refreshed token; run shotwright freesound-login"
                             )
                         refreshing = True
                         token = tokens.refresh(expected_access_token=token)
@@ -185,7 +185,7 @@ class FreesoundHTTP:
                 _close(response)
                 if refreshed:
                     raise FreesoundConfigurationError(
-                        "Freesound rejected the refreshed token; run cctv-pipeline freesound-login"
+                        "Freesound rejected the refreshed token; run shotwright freesound-login"
                     )
                 token = tokens.refresh(expected_access_token=token)
                 refreshed = True

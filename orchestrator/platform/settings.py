@@ -162,7 +162,7 @@ class ResourceSettings(_Section):
 
 
 class AssetProviderSettings(_Section):
-    user_agent: str = "cctv-pipeline/0.1"
+    user_agent: str = "shotwright/0.1"
     sketchfab_token_file: Path | None = None
     request_timeout_seconds: float = Field(30.0, gt=0)
     max_attempts: int = Field(3, ge=1, le=5)
@@ -172,8 +172,8 @@ class AssetProviderSettings(_Section):
     @field_validator("user_agent")
     @classmethod
     def _valid_provider_agent(cls, value: str) -> str:
-        if "cctv-pipeline" not in value.casefold() or "\r" in value or "\n" in value:
-            raise ValueError("user_agent must identify cctv-pipeline and contain no line breaks")
+        if "shotwright" not in value.casefold() or "\r" in value or "\n" in value:
+            raise ValueError("user_agent must identify shotwright and contain no line breaks")
         return value
 
     @field_validator("request_timeout_seconds")
@@ -278,7 +278,7 @@ class FreesoundSettings(_Section):
     enabled: bool = False
     api_terms_basis: Literal["non_commercial", "commercial_licence"] | None = None
     token_file: Path | None = None
-    user_agent: str = "cctv-pipeline/0.1"
+    user_agent: str = "shotwright/0.1"
     request_timeout_seconds: float = Field(30.0, gt=0)
     max_attempts: int = Field(3, ge=1, le=5)
     max_download_bytes: int = Field(100 * 1024 * 1024, ge=1024 * 1024)
@@ -286,8 +286,8 @@ class FreesoundSettings(_Section):
     @field_validator("user_agent")
     @classmethod
     def _valid_freesound_agent(cls, value: str) -> str:
-        if "cctv-pipeline" not in value.casefold() or "\r" in value or "\n" in value:
-            raise ValueError("user_agent must identify cctv-pipeline and contain no line breaks")
+        if "shotwright" not in value.casefold() or "\r" in value or "\n" in value:
+            raise ValueError("user_agent must identify shotwright and contain no line breaks")
         return value
 
     @field_validator("request_timeout_seconds", mode="before")

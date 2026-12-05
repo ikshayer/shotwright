@@ -375,7 +375,7 @@ def _check_freesound(settings: Settings) -> dict[str, Any]:
     return _check(
         "freesound", "ok" if ready else "blocked",
         "Configured credential variables and token file are present and parseable."
-        if ready else "Freesound credentials or token file are missing or invalid; run cctv-pipeline freesound-login.",
+        if ready else "Freesound credentials or token file are missing or invalid; run shotwright freesound-login.",
         enabled=True,
         credentials_present=presence,
         token_file_present=token_present,

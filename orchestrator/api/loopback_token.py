@@ -1,6 +1,6 @@
 """The one source of the loopback token, shared by the server launcher and the MCP adapter.
 
-Both read ``CCTV_PIPELINE_TOKEN`` through ``read_token`` so they cannot disagree about it.
+Both read ``SHOTWRIGHT_TOKEN`` through ``read_token`` so they cannot disagree about it.
 No message raised or defined here ever contains the token itself.
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-TOKEN_ENV = "CCTV_PIPELINE_TOKEN"
+TOKEN_ENV = "SHOTWRIGHT_TOKEN"
 
 #: Deliberately free of the token's value, so it is safe to emit anywhere.
 INVALID_TOKEN_MESSAGE = (

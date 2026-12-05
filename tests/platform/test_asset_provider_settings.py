@@ -12,7 +12,7 @@ from orchestrator.platform.settings import Settings, SettingsError, parse_settin
 
 def test_provider_settings_defaults_are_operationally_bounded() -> None:
     configured = parse_settings({}).asset_providers
-    assert configured.user_agent == "cctv-pipeline/0.1"
+    assert configured.user_agent == "shotwright/0.1"
     assert configured.sketchfab_token_file is None
     assert configured.request_timeout_seconds == 30
     assert configured.max_attempts == 3
@@ -20,7 +20,7 @@ def test_provider_settings_defaults_are_operationally_bounded() -> None:
     assert configured.max_archive_files == 128
 
 
-@pytest.mark.parametrize("value", ["other/1.0", "cctv-pipeline/1.0\rX", "cctv-pipeline/1.0\nX"])
+@pytest.mark.parametrize("value", ["other/1.0", "shotwright/1.0\rX", "shotwright/1.0\nX"])
 def test_provider_user_agent_must_identify_application_and_reject_newlines(value: str) -> None:
     with pytest.raises(SettingsError):
         parse_settings({"asset_providers": {"user_agent": value}})

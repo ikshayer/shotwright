@@ -5,7 +5,7 @@ description: Critique Shotwright previews, takes and edits against creator inten
 
 Review the audience experience before explaining the setup. Read the packaged reference
 [preview-review](../../../orchestrator/api/mcp_resources/preview_review.md)
-(`cctv-pipeline://references/preview-review`) first. The technique cards are
+(`shotwright://references/preview-review`) first. The technique cards are
 [T-11 to T-13 and T-16](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md).
 
 - **Playback.** Judge timing at normal speed, forward, at delivery size, with sound and picture

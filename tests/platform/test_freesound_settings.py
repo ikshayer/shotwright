@@ -39,7 +39,7 @@ def test_defaults_are_disabled_and_operationally_bounded() -> None:
     assert section.enabled is False
     assert section.api_terms_basis is None, "the terms basis has no default"
     assert section.token_file is None
-    assert section.user_agent == "cctv-pipeline/0.1"
+    assert section.user_agent == "shotwright/0.1"
     assert section.request_timeout_seconds == 30
     assert section.max_attempts == 3
     assert section.max_download_bytes == 100 * MIB
@@ -94,7 +94,7 @@ def test_a_disabled_section_needs_no_terms_basis_or_token_file() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["other/1.0", "agent", "cctv-pipeline/1\rX", "cctv-pipeline/1\nX"]
+    "value", ["other/1.0", "agent", "shotwright/1\rX", "shotwright/1\nX"]
 )
 def test_user_agent_must_name_the_application_and_reject_line_breaks(
     home: Path, value: str
