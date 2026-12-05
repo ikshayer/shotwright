@@ -1,0 +1,56 @@
+"""Turn a pytest log into GitHub annotations, which the public API can read without logs access.
+
+GitHub caps annotations per step, so each kind is folded into a single multi-line annotation.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+def _escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+
+
+def _annotate(level: str, title: str, lines: list[str]) -> None:
+    if lines:
+        print(f"::{level} title={title}::{_escape(chr(10).join(lines))}")
+
+
+def main(log_path: str) -> None:
+    path = Path(log_path)
+    if not path.is_file():
+        _annotate("error", "pytest log missing", [f"{log_path} was not written"])
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    failures = [line for line in lines if re.match(r"^(FAILED|ERROR) ", line)]
+    _annotate("error", f"{len(failures)} failing tests", [line[:240] for line in failures[:60]])
+
+    timeout_at = next((i for i, line in enumerate(lines) if "Timeout" in line), None)
+    if timeout_at is not None:
+        before = [line for line in lines[:timeout_at] if line.startswith("tests/") and "::" in line]
+        _annotate("error", "test timed out", [line[:240] for line in before[-3:]])
+
+    durations: list[str] = []
+    in_durations = False
+    for line in lines:
+        if "slowest" in line and "durations" in line:
+            in_durations = True
+            continue
+        if in_durations:
+            if not line.strip() or line.startswith("="):
+                if durations:
+                    break
+                continue
+            durations.append(line[:200])
+    _annotate("notice", "slowest tests", durations[:30])
+
+    summary = [line for line in lines if re.search(r"\b(passed|failed)\b.* in [0-9.]+s", line)]
+    _annotate("notice", "pytest summary", summary[-1:] or lines[-3:])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
