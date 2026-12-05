@@ -205,7 +205,13 @@ class Environment:
             if not path.is_file():
                 continue
             try:
-                content = path.read_text(encoding="utf-8")
+                # The job may still be running: its records are replaced atomically and its
+                # lock files are held open, both of which refuse a plain Windows read. The
+                # contained read retries the transient case; a file that stays locked is not
+                # a job record.
+                content = self.root.read_text(path.relative_to(self.root.path).as_posix())
+            except PermissionError:
+                continue
             except (UnicodeDecodeError, ValueError):
                 continue
             for candidate in (content, *content.splitlines()):
