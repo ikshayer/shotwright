@@ -362,7 +362,7 @@ def test_r1_cli_record_review_stores_actor_creator(
 @pytest.mark.parametrize("headers", [
     {"X-Actor": "creator"}, {"Actor": "creator"}, {"X-Creator": "true"},
     {"X-Pipeline-Actor": "creator"}, {"X-Loopback-Actor": "creator"},
-    {"X-Forwarded-For": "127.0.0.1"}, {"User-Agent": "cctv-pipeline-cli"},
+    {"X-Forwarded-For": "127.0.0.1"}, {"User-Agent": "shotwright-cli"},
     {"Authorization": "Bearer creator"},
 ])
 def test_r1_no_header_changes_the_actor(client: TestClient, world: World,
@@ -450,7 +450,7 @@ def test_r2_the_refusal_happens_before_anything_is_read(client: TestClient, kind
 
 
 @pytest.mark.parametrize("headers", [
-    {"X-Actor": "creator"}, {"X-Creator": "true"}, {"User-Agent": "cctv-pipeline-cli"},
+    {"X-Actor": "creator"}, {"X-Creator": "true"}, {"User-Agent": "shotwright-cli"},
 ])
 def test_r2_no_header_unlocks_creator_only_operations(
     client: TestClient, world: World, headers: dict[str, str],

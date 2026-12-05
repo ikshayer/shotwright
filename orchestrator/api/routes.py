@@ -17,6 +17,10 @@ from orchestrator.adapters.assets.models import (
     AssetPreviewRequest,
     AssetSearchRequest,
 )
+from orchestrator.adapters.freesound.models import (
+    FreesoundAcquireRequest,
+    FreesoundSearchRequest,
+)
 from orchestrator.domain.entities import (
     CameraProfile,
     Episode,
@@ -39,6 +43,7 @@ from orchestrator.service.minimax_h3 import H3CancelBody, H3GenerateBody, H3Prom
 from orchestrator.service.master_import import MasterImportBody
 from orchestrator.service.perfedit import PerformanceEditBody
 from orchestrator.service.tts import IndexTts2SpeechBody, PiperSpeechBody
+from orchestrator.service.stable_audio import StableAudioBody
 
 
 class OpenRequest(BaseModel):
@@ -515,6 +520,8 @@ OPERATIONS = (
     Operation("asset_preview", "GET", "/projects/{project_id}/assets/preview", "Fetch one search result's thumbnail as an image (JPEG, PNG or WebP, at most 2 MiB and 2048 px) so you can look at it before acquiring. Params: provider and source_asset_id (for Sketchfab, the 32-hex model uid). Read-only.", False, "service.sourcing.preview_asset", AssetPreviewRequest, _call("asset_preview")),
     Operation("acquire_asset", "POST", "/projects/{project_id}/assets/acquire", "Download one provider asset and register it as a project Asset carrying its licence and attribution. payload: provider, source_asset_id (from search_assets), expected_version 0, asset_type matching the search result, an optional asset_id (generated if omitted), and for Poly Haven resolution (1k, 2k or 4k), map and format. Poly Haven models are repacked as GLB; Sketchfab needs the configured API token and refuses any licence but CC0-1.0 or CC-BY-4.0. Returns the Asset record.", True, "service.sourcing.acquire_asset", AssetAcquireRequest, _call("acquire_asset")),
     Operation("asset_browser", "GET", "/projects/{project_id}/assets/browser", "Render an HTML page for a person: provider search results with thumbnails and licences, plus the project's registered assets and credits. Takes the search_assets params, but q is optional; without it the page shows only the saved assets. Use search_assets for structured results.", False, "service.sourcing.search_assets", AssetBrowserRequest, _call("asset_browser")),
+    Operation("search_freesound", "GET", "/projects/{project_id}/assets/freesound/search", "Search Freesound for audio effects and ambience. Returns only supported CC0 and CC-BY metadata and a safe preview URL; the search writes nothing. Configure [freesound].api_terms_basis for the applicable API terms.", False, "service.freesound.search_freesound", FreesoundSearchRequest, _call("search_freesound")),
+    Operation("acquire_freesound_sound", "POST", "/projects/{project_id}/assets/freesound/acquire", "Fetch fresh Freesound metadata, refuse unsupported licences or channel counts, download and normalize the original to a contained WAV, then register its licence, attribution and source hashes. Send sound_id and expected_version=0; asset_id defaults to freesound-{sound_id}.", True, "service.freesound.acquire_freesound_sound", FreesoundAcquireRequest, _call("acquire_freesound_sound")),
     Operation("create_asset", "POST", "/projects/{project_id}/assets", "Register a project-local asset file", True, "service.assets.register_asset", AssetRegistration, _call("create_asset"), upload=True),
     Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the shot's Blender scene from its Shot, CameraProfile and Location, without rendering. payload {} (the shot comes from the path). The shot needs a positive duration_sec and a resolvable camera_profile; a draft shot moves to blocking on success (a rebuild of a shot already building stays building). Run this before render_preview, render_master and list_episode_credits.", True, "scene builder adapter", OpenRequest, _call("build_scene")),
     Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick framing preview (Blender Workbench, flat grey) from the built scene, so framing can be checked before the full render. payload {}. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", OpenRequest, _call("render_preview")),
@@ -540,6 +547,8 @@ OPERATIONS = (
     Operation("cancel_h3_candidate", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates/{job_id}/cancel", "Cancel an H3 candidate job", True, "jobs.queue", H3CancelBody, _call("cancel_h3_candidate")),
     Operation("inspect_h3", "GET", "/models/minimax-h3", "Inspect configured MiniMax H3 runtime", False, "service.minimax_h3", None, _call("inspect_h3")),
     Operation("inspect_tts", "GET", "/models/tts", "Inspect configured text-to-speech runtimes (Piper, IndexTTS-2) and the Piper voice catalog", False, "service.tts", None, _call("inspect_tts")),
+    Operation("inspect_stable_audio", "GET", "/models/stable-audio", "Inspect Stable Audio enablement and configured pin file presence/size without hashing weights or launching ComfyUI.", False, "service.stable_audio", None, _call("inspect_stable_audio")),
+    Operation("generate_stable_audio", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/audio/stable-audio", "Queue a deterministic, shot-bound Stable Audio 3 Medium generated WAV take. Send prompt, optional negative_prompt, seconds, seed, optional steps/cfg/sampler and expected_version (the current Shot mutation token). The immutable take does not change Shot status; its rights basis is the Stability AI Community License.", True, "service.stable_audio", StableAudioBody, _call("generate_stable_audio")),
     Operation("generate_piper_speech", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/piper", "Synthesise a processed-source voice take (PA, answering machine, broadcast) with Piper on the CPU", True, "service.tts", PiperSpeechBody, _call("generate_piper_speech")),
     Operation("generate_indextts2_speech", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/indextts2", "Synthesise a diegetic voice take with IndexTTS-2 on the GPU, cloning a consented speaker reference and steering emotion", True, "service.tts", IndexTts2SpeechBody, _call("generate_indextts2_speech")),
     Operation("apply_audio_post_profile", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/post", "Degrade a registered voice take with an AudioPostProfile on the CPU; the result is a new voice Asset with the source take's rights", True, "service.audiopost", AudioPostApplyBody, _call("apply_audio_post_profile")),
@@ -585,6 +594,7 @@ ASYNC_ADAPTER_OPERATIONS = frozenset({
     "generate_h3_candidate",
     "generate_piper_speech",
     "generate_indextts2_speech",
+    "generate_stable_audio",
     "apply_audio_post_profile",
     "apply_performance_edit",
     "review_audio",

@@ -46,7 +46,7 @@ _INVALID_PARAMS = -32602
 _INTERNAL_ERROR = -32603
 _RESOURCE_NOT_FOUND = -32002
 
-RESOURCE_URI_PREFIX = "cctv-pipeline://references/"
+RESOURCE_URI_PREFIX = "shotwright://references/"
 
 
 @dataclass(frozen=True)
@@ -287,7 +287,7 @@ def tools_from_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _package_version() -> str:
     try:
-        return importlib.metadata.version("cctv-pipeline")
+        return importlib.metadata.version("shotwright")
     except importlib.metadata.PackageNotFoundError:
         # Running from a checkout that was never installed; the version is advisory.
         return "0+unknown"
@@ -386,7 +386,7 @@ class McpServer:
                     "tools": {"listChanged": False},
                     "resources": {"subscribe": False, "listChanged": False},
                 },
-                "serverInfo": {"name": "cctv-pipeline", "version": _package_version()},
+                "serverInfo": {"name": "shotwright", "version": _package_version()},
                 "instructions": (
                     f"Available reference resources: {resource_uris}. "
                     "Read scene-realism before building, dressing or lighting a 3D scene. "
@@ -651,7 +651,7 @@ class _UsageError(Exception):
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _NonEchoingParser(
-        prog="cctv-pipeline-mcp",
+        prog="shotwright-mcp",
         description=f"MCP stdio server for a running orchestrator; the token comes from ${TOKEN_ENV}.",
     )
     parser.add_argument("--settings", help="settings.toml; the server address is read from it")

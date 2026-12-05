@@ -388,7 +388,7 @@ a bare `KeyError` where HTTP returned a typed validation failure. The CLI now va
 `RuntimeWarning` onto stderr because the package imports `cli` eagerly. The CLI was not
 runnable by the agent the contract requires it to serve. The entry point is
 `orchestrator/api/__main__.py`, so `python -m orchestrator.api` works, and
-`[project.scripts]` exposes `cctv-pipeline`. `click` and `python-multipart` are now
+`[project.scripts]` exposes `shotwright`. `click` and `python-multipart` are now
 declared dependencies; both were previously only transitive.
 
 ### Corrections to Amendment 3

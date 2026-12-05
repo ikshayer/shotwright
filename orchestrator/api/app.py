@@ -25,6 +25,10 @@ from orchestrator.adapters.assets.models import (
     AssetSearchRequest,
 )
 from orchestrator.adapters.comfyui.profiles import PROFILES, compose_image_request
+from orchestrator.adapters.freesound.models import (
+    FreesoundAcquireRequest,
+    FreesoundSearchRequest,
+)
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
@@ -134,6 +138,16 @@ from orchestrator.service.sourcing import acquire_asset as source_acquire_asset
 from orchestrator.service.sourcing import list_asset_categories as source_list_asset_categories
 from orchestrator.service.sourcing import preview_asset as source_preview_asset
 from orchestrator.service.sourcing import search_assets as source_search_assets
+from orchestrator.service.freesound import (
+    acquire_freesound_sound,
+    search_freesound,
+)
+from orchestrator.service.stable_audio import (
+    StableAudioBody,
+    effective_stable_audio_settings,
+    inspect_stable_audio,
+    submit_stable_audio,
+)
 from orchestrator.service.tts import (
     IndexTts2SpeechBody,
     PiperSpeechBody,
@@ -737,6 +751,23 @@ class OperationContext:
             request = AssetAcquireRequest.model_validate({key: value for key, value in data.items() if key != "project_id"})
             asset = source_acquire_asset(self._store(data["project_id"]), self.settings, request)
             return asset.model_dump(mode="json")
+        if operation == "search_freesound":
+            request = FreesoundSearchRequest.model_validate({
+                key: value for key, value in data.items()
+                if key in FreesoundSearchRequest.model_fields
+            })
+            return search_freesound(
+                self._store(data["project_id"]), self.settings, request,
+            ).model_dump(mode="json")
+        if operation == "acquire_freesound_sound":
+            request = FreesoundAcquireRequest.model_validate({
+                key: value for key, value in data.items()
+                if key in FreesoundAcquireRequest.model_fields
+            })
+            asset = acquire_freesound_sound(
+                self._store(data["project_id"]), self.settings, request,
+            )
+            return asset.model_dump(mode="json")
         if operation == "inspect_h3":
             import json
             from pathlib import Path
@@ -846,6 +877,10 @@ class OperationContext:
             return {"job_id": job.job_id, "state": job.state, "run_id": request_model.run_id}
         if operation == "inspect_tts":
             return inspect_tts(self.settings)
+        if operation == "inspect_stable_audio":
+            return inspect_stable_audio(self.settings)
+        if operation == "generate_stable_audio":
+            return self._submit_stable_audio(data)
         if operation in {"generate_piper_speech", "generate_indextts2_speech"}:
             return self._submit_speech(operation, data)
         if operation == "apply_audio_post_profile":
@@ -1135,6 +1170,32 @@ class OperationContext:
         job = self.job_runner.submit(data["project_id"], request)
         return {"job_id": job.job_id, "state": job.state, "run_id": run_id,
                 "asset_id": f"tts-{run_id}"}
+
+    def _submit_stable_audio(self, data: dict[str, Any]) -> dict[str, Any]:
+        if self.job_runner is None:
+            raise RuntimeError("default JobRunner was not configured")
+        effective_stable_audio_settings(self.settings)
+        body = StableAudioBody.model_validate({
+            key: value for key, value in data.items()
+            if key in StableAudioBody.model_fields
+        })
+        store = self._store(data["project_id"])
+        job, request = submit_stable_audio(
+            self.job_runner,
+            data["project_id"],
+            store,
+            self.settings,
+            shot_id=data["shot_id"],
+            episode_id=data["episode_id"],
+            body=body,
+            run_id=uuid.uuid4().hex,
+        )
+        return {
+            "job_id": job.job_id,
+            "state": job.state,
+            "run_id": request.run_id,
+            "asset_id": request.asset_id,
+        }
 
     def _submit_audio_review(self, data: dict[str, Any]) -> dict[str, Any]:
         """Verify an immutable media target, then queue one advisory review."""
@@ -1498,7 +1559,8 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
             data["uploads"] = [await _describe_upload(item) for item in files]
         if operation.name in {"export", "doctor", "sample_references", "upload_reference",
                               "register_external_master",
-                              "generate_episode_sound"} or (operation.name == "health" and data.get("detailed")):
+                              "generate_episode_sound", "search_freesound",
+                              "acquire_freesound_sound"} or (operation.name == "health" and data.get("detailed")):
             # Media and environment probes must leave the API event loop responsive.
             return await run_in_threadpool(operation.invoke, context, data)
         if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
@@ -1564,7 +1626,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                 ))
     elif operation.name in {"health", "doctor", "get_reference", "list_references", "get_style_bible",
                             "search_assets", "asset_browser", "list_asset_categories",
-                            "asset_preview", "inspect_take_pauses", "list_reviews",
+                            "asset_preview", "search_freesound", "inspect_take_pauses", "list_reviews",
                             "list_shot_outputs", "inspect_output", "contact_sheet",
                                 "measure_output", "list_audio_reviews"}:
         for name, model_field in operation.request_model.model_fields.items():
@@ -1727,6 +1789,11 @@ class _DefaultRuntime:
                 elif kind is AdapterKind.TTS_INDEXTTS2:
                     from orchestrator.adapters.tts import IndexTTS2Adapter
                     adapter = IndexTTS2Adapter(project_root, effective_indextts2_settings(self.settings))
+                elif kind is AdapterKind.GENERATE_AUDIO:
+                    from orchestrator.adapters.comfyui.audio_runner import StableAudioAdapter
+                    adapter = StableAudioAdapter(
+                        project_root, effective_stable_audio_settings(self.settings),
+                    )
                 elif kind is AdapterKind.AUDIO_POST:
                     from orchestrator.adapters.audiopost import AudioPostAdapter
                     adapter = AudioPostAdapter(project_root, self.settings)
@@ -1762,6 +1829,7 @@ class _DefaultRuntime:
             adapter = self.adapter_for(root, kind)
             queue_settings = (adapter.settings if kind in {
                 AdapterKind.H3_CANDIDATE, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
+                AdapterKind.GENERATE_AUDIO,
             }
                               else self.settings)
             if self._nvml is None:

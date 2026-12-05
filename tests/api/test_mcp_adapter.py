@@ -427,7 +427,7 @@ def test_create_asset_is_a_multipart_manifest_operation_but_not_an_mcp_tool(
 
 def test_mcp_interface_constants_are_pinned() -> None:
     assert mcp.TOOL_PREFIX == "pipeline_"
-    assert mcp.TOKEN_ENV == "CCTV_PIPELINE_TOKEN"
+    assert mcp.TOKEN_ENV == "SHOTWRIGHT_TOKEN"
     assert mcp.SUPPORTED_PROTOCOL_VERSIONS == (
         "2025-11-25",
         "2025-06-18",
@@ -478,7 +478,7 @@ def test_initialize_negotiates_protocol_and_identifies_server(
         "tools": {"listChanged": False},
         "resources": {"subscribe": False, "listChanged": False},
     }
-    assert result["serverInfo"]["name"] == "cctv-pipeline"
+    assert result["serverInfo"]["name"] == "shotwright"
     assert isinstance(result["serverInfo"]["version"], str)
     assert result["serverInfo"]["version"]
 

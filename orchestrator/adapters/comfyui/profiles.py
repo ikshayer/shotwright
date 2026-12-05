@@ -19,12 +19,13 @@ class _Frozen(BaseModel):
 
 
 class PinSpec(_Frozen):
-    role: Literal["diffusion", "text_encoder", "vae", "lora"]
-    category: Literal["diffusion_models", "text_encoders", "vae", "loras"]
+    role: Literal["diffusion", "text_encoder", "vae", "lora", "checkpoint"]
+    category: Literal["diffusion_models", "text_encoders", "vae", "loras", "checkpoints"]
     file_name: str
     sha256: str
     source: str
     license_id: str
+    bytes: int | None = None
 
 
 class ModelProfile(_Frozen):
@@ -35,6 +36,34 @@ class ModelProfile(_Frozen):
     lora_strength: float | None
     required_vram_gb: float
     summary: str
+
+
+STABLE_AUDIO_PINS = (
+    PinSpec(
+        role="checkpoint",
+        category="checkpoints",
+        file_name="stable_audio_3_medium.safetensors",
+        sha256="48d9c65e290e7bcd5194e0633bfc2424a59ee9683f5c2d58762d997b7d8ce0b5",
+        bytes=9_222_116_660,
+        source=(
+            "https://huggingface.co/Comfy-Org/stable-audio/blob/"
+            "75aad8836271cb5a5123fb58304fae5d3bb4b0f9/checkpoints/stable_audio_3_medium.safetensors"
+        ),
+        license_id="Stability AI Community License",
+    ),
+    PinSpec(
+        role="text_encoder",
+        category="text_encoders",
+        file_name="t5gemma_b_b_ul2.safetensors",
+        sha256="1e1eba25be8872edb0d3c6335c6658fd6388e7b14b60da6e454e404cfcd8150e",
+        bytes=1_187_264_003,
+        source=(
+            "https://huggingface.co/Comfy-Org/stable-audio/blob/"
+            "75aad8836271cb5a5123fb58304fae5d3bb4b0f9/text_encoders/t5gemma_b_b_ul2.safetensors"
+        ),
+        license_id="Stability AI Community License",
+    ),
+)
 
 
 _Z_IMAGE_PINS = (

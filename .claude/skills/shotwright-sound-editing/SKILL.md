@@ -5,7 +5,7 @@ description: Plan, spot, design and revise Shotwright sound: sound map, location
 
 Treat sound as information and action, not decoration. Read the packaged reference
 [sound-design](../../../orchestrator/api/mcp_resources/sound_design.md)
-(`cctv-pipeline://references/sound-design`) first. The technique cards are
+(`shotwright://references/sound-design`) first. The technique cards are
 [T-08, T-09, T-12 and T-18](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md), and the
 creator's spotting guide is the
 [horror sound design report](../../../spikes/32_filmmaking_knowledge/HORROR_SOUND_DESIGN_REPORT.md).

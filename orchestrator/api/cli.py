@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import click
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings, load_settings
+from orchestrator.adapters.freesound.oauth import begin_login, complete_login
 from orchestrator.store.json_store import ProjectStore
 
 from .app import OperationContext
@@ -33,10 +35,12 @@ _OPERATION_MODELS = {
     if operation.request_model is not None
 }
 
+CLI_ONLY_COMMANDS = {"freesound-login"}
+
 
 def command_names() -> tuple[str, ...]:
     """Return CLI command names from the same registry as the HTTP routes."""
-    return tuple(operation.name for operation in OPERATIONS)
+    return (*tuple(operation.name for operation in OPERATIONS), *sorted(CLI_ONLY_COMMANDS))
 
 
 def _describe_file(path: Path) -> UploadedFile:
@@ -67,13 +71,14 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
 #: `--no-wait` is refused and Ctrl+C requests cancellation and waits for cleanup.
 _SPEECH_OPERATIONS = frozenset({
     "generate_piper_speech", "generate_indextts2_speech", "apply_audio_post_profile",
-    "apply_performance_edit",
+    "apply_performance_edit", "generate_stable_audio",
 })
 _LOCALLY_OWNED_JOBS = {
     "assemble_cut": "Cut assembly",
     "generate_h3_candidate": "H3",
     "generate_piper_speech": "Piper",
     "generate_indextts2_speech": "IndexTTS-2",
+    "generate_stable_audio": "Stable Audio",
     "apply_audio_post_profile": "Audio post",
     "apply_performance_edit": "Performance edit",
     "review_audio": "Audio review",
@@ -226,12 +231,36 @@ def _build_command(operation: Any, name: str) -> click.Command:
     )
 
 
+def _freesound_login() -> None:
+    """Complete the one-time Freesound authorization-code flow in this process."""
+    context = click.get_current_context()
+    configured: Settings = (context.obj or {}).get("settings") or Settings()
+    try:
+        start = begin_login(configured)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(start.authorize_url)
+    try:
+        webbrowser.open(start.authorize_url)
+    except OSError:
+        pass
+    code = click.prompt("Freesound authorization code", hide_input=True, err=True)
+    try:
+        complete_login(configured, start, code)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"logged in; token saved to {configured.freesound.token_file}")
+
+
 @click.pass_context
 def _configure_cli(context: click.Context, project_root: Path | None, settings_file: Path | None) -> None:
     existing = context.obj if isinstance(context.obj, dict) else {}
     if existing.get("settings") is None:
         configured = (
-            load_settings(settings_file, verify_paths=context.invoked_subcommand != "doctor")
+            load_settings(
+                settings_file,
+                verify_paths=context.invoked_subcommand not in {"doctor", "freesound-login"},
+            )
             if settings_file is not None else Settings()
         )
         if project_root is not None:
@@ -241,8 +270,8 @@ def _configure_cli(context: click.Context, project_root: Path | None, settings_f
 
 
 app = click.Group(
-    name="cctv-pipeline",
-    help="CCTV production pipeline",
+    name="shotwright",
+    help="Shotwright virtual filmmaking backend",
     callback=_configure_cli,
     params=[click.Option(["--project-root"], type=click.Path(path_type=Path),
                          help="Existing project root from Settings."),
@@ -254,6 +283,11 @@ for _operation in OPERATIONS:
     hyphenated = _operation.name.replace("_", "-")
     if hyphenated != _operation.name:
         app.add_command(_build_command(_operation, hyphenated), name=hyphenated)
+app.add_command(click.Command(
+    name="freesound-login",
+    callback=_freesound_login,
+    help="Authorize this local installation with Freesound and save its OAuth token file.",
+))
 
 
 def build_parser() -> click.Group:

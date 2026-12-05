@@ -52,6 +52,7 @@ class AdapterKind(StrEnum):
     H3_CANDIDATE = "h3_candidate"
     TTS_PIPER = "tts_piper"
     TTS_INDEXTTS2 = "tts_indextts2"
+    GENERATE_AUDIO = "generate_audio"
     AUDIO_POST = "audio_post"
     PERFORMANCE_EDIT = "performance_edit"
     ASSEMBLE = "cut_assembly"
@@ -67,17 +68,20 @@ _CPU_KINDS = frozenset({
 _GPU_KINDS = frozenset({
     AdapterKind.RENDER, AdapterKind.GENERATE, AdapterKind.H3_CANDIDATE,
     AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
+    AdapterKind.GENERATE_AUDIO,
 })
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
 _SIDECAR_KINDS = frozenset({
     AdapterKind.H3_CANDIDATE, AdapterKind.TTS_PIPER, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
     AdapterKind.PERFORMANCE_EDIT,
+    AdapterKind.GENERATE_AUDIO,
 })
 #: Kinds whose success registers a take Asset, so a cancel must resolve to exactly one outcome.
 _TAKE_KINDS = frozenset({
     AdapterKind.TTS_PIPER, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
     AdapterKind.PERFORMANCE_EDIT,
+    AdapterKind.GENERATE_AUDIO,
 })
 
 
@@ -552,10 +556,16 @@ class JobRunner:
                 raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
             if request.kind in _GPU_KINDS:
                 with self._gpu_lock:
-                    value = queue.run(
-                        job, invoke_if_not_cancelled,
-                        startup_allowance_seconds=self._startup_allowance(request.kind),
-                    )
+                    previous_attempt_limit = queue.attempt_limit
+                    if request.kind is AdapterKind.GENERATE_AUDIO:
+                        queue.attempt_limit = 1
+                    try:
+                        value = queue.run(
+                            job, invoke_if_not_cancelled,
+                            startup_allowance_seconds=self._startup_allowance(request.kind),
+                        )
+                    finally:
+                        queue.attempt_limit = previous_attempt_limit
             else:
                 queue._transition(job, "queued")
                 preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
@@ -663,6 +673,8 @@ class JobRunner:
             return self.settings.indextts2.startup_allowance_seconds
         if kind is AdapterKind.AUDIO_REVIEW:
             return self.settings.qwen_review.startup_allowance_seconds
+        if kind is AdapterKind.GENERATE_AUDIO:
+            return self.settings.stable_audio.startup_allowance_seconds
         return self.settings.resources.startup_allowance_seconds
 
     @staticmethod
@@ -834,6 +846,12 @@ class JobRunner:
 
 def _take_persistence(kind: AdapterKind) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """The (success, terminal) persistence pair of a take-producing kind."""
+    if kind is AdapterKind.GENERATE_AUDIO:
+        from orchestrator.service.stable_audio import (
+            persist_stable_audio_success,
+            persist_stable_audio_terminal,
+        )
+        return persist_stable_audio_success, persist_stable_audio_terminal
     if kind is AdapterKind.AUDIO_POST:
         from orchestrator.service.audiopost import persist_audio_post_success, persist_audio_post_terminal
         return persist_audio_post_success, persist_audio_post_terminal
@@ -867,7 +885,7 @@ def _job_run_id(request: AdapterRequest) -> str:
         return payload["request"].run_id
     if request.kind is AdapterKind.AUDIO_REVIEW and isinstance(payload, dict):
         return payload["audio_review_id"]
-    if request.kind is AdapterKind.GENERATE:
+    if request.kind in {AdapterKind.GENERATE, AdapterKind.GENERATE_AUDIO}:
         run_id = _payload_value(_payload_body(payload), "run_id")
         if isinstance(run_id, str) and run_id.strip():
             return run_id

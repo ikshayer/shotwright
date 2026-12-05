@@ -6,7 +6,7 @@ description: Plan horror scenes and sequences for Shotwright (found footage, CCT
 Help the creator decide what the viewer knows, suspects and discovers, and how dread builds.
 Keep the requested tone. Do not add a monster or a jump scare automatically. The full guidance
 is the packaged reference [horror-direction](../../../orchestrator/api/mcp_resources/horror_direction.md),
-also served over MCP as `cctv-pipeline://references/horror-direction`. Read it first. The
+also served over MCP as `shotwright://references/horror-direction`. Read it first. The
 technique cards are [T-01, T-03 and T-13 to T-18](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md),
 and the evidence is in the [register](../../../spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md).
 

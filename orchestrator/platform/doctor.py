@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -50,6 +51,8 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     _safe_probe(checks, "comfyui", lambda: _check_comfyui(checks, settings))
     _safe_probe(checks, "host_resources", lambda: _check_resources(checks, settings))
     _safe_probe(checks, "model_roots", lambda: _check_model_roots(checks, settings))
+    _safe_probe(checks, "freesound", lambda: checks.append(_check_freesound(settings)))
+    _safe_probe(checks, "stable_audio", lambda: checks.append(_check_stable_audio(settings)))
 
     if deep:
         blender = _resolve_executable(settings.binaries.blender_exe)
@@ -349,6 +352,50 @@ def _check_model_roots(checks: list[dict[str, Any]], settings: Settings) -> None
         if existing else "No known extra model-path configuration or nested models directory was found.",
         paths=existing,
     ))
+
+
+def _check_freesound(settings: Settings) -> dict[str, Any]:
+    policy = settings.freesound
+    if not policy.enabled:
+        return _check("freesound", "skipped", "Freesound is disabled.", enabled=False)
+    presence = {}
+    for key in ("freesound_client_id", "freesound_client_secret"):
+        env_name = settings.credentials.get(key)
+        presence[key] = bool(env_name and env_name in os.environ)
+    token_present = bool(policy.token_file and policy.token_file.is_file())
+    token_parseable = False
+    if token_present:
+        try:
+            from orchestrator.adapters.freesound.oauth import token_file_parseable
+
+            token_parseable = token_file_parseable(settings)
+        except Exception:  # noqa: BLE001 - report readiness only, never token contents.
+            token_parseable = False
+    ready = all(presence.values()) and token_present and token_parseable
+    return _check(
+        "freesound", "ok" if ready else "blocked",
+        "Configured credential variables and token file are present and parseable."
+        if ready else "Freesound credentials or token file are missing or invalid; run shotwright freesound-login.",
+        enabled=True,
+        credentials_present=presence,
+        token_file_present=token_present,
+        token_file_parseable=token_parseable,
+    )
+
+
+def _check_stable_audio(settings: Settings) -> dict[str, Any]:
+    from orchestrator.service.stable_audio import inspect_stable_audio
+
+    status = inspect_stable_audio(settings)
+    if not status["enabled"]:
+        return _check("stable_audio", "skipped", "Stable Audio is disabled.", **status)
+    matches = all(row["present"] and row["size_matches"] for row in status["pins"].values())
+    return _check(
+        "stable_audio", "ok" if matches else "blocked",
+        "Stable Audio pins are present with their expected sizes."
+        if matches else "Stable Audio pins are missing or have unexpected sizes.",
+        **status,
+    )
 
 
 def _check_blender_engine(executable: Path, settings: Settings) -> dict[str, Any]:

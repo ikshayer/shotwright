@@ -1,7 +1,7 @@
 [project]
-name = "cctv-pipeline"
+name = "shotwright"
 version = "0.1.0"
-description = "Local agent-operated CCTV analog-horror production pipeline"
+description = "Local-first, agent-operated virtual filmmaking backend for horror production"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7",
@@ -17,9 +17,9 @@ dependencies = [
 ]
 
 [project.scripts]
-cctv-pipeline = "orchestrator.api.cli:main"
-cctv-pipeline-mcp = "orchestrator.api.mcp:main"
-cctv-pipeline-serve = "orchestrator.api.launch:main"
+shotwright = "orchestrator.api.cli:main"
+shotwright-mcp = "orchestrator.api.mcp:main"
+shotwright-serve = "orchestrator.api.launch:main"
 
 [tool.setuptools.packages.find]
 # Without this, setuptools' flat-layout discovery also finds spikes/ and references/

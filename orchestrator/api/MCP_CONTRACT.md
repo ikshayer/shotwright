@@ -84,7 +84,7 @@ dependency, no MCP SDK. It must **not** be imported by `orchestrator/api/__init_
 
 ```python
 TOOL_PREFIX = "pipeline_"
-TOKEN_ENV = "CCTV_PIPELINE_TOKEN"
+TOKEN_ENV = "SHOTWRIGHT_TOKEN"
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # newest first
 
 @dataclass(frozen=True)
@@ -120,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
 `python -m orchestrator.api.mcp [--settings settings.toml] [--timeout SECONDS]` runs
-`main`. Add a console script `cctv-pipeline-mcp = "orchestrator.api.mcp:main"` to
+`main`. Add a console script `shotwright-mcp = "orchestrator.api.mcp:main"` to
 `pyproject.toml`. `--timeout` defaults to 120.
 
 ### B2. Configuration and startup
@@ -129,7 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int: ...
   `load_settings(..., verify_paths=False)` when `--settings` is given, else `Settings()`;
   the adapter starts no Blender, FFmpeg or ComfyUI, so their paths are not its concern). Settings already refuses a non-loopback
   host; there is deliberately **no** `--url` override. An IPv6 host is bracketed in the URL.
-- The token is read from the environment variable `CCTV_PIPELINE_TOKEN`. If it is absent
+- The token is read from the environment variable `SHOTWRIGHT_TOKEN`. If it is absent
   or empty, `main` writes one line to stderr naming the variable and returns `2` without
   reading stdin. It never reads a token from argv (argv is visible to other processes).
 - The token must be visible ASCII (`0x21`–`0x7E`) only. Anything else — a trailing CR/LF
@@ -186,7 +186,7 @@ For each manifest tool, in manifest order:
 
 | Message | Response |
 |---|---|
-| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `serverInfo: {"name": "cctv-pipeline", "version": <package version>}` |
+| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `serverInfo: {"name": "shotwright", "version": <package version>}` |
 | any notification (no `id`) | `None` — including `notifications/initialized` and `notifications/cancelled`. An unexpected failure while handling one is written to stderr, never dropped. |
 | `ping` | `result: {}` |
 | `tools/list` | fetch `GET /tool-manifest` **fresh**, answer `{"tools": tools_from_manifest(...)}`, and keep that manifest for routing calls. No pagination. |
@@ -264,7 +264,7 @@ the token from the same place, through one module, so they cannot disagree about
 ### C1. `orchestrator/api/loopback_token.py` — binding interface
 
 ```python
-TOKEN_ENV = "CCTV_PIPELINE_TOKEN"
+TOKEN_ENV = "SHOTWRIGHT_TOKEN"
 INVALID_TOKEN_MESSAGE: str          # names TOKEN_ENV and the rule; never contains a token
 
 class TokenError(Exception):
@@ -284,14 +284,14 @@ any element of `argv` (says it must not be passed on the command line, and names
 remains importable (it is the same object), `LoopbackTransport` validates with
 `is_valid_token`, and `mcp.main` behaviour in B2 is unchanged.
 
-### C2. `orchestrator/api/launch.py` — `cctv-pipeline-serve`
+### C2. `orchestrator/api/launch.py` — `shotwright-serve`
 
 ```python
 def main(argv: Sequence[str] | None = None) -> int
 ```
 
 `python -m orchestrator.api.launch [--settings settings.toml] [--project-root DIR]`, and a
-console script `cctv-pipeline-serve = "orchestrator.api.launch:main"`. (Not `serve.py`:
+console script `shotwright-serve = "orchestrator.api.launch:main"`. (Not `serve.py`:
 `orchestrator/api/__init__.py` exports the function `serve`, and a submodule of that name
 would replace the attribute.)
 
@@ -342,7 +342,7 @@ while the server is down.
 ### D2. The registry — binding interface
 
 ```python
-RESOURCE_URI_PREFIX = "cctv-pipeline://references/"
+RESOURCE_URI_PREFIX = "shotwright://references/"
 
 @dataclass(frozen=True)
 class ReferenceResource:
