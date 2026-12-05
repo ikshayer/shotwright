@@ -1,6 +1,6 @@
 # Approval integrity contract (2026-11-21)
 
-Step 1 of the fix order in `GAP_REVIEW.md`. Approvals are not reachable through any
+Step 1 of the fix order in `docs/history/GAP_REVIEW.md`. Approvals are not reachable through any
 operation yet (step 2 exposes them). This contract closes the defects that would make
 those approvals untrustworthy the moment they are exposed. It changes no MCP/HTTP
 operation except `revise_location`'s request body (R8).
@@ -264,7 +264,7 @@ implementer's diff) writes only these new files:
 `tests/store/test_timeline_history_contract.py`.
 
 **Do not touch:** `spikes/**` (the creator has uncommitted notes there),
-`GAP_REVIEW.md`, and any other file.
+`docs/history/GAP_REVIEW.md`, and any other file.
 
 ## Done when
 

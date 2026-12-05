@@ -1,6 +1,6 @@
 # Finishing steps contract, part A (2026-11-21)
 
-Step 2 of the fix order in `GAP_REVIEW.md`, first half. Step 1
+Step 2 of the fix order in `docs/history/GAP_REVIEW.md`, first half. Step 1
 (`orchestrator/service/APPROVAL_INTEGRITY_CONTRACT.md`) made approvals trustworthy at
 the service layer. This contract exposes them, plus recovery, camera-profile revision,
 generic cancellation and output read-back, as operations. Cut assembly is part B (a

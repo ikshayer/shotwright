@@ -1,6 +1,6 @@
 # IndexTTS-2 weight pins contract (step 3d, 2026-11-22)
 
-`GAP_REVIEW.md` (verified finding): `_verify_runtime` in `indextts2.py` checks that files
+`docs/history/GAP_REVIEW.md` (verified finding): `_verify_runtime` in `indextts2.py` checks that files
 exist and hashes `config.yaml`, but not the weights. A swapped `gpt.pth` keeps the recorded
 identity, so a GenerationRun's `tool_version` does not prove which model spoke.
 
