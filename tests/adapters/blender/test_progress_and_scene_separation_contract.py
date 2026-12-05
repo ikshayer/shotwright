@@ -184,9 +184,12 @@ def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_flo
     tmp_path: Path,
 ) -> None:
     fake = _SlowRenderPopen()
+    # Any positive floor exercises the watchdog. The fake writes one of 61 frames per monitor
+    # poll, so the rate check fails whenever one poll gap exceeds 1 / (61 * floor) seconds:
+    # 164 ms at 0.1, which a loaded CI runner exceeds. 0.02 allows 0.8 s.
     root, settings, adapter, queue, job = setup(
         tmp_path,
-        floor=0.1,
+        floor=0.02,
         popen=fake,
     )
     fake.root = root
@@ -209,11 +212,11 @@ def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_flo
     result = adapter.render(request, job, queue=queue)
 
     assert result.generation_run.status == "completed", (
-        f"a render with frame-file progress failed under floor 0.1/sec: {job.error_kind} "
+        f"a render with frame-file progress failed under floor 0.02/sec: {job.error_kind} "
         f"{job.error_message}"
     )
     assert job.state == "completed", f"real JobQueue left render in state {job.state!r}"
-    assert settings.resources.throughput_floor_per_second == 0.1, (
+    assert settings.resources.throughput_floor_per_second == 0.02, (
         "the watchdog floor must stay nonzero for this regression"
     )
     assert fake.plan is not None and fake.plan["fps"] == 60
