@@ -493,3 +493,261 @@ safety) must name the tools in order:
 6. Optionally `generate_surface_maps` and `surface_detail`.
 
 It keeps the existing pitfalls and adds the MatFuse decay-prompt limit.
+
+## Amendment 1: pre-dispatch review adjudication (parent, 2026-12-05; binding, later wins)
+
+A gpt-6.1-sol review raised 16 findings. The parent checked the decisive ones against the code
+and accepted all 16. The resolutions follow.
+
+### A1.1 Project-level jobs (accepts finding 1)
+
+`Job` has no record id, and ordinary submission loads a Shot (`runner.py:364`).
+
+**New fields**
+- `AdapterRequest` gains `binding: Literal["shot", "project"] = "shot"`.
+- `Job` gains `target_id: str | None = None`.
+
+**For `binding="project"`**
+- No Shot or Episode is loaded.
+- `Job.shot_id` and `Job.episode_id` are `None`, and `Job.target_id` is the request's `record_id`.
+- The run id propagates through `_job_run_id` as today.
+- No Shot lifecycle changes, and no budget charge to a shot or episode.
+
+**New `AdapterKind`s and attempts**
+- Kinds: `PROP_REFERENCE`, `PROP_MESH`, `PROP_TURNTABLE`, `SURFACE_MAPS`. All are GPU kinds.
+- Attempt limit is 1 for all four, like Stable Audio: a nine-minute mesh is never retried blindly.
+
+**Version checks**
+- Target ids must not exist at submission, and are checked again inside the persistence command.
+- A collision at persistence fails the run terminally and keeps no files.
+
+**Schema** follows A1.16. Existing jobs and journals load unchanged.
+
+### A1.2 TRELLIS runtime layout (accepts findings 2 and 3)
+
+**Base directory.** Keep the fresh per-run `--base-directory` under the project (as the image
+runner does, A1.9 containment).
+
+**Inside it, before launch:**
+- **`custom_nodes/`:** a verified *copy* of exactly the three approved node directories, and
+  nothing else. Every file is hashed against `trellis_nodes.lock.json`, a pinned manifest of
+  every file in each node directory. The implementer generates it from the reference install and
+  commits it beside `profiles.py`. A missing, extra or changed file is `invalid_manifest`, and
+  nothing launches. Git `HEAD` is recorded as information only; it does not establish integrity.
+- **`models/`:** directory junctions or links to the verified weight directories, at the
+  sub-paths the nodes use (`models/Trellis2/...` and the DINOv3 location). No custom weights path
+  is resolved through `extra_model_paths`.
+
+**Launch**
+- Use the install's `ComfyUI/main.py` and `settings.trellis.python_exe`.
+- Drop `--disable-all-custom-nodes`. Only the copied nodes are present to load.
+- Record the install's ComfyUI version in `tool_version`.
+
+**Readiness.** Readiness honours the profile's `startup_allowance_seconds`. The 150 s cap stays
+only for the main profile.
+
+**If copying the node directories exceeds 200 MiB**, stop and report instead of junctioning them.
+
+**Residual risk.** The `.venv`'s installed packages are not hashed. `doctor` reports the
+interpreter and torch versions, and the contract records this as a known gap.
+
+### A1.3 Caches and BRIA (accepts finding 4)
+
+- **Caches stay in the runtime directory.** The node code writes caches beside its source,
+  overrides `TRITON_CACHE_DIR` and prunes sibling caches. Because the source is the per-run copy
+  (A1.2), all of that happens inside the runtime directory.
+- **BRIA is staged, not cleaned up in the install.**
+  - Stage a verified copy of the BRIA ONNX into `<runtime>/rembg/`.
+  - Set the variable that `spikes/30_at18_found_footage/generate_trellis_sofa.py:362` uses
+    (`REMBG_HOME`, and `U2NET_HOME` if the installed rembg reads it) so removal uses those bytes.
+  - The §4.2 deletion inside the TRELLIS install is **withdrawn**. Nothing outside the managed
+    runtime directory is ever deleted.
+- **After every run**, the runtime directory is removed, except the retained artifacts, which
+  are copied out first.
+
+### A1.4 One GLB validator before every import (accepts finding 5)
+
+Factor `register_asset`'s self-contained GLB checks (`assets.py:277`: external buffer and image
+URIs rejected) into a shared validator. It adds structural bounds:
+- at most 256 MiB;
+- at most 64 buffers and 64 images;
+- chunk lengths consistent with the file size;
+- plus the §4.2 mesh, texture and face-count checks.
+
+Run it on the TRELLIS output before success, before the turntable imports it, and at
+registration. Blender never imports an unvalidated GLB.
+
+### A1.5 Mesh inputs are prop references only (accepts finding 6)
+
+Requirements FR-16-18 keep reference research separate from production inference.
+
+**Accepted:** `reference_asset_id` must name an Asset created by `generate_prop_reference`:
+- `provider="comfyui-z-image"`, `generated=True`;
+- a `completed` `GenerationRun` whose output hash equals the Asset checksum;
+- the file decodes as an RGB or RGBA still of at most 4096 px per side.
+
+**Refused:** registered reference media, uploads and sourced photographs. They need a separate
+rights contract.
+
+### A1.6 Persistence: one Asset per operation, written last-but-one (accepts finding 7)
+
+`store.command()` serialises but does not roll back, and it cannot be nested. Every operation
+now registers **at most one** Asset (A1.7). The order is:
+1. Write and hash the files.
+2. Save the Asset.
+3. Save the `GenerationRun` as `completed` last.
+
+Recovery mirrors audio A3.2 #2 and the TTS take recovery: the terminal path checks whether the
+Asset exists. If it doesn't, the receipt is marked `failed` and the staged files are discarded.
+
+`register_asset` gains a lower-level record primitive that runs inside the caller's command and
+accepts `model_frame`. The public operation keeps its behaviour.
+
+**Tests must cover:**
+- a failure between the Asset and receipt saves;
+- a failure before the Asset save;
+- reopening the store afterwards.
+
+### A1.7 MatFuse registers one material Asset (resolves findings 7 and 15)
+
+§4.5's four texture Assets are **withdrawn**. `generate_surface_maps` registers one Asset:
+- `type="material"`;
+- its file is `assets/materials/<material_id>/material.json`, holding
+  `{schema_version, maps: {diffuse, normal, roughness, specular}: {path, sha256}, size: 256, prompt, seed, run_id}`;
+- the four PNGs sit beside it;
+- `Asset.checksum` is the manifest's SHA-256, and each map's own hash is checked at use.
+
+**Consequences**
+- `SurfaceDetail` becomes `SurfaceDetail(material_asset_id, normal_strength: float = 0.35)`. It
+  uses the manifest's normal and roughness maps.
+- `material_id` keeps the 64-character safe-id limit, since no suffix is appended.
+- Use as a room material (`PBRTextureSet`) is future work.
+
+### A1.8 Carrying frame and maps to Blender and credits (accepts finding 8)
+
+**Ownership** adds:
+- `orchestrator/service/{compose,script_authoring,dependencies,credits}.py`;
+- `orchestrator/adapters/blender/scene.py`;
+- `orchestrator/domain/invalidation.py`.
+
+**Transport**
+- `AssetBinding` (`scene.py`) gains `front_yaw_deg: int | None`, plus
+  `surface_detail: {normal_path, normal_sha256, roughness_path, roughness_sha256, strength} | None`.
+- Composition copies both from the Asset and the placement.
+- The worker verifies both map hashes before use, as it does for other bindings.
+- Both fields are part of the scene fingerprint and the shared-base identity, so a saved scene
+  reloads only when they match.
+
+**Validation, dependencies and credits**
+- Location creation **and** revision validate a placement's `surface_detail`: the material Asset
+  must exist with `type="material"` and a valid manifest.
+- Credits traverse placed model Assets and their `surface_detail` material Assets. Both are
+  blockers under §6.
+- Reference ancestry is recorded in `ModelFrame` (`source_reference_asset_id`) but not traversed
+  by credits. The reference image never appears on screen.
+
+### A1.9 Results come from read operations (accepts finding 9)
+
+Submitting returns the Job (202), as for other queued operations. Two read operations are added:
+- `get_prop_reference`: `GET /projects/{project_id}/props/references/{asset_id}`;
+- `get_prop_turntable`: `GET /projects/{project_id}/props/turntables/{turntable_run_id}`.
+
+**Image envelope**
+- Both return descriptive JSON plus `images: [{label, mime_type, data_base64}]`.
+- `Operation` gains `returns_images: bool = False`. `mcp.py` renders the envelope of any
+  operation with that flag as image content, and strips the base64 from the text part.
+- `sample_references` moves onto this flag, behaviour-preserving, with its tests unchanged.
+
+The submission descriptions say to poll `pipeline_report_jobs` and then call the read operation.
+
+**Test ownership**
+- Test author P covers `get_prop_reference` and the MCP image-envelope rendering, including
+  `sample_references` staying unchanged, in `tests/api/test_props_api.py`.
+- Test author M covers `get_prop_turntable` in `tests/adapters/blender/test_turntable_contract.py`.
+
+### A1.10 Attempts, cancellation and terminal state (accepts finding 10)
+
+- **Attempts:** 1 for all four kinds (A1.1).
+- **Cancel before dispatch:** no receipt and no files, as in audio A3.4.
+- **Cancel during a run:**
+  - stop the worker (owned ComfyUI shutdown, Blender or MatFuse kill-tree);
+  - record a terminal `GenerationRun` `cancelled` with its log;
+  - create no Asset;
+  - move staged files into quarantine.
+- **Cancel versus publication:** the four kinds join the take finalization boundary. Once
+  persistence begins, a cancel is too late and is reported as such.
+- **Carried over unchanged from the audio contract:**
+  - lease retention when shutdown cannot be confirmed;
+  - deadlines reset per invocation;
+  - `ENOSPC` maps to `DISK_EXHAUSTED`;
+  - graph link-type validation;
+  - loaders name the verified basenames (A3.2 #3).
+
+### A1.11 Immutable turntables bound to their mesh (accepts finding 11)
+
+**Each render is its own run:**
+- `turntable_run_id`, in `props/meshes/<mesh_run_id>/turntables/<turntable_run_id>/`;
+- holds `turntable.png` and `turntable.json`
+  `{mesh_run_id, mesh_sha256, sheet_sha256, yaw_order, camera, engine, resolution}`;
+- has a `GenerationRun` with `output_hashes` for both files.
+
+Re-rendering creates a new run and never overwrites.
+
+**`register_prop`**
+- Takes `turntable_run_id`, **replacing** `turntable_sha256`.
+- Verifies that the current `mesh.glb` hash equals both the mesh run's recorded hash and the
+  sidecar's `mesh_sha256`, and that the sheet hash matches.
+
+`ModelFrame` records `turntable_run_id`, `sheet_sha256`, `source_run_id` and
+`source_reference_asset_id`.
+
+### A1.12 Facing is applied before fitting (accepts finding 12)
+
+**Convention**
+- In turntable cell θ, the object is rotated by **+θ about +Z**: right-handed, counter-clockwise
+  seen from above. The camera is on -Y.
+- So `front_yaw_deg=θ` means a +θ rotation turns the front toward -Y.
+
+**Import order**
+1. Rotate the imported root by +θ.
+2. Compute bounds.
+3. Centre and scale per `fit_mode` into `AssetPlacement.dimensions`.
+4. Apply the placement transform.
+
+The tests use an asymmetric mesh with unequal width and depth at all four yaws.
+
+### A1.13 Prop images use their own request (accepts finding 13)
+
+The image runner's shot binding is **not** generalised.
+- Add a separate `PropImageRequest`, with paths `props/references/<asset_id>/<run_id>/`.
+- The graph builder is factored so both requests share node construction.
+- The shot path derives its sampler seed exactly as today, and its golden graphs are byte-identical.
+- The prop path passes the caller's seed directly.
+
+### A1.14 Supervision seams (accepts finding 14)
+
+- **Turntable:** a distinct `TurntableRequest` through the Blender adapter's supervision, with its
+  own render settings. The preview path is unchanged.
+- **MatFuse:** extract IndexTTS-2's generic supervision (spawn, kill-tree, deadline, JSON
+  request/result) into a shared helper. Make that a separate structural change, with the
+  IndexTTS-2 tests unchanged.
+  - Request: `{prompt, seed, steps, guidance, size, out_dir, model_dir, clip_dir}`.
+  - Result: `{maps: {role: path}, timings, vram_peak_mib}`.
+  - One timer, `execution_timeout_seconds`, which includes model loading.
+- **Cached adapters** reset their deadlines per invocation (A1.10).
+
+### A1.15 Seeds
+
+Mesh and MatFuse seeds are StrictInt from 0 to 2³¹−1, validated before any launch. (The ID-length
+half of the finding is resolved by A1.7.)
+
+### A1.16 Schema policy (accepts finding 16)
+
+- **Precedent:** `Asset.voice_consent`.
+- **New fields** are optional and default to `None`: `Asset.model_frame`,
+  `AssetPlacement.surface_detail`, `Job.target_id`, `AdapterRequest.binding`. There is no
+  `SCHEMA_VERSION` bump. Records without them load unchanged. Forward-reading by older builds is
+  not supported, consistent with the store's policy.
+- **Tests** load a legacy Asset, Location and Job without the fields, and round-trip new records.
+- **Placement invalidation** keeps going through `invalidation.py:277`. A `surface_detail` change
+  is a placement change.
