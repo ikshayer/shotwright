@@ -17,6 +17,11 @@ The Python package and its commands (`cctv-pipeline`, `cctv-pipeline-serve`, `cc
   the hash of the script that produced them. Asset credits are collected per episode, and the
   credits endpoint reports **publication blockers** — assets whose licence or reuse scope does not
   clear redistribution.
+- **Sound arrives with its rights attached.** Freesound originals are acquired only under CC0 or
+  CC-BY. The licence is resolved from the provider's exact licence URL before anything downloads,
+  and the attribution flows into credits. Local Stable Audio 3 Medium takes run on the owned
+  ComfyUI with weights verified by hash. They stay publication blockers until the creator clears
+  them.
 - **Long work is queued, not blocked.** Scene builds, renders, generation and degradation are
   submitted to a job queue and answered with a job record; the rest of the API stays responsive.
 - **Review is advisory, never automatic.** A local Qwen2.5-Omni helper watches a take and writes
@@ -98,7 +103,7 @@ Run the tests with `pytest`.
 | `orchestrator/api` | FastAPI app, route table, CLI, generated tool manifest |
 | `orchestrator/domain` | Entities and invariants: projects, episodes, shots, scenes, assets |
 | `orchestrator/service` | Business logic: scripts, dependencies, sourcing, credits, H3, compose |
-| `orchestrator/adapters` | External tools: `blender`, `comfyui`, `minimax_h3`, `tts`, `audiopost`, `perfedit`, `postprofile`, `timeline`, `export`, `assets` |
+| `orchestrator/adapters` | External tools: `blender`, `comfyui` (images and Stable Audio 3 Medium), `minimax_h3`, `tts`, `audiopost`, `perfedit`, `postprofile`, `timeline`, `export`, `assets`, `freesound` |
 | `orchestrator/adapters/qwen` | Local Qwen2.5-Omni review helper, standalone and advisory-only |
 | `orchestrator/jobs` | Job queue and journal |
 | `orchestrator/store` | On-disk project store |
