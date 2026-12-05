@@ -1,0 +1,70 @@
+{
+  "CheckpointLoaderSimple": {
+    "input": {
+      "required": {
+        "ckpt_name": [["stable_audio_3_medium.safetensors"]]
+      }
+    },
+    "output": ["MODEL", "CLIP", "VAE"]
+  },
+  "CLIPLoader": {
+    "input": {
+      "required": {
+        "clip_name": [["t5gemma_b_b_ul2.safetensors"]],
+        "type": [["stable_diffusion", "sd3", "stable_audio", "flux2", "lumina2"]]
+      },
+      "optional": {
+        "device": [["default", "cpu"], {"advanced": true}]
+      }
+    }
+  },
+  "CLIPTextEncode": {
+    "input": {
+      "required": {
+        "text": ["STRING", {"multiline": true, "dynamicPrompts": true, "default": ""}],
+        "clip": ["CLIP", {"tooltip": "The CLIP model used for encoding the text."}]
+      }
+    }
+  },
+  "EmptyLatentAudio": {
+    "input": {
+      "required": {
+        "seconds": ["FLOAT", {"default": 47.6, "min": 1.0, "max": 1000.0, "step": 0.1}],
+        "batch_size": ["INT", {"default": 1, "min": 1, "max": 4096}]
+      }
+    }
+  },
+  "KSampler": {
+    "input": {
+      "required": {
+        "model": ["MODEL"],
+        "seed": ["INT", {"default": 0, "min": 0, "max": 18446744073709551615}],
+        "steps": ["INT", {"default": 20, "min": 1, "max": 10000}],
+        "cfg": ["FLOAT", {"default": 8.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01}],
+        "sampler_name": [["euler", "lcm", "dpmpp_2m", "res_multistep"]],
+        "scheduler": [["simple", "normal", "karras", "sgm_uniform"]],
+        "positive": ["CONDITIONING"],
+        "negative": ["CONDITIONING"],
+        "latent_image": ["LATENT"],
+        "denoise": ["FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}]
+      }
+    }
+  },
+  "VAEDecodeAudio": {
+    "input": {
+      "required": {
+        "samples": ["LATENT"],
+        "vae": ["VAE"]
+      }
+    }
+  },
+  "SaveAudio": {
+    "input": {
+      "required": {
+        "audio": ["AUDIO"],
+        "filename_prefix": ["STRING", {"default": "audio/ComfyUI"}]
+      },
+      "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}
+    }
+  }
+}

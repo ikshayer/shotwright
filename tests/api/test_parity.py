@@ -60,6 +60,11 @@ CONTRACT_OPERATIONS = {
 }
 
 
+# The one sanctioned CLI-only command (AUDIO_SOURCES_CONTRACT A1.11): an interactive OAuth
+# login that must never be an HTTP route, a manifest tool or an MCP tool.
+CLI_ONLY_COMMANDS = {"freesound-login"}
+
+
 def _cli() -> Any:
     module = importlib.import_module("orchestrator.api.cli")
     return module.app
@@ -120,7 +125,10 @@ def test_every_route_has_a_cli_command(app: FastAPI, op: Op) -> None:
 
 def test_every_cli_command_has_a_route(app: FastAPI) -> None:
     route_names = {s for o in operations(app) for s in _spellings(o)}
-    orphans = [n for n in _command_names(_cli()) if n not in route_names and n.replace(" ", "-") not in route_names]
+    orphans = [
+        n for n in _command_names(_cli())
+        if n not in CLI_ONLY_COMMANDS and n not in route_names and n.replace(" ", "-") not in route_names
+    ]
     assert not orphans, f"CLI commands with no HTTP route (a hidden second path, FR-14): {orphans}"
 
 

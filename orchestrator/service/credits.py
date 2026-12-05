@@ -13,6 +13,7 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
 _LICENSE_URLS = {
     "CC-BY-4.0": "https://creativecommons.org/licenses/by/4.0/",
+    "CC-BY-3.0": "https://creativecommons.org/licenses/by/3.0/",
     "CC0-1.0": "https://creativecommons.org/publicdomain/zero/1.0/",
 }
 
@@ -149,21 +150,24 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                     raise _invalid(
                         f"Shot {shot.shot_id!r} audio reference {audio_ref!r} has no registered Asset identity"
                     )
-                used.setdefault(matched.asset_id, (None, None, "audio"))
+                used.setdefault(matched.asset_id, (matched.checksum, matched.file_path, "audio"))
 
         row_ids: list[str] = []
         for asset_id, (bound_hash, bound_path, expected_type) in used.items():
             asset = _load_verified_asset(store, asset_id, bound_hash, bound_path, expected_type)
             license_key = _canonical_license(asset.license)
             license_url = _LICENSE_URLS.get(license_key)
-            publication_required = license_key == "CC-BY-4.0"
+            publication_required = license_key in {"CC-BY-4.0", "CC-BY-3.0"}
             attribution = (asset.attribution or "").strip()
             source_url = (asset.source_url or "").strip()
             blocker = None
             if license_key not in _LICENSE_URLS:
                 blocker = f"Unrecognized or restricted license {asset.license!r} for Asset {asset_id!r}"
             elif publication_required and (not attribution or not source_url or not license_url):
-                raise _invalid(f"CC-BY-4.0 Asset {asset_id!r} is missing complete attribution, source URL, or canonical license URL")
+                raise _invalid(
+                    f"{license_key} Asset {asset_id!r} is missing complete attribution, source URL, "
+                    "or canonical license URL"
+                )
             elif asset.reuse_scope not in {"project", "commercial", "commercial_use", "public"}:
                 blocker = f"Asset {asset_id!r} reuse_scope {asset.reuse_scope!r} is not cleared for publication"
             record = {
@@ -246,6 +250,8 @@ def _canonical_license(value: str) -> str:
     normalized = re.sub(r"\s+", "", value).upper().replace("CREATIVECOMMONS", "CC-")
     if normalized in {"CC-BY-4.0", "CCBY4.0", "CC-BY4.0", "CC-BY-4.0-INTERNATIONAL"}:
         return "CC-BY-4.0"
+    if normalized in {"CC-BY-3.0", "CCBY3.0"}:
+        return "CC-BY-3.0"
     if normalized in {"CC0-1.0", "CC0", "CC-ZERO", "PUBLICDOMAIN"}:
         return "CC0-1.0"
     return value.strip()

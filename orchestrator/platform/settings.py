@@ -272,6 +272,95 @@ class Indextts2Settings(_Section):
         return self
 
 
+class FreesoundSettings(_Section):
+    """OAuth-backed Freesound access, disabled until the operator enables it."""
+
+    enabled: bool = False
+    api_terms_basis: Literal["non_commercial", "commercial_licence"] | None = None
+    token_file: Path | None = None
+    user_agent: str = "cctv-pipeline/0.1"
+    request_timeout_seconds: float = Field(30.0, gt=0)
+    max_attempts: int = Field(3, ge=1, le=5)
+    max_download_bytes: int = Field(100 * 1024 * 1024, ge=1024 * 1024)
+
+    @field_validator("user_agent")
+    @classmethod
+    def _valid_freesound_agent(cls, value: str) -> str:
+        if "cctv-pipeline" not in value.casefold() or "\r" in value or "\n" in value:
+            raise ValueError("user_agent must identify cctv-pipeline and contain no line breaks")
+        return value
+
+    @field_validator("request_timeout_seconds", mode="before")
+    @classmethod
+    def _finite_freesound_timeout(cls, value: object) -> object:
+        _strict_finite_number(value, "freesound.request_timeout_seconds")
+        if value <= 0:  # type: ignore[operator]
+            raise ValueError("freesound.request_timeout_seconds must be positive")
+        return value
+
+    @model_validator(mode="after")
+    def _enabled_freesound_is_configured(self) -> FreesoundSettings:
+        if self.enabled and self.api_terms_basis is None:
+            raise ValueError("enabled Freesound requires api_terms_basis")
+        if self.enabled and self.token_file is None:
+            raise ValueError("enabled Freesound requires token_file")
+        if self.token_file is not None and not self.token_file.is_absolute():
+            raise ValueError("freesound.token_file must be an absolute path")
+        return self
+
+
+class StableAudioSettings(_Section):
+    """Admission policy and explicit pins for local Stable Audio 3 Medium."""
+
+    enabled: bool = False
+    required_vram_gb: float | None = None
+    required_ram_gb: float | None = None
+    required_disk_gb: float | None = None
+    # Derived upper bound: the measured 169.3 s run minus the measured 13.3 s
+    # five-second clip. The other two per-clip timings are in the prohibited _work
+    # verification artifact, so this deliberately conservative 156 s retains them.
+    startup_allowance_seconds: float = Field(156.0, gt=0)
+    execution_timeout_seconds: float = Field(600.0, gt=0)
+    # The model ceiling is unmeasured here. Keep the configured ceiling at the contract's
+    # recorded default until live verification supplies a smaller or larger bound.
+    max_seconds: float = Field(30.0, gt=0, le=30.0)
+    checkpoint_path: Path | None = None
+    text_encoder_path: Path | None = None
+
+    @field_validator(
+        "required_vram_gb", "required_ram_gb", "required_disk_gb",
+        "startup_allowance_seconds", "execution_timeout_seconds", "max_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _strict_stable_audio_numbers(cls, value: object) -> object:
+        if value is None:
+            return value
+        _strict_finite_number(value, "stable_audio settings")
+        if value <= 0:  # type: ignore[operator]
+            raise ValueError("stable_audio numbers must be finite and positive")
+        return value
+
+    @field_validator("checkpoint_path", "text_encoder_path")
+    @classmethod
+    def _absolute_audio_pin(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("Stable Audio pin paths must be absolute")
+        return value
+
+    @model_validator(mode="after")
+    def _enabled_stable_audio_is_configured(self) -> StableAudioSettings:
+        if self.enabled and any(value is None for value in (
+            self.required_vram_gb, self.required_ram_gb, self.required_disk_gb,
+            self.checkpoint_path, self.text_encoder_path,
+        )):
+            raise ValueError(
+                "enabled Stable Audio requires explicit VRAM/RAM/disk reservations, "
+                "checkpoint_path and text_encoder_path"
+            )
+        return self
+
+
 class QwenReviewSettings(_Section):
     """Admission and watchdog policy for queued advisory Qwen reviews."""
 
@@ -332,6 +421,8 @@ class Settings(_Section):
     minimax_h3: MinimaxH3Settings = MinimaxH3Settings()
     piper: PiperSettings = PiperSettings()
     indextts2: Indextts2Settings = Indextts2Settings()
+    freesound: FreesoundSettings = FreesoundSettings()
+    stable_audio: StableAudioSettings = StableAudioSettings()
     qwen_review: QwenReviewSettings = QwenReviewSettings()
     credentials: dict[str, str] = Field(
         default_factory=dict,
@@ -356,6 +447,16 @@ class Settings(_Section):
                 "budget.min_free_disk_gb must be smaller than budget.disk_ceiling_gb "
                 f"(got {self.budget.min_free_disk_gb} >= {self.budget.disk_ceiling_gb})"
             )
+        token_file = self.freesound.token_file
+        if token_file is not None:
+            candidate = token_file.resolve(strict=False)
+            home = Path.home().resolve(strict=False)
+            if not candidate.is_relative_to(home):
+                raise ValueError("freesound.token_file must be under Path.home()")
+            repository = Path(__file__).resolve().parents[2]
+            project_root = self.project_root.resolve(strict=False)
+            if candidate.is_relative_to(repository) or candidate.is_relative_to(project_root):
+                raise ValueError("freesound.token_file must be outside the repository and project roots")
         return self
 
     def resolve_credential(self, provider: str) -> str:

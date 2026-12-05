@@ -29,6 +29,8 @@ from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
 from orchestrator.service.dependencies import ShotProposalWriteFailure
 from orchestrator.service.references import ReferenceRequestError
+from orchestrator.service.freesound import FreesoundRequestError
+from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
 from orchestrator.store.json_store import RecordNotFound, VersionConflict
 
 
@@ -89,6 +91,8 @@ _PROMOTED = ("expected", "actual", "current", "limit", "observed", "remediation"
 MAPPED: tuple[type[BaseException], ...] = (
     VersionConflict, RecordNotFound, ContainmentError, UploadRejected,
     H3RequestError, H3SetupError, TtsRequestError, TtsSetupError, AudioPostRequestError,
+    FreesoundRequestError,
+    StableAudioRequestError, StableAudioSetupError,
     PerformanceEditRequestError,
     TransitionError, ReviewApprovalError, JobError, MissingAdapter, RequestMismatch,
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
@@ -130,6 +134,10 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="audio_post_request")
     if isinstance(exc, PerformanceEditRequestError):
         return 422, error_body("validation_error", str(exc), field="performance_edit_request")
+    if isinstance(exc, FreesoundRequestError):
+        return 422, error_body("validation_error", str(exc), field="freesound_request")
+    if isinstance(exc, StableAudioRequestError):
+        return 422, error_body("validation_error", str(exc), field="stable_audio_request")
     if isinstance(exc, ProfileValidationError):
         return 422, error_body("validation_error", str(exc), field="post_profile")
     if isinstance(exc, TtsSetupError):
@@ -138,6 +146,8 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="h3_request")
     if isinstance(exc, H3SetupError):
         return 503, error_body("h3_setup_unavailable", str(exc), field="minimax_h3")
+    if isinstance(exc, StableAudioSetupError):
+        return 503, error_body("stable_audio_setup_unavailable", str(exc), field="stable_audio")
     if isinstance(exc, VersionConflict):
         current = (
             exc.current.model_dump(mode="json")

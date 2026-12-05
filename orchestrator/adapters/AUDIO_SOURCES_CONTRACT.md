@@ -580,3 +580,11 @@ The test authors could not be resumed, so the parent made these narrow edits and
 ### A3.3 Rejected
 
 - **Checking the live `EmptyLatentAudio` maximum at submission.** It would need ComfyUI booted before a job exists. Submission enforces the configured `max_seconds`, and the runner enforces the live bound. The parent sets the `max_seconds` default from a live measurement (spike 33).
+
+### A3.4 Corrections to A3.2 after the fix round (parent, 2026-12-04)
+
+- **A3.2 item 6 is withdrawn.** `tests/service/test_audiopost.py::test_cancelled_before_dispatch_has_no_generation_run` pins a deliberate existing rule: a take that never dispatched leaves no `GenerationRun` and no files. Stable Audio follows it, and the runner change is reverted. `AUDIO_REVIEW` remains the one kind that writes a receipt for a pre-dispatch cancel.
+- **A3.2 item 9 is refined.**
+  - A transport failure, or a 5xx, during a 401-triggered refresh → `WORKER_UNREACHABLE`.
+  - A refused 3xx, a 400 or 401, an oversize response or a malformed body from the token endpoint → `FreesoundConfigurationError`. None of these is fixed by retrying.
+- **A test correction.** `test_a_401_after_refresh_is_a_configuration_error` now makes the refresh succeed and the API answer 401 again. Its earlier setup let the refresh fail on the blocked network, which is `WORKER_UNREACHABLE` under A2.3.
