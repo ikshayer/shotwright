@@ -2,11 +2,52 @@
 
 [![tests](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml/badge.svg)](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml)
 
-Shotwright is a local-first virtual filmmaking backend with creative guidance for horror. It gives an agent tools for scene production, audiovisual generation, and versioned review. The production design supports found footage, analog horror, and conventional cinematic horror, with the creator directing the work.
+Shotwright lets an AI agent make short horror films on a single PC. The agent builds scenes in
+Blender, generates images, sound and footage with local models, and assembles the cut. The human
+creator reviews the work and decides what is approved.
 
-Blender owns the scene and performance. Local MiniMax H3 is the required audiovisual production stage for captured narrative footage. FilmCraft is the primary editor for picture and sound. Shotwright manages production receipts, job resources, approvals, and portable delivery.
+It is a backend, not an app: a FastAPI orchestrator that agents drive over MCP. A resource-aware
+job queue guards every GPU stage, and everything the system produces carries a provenance receipt.
 
-The requirements document and production plan are kept private. The public specification is the set of `*_CONTRACT.md` files beside the code they constrain, together with the conformance tests that enforce them. The orchestrator binds to loopback and requires a token.
+**At a glance:** 5,100+ tests run in CI on every push · 62 design contracts beside the code they
+govern · 32 research spikes with measured findings · about 46,000 lines of Python.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Agent["AI agent<br/>Claude Code, Codex"] -- "MCP tools generated<br/>from the route table" --> MCP["shotwright-mcp"]
+    MCP -- "HTTP on loopback,<br/>token required" --> API["FastAPI orchestrator<br/>typed operations"]
+    Creator["Creator"] -- "CLI: review<br/>and approve" --> API
+    API --> Services["Services<br/>scripts, shots, sourcing,<br/>credits, approvals"]
+    Services --> Freesound["Freesound<br/>CC0 and CC-BY sounds"]
+    Services --> Queue["Job queue<br/>GPU, RAM and disk admission,<br/>watchdog, retries"]
+    Queue --> Blender["Blender<br/>scene build and render"]
+    Queue --> Comfy["ComfyUI<br/>images, Stable Audio 3"]
+    Queue --> H3["MiniMax H3<br/>audiovisual generation"]
+    Queue --> TTS["Speech<br/>Piper, IndexTTS-2"]
+    Queue --> Post["FFmpeg<br/>analog degrade, cut assembly"]
+    Queue --> Qwen["Qwen2.5-Omni<br/>advisory review"]
+    Services --> Store[("Project store<br/>versioned records, receipts")]
+    Queue --> Store
+    Store --> Export["Portable export<br/>to the FilmCraft editor"]
+```
+
+An agent sees only the operations it may use. Approvals are creator-only: they are left out of
+the MCP tool list and run from the CLI, unless the creator opts in with
+`approvals.agent_may_approve`.
+
+Each long-running stage is a queued job. The queue admits a job only when the GPU, RAM and disk it
+declares are actually free, watches its progress, and classifies every failure into a fixed error
+taxonomy with a retry policy.
+
+Blender owns the scene and performance. Local MiniMax H3 is the audiovisual production stage for
+captured narrative footage. FilmCraft is the editor for picture and sound. The production design
+supports found footage, analog horror and conventional cinematic horror.
+
+The requirements document and production plan are kept private. The public specification is the
+set of `*_CONTRACT.md` files beside the code they constrain, together with the conformance tests
+that enforce them.
 
 ## Why it is built this way
 
@@ -107,7 +148,7 @@ Run the tests with `pytest`.
 | `orchestrator/adapters/qwen` | Local Qwen2.5-Omni review helper, standalone and advisory-only |
 | `orchestrator/jobs` | Job queue and journal |
 | `orchestrator/store` | On-disk project store |
-| `spikes/` | 31 research spikes recording what was tested and the measured findings |
+| `spikes/` | 32 research spikes recording what was tested and the measured findings |
 | `tests/` | Contract and conformance tests |
 
 Adapter behaviour is pinned by `*_CONTRACT.md` files kept beside the code they constrain.
