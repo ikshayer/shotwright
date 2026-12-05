@@ -2,15 +2,29 @@
 
 [![tests](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml/badge.svg)](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml)
 
-Shotwright lets an AI agent make short horror films on a single PC. The agent builds scenes in
-Blender, generates images, sound and footage with local models, and assembles the cut. The human
-creator reviews the work and decides what is approved.
+Shotwright is an MCP server that turns your own AI assistant, such as Claude or Codex, into a
+horror film crew on your PC. It gives the assistant tools to build scenes in Blender, generate
+images, sound and footage with local models, and assemble the cut. It also gives craft guidance on
+horror direction, cinematography and sound design. You stay the director: the assistant plans and
+produces, and you decide what is approved.
 
-It is a backend, not an app: a FastAPI orchestrator that agents drive over MCP. A resource-aware
-job queue guards every GPU stage, and everything the system produces carries a provenance receipt.
+Behind the MCP server is a local FastAPI orchestrator. A resource-aware job queue guards every GPU
+stage, and everything the system produces carries a provenance receipt.
 
 **At a glance:** 5,100+ tests run in CI on every push · 62 design contracts beside the code they
 govern · 32 research spikes with measured findings · about 46,000 lines of Python.
+
+## What your AI gets
+
+- **74 tools, generated from the API's route table.** They cover projects, scripts, locations and
+  shots; scene builds and renders; image, sound, speech and footage generation; licensed asset
+  sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
+  because they are derived from it.
+- **Craft guidance it can read.** Five references are served as MCP resources under
+  `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
+  preview review. They draw on the filmmaking research in `spikes/32_filmmaking_knowledge`.
+- **Guard rails.** A job starts only when the GPU, RAM and disk it needs are free. Sound is
+  licence-checked before it downloads. Approvals stay with you.
 
 ## How it works
 
@@ -30,7 +44,7 @@ flowchart LR
     Queue --> Qwen["Qwen2.5-Omni<br/>advisory review"]
     Services --> Store[("Project store<br/>versioned records, receipts")]
     Queue --> Store
-    Store --> Export["Portable export<br/>to the FilmCraft editor"]
+    Store --> Export["Portable export<br/>cut, sources, credits"]
 ```
 
 An agent sees only the operations it may use. Approvals are creator-only: they are left out of
@@ -41,8 +55,8 @@ Each long-running stage is a queued job. The queue admits a job only when the GP
 declares are actually free, watches its progress, and classifies every failure into a fixed error
 taxonomy with a retry policy.
 
-Blender owns the scene and performance. Local MiniMax H3 is the audiovisual production stage for
-captured narrative footage. FilmCraft is the editor for picture and sound. The production design
+Blender owns the scene and performance. Local MiniMax H3 generates captured narrative footage.
+FFmpeg assembles the cut and applies the analog look deterministically. The production design
 supports found footage, analog horror and conventional cinematic horror.
 
 The requirements document and production plan are kept private. The public specification is the
@@ -72,35 +86,24 @@ that enforce them.
 - **Determinism where it matters.** Post profiles and timeline assembly are reproducible so a shot
   can be re-derived rather than remembered.
 
-## Status
-
-Phase 1 was completed under the earlier requirements and scored against its rubric. The scores, the
-traceability note and a later gap review are kept in [`docs/history/`](docs/history/). The `spikes/` directory records historical investigations and measured findings. The
-current milestone is a 4:3 found-footage elevator pilot, authored in Blender and handed off to FilmCraft.
-
 ## Install
 
-Requires Python 3.11+. An NVIDIA GPU is needed for the generation stages; the orchestrator and its
-tests run without one.
+Requires Python 3.11+ on Windows. The orchestrator and its tests run without a GPU.
 
 ```bash
 python -m venv .venv
-.venv/Scripts/pip install -e ".[dev]"   # Linux/macOS: .venv/bin/pip
+.venv/Scripts/pip install -e ".[dev]"
 ```
 
-## Use
+Each production stage uses its own local tool: Blender for scenes, a ComfyUI install with pinned
+weights for images and Stable Audio, MiniMax H3 for footage (an NVIDIA GPU with 12 GB), Piper or
+IndexTTS-2 for speech, and FFmpeg for post. Point the settings file at the ones you have, then run
+`shotwright doctor` to see what is ready.
 
-The CLI exposes one subcommand per API operation, in both `snake_case` and `hyphenated` form:
+## Connect your AI
 
-```bash
-shotwright --project-root <dir> health
-shotwright --project-root <dir> create-project --help
-shotwright --settings settings.toml list-projects
-```
-
-Or serve the API and drive it over HTTP or from an MCP client. Make a token once and
-keep it in the environment, never on a command line. In PowerShell this stores one in
-your user environment without displaying it (open a new terminal afterwards):
+Make a token once and keep it in the environment, never on a command line. In PowerShell this
+stores one in your user environment without displaying it (open a new terminal afterwards):
 
 ```powershell
 $token = python -c "import secrets; print(secrets.token_hex(32))"
@@ -130,10 +133,20 @@ the virtualenv, so give the command's full path:
 }
 ```
 
-Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The adapter also
-serves reference documents as MCP resources, including `shotwright://references/scene-realism`
-and the horror craft guidance (`horror-direction`, `cinematography`, `sound-design`,
-`preview-review` under the same prefix).
+Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The craft guidance
+is served as `shotwright://references/horror-direction`, `cinematography`, `sound-design`,
+`scene-realism` and `preview-review`.
+
+## Command line
+
+The CLI exposes one subcommand per API operation, in both `snake_case` and `hyphenated` form.
+Approvals and uploads are made here:
+
+```bash
+shotwright --project-root <dir> health
+shotwright --project-root <dir> create-project --help
+shotwright --settings settings.toml list-projects
+```
 
 Run the tests with `pytest`.
 
