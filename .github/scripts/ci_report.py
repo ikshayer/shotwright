@@ -19,6 +19,22 @@ def _annotate(level: str, title: str, lines: list[str]) -> None:
         print(f"::{level} title={title}::{_escape(chr(10).join(lines))}")
 
 
+def _raising_locations(lines: list[str]) -> dict[str, str]:
+    """Map each failure section's test name to its deepest ``path:line: Error`` frame."""
+    header = re.compile(r"^_{3,} (?:ERROR at \w+ of )?(\S+) _{3,}$")
+    location = re.compile(r"^(\S+\.py:\d+: \S.*)$")
+    found: dict[str, str] = {}
+    current: str | None = None
+    for line in lines:
+        match = header.match(line)
+        if match:
+            current = match.group(1)
+            continue
+        if current is not None and (loc := location.match(line)):
+            found[current] = loc.group(1)
+    return found
+
+
 def main(log_path: str) -> None:
     path = Path(log_path)
     if not path.is_file():
@@ -29,11 +45,14 @@ def main(log_path: str) -> None:
     # An annotation message is cut at 4096 characters: one count per file first, then each
     # file's failing tests with a short reason, a few files per annotation.
     failures = [line for line in lines if re.match(r"^(FAILED|ERROR) ", line)]
+    raised_at = _raising_locations(lines)
     by_file: dict[str, list[str]] = {}
     for line in failures:
         test_id, _, reason = line.split(" ", 1)[1].partition(" - ")
+        name = test_id.split("::", 1)[-1]
+        where = raised_at.get(name.split("::")[-1], "")
         by_file.setdefault(test_id.split("::", 1)[0], []).append(
-            f"{test_id.split('::', 1)[-1][:110]} | {reason[:90]}")
+            f"{name[:110]} | {reason[:90]}" + (f" | at {where[:120]}" if where else ""))
     _annotate("error", f"{len(failures)} failing tests",
               [f"{len(tests)} {path}" for path, tests in by_file.items()])
     for path, tests in list(by_file.items())[:7]:
