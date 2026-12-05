@@ -511,3 +511,72 @@ All existing tests must pass **unchanged**, and the implementer edits no tests.
 - **Test author F** owns the narrow change to `tests/api/test_parity.py`. It allows exactly that one CLI-only command; every other parity assertion stays.
 
 **The CLI** adds `generate_stable_audio` to the async tuple at `cli.py:69` and to `_LOCALLY_OWNED_JOBS` (`cli.py:72`) with the label `"Stable Audio"`. The completed-result fields are as in A1.1.
+
+## Amendment 2: corrections from test author S (parent-verified, 2026-12-04; binding, later wins)
+
+### A2.1 The audio output filename has no trailing underscore (corrects A1.9)
+
+ComfyUI 0.44.0 names audio output `f"{filename}_{counter:05}.{format}"`. This is `comfy_api/latest/_ui.py:288`, the helper `SaveAudio` uses. Images use `_{counter:05}_.png` at `_ui.py:146`; the trailing underscore applies to images only.
+
+The A1.9 filename rule is therefore `^<output_prefix>_\d{5}\.flac$`.
+
+The saver is the core `SaveAudio` node. It is present but marked deprecated in 0.44.0, which is pinned and immutable. Keep it, because the spike validated it. Do not switch to `SaveAudioAdvanced` without a live schema check.
+
+### A2.2 The receipt `settings` must be flat scalars (corrects A1.3)
+
+`GenerationRun.settings` is `dict[str, str | bool | int | float]` (`entities.py:1471`). The pins are flattened:
+- `pin_checkpoint_sha256`, `pin_checkpoint_bytes`;
+- `pin_text_encoder_sha256`, `pin_text_encoder_bytes`.
+
+The other A1.3 keys are unchanged and already scalar.
+
+### A2.3 Settled seams (resolves the test authors' reported ambiguities; the implementer conforms)
+
+- **Freesound exports.** `FreesoundHTTP`, `FreesoundTokens`, `begin_login`, `complete_login`, `LoginStart` and `FreesoundConfigurationError` are importable from `orchestrator.adapters.freesound`. The request and result types are importable from `orchestrator.adapters.freesound.models`.
+- **`get_original`** returns the extension without a dot, lower case (`"wav"`).
+- **`post=`** is a callable `post(url: str, form: dict[str, str]) -> tuple[int, bytes]`, returning the status and a body of at most 64 KiB. `FreesoundTokens(settings, *, now=time.time, post=None)` and `complete_login(settings, start, code, *, post=None)` both accept it.
+- **`now`** returns epoch seconds. `expires_at` is epoch seconds, equal to `now() + expires_in`. The token file has `schema_version: 1`.
+- **A 401 on an API call** triggers one refresh attempt.
+  - If the refresh is refused (400 or 401 from the token endpoint), the result is `FreesoundConfigurationError` with the hint `run cctv-pipeline freesound-login`.
+  - If the refresh fails on the network, the result is `WORKER_UNREACHABLE`.
+- **`complete_login`** consumes the `LoginStart` on any attempt, successful or not. A failed exchange requires a new `begin_login`.
+- **When `freesound.enabled` is false,** both services raise `FreesoundConfigurationError("freesound is disabled; set [freesound] enabled = true")` before any network call. When `stable_audio.enabled` is false, `generate_stable_audio` answers 422 naming `stable_audio`, as a disabled IndexTTS-2 does.
+- **`max_seconds` and the A1.8 byte pre-check** are enforced at submission, in the API path. The composed request is checked before any job exists.
+
+## Amendment 3: post-implementation adjudication (parent, 2026-12-04; binding, later wins)
+
+The parent ran the new test files against the first implementation and had an independent gpt-6.1-sol review it. Each item below was checked against the code.
+
+### A3.1 Test corrections (the tests were wrong)
+
+The test authors could not be resumed, so the parent made these narrow edits and recorded them here:
+- **Normalisation follows the provider's bit depth, whatever the container.** A 16-bit FLAC becomes `pcm_s16le`, per A1.10. §7's "FLAC → `pcm_s24le`" applies only to FLAC deeper than 16 bits.
+- **FLAC fixture names** drop the trailing underscore, per A2.1.
+- **Retained files live in `<run_dir>/attempt-0001/`**, like the image runner's `attempt-NNNN` (`comfyui/runner.py:201`). The run is never retried, so there is exactly one attempt. `StableAudioResult.run_dir` stays the run-level directory.
+- **The MCP bridge carries a JSON body under one `payload` argument** (`api/mcp.py` `_route`, `api/manifest.py`). The test reads the body schema there.
+- **The descriptor-refusal test** checks for a converted `audio.wav`, not any `.wav`. The fake ComfyUI writes its own refused `.wav` output into the runtime tree.
+- **The credits fixture** creates its project directory before opening `ProjectRoot`.
+
+### A3.2 Implementation corrections (the implementation was wrong)
+
+1. **The owned ComfyUI is shut down after every take:** on success, failure, deadline and cancel (§2 step 7). Stable Audio holds about 6 GB of VRAM, and it must not stay resident after the GPU slot is released.
+2. **Success persistence is all-or-nothing.** If the Asset save fails, no `completed` receipt may remain. Mirror the TTS take recovery: the terminal path verifies the Asset exists; otherwise it marks the receipt failed and discards the take.
+3. **Loaders name the verified files.** The graph's `CheckpointLoaderSimple` and text-encoder loader use the basenames of the pinned paths that were hashed. Each name must appear in `/object_info`'s choices. A verified file must never be shadowed by an unverified file with a canonical name in the same directory.
+4. **Freesound URLs and exceptions.**
+   - Refuse any URL containing whitespace, a control character or DEL before opening it.
+   - Convert every transport exception (including `http.client.InvalidURL` and `HTTPException`) into a safe `JobError` raised `from None`. A signed CDN path or query must never appear in an error, log or receipt.
+5. **Execution deadlines are reset at the start of each invocation.** The adapter is cached across takes.
+6. **A take cancelled before dispatch still gets its terminal receipt.** `runner.py` currently skips cancelled pending jobs and persists a terminal receipt only for `AUDIO_REVIEW`. Every `_TAKE_KINDS` member now goes through `_take_persistence`'s terminal path. This also corrects the same pre-existing gap for IndexTTS-2.
+7. **Graph validation checks link types.** Each linked input's declared type must equal the upstream node's output type at the referenced index.
+8. **The FLAC is probed before conversion.** Codec `flac`, 44 100 Hz, 2 channels, checked with ffprobe; anything else → `CORRUPT_ARTIFACT`.
+9. **A refresh that fails on the network → `WORKER_UNREACHABLE`**, per A2.3. Only a 400 or 401 from the token endpoint is a `FreesoundConfigurationError`.
+10. **FFmpeg conversion gets the real remaining execution budget**, not the 5 s HTTP polling cap.
+11. **Freesound acquisition write failures** with `ENOSPC` → `DISK_EXHAUSTED`. Containment errors pass through unchanged.
+12. **Credits for `audio_refs` (a pre-existing defect).**
+    - `credits.py` adds each Shot `audio_ref` with an empty binding and an expected type of `"audio"`.
+    - `_load_verified_asset` then demands a bound checksum and path, so every Shot with `audio_refs` makes credit collection fail.
+    - An `audio_ref` is bound to the matched Asset's own registered `file_path` and `checksum`. The file is still verified against that checksum.
+
+### A3.3 Rejected
+
+- **Checking the live `EmptyLatentAudio` maximum at submission.** It would need ComfyUI booted before a job exists. Submission enforces the configured `max_seconds`, and the runner enforces the live bound. The parent sets the `max_seconds` default from a live measurement (spike 33).
