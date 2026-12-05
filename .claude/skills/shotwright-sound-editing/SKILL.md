@@ -1,6 +1,6 @@
 ---
 name: shotwright-sound-editing
-description: Plan, spot, design and revise Shotwright sound: sound map, location beds, unseen sources, silence choices, scares, device microphone profiles and FilmCraft audio-only revisions.
+description: Plan, spot, design and revise Shotwright sound: sound map, location beds, unseen sources, silence choices, scares, device microphone profiles and audio-only revisions.
 ---
 
 Treat sound as information and action, not decoration. Read the packaged reference
@@ -32,9 +32,9 @@ entrainment are not established, so do not use them as rules.
 
 [Audio execution](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-09) distinguishes
 synthesis, performance edits and post processing. Voice consent and publication rights remain
-separate. H3 is required for captured narrative footage: import the selected picture and the
-aligned generated WAV into FilmCraft. A targeted sound correction reuses the selected picture
-([editor handoff](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-11)).
+separate. H3 is required for captured narrative footage: keep the selected picture and its
+aligned generated WAV bound together in the cut. A targeted sound correction reuses the
+selected picture.
 
 Common faults: a premature cue, an arbitrary stereo position, synchronization drift, masking
 the clue, a predictable silence-then-hit, and score flattening the point of audition. Accept

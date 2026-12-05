@@ -1,6 +1,6 @@
 # Contract — MCP adapter over the orchestrator API
 
-One agent must see both this orchestrator's operations and FilmCraft's MCP tools. A client
+One agent must see this orchestrator's operations beside other MCP servers' tools. A client
 runs several MCP servers side by side, so nothing is merged: the only missing piece is an
 MCP server that speaks for this orchestrator. This contract pins it.
 
@@ -161,9 +161,9 @@ def main(argv: Sequence[str] | None = None) -> int: ...
 
 For each manifest tool, in manifest order:
 
-- `name` = `TOOL_PREFIX + tool["name"]`. FilmCraft's MCP server already exposes
-  `render_preview` and `project_inspect`, so an unprefixed name would let an agent call
-  the wrong server's tool.
+- `name` = `TOOL_PREFIX + tool["name"]`. Another server can expose the same names (the
+  FilmCraft editor's MCP server, evaluated in spike 24, has `render_preview` and
+  `project_inspect`), so an unprefixed name would let an agent call the wrong server's tool.
 - `description` = the manifest description; if `asynchronous`, append
   `" Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state."`
 - `inputSchema` = the manifest `input_schema` made **self-contained**: every
