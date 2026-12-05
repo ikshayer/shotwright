@@ -218,7 +218,15 @@ def test_cli_settings_prompt_file_and_wait_deliver_candidate_links(bound_h3, mon
     _, env, settings = bound_h3
     seen = cli_context_for(monkeypatch, env)
     parent = ProjectRoot(settings.project_root)
+    # load_settings verifies tool paths; give it its own, so the reference machine's D: drive
+    # defaults are not what this test depends on.
+    parent.write_bytes('tools/blender.exe', b'')
+    parent.write_bytes('tools/ComfyUI/.keep', b'')
+    parent.write_bytes('tools/weights/.keep', b'')
+    tools = parent.resolve('tools').as_posix()
     parent.write_text('h3-settings.toml', f"project_root = '{settings.project_root}'\n"
+        f"[binaries]\nblender_exe = '{tools}/blender.exe'\ncomfyui_root = '{tools}/ComfyUI'\n"
+        f"[image_models]\nweights_dir = '{tools}/weights'\n"
         '[minimax_h3]\nenabled = true\nrequired_vram_gb = 1.25\n'
         'required_ram_gb = 2.5\nrequired_disk_gb = 3.75\nthroughput_floor_per_second = 0.01\n')
     prompt = '  廊下の音\n\nquiet.  '

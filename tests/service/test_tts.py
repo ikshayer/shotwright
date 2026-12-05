@@ -346,6 +346,7 @@ def _run_id_from_job(job) -> str:
     return job.run_id
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", "zero_frames"), ("piper", "non_pcm"),
                                             ("indextts2", "zero_frames"), ("indextts2", "non_pcm")],
                          indirect=True)
@@ -365,6 +366,7 @@ def test_invalid_wav_fails_run_without_take_or_asset(tts_execution) -> None:
     assert not env.root.resolve(f"generated/tts/s1/v0001/{run_id}/take.wav").exists()
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", None, True, True)], indirect=True)
 def test_failed_run_after_output_is_cleaned_up(tts_execution) -> None:
     client, env, calls, _lease_states, engine = tts_execution
@@ -382,6 +384,7 @@ def test_failed_run_after_output_is_cleaned_up(tts_execution) -> None:
     assert not env.root.resolve(f"generated/tts/s1/v0001/{job.run_id}/take.wav").exists()
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", None)], indirect=True)
 def test_asset_save_failure_repairs_saved_generation_run_and_discards_take(
     tts_execution, monkeypatch,
@@ -416,6 +419,7 @@ def test_asset_save_failure_repairs_saved_generation_run_and_discards_take(
     assert report["take_discarded"] is True
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", None, False, False, True)], indirect=True)
 def test_cancel_after_fake_worker_wrote_wav_leaves_no_take_or_asset(tts_execution) -> None:
     client, env, calls, _lease_states, engine = tts_execution
@@ -439,6 +443,7 @@ def test_cancel_after_fake_worker_wrote_wav_leaves_no_take_or_asset(tts_executio
     assert run.status == job.state
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", None, False, False, True)], indirect=True)
 def test_completion_racing_cancel_has_one_consistent_take_outcome(tts_execution) -> None:
     client, env, calls, _lease_states, engine = tts_execution
@@ -485,6 +490,7 @@ def test_completion_racing_cancel_has_one_consistent_take_outcome(tts_execution)
         pytest.fail(f"completion/cancel race produced unsupported job state {job.state!r}")
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize(
     "tts_execution",
     [("indextts2", None, True, False, False,
@@ -504,6 +510,7 @@ def test_worker_download_forbidden_failure_maps_to_missing_model_artifact(tts_ex
     assert len(calls) == 1
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("piper", None), ("indextts2", None)], indirect=True)
 def test_success_retains_exact_take_report_run_asset_and_unchanged_shot(tts_execution) -> None:
     client, env, calls, lease_states, engine = tts_execution
@@ -601,6 +608,7 @@ def test_success_retains_exact_take_report_run_asset_and_unchanged_shot(tts_exec
         assert _first_value(report_pairs, reserved_key) == 234567
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("indextts2", None)], indirect=True)
 def test_reference_emotion_report_run_inputs_and_take_restrictions(tts_execution) -> None:
     client, env, calls, _lease_states, engine = tts_execution
@@ -646,6 +654,7 @@ def test_reference_emotion_report_run_inputs_and_take_restrictions(tts_execution
     assert take.reuse_scope == "internal evaluation only"
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("indextts2", None)], indirect=True)
 def test_cli_submits_reference_emotion_through_the_indextts2_command(
     tts_execution, monkeypatch,
@@ -726,6 +735,7 @@ def test_synthetic_consent_does_not_require_basis() -> None:
     assert asset.voice_consent_basis is None
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("indextts2", None, True)], indirect=True)
 def test_indextts2_failure_is_not_retried(tts_execution) -> None:
     client, env, calls, _lease_states, engine = tts_execution

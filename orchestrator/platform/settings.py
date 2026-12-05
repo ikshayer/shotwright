@@ -73,8 +73,15 @@ class ModelsSettings(_Section):
 ProfileName = Literal["z_image_realgen", "z_image", "flux2_klein"]
 
 
+#: The reference machine keeps its weights on D:. Off Windows that path is not absolute, and
+#: the validator below would then refuse the default and Settings() could not be built at all.
+DEFAULT_WEIGHTS_DIR = (
+    Path(r"D:\Work\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
+)
+
+
 class ImageModelSettings(_Section):
-    weights_dir: Path = Field(Path(r"D:\Work\pipeline-models"), description="Directory containing pinned image model weights.")
+    weights_dir: Path = Field(DEFAULT_WEIGHTS_DIR, description="Directory containing pinned image model weights.")
     default_profile: ProfileName = Field("z_image_realgen", description="Pinned still-image model profile used when callers omit models.")
 
     @field_validator("weights_dir")

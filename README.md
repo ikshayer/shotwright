@@ -1,5 +1,7 @@
 # Shotwright
 
+[![tests](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml/badge.svg)](https://github.com/ikshayer/shotwright/actions/workflows/tests.yml)
+
 Shotwright is a local-first virtual filmmaking backend with creative guidance for horror. It gives an agent tools for scene production, audiovisual generation, and versioned review. The production design supports found footage, analog horror, and conventional cinematic horror, with the creator directing the work.
 
 Blender owns the scene and performance. Local MiniMax H3 is the required audiovisual production stage for captured narrative footage. FilmCraft is the primary editor for picture and sound. Shotwright manages production receipts, job resources, approvals, and portable delivery.

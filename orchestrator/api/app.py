@@ -46,7 +46,7 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot
 from orchestrator.jobs.journal import TERMINAL_STATES, read_job as read_job_record, read_job_records
-from orchestrator.jobs.lease import GpuLease, PynvmlProbe
+from orchestrator.jobs.lease import GpuLease, LazyNvmlProbe, PynvmlProbe
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
 from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, validate_upload
 from orchestrator.platform.doctor import run_doctor
@@ -1833,7 +1833,7 @@ class _DefaultRuntime:
             }
                               else self.settings)
             if self._nvml is None:
-                self._nvml = PynvmlProbe()
+                self._nvml = LazyNvmlProbe(PynvmlProbe)
             worker = getattr(adapter, "worker", _CpuWorker())
             repo_root = ProjectRoot(__import__("pathlib").Path(__file__).resolve().parents[2])
             lease = GpuLease(root, queue_settings, nvml=self._nvml, worker=worker,

@@ -1,0 +1,64 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    # The suite needs no GPU: generation stages are exercised through fakes and
+    # contract fixtures, and tests that need a real model or tool skip themselves.
+    # Windows only for now: the production stack (portable ComfyUI, Blender, the
+    # ntsc-rs build) targets Windows, and several fixtures still assume Windows paths.
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        python: ["3.11"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install FFmpeg
+        run: choco install ffmpeg --no-progress -y
+
+      # Chocolatey puts a shim first on PATH that runs ffmpeg.exe as a child. Killing the
+      # shim on a deadline leaves the real FFmpeg holding the pipes, so tests that stop
+      # FFmpeg would hang. Put the real binaries ahead of the shim.
+      - name: Put the real FFmpeg binaries on PATH
+        shell: bash
+        run: |
+          exe=$(find /c/ProgramData/chocolatey/lib/ffmpeg -name ffmpeg.exe | head -n 1)
+          bin=$(dirname "$exe")
+          cygpath -w "$bin" >> "$GITHUB_PATH"
+          "$bin/ffmpeg.exe" -hide_banner -version | head -n 1
+
+      - name: Install package
+        # pytest-timeout is CI-only: it turns a hung test into a named failure.
+        run: python -m pip install -e ".[dev]" pytest-timeout
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -v -rfE -p no:cacheprovider -m "not local_runtime" --timeout=600 --durations=30 2>&1 | tee pytest.log
+
+      - name: Report results as annotations
+        if: always()
+        shell: bash
+        run: python .github/scripts/ci_report.py pytest.log

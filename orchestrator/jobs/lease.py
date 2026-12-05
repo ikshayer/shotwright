@@ -98,6 +98,40 @@ class PynvmlProbe:
         return sorted(result, key=lambda row: row.pid)
 
 
+class LazyNvmlProbe:
+    """Open NVML on first use instead of when a queue is built.
+
+    CPU-only stages never query the GPU, so they must keep working on a machine without an
+    NVIDIA driver. A GPU stage there fails as a typed job error naming NVML, not as an
+    unclassified exception. A failed open is not cached: a driver that recovers is used.
+    """
+
+    def __init__(self, factory: Callable[[], NvmlProbe] = PynvmlProbe) -> None:
+        self._factory = factory
+        self._probe: NvmlProbe | None = None
+        self._lock = threading.Lock()
+
+    def _opened(self) -> NvmlProbe:
+        with self._lock:
+            if self._probe is None:
+                try:
+                    self._probe = self._factory()
+                except Exception as exc:  # noqa: BLE001 - pynvml raises its own error hierarchy.
+                    raise JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"NVML is unavailable, so GPU memory cannot be measured: {type(exc).__name__}: {exc}",
+                        cause=exc,
+                        remediation="Install or repair the NVIDIA driver; GPU stages need NVML.",
+                    ) from exc
+            return self._probe
+
+    def device_memory(self) -> MemoryReading:
+        return self._opened().device_memory()
+
+    def process_usage(self) -> list[ProcessUsage]:
+        return self._opened().process_usage()
+
+
 class ComfyWorkerControl:
     """Supervise a ComfyUI worker launched by an explicit command."""
 

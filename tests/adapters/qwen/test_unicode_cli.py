@@ -6,9 +6,12 @@ import sys
 import uuid
 from pathlib import Path
 
+import pytest
+
 from orchestrator.platform.containment import ProjectRoot
 
 
+@pytest.mark.local_runtime
 def test_real_cli_unicode_intent_snapshot_and_json_roundtrip():
     repo = Path(__file__).resolve().parents[3]
     root = ProjectRoot(repo)

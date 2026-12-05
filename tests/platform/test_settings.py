@@ -139,11 +139,16 @@ def test_missing_file(tmp_path):
 def test_missing_paths_reported_at_startup_with_keys(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
+    # An existing weights directory, so the default on the reference machine's D: drive is
+    # not part of what this test measures.
+    weights = tmp_path / "weights"
+    weights.mkdir()
     text = (
         f'project_root = "{project.as_posix()}"\n'
         f'[binaries]\nblender_exe = "{(tmp_path / "no_blender.exe").as_posix()}"\n'
         f'ffmpeg_exe = "{(tmp_path / "no_ffmpeg.exe").as_posix()}"\n'
         f'comfyui_root = "{(tmp_path / "no_comfy").as_posix()}"\n'
+        f'[image_models]\nweights_dir = "{weights.as_posix()}"\n'
     )
     with pytest.raises(SettingsError) as caught:
         load_settings(write(tmp_path, text))
@@ -153,6 +158,7 @@ def test_missing_paths_reported_at_startup_with_keys(tmp_path):
 def test_valid_paths_pass_verification(tmp_path):
     (tmp_path / "proj").mkdir()
     (tmp_path / "comfy").mkdir()
+    (tmp_path / "weights").mkdir()
     blender = tmp_path / "blender.exe"
     ffmpeg = tmp_path / "ffmpeg.exe"
     blender.write_bytes(b"")
@@ -161,5 +167,6 @@ def test_valid_paths_pass_verification(tmp_path):
         f'project_root = "{(tmp_path / "proj").as_posix()}"\n'
         f'[binaries]\nblender_exe = "{blender.as_posix()}"\nffmpeg_exe = "{ffmpeg.as_posix()}"\n'
         f'comfyui_root = "{(tmp_path / "comfy").as_posix()}"\n'
+        f'[image_models]\nweights_dir = "{(tmp_path / "weights").as_posix()}"\n'
     )
     assert load_settings(write(tmp_path, text)).project_root == tmp_path / "proj"
