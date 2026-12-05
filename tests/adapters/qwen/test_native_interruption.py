@@ -15,6 +15,7 @@ from orchestrator.platform.containment import ProjectRoot
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.local_runtime
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 def test_actual_native_supervisor_baseexception_cleanup(interrupt):
     root = ProjectRoot(ROOT)

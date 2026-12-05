@@ -706,6 +706,7 @@ class StandIn:
         self.sentinel.wait(timeout=10)
 
 
+@pytest.mark.local_runtime
 def test_should_stop_stops_the_owned_tree_quickly_and_leaves_an_unrelated_process(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """AMBIGUOUS: "within about 2 s" is asserted as 3 s, to tolerate a loaded CI machine; the
@@ -736,6 +737,7 @@ def test_should_stop_stops_the_owned_tree_quickly_and_leaves_an_unrelated_proces
         stand_in.cleanup()
 
 
+@pytest.mark.local_runtime
 def test_should_stop_is_polled_at_least_every_quarter_second_and_resources_stay_at_five_seconds(
         monkeypatch: pytest.MonkeyPatch) -> None:
     stand_in = StandIn(monkeypatch)
@@ -766,6 +768,7 @@ def test_should_stop_is_polled_at_least_every_quarter_second_and_resources_stay_
         stand_in.cleanup()
 
 
+@pytest.mark.local_runtime
 def test_a_should_stop_that_is_true_immediately_never_leaves_the_worker_running(
         monkeypatch: pytest.MonkeyPatch) -> None:
     stand_in = StandIn(monkeypatch)

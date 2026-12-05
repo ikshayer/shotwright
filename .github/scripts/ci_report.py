@@ -26,8 +26,18 @@ def main(log_path: str) -> None:
         return
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
 
+    # An annotation message is cut at 4096 characters: one count per file first, then each
+    # file's failing tests with a short reason, a few files per annotation.
     failures = [line for line in lines if re.match(r"^(FAILED|ERROR) ", line)]
-    _annotate("error", f"{len(failures)} failing tests", [line[:240] for line in failures[:60]])
+    by_file: dict[str, list[str]] = {}
+    for line in failures:
+        test_id, _, reason = line.split(" ", 1)[1].partition(" - ")
+        by_file.setdefault(test_id.split("::", 1)[0], []).append(
+            f"{test_id.split('::', 1)[-1][:110]} | {reason[:90]}")
+    _annotate("error", f"{len(failures)} failing tests",
+              [f"{len(tests)} {path}" for path, tests in by_file.items()])
+    for path, tests in list(by_file.items())[:7]:
+        _annotate("error", path, tests[:25])
 
     # pytest-timeout's thread method prints this banner, dumps every thread's stack and exits.
     banner = re.compile(r"^\++ Timeout \++$")
