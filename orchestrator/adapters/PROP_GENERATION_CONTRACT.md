@@ -828,3 +828,14 @@ Seven findings accepted, one deferred.
 **Deferred (finding 3):** GPU take kinds journal `completed` before persistence, and
 nothing reconciles in-flight jobs on restart. This predates this feature; TTS takes share
 it. It needs one general restart reconciliation for every take kind, not a prop-only patch.
+
+### A2.7 Only runtime node files are locked and staged (live run, 2026-12-06)
+
+The first live `doctor` stopped at A1.2's limit: the custom-node copy was 491 MB. About 280 MB
+was the nodes' `.git` packs and about 230 MB was prebuilt install wheels for other platforms
+and Torch builds. ComfyUI loads neither; `install.py` runs only from ComfyUI-Manager.
+
+The lock and the staged copy now exclude `.git/` and `__pycache__/` at any depth, a top-level
+`wheels/`, and `*.pyc` (`profiles.is_trellis_node_runtime_file`). Every other file is still
+locked by size and SHA-256, and an unlocked runtime file still refuses. The copy is 5.3 MiB.
+The 200 MiB limit stands.

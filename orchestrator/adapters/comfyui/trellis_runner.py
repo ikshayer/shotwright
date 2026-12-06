@@ -27,6 +27,7 @@ from orchestrator.adapters.comfyui.profiles import (
     TRELLIS_CONFIG_PINS,
     TRELLIS_DINO_PIN,
     TRELLIS_WEIGHT_PINS,
+    is_trellis_node_runtime_file,
 )
 from orchestrator.adapters.comfyui.runtime import (
     COMFYUI_VERSION,
@@ -566,6 +567,8 @@ class TrellisAdapter:
                                   f"approved TRELLIS node directory is missing or malformed: {node_name}", job)
             actual_files: list[Path] = []
             for candidate in source_dir.rglob("*"):
+                if not is_trellis_node_runtime_file(candidate.relative_to(source_dir).as_posix()):
+                    continue
                 if candidate.is_symlink():
                     raise self._error(JobErrorKind.INVALID_MANIFEST,
                                       f"TRELLIS custom-node symlink is not pinned: {node_name}", job)

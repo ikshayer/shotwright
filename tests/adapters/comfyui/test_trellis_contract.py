@@ -338,6 +338,30 @@ def test_custom_node_copy_must_match_the_exact_per_file_manifest(tmp_path: Path,
     assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
 
 
+def test_non_runtime_node_files_are_neither_locked_nor_staged(tmp_path: Path) -> None:
+    # A2.7: version-control data, bytecode caches and install-time wheels are never loaded
+    # by ComfyUI, so they are outside the lock; an unlocked runtime file still refuses.
+    adapter = _bare_trellis_adapter(tmp_path)
+    node_names, _hashes = _node_fixture(adapter)
+    node = adapter.node_source_root / "ComfyUI-Trellis2"
+    for relative in (".git/objects/pack/pack-1.pack", "wheels/Windows/natten.whl",
+                     "__pycache__/nodes.cpython-311.pyc", "sub/__pycache__/x.cpython-311.pyc",
+                     "stray.pyc"):
+        (node / relative).parent.mkdir(parents=True, exist_ok=True)
+        (node / relative).write_bytes(b"not runtime")
+
+    files, size, _heads = adapter._verify_custom_nodes(_job())
+
+    assert set(files) == set(node_names)
+    assert [pinned.relative for pinned in files["ComfyUI-Trellis2"]] == ["nodes.py"]
+    assert size == sum(pinned.bytes for staged in files.values() for pinned in staged)
+
+    (node / "sub" / "loader.py").write_bytes(b"unlocked runtime code")
+    with pytest.raises(JobError) as caught:
+        adapter._verify_custom_nodes(_job())
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+
+
 def test_exact_custom_node_copy_is_accepted_and_runtime_cleanup_preserves_install_files(tmp_path: Path) -> None:
     # A1.2/A1.3: verified nodes are copied into the run; BRIA staging and cleanup are local.
     from orchestrator.platform.containment import ProjectRoot

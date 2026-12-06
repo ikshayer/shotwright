@@ -224,6 +224,20 @@ TRELLIS_CUSTOM_NODE_GIT_HEADS: Mapping[str, str] = MappingProxyType({
     "ComfyUI-GGUF": "6ea2651e7df66d7585f6ffee804b20e92fb38b8a",
 })
 TRELLIS_CUSTOM_NODE_LOCK_PATH = Path(__file__).with_name("trellis_nodes.lock.json")
+# Never loaded by ComfyUI: version-control data, bytecode caches and the install-time
+# wheel bundles. They are neither locked nor staged (Amendment 2, A2.7).
+_TRELLIS_NODE_NON_RUNTIME_PARTS = frozenset({".git", "__pycache__"})
+_TRELLIS_NODE_NON_RUNTIME_TOP = frozenset({"wheels"})
+
+
+def is_trellis_node_runtime_file(relative: str) -> bool:
+    """Whether a custom-node file, relative to its node directory, is locked and staged."""
+    parts = relative.split("/")
+    return (
+        parts[0] not in _TRELLIS_NODE_NON_RUNTIME_TOP
+        and not _TRELLIS_NODE_NON_RUNTIME_PARTS.intersection(parts)
+        and not relative.endswith(".pyc")
+    )
 
 MATFUSE_REPOSITORY = "gvecchio/MatFuse"
 MATFUSE_REVISION = "5b8131f9559c5f35b52a5d4e49df380fa7cf3fd5"

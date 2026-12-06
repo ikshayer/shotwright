@@ -3,151 +3,6 @@
     "ComfyUI-GGUF": {
       "files": [
         {
-          "bytes": 21,
-          "path": ".git/HEAD",
-          "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80"
-        },
-        {
-          "bytes": 307,
-          "path": ".git/config",
-          "sha256": "1f65f715ae48e8bffa1bb4b6ded267896f61fd008781e8ab80c5eaeda5ba881a"
-        },
-        {
-          "bytes": 73,
-          "path": ".git/description",
-          "sha256": "85ab6c163d43a17ea9cf7788308bca1466f1b0a8d1cc92e26e9bf63da4062aee"
-        },
-        {
-          "bytes": 478,
-          "path": ".git/hooks/applypatch-msg.sample",
-          "sha256": "0223497a0b8b033aa58a3a521b8629869386cf7ab0e2f101963d328aa62193f7"
-        },
-        {
-          "bytes": 896,
-          "path": ".git/hooks/commit-msg.sample",
-          "sha256": "1f74d5e9292979b573ebd59741d46cb93ff391acdd083d340b94370753d92437"
-        },
-        {
-          "bytes": 4726,
-          "path": ".git/hooks/fsmonitor-watchman.sample",
-          "sha256": "e0549964e93897b519bd8e333c037e51fff0f88ba13e086a331592bf801fa1d0"
-        },
-        {
-          "bytes": 189,
-          "path": ".git/hooks/post-update.sample",
-          "sha256": "81765af2daef323061dcbc5e61fc16481cb74b3bac9ad8a174b186523586f6c5"
-        },
-        {
-          "bytes": 424,
-          "path": ".git/hooks/pre-applypatch.sample",
-          "sha256": "e15c5b469ea3e0a695bea6f2c82bcf8e62821074939ddd85b77e0007ff165475"
-        },
-        {
-          "bytes": 1649,
-          "path": ".git/hooks/pre-commit.sample",
-          "sha256": "57185b7b9f05239d7ab52db045f5b89eb31348d7b2177eab214f5eb872e1971b"
-        },
-        {
-          "bytes": 416,
-          "path": ".git/hooks/pre-merge-commit.sample",
-          "sha256": "d3825a70337940ebbd0a5c072984e13245920cdf8898bd225c8d27a6dfc9cb53"
-        },
-        {
-          "bytes": 1374,
-          "path": ".git/hooks/pre-push.sample",
-          "sha256": "ecce9c7e04d3f5dd9d8ada81753dd1d549a9634b26770042b58dda00217d086a"
-        },
-        {
-          "bytes": 4898,
-          "path": ".git/hooks/pre-rebase.sample",
-          "sha256": "4febce867790052338076f4e66cc47efb14879d18097d1d61c8261859eaaa7b3"
-        },
-        {
-          "bytes": 544,
-          "path": ".git/hooks/pre-receive.sample",
-          "sha256": "a4c3d2b9c7bb3fd8d1441c31bd4ee71a595d66b44fcf49ddb310252320169989"
-        },
-        {
-          "bytes": 1492,
-          "path": ".git/hooks/prepare-commit-msg.sample",
-          "sha256": "e9ddcaa4189fddd25ed97fc8c789eca7b6ca16390b2392ae3276f0c8e1aa4619"
-        },
-        {
-          "bytes": 2783,
-          "path": ".git/hooks/push-to-checkout.sample",
-          "sha256": "a53d0741798b287c6dd7afa64aee473f305e65d3f49463bb9d7408ec3b12bf5f"
-        },
-        {
-          "bytes": 2308,
-          "path": ".git/hooks/sendemail-validate.sample",
-          "sha256": "44ebfc923dc5466bc009602f0ecf067b9c65459abfe8868ddc49b78e6ced7a92"
-        },
-        {
-          "bytes": 3650,
-          "path": ".git/hooks/update.sample",
-          "sha256": "8d5f2fa83e103cf08b57eaa67521df9194f45cbdbcb37da52ad586097a14d106"
-        },
-        {
-          "bytes": 1360,
-          "path": ".git/index",
-          "sha256": "cd0c6215c2b34113985d750996dfa9d4b2849a21718adcc2d7611eed64a00c40"
-        },
-        {
-          "bytes": 240,
-          "path": ".git/info/exclude",
-          "sha256": "6671fe83b7a07c8932ee89164d1f2793b2318058eb8b98dc5c06ee0a5a3b0ec1"
-        },
-        {
-          "bytes": 195,
-          "path": ".git/logs/HEAD",
-          "sha256": "47c5cd74121f9a7f26ea1f53929dab2f8a3e18767c4164655af35dbd92b87bce"
-        },
-        {
-          "bytes": 195,
-          "path": ".git/logs/refs/heads/main",
-          "sha256": "47c5cd74121f9a7f26ea1f53929dab2f8a3e18767c4164655af35dbd92b87bce"
-        },
-        {
-          "bytes": 195,
-          "path": ".git/logs/refs/remotes/origin/HEAD",
-          "sha256": "47c5cd74121f9a7f26ea1f53929dab2f8a3e18767c4164655af35dbd92b87bce"
-        },
-        {
-          "bytes": 1604,
-          "path": ".git/objects/pack/pack-395202c80193bed974944d6a6243e3fb99359ce1.idx",
-          "sha256": "3729f1961c097cf2e5c2f3520bb263b059635667f5414b075808783e1067578d"
-        },
-        {
-          "bytes": 34985,
-          "path": ".git/objects/pack/pack-395202c80193bed974944d6a6243e3fb99359ce1.pack",
-          "sha256": "8bfb996b6cc9caa1e7c4bd20b87dd4464a55797b068ef230e212d5116e959e5c"
-        },
-        {
-          "bytes": 128,
-          "path": ".git/objects/pack/pack-395202c80193bed974944d6a6243e3fb99359ce1.rev",
-          "sha256": "00a034879c953ca4d72f2c16b58c98a26518fa00e7fedfca4fa48c67a336b0da"
-        },
-        {
-          "bytes": 112,
-          "path": ".git/packed-refs",
-          "sha256": "d229926e978fdce524bcb3b169494421f9d25bb96ae2dbd8366feb62f84eda61"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/refs/heads/main",
-          "sha256": "593bdfa83f5e7fa2aaef8e9ded5c64a056b87b09fa9b2ce912995b02d5d4c235"
-        },
-        {
-          "bytes": 30,
-          "path": ".git/refs/remotes/origin/HEAD",
-          "sha256": "2bb6a24aa0fc6c484100f5d51a29bbad841cd2c755f5d93faa204e5dbb4eb2b4"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/shallow",
-          "sha256": "593bdfa83f5e7fa2aaef8e9ded5c64a056b87b09fa9b2ce912995b02d5d4c235"
-        },
-        {
           "bytes": 3351,
           "path": ".gitignore",
           "sha256": "6fbf041853cbfbb9b3c5cc3cd515dddb73f264213aaded533f1cd49a88274983"
@@ -166,31 +21,6 @@
           "bytes": 309,
           "path": "__init__.py",
           "sha256": "6d64d9ffa5e0e0107805cef67a2e3b1329d4cc613505f5cba8e8c08b2131580a"
-        },
-        {
-          "bytes": 699,
-          "path": "__pycache__/__init__.cpython-311.pyc",
-          "sha256": "fa41cc4ee7a6933c456b1df5ff113ca562bb742f06c51e25c288c7b4d567ae62"
-        },
-        {
-          "bytes": 25281,
-          "path": "__pycache__/dequant.cpython-311.pyc",
-          "sha256": "b1422acc49e2f419e6f9d2f99797ae3901f4424742353314813da9caa0f8fff4"
-        },
-        {
-          "bytes": 30928,
-          "path": "__pycache__/loader.cpython-311.pyc",
-          "sha256": "d0ee9b13b8798b8a8ba58370254b72b6813380d47edc0d989260164c94913995"
-        },
-        {
-          "bytes": 19178,
-          "path": "__pycache__/nodes.cpython-311.pyc",
-          "sha256": "2cfbca39434a8126cee14a706fea64e24b8c2bb51d735ba6507e0719c444b0ad"
-        },
-        {
-          "bytes": 19130,
-          "path": "__pycache__/ops.cpython-311.pyc",
-          "sha256": "b9351210230032e26aeff5f829cc98f6b3e7fd5df09d0de4737906f5414e91c0"
         },
         {
           "bytes": 12338,
@@ -258,151 +88,6 @@
     "ComfyUI-Trellis2": {
       "files": [
         {
-          "bytes": 21,
-          "path": ".git/HEAD",
-          "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80"
-        },
-        {
-          "bytes": 316,
-          "path": ".git/config",
-          "sha256": "de94ecc11417dc7895d7c6417ba4b486dac528964fa6c3f916c7599208721bce"
-        },
-        {
-          "bytes": 73,
-          "path": ".git/description",
-          "sha256": "85ab6c163d43a17ea9cf7788308bca1466f1b0a8d1cc92e26e9bf63da4062aee"
-        },
-        {
-          "bytes": 478,
-          "path": ".git/hooks/applypatch-msg.sample",
-          "sha256": "0223497a0b8b033aa58a3a521b8629869386cf7ab0e2f101963d328aa62193f7"
-        },
-        {
-          "bytes": 896,
-          "path": ".git/hooks/commit-msg.sample",
-          "sha256": "1f74d5e9292979b573ebd59741d46cb93ff391acdd083d340b94370753d92437"
-        },
-        {
-          "bytes": 4726,
-          "path": ".git/hooks/fsmonitor-watchman.sample",
-          "sha256": "e0549964e93897b519bd8e333c037e51fff0f88ba13e086a331592bf801fa1d0"
-        },
-        {
-          "bytes": 189,
-          "path": ".git/hooks/post-update.sample",
-          "sha256": "81765af2daef323061dcbc5e61fc16481cb74b3bac9ad8a174b186523586f6c5"
-        },
-        {
-          "bytes": 424,
-          "path": ".git/hooks/pre-applypatch.sample",
-          "sha256": "e15c5b469ea3e0a695bea6f2c82bcf8e62821074939ddd85b77e0007ff165475"
-        },
-        {
-          "bytes": 1649,
-          "path": ".git/hooks/pre-commit.sample",
-          "sha256": "57185b7b9f05239d7ab52db045f5b89eb31348d7b2177eab214f5eb872e1971b"
-        },
-        {
-          "bytes": 416,
-          "path": ".git/hooks/pre-merge-commit.sample",
-          "sha256": "d3825a70337940ebbd0a5c072984e13245920cdf8898bd225c8d27a6dfc9cb53"
-        },
-        {
-          "bytes": 1374,
-          "path": ".git/hooks/pre-push.sample",
-          "sha256": "ecce9c7e04d3f5dd9d8ada81753dd1d549a9634b26770042b58dda00217d086a"
-        },
-        {
-          "bytes": 4898,
-          "path": ".git/hooks/pre-rebase.sample",
-          "sha256": "4febce867790052338076f4e66cc47efb14879d18097d1d61c8261859eaaa7b3"
-        },
-        {
-          "bytes": 544,
-          "path": ".git/hooks/pre-receive.sample",
-          "sha256": "a4c3d2b9c7bb3fd8d1441c31bd4ee71a595d66b44fcf49ddb310252320169989"
-        },
-        {
-          "bytes": 1492,
-          "path": ".git/hooks/prepare-commit-msg.sample",
-          "sha256": "e9ddcaa4189fddd25ed97fc8c789eca7b6ca16390b2392ae3276f0c8e1aa4619"
-        },
-        {
-          "bytes": 2783,
-          "path": ".git/hooks/push-to-checkout.sample",
-          "sha256": "a53d0741798b287c6dd7afa64aee473f305e65d3f49463bb9d7408ec3b12bf5f"
-        },
-        {
-          "bytes": 2308,
-          "path": ".git/hooks/sendemail-validate.sample",
-          "sha256": "44ebfc923dc5466bc009602f0ecf067b9c65459abfe8868ddc49b78e6ced7a92"
-        },
-        {
-          "bytes": 3650,
-          "path": ".git/hooks/update.sample",
-          "sha256": "8d5f2fa83e103cf08b57eaa67521df9194f45cbdbcb37da52ad586097a14d106"
-        },
-        {
-          "bytes": 33083,
-          "path": ".git/index",
-          "sha256": "8e4dcb7b17b27a2ad87cf9d3399ca369b9e97f25565b1a01f79dbd680da632c3"
-        },
-        {
-          "bytes": 240,
-          "path": ".git/info/exclude",
-          "sha256": "6671fe83b7a07c8932ee89164d1f2793b2318058eb8b98dc5c06ee0a5a3b0ec1"
-        },
-        {
-          "bytes": 204,
-          "path": ".git/logs/HEAD",
-          "sha256": "e28d64152ef9c33e7a3203c09146b289ba6856ae5f62d1ab08dd0d016e36eac1"
-        },
-        {
-          "bytes": 204,
-          "path": ".git/logs/refs/heads/main",
-          "sha256": "e28d64152ef9c33e7a3203c09146b289ba6856ae5f62d1ab08dd0d016e36eac1"
-        },
-        {
-          "bytes": 204,
-          "path": ".git/logs/refs/remotes/origin/HEAD",
-          "sha256": "e28d64152ef9c33e7a3203c09146b289ba6856ae5f62d1ab08dd0d016e36eac1"
-        },
-        {
-          "bytes": 10368,
-          "path": ".git/objects/pack/pack-6438bbbe4cd006c7a06629e0a5fbc67730a98463.idx",
-          "sha256": "c9d20b7fb99db4f7f5b067269b10ff2b4d02582a5b7ee917e8b2eb89bf4fecb2"
-        },
-        {
-          "bytes": 187853681,
-          "path": ".git/objects/pack/pack-6438bbbe4cd006c7a06629e0a5fbc67730a98463.pack",
-          "sha256": "ea02317b6dd7ef04a073bd058fdd18f147ebcccba17992182cecfafe99ac408b"
-        },
-        {
-          "bytes": 1380,
-          "path": ".git/objects/pack/pack-6438bbbe4cd006c7a06629e0a5fbc67730a98463.rev",
-          "sha256": "d87b81c7d6f4df5b5b8f1b49a84ba22a2fc2da8440e261b8163ac3273438e2e2"
-        },
-        {
-          "bytes": 112,
-          "path": ".git/packed-refs",
-          "sha256": "332eeec787c20e06ef98e63f7855a9ebc247c8b88b54a3c0986dc96e93b466aa"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/refs/heads/main",
-          "sha256": "6cb352f50244e43adba569975a40047380b4a81dac110afcec73bb41991b6baa"
-        },
-        {
-          "bytes": 30,
-          "path": ".git/refs/remotes/origin/HEAD",
-          "sha256": "2bb6a24aa0fc6c484100f5d51a29bbad841cd2c755f5d93faa204e5dbb4eb2b4"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/shallow",
-          "sha256": "6cb352f50244e43adba569975a40047380b4a81dac110afcec73bb41991b6baa"
-        },
-        {
           "bytes": 147,
           "path": ".gitignore",
           "sha256": "a84d9b033ff3f43cc402b0935443d004b9cf22433b4f83f5d825bec27e9ab24d"
@@ -421,16 +106,6 @@
           "bytes": 150,
           "path": "__init__.py",
           "sha256": "d85a5aac28032380ea8b1badad88038955cabc1dee2e65af71860e5d5f99abcc"
-        },
-        {
-          "bytes": 341,
-          "path": "__pycache__/__init__.cpython-311.pyc",
-          "sha256": "916966a227e5dc394800b88d97943c59ed43da5e2970212bed966dc629caf7cc"
-        },
-        {
-          "bytes": 402734,
-          "path": "__pycache__/nodes.cpython-311.pyc",
-          "sha256": "dfadb50a74cbd96408e79f88d7e48ef7615506c77111e9ea8cc3fdc14a311e0b"
         },
         {
           "bytes": 18961,
@@ -873,11 +548,6 @@
           "sha256": "b953c8a82e54705708a115dd0e53b7ca5ccf45b71517463a5e9b8e0de318ee43"
         },
         {
-          "bytes": 476,
-          "path": "trellis2/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "f3fb1f88db1805b9b2897111b7dd07d67bd7231c394aca4ce8942b1a907a5b8e"
-        },
-        {
           "bytes": 1742,
           "path": "trellis2/datasets/__init__.py",
           "sha256": "d6fee0dfb41d1ba93c7d1a8c7282f600ef7e5afddcddf46c935ca4cb1d45350a"
@@ -923,11 +593,6 @@
           "sha256": "07b4379d46eb68cf138bf6d36256ea34a59981906eae854f8e28a39bf4b60683"
         },
         {
-          "bytes": 3992,
-          "path": "trellis2/models/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "6f69a2121da2fb79597cafc501b0f2f40eccc4ebe9b3dbc1499335151bcbd329"
-        },
-        {
           "bytes": 6328,
           "path": "trellis2/models/sc_vaes/fdg_vae.py",
           "sha256": "1d267cdca119eb619674dc87bfccd8c5a1d90288739e2b8e08e6f497ac14ce9c"
@@ -958,44 +623,9 @@
           "sha256": "3959f1f36f17ecd59ba06b91c948ac85303a3aab7d572f6248a846bc50f68d0c"
         },
         {
-          "bytes": 10648,
-          "path": "trellis2/modules/__pycache__/image_feature_extractor.cpython-311.pyc",
-          "sha256": "df074edcf51f862f8e06e691b96eb18c4aff31297a30c8f166d75aebd6863b51"
-        },
-        {
           "bytes": 138,
           "path": "trellis2/modules/attention/__init__.py",
           "sha256": "68d1195489c1d4d9790d3bd5788877173eb2713ed8d61e3e9ab6448f2ae4b055"
-        },
-        {
-          "bytes": 407,
-          "path": "trellis2/modules/attention/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "19234dced044aa3170cd53b60417333cb9b1751f5e3c3637934b316f359f297e"
-        },
-        {
-          "bytes": 1285,
-          "path": "trellis2/modules/attention/__pycache__/config.cpython-311.pyc",
-          "sha256": "4a72459f8e4f68c7bf2abf60e3f9c0f7d6e66ee4fd00a16be3d97ecf40f92d01"
-        },
-        {
-          "bytes": 8489,
-          "path": "trellis2/modules/attention/__pycache__/full_attn.cpython-311.pyc",
-          "sha256": "a6ed73b0ca715c62877464330e817fa3a9d3a12b6a9a5f48311c8afd7de3ce05"
-        },
-        {
-          "bytes": 6762,
-          "path": "trellis2/modules/attention/__pycache__/modules.cpython-311.pyc",
-          "sha256": "717fd2328e3de1c6981cf2832a48ca6ff11e8e561f5b4a4a721956caf0107460"
-        },
-        {
-          "bytes": 5980,
-          "path": "trellis2/modules/attention/__pycache__/proj_attention.cpython-311.pyc",
-          "sha256": "e9c7b0087f43d1c4acbe6d69ea78da09c5142f239cd0537594d0ffa391f3f237"
-        },
-        {
-          "bytes": 4338,
-          "path": "trellis2/modules/attention/__pycache__/rope.cpython-311.pyc",
-          "sha256": "b9c64920675b4be0ab19ab92215680d42e31183da013a73b9186773f59b80c07"
         },
         {
           "bytes": 756,
@@ -1036,21 +666,6 @@
           "bytes": 2303,
           "path": "trellis2/modules/sparse/__init__.py",
           "sha256": "7bb5f88b769568fc59fd07d208d44c58d2a3a7e22609da6dcb8de573fe1138e7"
-        },
-        {
-          "bytes": 2980,
-          "path": "trellis2/modules/sparse/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "30bb6567f32fec33b46b6735a9eac481a8b2a94dd298c89336928d8c951d94f9"
-        },
-        {
-          "bytes": 57795,
-          "path": "trellis2/modules/sparse/__pycache__/basic.cpython-311.pyc",
-          "sha256": "f59a31b30bb6361cfd420e45fb8ed4ebd924501c1ad8523d50ff4ab1bbcded58"
-        },
-        {
-          "bytes": 1825,
-          "path": "trellis2/modules/sparse/__pycache__/config.cpython-311.pyc",
-          "sha256": "cdf447429ee5683fab0840b37a561f75245384f4ae292e1e18182e8fe69037a3"
         },
         {
           "bytes": 109,
@@ -1198,21 +813,6 @@
           "sha256": "88946215d43bc6e8c095b40dc3de9ea76bb4fb4d175d0228829ec865bb790ba9"
         },
         {
-          "bytes": 2699,
-          "path": "trellis2/pipelines/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "f27705112f2b36882da35c2171eb6a32432c1a8f1056c0b35390b3882f99b036"
-        },
-        {
-          "bytes": 3927,
-          "path": "trellis2/pipelines/__pycache__/base.cpython-311.pyc",
-          "sha256": "986a2a99247d9f2a77bd6ed8b9cd703a13397ab8fb5eda196ac9cce49d419c15"
-        },
-        {
-          "bytes": 187215,
-          "path": "trellis2/pipelines/__pycache__/trellis2_image_to_3d.cpython-311.pyc",
-          "sha256": "ad769c950d94a58026dd16916a5d31f5a5b77df53f187e48ff7f1de0543cb4f8"
-        },
-        {
           "bytes": 2285,
           "path": "trellis2/pipelines/base.py",
           "sha256": "1081dfc48e112d00653ae45f3ed2a3bbee3d82e3926e701c059978e519edd917"
@@ -1228,44 +828,9 @@
           "sha256": "141567eceee1c12c9241bcea1cfa5a6c352a888d3e6946405abaa52ed4e4e271"
         },
         {
-          "bytes": 3366,
-          "path": "trellis2/pipelines/rembg/__pycache__/BiRefNet.cpython-311.pyc",
-          "sha256": "ba8f595cd9d8a9c36c152ec23b76e922d22d556cd2dd3400073a1a1a30bf4e52"
-        },
-        {
-          "bytes": 240,
-          "path": "trellis2/pipelines/rembg/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "f71fa8096308bff7b8f941c4ae8355578352d2f0f961538aac76e13dbb0b9cb3"
-        },
-        {
           "bytes": 676,
           "path": "trellis2/pipelines/samplers/__init__.py",
           "sha256": "81174e88221aea4b3d078846cba5c01f45d885ee2ae2240974ec28badc88a076"
-        },
-        {
-          "bytes": 1194,
-          "path": "trellis2/pipelines/samplers/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "a4509d3bfe2a745ab49fe5719ba59462eaa46abdf9c9f2a28793444592a05ab8"
-        },
-        {
-          "bytes": 831,
-          "path": "trellis2/pipelines/samplers/__pycache__/base.cpython-311.pyc",
-          "sha256": "0869401480ada54757741ea92af04b1b342424cd28a3dc9106fb6ab0643bc526"
-        },
-        {
-          "bytes": 2248,
-          "path": "trellis2/pipelines/samplers/__pycache__/classifier_free_guidance_mixin.cpython-311.pyc",
-          "sha256": "99e5cb43ef417bcebece55db5d6a5c1e78bdf7c1ce833299f3e8385ed9905825"
-        },
-        {
-          "bytes": 48600,
-          "path": "trellis2/pipelines/samplers/__pycache__/flow_euler.cpython-311.pyc",
-          "sha256": "300e6c341da38d6633c2384164616a53ae15beef49f0c97b1b014ef1cb7920f7"
-        },
-        {
-          "bytes": 1273,
-          "path": "trellis2/pipelines/samplers/__pycache__/guidance_interval_mixin.cpython-311.pyc",
-          "sha256": "df65b1bb2f6e59fd61f473e1097ded478a123f44cef243dff7a7f616a8a27bd6"
         },
         {
           "bytes": 305,
@@ -1303,11 +868,6 @@
           "sha256": "53d28a650ef53022270d4a6e9e4a8f66714b1cf8edef0b1d7303e1eb8290a576"
         },
         {
-          "bytes": 1576,
-          "path": "trellis2/renderers/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "3892407494fb37df944cce44da570c05bfc6579406633756be59aeead0ebba3c"
-        },
-        {
           "bytes": 24597,
           "path": "trellis2/renderers/mesh_renderer.py",
           "sha256": "b09c89073e1f3c80812af6ff674a7a53e2964f04bbfbb692c6708b6b2acb9c94"
@@ -1328,24 +888,9 @@
           "sha256": "861585d0d741e2cb592cef0d252ccc08fe414356fb44f7e84a79185eed841d28"
         },
         {
-          "bytes": 1513,
-          "path": "trellis2/representations/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "5f0635bae9009af89f785be9438b29aff971878b50bf5c4ceb8ae144c82e8195"
-        },
-        {
           "bytes": 129,
           "path": "trellis2/representations/mesh/__init__.py",
           "sha256": "8c029bd5340eccdb86b43df2070e078b80f642177a2134f1b9996f756fe40722"
-        },
-        {
-          "bytes": 469,
-          "path": "trellis2/representations/mesh/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "7b4ab376566ffe19c2b5c06126e6bc1c1a05a13bf8465b080354e2006c94f6b2"
-        },
-        {
-          "bytes": 16712,
-          "path": "trellis2/representations/mesh/__pycache__/base.cpython-311.pyc",
-          "sha256": "422cb3549470d841183d29e84fa04aa1c4de7332416108e3a2b8546a77bd01ed"
         },
         {
           "bytes": 9964,
@@ -1358,16 +903,6 @@
           "sha256": "f3282f1059f0aa66d8490b7c37b1eef7079c94eef9fbe4c2d8e4ed730ab495dd"
         },
         {
-          "bytes": 268,
-          "path": "trellis2/representations/voxel/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "49ece0f518085be49022bf481e1053e97d080924c4d514fb4c58264d482f7624"
-        },
-        {
-          "bytes": 3539,
-          "path": "trellis2/representations/voxel/__pycache__/voxel_model.cpython-311.pyc",
-          "sha256": "4fb50d3b81882e9235e150dbdc7f788862464be1c8bad26ceff37ca2e2a55efd"
-        },
-        {
           "bytes": 1586,
           "path": "trellis2/representations/voxel/voxel_model.py",
           "sha256": "a0fedc3d7f870139236ff17ff8dbf29392dcb006930de7b94a280f6087a6ce37"
@@ -1378,11 +913,6 @@
           "sha256": "89081e15c64c61328300ad1e8a10024d300431359ffad47aab38115d45ba7908"
         },
         {
-          "bytes": 2641,
-          "path": "trellis2/trainers/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "0e46efe520a067a33af0c36be8d2d8cb62d5c492fa1b55b160bb02dfaf9ac112"
-        },
-        {
           "bytes": 41018,
           "path": "trellis2/trainers/basic.py",
           "sha256": "3ccae80d1eff630d920e26ad5326b2cf47e046e28c1a645da3620f82859fd291"
@@ -1391,11 +921,6 @@
           "bytes": 13984,
           "path": "trellis2/trainers/flow_matching/flow_matching.py",
           "sha256": "7819c20703d11d896d8f97eeaa3e7327f8948309def8e9152eda8188a4fff7d3"
-        },
-        {
-          "bytes": 97878,
-          "path": "trellis2/trainers/flow_matching/mixins/__pycache__/image_conditioned_proj.cpython-311.pyc",
-          "sha256": "33954dd03d397fd7d51f65d5e4a0b1120cbcb6c6c906b4403a5a273564f1c930"
         },
         {
           "bytes": 2408,
@@ -1446,16 +971,6 @@
           "bytes": 0,
           "path": "trellis2/utils/__init__.py",
           "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        },
-        {
-          "bytes": 197,
-          "path": "trellis2/utils/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "4d6778211744688c50249c337e8802bc1f462dabe82b964b420ac2602d1f0de3"
-        },
-        {
-          "bytes": 4993,
-          "path": "trellis2/utils/__pycache__/dist_utils.cpython-311.pyc",
-          "sha256": "22fdde4ec1094651eaf62314e57ab06f9923bdc286fb7b9632886fd6f8be2b86"
         },
         {
           "bytes": 1947,
@@ -1651,507 +1166,12 @@
           "bytes": 8593,
           "path": "vggt/vggt/utils/visual_track.py",
           "sha256": "80a3fedef9674d71811aa1bfd6db25af12112f00194f5c71ac79a1e2afbc30d6"
-        },
-        {
-          "bytes": 4105803,
-          "path": "wheels/Linux/Torch2110/cumesh-1.0-cp313-cp313-linux_x86_64.whl",
-          "sha256": "60bf02cb02241ba3c942842b18494a43c9337b1bdf46def125b8c11670febadb"
-        },
-        {
-          "bytes": 379647,
-          "path": "wheels/Linux/Torch2110/flex_gemm-1.0.0-cp313-cp313-linux_x86_64.whl",
-          "sha256": "088acf0a7d6207eedfc60afa5a887ce4eebe1af71cba97320686f575fd150cd6"
-        },
-        {
-          "bytes": 2889208,
-          "path": "wheels/Linux/Torch2110/nvdiffrast-0.4.0-cp313-cp313-linux_x86_64.whl",
-          "sha256": "7432379e67596c45850394b416d7fd9d851dfeccd15336a6f8fd72c7beb5a131"
-        },
-        {
-          "bytes": 1334866,
-          "path": "wheels/Linux/Torch2110/nvdiffrec_render-0.0.0-cp313-cp313-linux_x86_64.whl",
-          "sha256": "aecccdea1f59acccf4936da9079bb54be7be0d70225e742eeb2914ec12610635"
-        },
-        {
-          "bytes": 377026,
-          "path": "wheels/Linux/Torch2110/o_voxel-0.0.1-cp313-cp313-linux_x86_64.whl",
-          "sha256": "a6b17a70a63cdb3cb851df3189b58305763ac3f0bd74d5e9c8b3c9789dc2585a"
-        },
-        {
-          "bytes": 15257651,
-          "path": "wheels/Linux/Torch270/cumesh-1.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "b515c2a2703e8e39dc5d1485c8e28b6754e0c40506f7da002c475f2455b6ed89"
-        },
-        {
-          "bytes": 4607198,
-          "path": "wheels/Linux/Torch270/custom_rasterizer-0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "ec1454286df9a6312f5ff14e312de64b4461bfafb8a48472a2ab5472193cdbe2"
-        },
-        {
-          "bytes": 3015079,
-          "path": "wheels/Linux/Torch270/flex_gemm-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "63ebe410b623f24d718358feb64c90413dba2ec2d30ff3d4803413146965c96d"
-        },
-        {
-          "bytes": 15689443,
-          "path": "wheels/Linux/Torch270/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "14b598ba5c7267ec817268ef2e881f4fce6a65074a5faa8517901197dbfec9dc"
-        },
-        {
-          "bytes": 331071,
-          "path": "wheels/Linux/Torch270/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "952f053c03c5828508658155b042fe7710951813e006d2d73facbd0412cbba68"
-        },
-        {
-          "bytes": 15849692,
-          "path": "wheels/Linux/Torch291/cumesh-1.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "27668741afab474db8c1029512c3461230bc5673b8eec543abac04bd8d6940c1"
-        },
-        {
-          "bytes": 4877230,
-          "path": "wheels/Linux/Torch291/custom_rasterizer-0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "a081fa6d072f1ab0d19cb15942cbd85706c4729ee10da6f5f8382d2e90290103"
-        },
-        {
-          "bytes": 231154,
-          "path": "wheels/Linux/Torch291/flex_gemm-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "e4275dd544ca0a32138ce7175d748fe05ec738d730e628ca3b8b3e6d12070cd3"
-        },
-        {
-          "bytes": 1194302,
-          "path": "wheels/Linux/Torch291/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "a7324115048057d0fe2e16a19cfa7da5eea9619ffb23e3b856f08a8268feded2"
-        },
-        {
-          "bytes": 934170,
-          "path": "wheels/Linux/Torch291/nvdiffrec_render-0.0.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "ae1fbb1d90d98ac9c7ccda4389c539d8569f3c47209aa366ddacbed2f9ba613e"
-        },
-        {
-          "bytes": 290030,
-          "path": "wheels/Linux/Torch291/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "bcea5e9939c64d2eb69f1b7825746598257d1056bf07e5a2aeb244e9fee77ec2"
-        },
-        {
-          "bytes": 2254048,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/cumesh-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "256d64699624932735f74efb512df44c3d0e49656d8b1eae76b1872103d76fde"
-        },
-        {
-          "bytes": 2256360,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/cumesh-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "43893befaaadb9efa7b6e6eecfc859ecddc9df648a9447ac60bd5b0c12d7e3a3"
-        },
-        {
-          "bytes": 2256516,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/cumesh-0.0.1-cp313-cp313-win_amd64.whl",
-          "sha256": "6e4d84c592d18e65fd31647d65bc83d798a1cef6ef967a4c9ff6472bdc046c7e"
-        },
-        {
-          "bytes": 145280,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/custom_rasterizer-0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "07f246ebf3d9d3b5571280d6c25bd86ebb5ddb3b8777a73f155d0eb2f977a66e"
-        },
-        {
-          "bytes": 146306,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "81212690bd9a9ffd91dc521e8d903696d46d60dcd18e0beccf5895dfd0163122"
-        },
-        {
-          "bytes": 146339,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/custom_rasterizer-0.1-cp313-cp313-win_amd64.whl",
-          "sha256": "4c32cc79c75714323283c98190467162e1b75b2e681ed9f930b13d0e5df8a30f"
-        },
-        {
-          "bytes": 412327,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/dcx_pkg-0.0.1-cp313-cp313-win_amd64.whl",
-          "sha256": "a0498bd402c91016d979d740531924d8d0771332be80da48d169cf84d68e3221"
-        },
-        {
-          "bytes": 256004,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/flex_gemm-1.0.0-cp311-cp311-win_amd64.whl",
-          "sha256": "f3512ff0a4546ae35dc4a75cafdfbd24987073128af4b76b6c6f4fa457b1bbdd"
-        },
-        {
-          "bytes": 256780,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/flex_gemm-1.0.0-cp312-cp312-win_amd64.whl",
-          "sha256": "4e1ea85d40d31f42d12927abe95a4154fa58b7c843c0de62a39b8fd659587667"
-        },
-        {
-          "bytes": 256699,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/flex_gemm-1.0.0-cp313-cp313-win_amd64.whl",
-          "sha256": "9d606a979bbc935ff5a0abf54b4cabdabc0c202e6812dd5986b9210652209d5d"
-        },
-        {
-          "bytes": 15094062,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/natten-0.21.6-cp313-cp313-win_amd64.whl",
-          "sha256": "cdda1071ef773ebb73dceef63363c6a92eabb0459f56876ed1c2252bf806a172"
-        },
-        {
-          "bytes": 985731,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/nvdiffrast-0.4.0-cp311-cp311-win_amd64.whl",
-          "sha256": "706be3e52596cff90882276a938d7c743be21de2414c9a467bb287ee59b4341b"
-        },
-        {
-          "bytes": 986805,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/nvdiffrast-0.4.0-cp312-cp312-win_amd64.whl",
-          "sha256": "92f2fe5d1a7cca9bb763438a3330a541e85d8ee310172b240c96bbe1f543c600"
-        },
-        {
-          "bytes": 986807,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/nvdiffrast-0.4.0-cp313-cp313-win_amd64.whl",
-          "sha256": "eb563c75bcc3e5c37503fc82d1534dcd8f3a102d0e3a46e7c65d957a827bd81f"
-        },
-        {
-          "bytes": 882432,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/nvdiffrec_render-0.0.0-cp313-cp313-win_amd64.whl",
-          "sha256": "1019d2b7750c6f624816fdd38792381c8bc90035cdeafad8c15872cea27f44aa"
-        },
-        {
-          "bytes": 255625,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/o_voxel-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "3971449091eeb9c93c7f64f711015948f3d1b636cefbf0d666459d0a601b0d26"
-        },
-        {
-          "bytes": 256727,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/o_voxel-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "45b4b4fc82769963ebac0ec7a91ebe5181aa7eb74e7b2ed82311f924c448d833"
-        },
-        {
-          "bytes": 256722,
-          "path": "wheels/Windows/Torch2100/CUDA 13.1/o_voxel-0.0.1-cp313-cp313-win_amd64.whl",
-          "sha256": "529f65857450d849a32843e164b4669bf4d560f2024c252d623f039ebab476ce"
-        },
-        {
-          "bytes": 3355484,
-          "path": "wheels/Windows/Torch2100/cumesh-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "fa3e1601590942c846fd46d6a4e3606f8a74e70e0cf1300655d58c2b69201db6"
-        },
-        {
-          "bytes": 3357671,
-          "path": "wheels/Windows/Torch2100/cumesh-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "0cb720dc313ad2e8bb05947e347d602b4ad37ca1a4f68f88e1dd975a65c742d2"
-        },
-        {
-          "bytes": 139377,
-          "path": "wheels/Windows/Torch2100/custom_rasterizer-0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "eed72a2fda2d5de093480f4330a63b1cf4ec226d1ce5a06cb6f370d7851ffb42"
-        },
-        {
-          "bytes": 140453,
-          "path": "wheels/Windows/Torch2100/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "26e84638083e5a7a484479720bb852842a8767a13d88e8c8326dc87b4035f48d"
-        },
-        {
-          "bytes": 247156,
-          "path": "wheels/Windows/Torch2100/flex_gemm-1.0.0-cp311-cp311-win_amd64.whl",
-          "sha256": "dc4ff5fb2967ed712aaef5c5748e4a10838b8416cac0bf9bafb803af53de9945"
-        },
-        {
-          "bytes": 248042,
-          "path": "wheels/Windows/Torch2100/flex_gemm-1.0.0-cp312-cp312-win_amd64.whl",
-          "sha256": "bf1e81566a1944c2b4434bcac35b6ef5126be075727e7efefd6d315ce4629b46"
-        },
-        {
-          "bytes": 1015577,
-          "path": "wheels/Windows/Torch2100/nvdiffrast-0.4.0-cp311-cp311-win_amd64.whl",
-          "sha256": "73261e8e2d851cdd012a0d5d5a69d8a0a4dead064ed17667105285d6988e8c22"
-        },
-        {
-          "bytes": 1016528,
-          "path": "wheels/Windows/Torch2100/nvdiffrast-0.4.0-cp312-cp312-win_amd64.whl",
-          "sha256": "fd4bea8f19b79b830cfaf938f795a9d7d29c1f8c4ffd01cd221688f144d3b2f1"
-        },
-        {
-          "bytes": 246946,
-          "path": "wheels/Windows/Torch2100/o_voxel-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "9c0f45f536d3e672dabffe51a1366112dceb534c4c48296ce670bc7897d7aecc"
-        },
-        {
-          "bytes": 248051,
-          "path": "wheels/Windows/Torch2100/o_voxel-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "c9427766cc80c858cb9cbff0bb86120e732cef62d1ef830c17c651d47b6d6f61"
-        },
-        {
-          "bytes": 3328034,
-          "path": "wheels/Windows/Torch270/cumesh-1.0-cp311-cp311-win_amd64.whl",
-          "sha256": "f6ec70f31fa24ebef0026ea5d622fce4314e22e2c56979219598fdd6e4df3b28"
-        },
-        {
-          "bytes": 3329294,
-          "path": "wheels/Windows/Torch270/cumesh-1.0-cp312-cp312-win_amd64.whl",
-          "sha256": "ea5e692129920a9933067d6d2e275a2dcc5b8b647a5d23b93331d93882c33263"
-        },
-        {
-          "bytes": 129441,
-          "path": "wheels/Windows/Torch270/custom_rasterizer-0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "b0c79ebf80f27395d5c4a962f4bcaf1f18069aecc9b4b5d8397e340973e58d94"
-        },
-        {
-          "bytes": 129690,
-          "path": "wheels/Windows/Torch270/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "a8c61e84a2e97f745dfc8e560861cd8afd4c8f99fe992681c85e99909cca3b48"
-        },
-        {
-          "bytes": 216174,
-          "path": "wheels/Windows/Torch270/flex_gemm-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "3a1b8ef109735cc8f19729a007abb48b9a91815f350bc10cc513f5c7e27608f2"
-        },
-        {
-          "bytes": 216717,
-          "path": "wheels/Windows/Torch270/flex_gemm-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "49d7b759b98cd3a3c52ed0a879a4e2ec584f231b83b3f6549cb31ad3bfe8b2ec"
-        },
-        {
-          "bytes": 1007822,
-          "path": "wheels/Windows/Torch270/nvdiffrast-0.4.0-cp311-cp311-win_amd64.whl",
-          "sha256": "6d273cc912143a306389ec7b5e0fa44efbe45ea7577f86d8f13ce6b209c56c3e"
-        },
-        {
-          "bytes": 1008225,
-          "path": "wheels/Windows/Torch270/nvdiffrast-0.4.0-cp312-cp312-win_amd64.whl",
-          "sha256": "10414fab618c0d1266d85f3d24050e46e78ff5990c3612dd694fc2e8c417b130"
-        },
-        {
-          "bytes": 872418,
-          "path": "wheels/Windows/Torch270/nvdiffrec_render-0.0.0-cp311-cp311-win_amd64.whl",
-          "sha256": "c0e4bf4ea6622ddff0eea0ca8b9be75a48318db62a7184891bcb0f1da65d1f8c"
-        },
-        {
-          "bytes": 873115,
-          "path": "wheels/Windows/Torch270/nvdiffrec_render-0.0.0-cp312-cp312-win_amd64.whl",
-          "sha256": "ceda18461c5af937465432264c4ec696266d3a3d40bab7ba9d24b69a89bcad39"
-        },
-        {
-          "bytes": 236461,
-          "path": "wheels/Windows/Torch270/o_voxel-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "da17f251f05ea31c1d0ad2fa3e4b7e025463cb9a12a66fb8ddb3b28634ad1636"
-        },
-        {
-          "bytes": 240861,
-          "path": "wheels/Windows/Torch270/o_voxel-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "70d29c7cc3f08707bb1fcd729fe3cd1c67c63b59aa34c512dbb45e0d9b9faf3f"
-        },
-        {
-          "bytes": 30308610,
-          "path": "wheels/Windows/Torch280/Blackwell/natten-0.21.6-cp312-cp312-win_amd64.whl",
-          "sha256": "546e6365ceb05c1f32419c73a2175fedea04920e1cd63cbf6c45e3e4676aec10"
-        },
-        {
-          "bytes": 3327975,
-          "path": "wheels/Windows/Torch280/cumesh-1.0-cp311-cp311-win_amd64.whl",
-          "sha256": "d1ed72dfb2815776812bd634c175885bf373ae585306a5b819dc191041c1f024"
-        },
-        {
-          "bytes": 3329339,
-          "path": "wheels/Windows/Torch280/cumesh-1.0-cp312-cp312-win_amd64.whl",
-          "sha256": "fc5124db900a883d3b48e031bcaeca7d07f500b9935dcb40b2cab6b365126de4"
-        },
-        {
-          "bytes": 129446,
-          "path": "wheels/Windows/Torch280/custom_rasterizer-0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "6ab906e7883805d6d890b408b2070d0140d930212f86ac435988cc33d90d09da"
-        },
-        {
-          "bytes": 129694,
-          "path": "wheels/Windows/Torch280/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "d2563197d9c6ceb49913803b8eb4936413b607ff0cc632e742f06893e790f493"
-        },
-        {
-          "bytes": 216157,
-          "path": "wheels/Windows/Torch280/flex_gemm-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "71658a676bfc8e7d7b15550a4a502c759e6f315a064cb990a0235d1d1dd2d9ad"
-        },
-        {
-          "bytes": 216729,
-          "path": "wheels/Windows/Torch280/flex_gemm-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "fa0da34b7b1baa5e88397208ccc8a70b28d24567b0f95a4545cfef217a01f004"
-        },
-        {
-          "bytes": 27162252,
-          "path": "wheels/Windows/Torch280/natten-0.21.6-cp312-cp312-win_amd64.whl",
-          "sha256": "1ba8ca20697ffec8ab8e853971f166e72a1c3b6aa274eee59bfa61c096f84451"
-        },
-        {
-          "bytes": 1007924,
-          "path": "wheels/Windows/Torch280/nvdiffrast-0.4.0-cp311-cp311-win_amd64.whl",
-          "sha256": "7362a491d8012f3cd4b9097b029fc97161dbdf965a0658be313fbb8a64dfa3f0"
-        },
-        {
-          "bytes": 1008274,
-          "path": "wheels/Windows/Torch280/nvdiffrast-0.4.0-cp312-cp312-win_amd64.whl",
-          "sha256": "e19fd7a34ce07cd0b5b7ecb6f79d956149ea4d9bdd83bf9ece9e77e13947f208"
-        },
-        {
-          "bytes": 872409,
-          "path": "wheels/Windows/Torch280/nvdiffrec_render-0.0.0-cp311-cp311-win_amd64.whl",
-          "sha256": "2bc74423d15cce8dc7ee2db3741e6cc71e700f485cb51fd86f26c53b2755cab1"
-        },
-        {
-          "bytes": 873055,
-          "path": "wheels/Windows/Torch280/nvdiffrec_render-0.0.0-cp312-cp312-win_amd64.whl",
-          "sha256": "4318a7c0051ce6f2d7be3ca0a8076210049c3fd7ee24da391e558b0516c1325e"
-        },
-        {
-          "bytes": 240312,
-          "path": "wheels/Windows/Torch280/o_voxel-0.0.1-cp311-cp311-win_amd64.whl",
-          "sha256": "531e370e7768d32a438ca7ebbdc5d7644cb3b9c4838f2539c6768dc464cb3145"
-        },
-        {
-          "bytes": 240859,
-          "path": "wheels/Windows/Torch280/o_voxel-0.0.1-cp312-cp312-win_amd64.whl",
-          "sha256": "b9cb2d30af62e8f1f970a5bd64052b8644f5ff2c87a644ab250872cfaff1f2e4"
         }
       ],
       "git_head_info_only": "b0e84c0f29857a444e8bcb5b9be2ea218e96efd0"
     },
     "ComfyUI-Trellis2-GGUF": {
       "files": [
-        {
-          "bytes": 21,
-          "path": ".git/HEAD",
-          "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80"
-        },
-        {
-          "bytes": 317,
-          "path": ".git/config",
-          "sha256": "5a8e54f7556a7ef9465a7aceb5e4523040f93144eaedaaba0589718a203b2a07"
-        },
-        {
-          "bytes": 73,
-          "path": ".git/description",
-          "sha256": "85ab6c163d43a17ea9cf7788308bca1466f1b0a8d1cc92e26e9bf63da4062aee"
-        },
-        {
-          "bytes": 478,
-          "path": ".git/hooks/applypatch-msg.sample",
-          "sha256": "0223497a0b8b033aa58a3a521b8629869386cf7ab0e2f101963d328aa62193f7"
-        },
-        {
-          "bytes": 896,
-          "path": ".git/hooks/commit-msg.sample",
-          "sha256": "1f74d5e9292979b573ebd59741d46cb93ff391acdd083d340b94370753d92437"
-        },
-        {
-          "bytes": 4726,
-          "path": ".git/hooks/fsmonitor-watchman.sample",
-          "sha256": "e0549964e93897b519bd8e333c037e51fff0f88ba13e086a331592bf801fa1d0"
-        },
-        {
-          "bytes": 189,
-          "path": ".git/hooks/post-update.sample",
-          "sha256": "81765af2daef323061dcbc5e61fc16481cb74b3bac9ad8a174b186523586f6c5"
-        },
-        {
-          "bytes": 424,
-          "path": ".git/hooks/pre-applypatch.sample",
-          "sha256": "e15c5b469ea3e0a695bea6f2c82bcf8e62821074939ddd85b77e0007ff165475"
-        },
-        {
-          "bytes": 1649,
-          "path": ".git/hooks/pre-commit.sample",
-          "sha256": "57185b7b9f05239d7ab52db045f5b89eb31348d7b2177eab214f5eb872e1971b"
-        },
-        {
-          "bytes": 416,
-          "path": ".git/hooks/pre-merge-commit.sample",
-          "sha256": "d3825a70337940ebbd0a5c072984e13245920cdf8898bd225c8d27a6dfc9cb53"
-        },
-        {
-          "bytes": 1374,
-          "path": ".git/hooks/pre-push.sample",
-          "sha256": "ecce9c7e04d3f5dd9d8ada81753dd1d549a9634b26770042b58dda00217d086a"
-        },
-        {
-          "bytes": 4898,
-          "path": ".git/hooks/pre-rebase.sample",
-          "sha256": "4febce867790052338076f4e66cc47efb14879d18097d1d61c8261859eaaa7b3"
-        },
-        {
-          "bytes": 544,
-          "path": ".git/hooks/pre-receive.sample",
-          "sha256": "a4c3d2b9c7bb3fd8d1441c31bd4ee71a595d66b44fcf49ddb310252320169989"
-        },
-        {
-          "bytes": 1492,
-          "path": ".git/hooks/prepare-commit-msg.sample",
-          "sha256": "e9ddcaa4189fddd25ed97fc8c789eca7b6ca16390b2392ae3276f0c8e1aa4619"
-        },
-        {
-          "bytes": 2783,
-          "path": ".git/hooks/push-to-checkout.sample",
-          "sha256": "a53d0741798b287c6dd7afa64aee473f305e65d3f49463bb9d7408ec3b12bf5f"
-        },
-        {
-          "bytes": 2308,
-          "path": ".git/hooks/sendemail-validate.sample",
-          "sha256": "44ebfc923dc5466bc009602f0ecf067b9c65459abfe8868ddc49b78e6ced7a92"
-        },
-        {
-          "bytes": 3650,
-          "path": ".git/hooks/update.sample",
-          "sha256": "8d5f2fa83e103cf08b57eaa67521df9194f45cbdbcb37da52ad586097a14d106"
-        },
-        {
-          "bytes": 15678,
-          "path": ".git/index",
-          "sha256": "3de038b1c7153485b8cb483a4d247d42077f6254855f11ad0e46e87e832e6a00"
-        },
-        {
-          "bytes": 240,
-          "path": ".git/info/exclude",
-          "sha256": "6671fe83b7a07c8932ee89164d1f2793b2318058eb8b98dc5c06ee0a5a3b0ec1"
-        },
-        {
-          "bytes": 205,
-          "path": ".git/logs/HEAD",
-          "sha256": "abd6c0f1327119fdfe27f6f68b53c81f2ac7883b0fd8446449f5d686b3b635d8"
-        },
-        {
-          "bytes": 205,
-          "path": ".git/logs/refs/heads/main",
-          "sha256": "abd6c0f1327119fdfe27f6f68b53c81f2ac7883b0fd8446449f5d686b3b635d8"
-        },
-        {
-          "bytes": 205,
-          "path": ".git/logs/refs/remotes/origin/HEAD",
-          "sha256": "abd6c0f1327119fdfe27f6f68b53c81f2ac7883b0fd8446449f5d686b3b635d8"
-        },
-        {
-          "bytes": 5748,
-          "path": ".git/objects/pack/pack-9f2eda7d97f249a2d02495eaadfe0b08c9ceaceb.idx",
-          "sha256": "dce7101a70989faef9e890e0d7d0eeab528c51853856d75de71ee4cf6754998a"
-        },
-        {
-          "bytes": 52786027,
-          "path": ".git/objects/pack/pack-9f2eda7d97f249a2d02495eaadfe0b08c9ceaceb.pack",
-          "sha256": "c0ba64fe0803ac8253fa77bb0781d7bb7a5de4c1ef29fe30272e0009182a21b1"
-        },
-        {
-          "bytes": 720,
-          "path": ".git/objects/pack/pack-9f2eda7d97f249a2d02495eaadfe0b08c9ceaceb.rev",
-          "sha256": "eb295db060c3dd1dad785f90780f52bcecc3e24dafcd6c16b028049932079921"
-        },
-        {
-          "bytes": 112,
-          "path": ".git/packed-refs",
-          "sha256": "1bd8e15faa5304727731d0394a5528f67567d010ab8afd56c58a5407287feca0"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/refs/heads/main",
-          "sha256": "d2dedbb689f8d5f5632ca3a8190db61c57d5967b03641fad49eabbea426765eb"
-        },
-        {
-          "bytes": 30,
-          "path": ".git/refs/remotes/origin/HEAD",
-          "sha256": "2bb6a24aa0fc6c484100f5d51a29bbad841cd2c755f5d93faa204e5dbb4eb2b4"
-        },
-        {
-          "bytes": 41,
-          "path": ".git/shallow",
-          "sha256": "d2dedbb689f8d5f5632ca3a8190db61c57d5967b03641fad49eabbea426765eb"
-        },
         {
           "bytes": 204,
           "path": ".gitignore",
@@ -2171,26 +1191,6 @@
           "bytes": 8737,
           "path": "__init__.py",
           "sha256": "27af082f6066967ea85ac9bb02c05b089216fabd957cf46c5049eac40b829ee3"
-        },
-        {
-          "bytes": 11311,
-          "path": "__pycache__/__init__.cpython-311.pyc",
-          "sha256": "6a89902d324a99b66484497a8623ff4de38c764d8c150e03b630e765144f5960"
-        },
-        {
-          "bytes": 17349,
-          "path": "__pycache__/model_manager.cpython-311.pyc",
-          "sha256": "defb7af86cdb24ce93391e9c2cc3403054da1f0500342aa556d1b93f8a4b6ad8"
-        },
-        {
-          "bytes": 204011,
-          "path": "__pycache__/nodes.cpython-311.pyc",
-          "sha256": "ac6d23513dbd47673bae70ef1594ca92cc6f905bace1b6e190b534c346c440b8"
-        },
-        {
-          "bytes": 1842,
-          "path": "__pycache__/prestartup_script.cpython-311.pyc",
-          "sha256": "21b10972d1d132e0fa85bcab4df4b303d03ce8fd7fa0466506415d3bbdfb7bae"
         },
         {
           "bytes": 9710,
@@ -2313,11 +1313,6 @@
           "sha256": "b953c8a82e54705708a115dd0e53b7ca5ccf45b71517463a5e9b8e0de318ee43"
         },
         {
-          "bytes": 486,
-          "path": "trellis2_gguf/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "9b9c630c4483d21bc19a077d570bdbdbbb75dd9a95ca3a204818e0c4474bedee"
-        },
-        {
           "bytes": 1742,
           "path": "trellis2_gguf/datasets/__init__.py",
           "sha256": "d6fee0dfb41d1ba93c7d1a8c7282f600ef7e5afddcddf46c935ca4cb1d45350a"
@@ -2363,41 +1358,6 @@
           "sha256": "55bc223f91e23787e1f953441ce3d3a4cc914ecbd10711b1ac9690945cd49131"
         },
         {
-          "bytes": 22485,
-          "path": "trellis2_gguf/models/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "1652d2331c9421d0e7ba6289a73c033ff400f1ca69da2f47cdd612ef04ee26a9"
-        },
-        {
-          "bytes": 1939,
-          "path": "trellis2_gguf/models/__pycache__/sparse_elastic_mixin.cpython-311.pyc",
-          "sha256": "efbfcbf9e5d229a0fa44a25af84a37d206824b0fa51a63048174990017cb75c4"
-        },
-        {
-          "bytes": 23670,
-          "path": "trellis2_gguf/models/__pycache__/sparse_structure_flow.cpython-311.pyc",
-          "sha256": "3d1a15f1892b867f9b2ed50f991595cd96f06859298c3c66bb0972f067f6ab14"
-        },
-        {
-          "bytes": 17625,
-          "path": "trellis2_gguf/models/__pycache__/sparse_structure_vae.cpython-311.pyc",
-          "sha256": "1842e2f86c31559013944f0c5c315ff4bb4734d3f95304b5f6581165ef922e7d"
-        },
-        {
-          "bytes": 15473,
-          "path": "trellis2_gguf/models/__pycache__/structured_latent_flow.cpython-311.pyc",
-          "sha256": "248d03c5908f9325d7230c9e2a34ecf2e9f242cddac2ae73a78f5653a50dd421"
-        },
-        {
-          "bytes": 10286,
-          "path": "trellis2_gguf/models/sc_vaes/__pycache__/fdg_vae.cpython-311.pyc",
-          "sha256": "dddb8daa656c4c9e866218d82bf479de8693021c69d5d4b8c8d90bd2bedaf676"
-        },
-        {
-          "bytes": 46026,
-          "path": "trellis2_gguf/models/sc_vaes/__pycache__/sparse_unet_vae.cpython-311.pyc",
-          "sha256": "2bccc604a0ac30bd8470046d55992f9d4c0348e58518b5b83ad7da2ba6e9efd2"
-        },
-        {
           "bytes": 6328,
           "path": "trellis2_gguf/models/sc_vaes/fdg_vae.py",
           "sha256": "1d267cdca119eb619674dc87bfccd8c5a1d90288739e2b8e08e6f497ac14ce9c"
@@ -2428,59 +1388,9 @@
           "sha256": "3959f1f36f17ecd59ba06b91c948ac85303a3aab7d572f6248a846bc50f68d0c"
         },
         {
-          "bytes": 10658,
-          "path": "trellis2_gguf/modules/__pycache__/image_feature_extractor.cpython-311.pyc",
-          "sha256": "0fe34b86dcb9c6eec8272a588b230f81d409203642fd2b95985bb2a3e969e9df"
-        },
-        {
-          "bytes": 5671,
-          "path": "trellis2_gguf/modules/__pycache__/norm.cpython-311.pyc",
-          "sha256": "bca02c9d4a814bfe56a4ff2267ebb366fa1020638f0748af303d3c29276caf11"
-        },
-        {
-          "bytes": 4647,
-          "path": "trellis2_gguf/modules/__pycache__/spatial.cpython-311.pyc",
-          "sha256": "4f607e9a3553df9090ce13cb29bb55e1c7884db3ed9e194b95b42c23c7646acc"
-        },
-        {
-          "bytes": 7054,
-          "path": "trellis2_gguf/modules/__pycache__/utils.cpython-311.pyc",
-          "sha256": "3ccc5780e5462135fbeea45977e62ea27c8831ca2a0950740cca6ce7be42650c"
-        },
-        {
           "bytes": 138,
           "path": "trellis2_gguf/modules/attention/__init__.py",
           "sha256": "68d1195489c1d4d9790d3bd5788877173eb2713ed8d61e3e9ab6448f2ae4b055"
-        },
-        {
-          "bytes": 417,
-          "path": "trellis2_gguf/modules/attention/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "6a275f5ac83f7e2c044ed9fc50511ae2403ac3303a44103e9bf101871f6ee604"
-        },
-        {
-          "bytes": 1295,
-          "path": "trellis2_gguf/modules/attention/__pycache__/config.cpython-311.pyc",
-          "sha256": "f487305498815978a38da53d06f669fccb90c9115452c8c48546521550ddb012"
-        },
-        {
-          "bytes": 8499,
-          "path": "trellis2_gguf/modules/attention/__pycache__/full_attn.cpython-311.pyc",
-          "sha256": "02b49d7d1b79ca8feac803099d4bb77a807b0cfc918c2f311dd83c332e94a1c6"
-        },
-        {
-          "bytes": 6772,
-          "path": "trellis2_gguf/modules/attention/__pycache__/modules.cpython-311.pyc",
-          "sha256": "757b89f2a45788f61ad7be5465beb861ec3b20d34e43a7e01bf1fa7b940636cd"
-        },
-        {
-          "bytes": 5990,
-          "path": "trellis2_gguf/modules/attention/__pycache__/proj_attention.cpython-311.pyc",
-          "sha256": "095d0bcaf329f351efdd8b6efca8aa677373aa6c34cf90ea9eaf684778c566a2"
-        },
-        {
-          "bytes": 4348,
-          "path": "trellis2_gguf/modules/attention/__pycache__/rope.cpython-311.pyc",
-          "sha256": "2cbb80c6860c78aea85021b334489e06623b547ea361cd64bb44ac632465a1b9"
         },
         {
           "bytes": 756,
@@ -2523,64 +1433,9 @@
           "sha256": "7bb5f88b769568fc59fd07d208d44c58d2a3a7e22609da6dcb8de573fe1138e7"
         },
         {
-          "bytes": 2990,
-          "path": "trellis2_gguf/modules/sparse/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "1510e036c953de7664f15ddc09db423d7c2d2a9aab039a6dd86549c6f82bf383"
-        },
-        {
-          "bytes": 54710,
-          "path": "trellis2_gguf/modules/sparse/__pycache__/basic.cpython-311.pyc",
-          "sha256": "d28c0d6837d8ce0c58ba0a2c5621fdae30ec4cdf8f4f947670606ba71384ee90"
-        },
-        {
-          "bytes": 1835,
-          "path": "trellis2_gguf/modules/sparse/__pycache__/config.cpython-311.pyc",
-          "sha256": "fa3259e15069e0d1ae650b7842dd92720ae8dbaae154cbb99180e9e03f4ca839"
-        },
-        {
-          "bytes": 2556,
-          "path": "trellis2_gguf/modules/sparse/__pycache__/linear.cpython-311.pyc",
-          "sha256": "48fe5093df0e979af1e49e56fd5c0119830eb4553c06deb3d0070e760beb7d32"
-        },
-        {
-          "bytes": 2876,
-          "path": "trellis2_gguf/modules/sparse/__pycache__/nonlinearity.cpython-311.pyc",
-          "sha256": "f32780dd85e30526230cdac3a0fdb7a515f1a36560976ce4faa1b7a4bb57ad56"
-        },
-        {
           "bytes": 109,
           "path": "trellis2_gguf/modules/sparse/attention/__init__.py",
           "sha256": "0a6976e9088651452a3518d6865ce48fe9ec311a7e27df1f5221370d9228d34d"
-        },
-        {
-          "bytes": 360,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "ffc9ed74c08b8805ea2b6822562c176929fa32cc761ee4eaf99276fcf8c8d5d0"
-        },
-        {
-          "bytes": 18281,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/full_attn.cpython-311.pyc",
-          "sha256": "c8d08b6d713b0d5d4d5b831729a9ba642afb01f2e782109afca74f25d48b7477"
-        },
-        {
-          "bytes": 10631,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/modules.cpython-311.pyc",
-          "sha256": "0f18ba3971ef80c4a7db69d7fa1049ddbe2583721981415197ed2d6452cfe427"
-        },
-        {
-          "bytes": 7227,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/proj_attention.cpython-311.pyc",
-          "sha256": "7f95ac322c2f601c36ad86d3dc3eb32c5ebdd5b3718e3749a6139cd8b473b69c"
-        },
-        {
-          "bytes": 5355,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/rope.cpython-311.pyc",
-          "sha256": "987dd087fc9792b5eee5d79734df714265281917f58557391d568a43893d7149"
-        },
-        {
-          "bytes": 12111,
-          "path": "trellis2_gguf/modules/sparse/attention/__pycache__/windowed_attn.cpython-311.pyc",
-          "sha256": "285c87948e1dfaa2f207007b016a4ae0182d3475e97709d4f5778814f8c7c21d"
         },
         {
           "bytes": 11868,
@@ -2621,26 +1476,6 @@
           "bytes": 75,
           "path": "trellis2_gguf/modules/sparse/conv/__init__.py",
           "sha256": "da50648b5c8975ab8eb9574df2582d5c0dc03ddc102d301052003ef65af399e2"
-        },
-        {
-          "bytes": 359,
-          "path": "trellis2_gguf/modules/sparse/conv/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "dcb704f68618d60298654c144a922fd68d25307318839a98a8310cac2ced6f87"
-        },
-        {
-          "bytes": 331,
-          "path": "trellis2_gguf/modules/sparse/conv/__pycache__/config.cpython-311.pyc",
-          "sha256": "0c643cf00dfb8864723214fcd47002bd7ad747b6cc5fa1bcf558358b13cc3b23"
-        },
-        {
-          "bytes": 3293,
-          "path": "trellis2_gguf/modules/sparse/conv/__pycache__/conv.cpython-311.pyc",
-          "sha256": "94b5e9783d8b593da000e968ae3abc941f76eb63d7a99acad67ed419f48047e2"
-        },
-        {
-          "bytes": 4600,
-          "path": "trellis2_gguf/modules/sparse/conv/__pycache__/conv_flex_gemm.cpython-311.pyc",
-          "sha256": "d322c51cbd437ae9976e170b66c2da260c156adb7852a350e6024aa683bfe12c"
         },
         {
           "bytes": 340,
@@ -2688,21 +1523,6 @@
           "sha256": "088f42726f900354b9fae61b9342a52e4a3ee39ad7cf941d81596d11062957ed"
         },
         {
-          "bytes": 291,
-          "path": "trellis2_gguf/modules/sparse/spatial/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "66d0dae37749aea384fd4b77ce7bd692378a7b1c48094d3ca80198696a165ea3"
-        },
-        {
-          "bytes": 8743,
-          "path": "trellis2_gguf/modules/sparse/spatial/__pycache__/basic.cpython-311.pyc",
-          "sha256": "083a7b9e0c163cedd798eae0c90f1853987b3634591fe5ca5e7716388f77af13"
-        },
-        {
-          "bytes": 9193,
-          "path": "trellis2_gguf/modules/sparse/spatial/__pycache__/spatial2channel.cpython-311.pyc",
-          "sha256": "2de0d75d3c133b333b965aaae1faacad522469420c87f554ff1ad4f088697cc5"
-        },
-        {
           "bytes": 4387,
           "path": "trellis2_gguf/modules/sparse/spatial/basic.py",
           "sha256": "0d3c0720c522a29d48c413c6f4fec91e6387909ca6d5c7d7054e5107678779fe"
@@ -2716,21 +1536,6 @@
           "bytes": 47,
           "path": "trellis2_gguf/modules/sparse/transformer/__init__.py",
           "sha256": "9838f0c93475b59778ff055d21372db80a5307d121b18acc328e25c446e97283"
-        },
-        {
-          "bytes": 290,
-          "path": "trellis2_gguf/modules/sparse/transformer/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "981b2d78256978eca481d3b39a12120a617d1794d39dbe1571b02a1f58363809"
-        },
-        {
-          "bytes": 7935,
-          "path": "trellis2_gguf/modules/sparse/transformer/__pycache__/blocks.cpython-311.pyc",
-          "sha256": "dfc5addc5d075975798f1b61be7212f93bcf3c74fab6589929928ecc6359026f"
-        },
-        {
-          "bytes": 10448,
-          "path": "trellis2_gguf/modules/sparse/transformer/__pycache__/modulated.cpython-311.pyc",
-          "sha256": "679add9c6c8ddfed38b2d454a93aa7331d1f3deeec18207662ae7df158c26cef"
         },
         {
           "bytes": 4993,
@@ -2753,21 +1558,6 @@
           "sha256": "9838f0c93475b59778ff055d21372db80a5307d121b18acc328e25c446e97283"
         },
         {
-          "bytes": 283,
-          "path": "trellis2_gguf/modules/transformer/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "d992dce4c1008644b0a868b9506b4b9b583101dcbe077c47ee789a25cd20ce1e"
-        },
-        {
-          "bytes": 10551,
-          "path": "trellis2_gguf/modules/transformer/__pycache__/blocks.cpython-311.pyc",
-          "sha256": "0da69e06376de4b5dfdbf2b6501131a1fcc1044b50536210d56d47595ad6c072"
-        },
-        {
-          "bytes": 13421,
-          "path": "trellis2_gguf/modules/transformer/__pycache__/modulated.cpython-311.pyc",
-          "sha256": "b089274b4b94440028d23d656fd37bcc7de048c6dc4b816fe86d64d94945d3c2"
-        },
-        {
           "bytes": 6472,
           "path": "trellis2_gguf/modules/transformer/blocks.py",
           "sha256": "bee5ac02e5b054dbc151ec54658489e9e512d5bba627c31b37f11698663f9540"
@@ -2788,21 +1578,6 @@
           "sha256": "88946215d43bc6e8c095b40dc3de9ea76bb4fb4d175d0228829ec865bb790ba9"
         },
         {
-          "bytes": 2709,
-          "path": "trellis2_gguf/pipelines/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "16d3eed245d0113f329aa098c8edc423ba7bb279be21c31d0e928c0323dbd042"
-        },
-        {
-          "bytes": 5796,
-          "path": "trellis2_gguf/pipelines/__pycache__/base.cpython-311.pyc",
-          "sha256": "237c778868c200ee5f9d1f3773655c395ee67252fa0f3a093d6e272957caa852"
-        },
-        {
-          "bytes": 168217,
-          "path": "trellis2_gguf/pipelines/__pycache__/trellis2_image_to_3d.cpython-311.pyc",
-          "sha256": "4b683e44bc1979bd820b91b928655b42dfe39b899c08b2d323cc9ae0530929ce"
-        },
-        {
           "bytes": 3658,
           "path": "trellis2_gguf/pipelines/base.py",
           "sha256": "f4907df1a7823cbb7dd0178acb934e00b4ce827b87c9fc850a756fe06700dab9"
@@ -2818,44 +1593,9 @@
           "sha256": "141567eceee1c12c9241bcea1cfa5a6c352a888d3e6946405abaa52ed4e4e271"
         },
         {
-          "bytes": 3376,
-          "path": "trellis2_gguf/pipelines/rembg/__pycache__/BiRefNet.cpython-311.pyc",
-          "sha256": "6217e30e9b677b4692f6d43453c31a25e477ee119c34a2c6b2a1fd992222c46d"
-        },
-        {
-          "bytes": 250,
-          "path": "trellis2_gguf/pipelines/rembg/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "0a68a931c40777c534cd7683ebb4f1c7b1796b2520f3a691c29e2f91b11148df"
-        },
-        {
           "bytes": 676,
           "path": "trellis2_gguf/pipelines/samplers/__init__.py",
           "sha256": "81174e88221aea4b3d078846cba5c01f45d885ee2ae2240974ec28badc88a076"
-        },
-        {
-          "bytes": 1204,
-          "path": "trellis2_gguf/pipelines/samplers/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "1a5caeb7ed84b62a759d8d3d41bf6711161fe6e9ccdac6e9cf52bae760e31e80"
-        },
-        {
-          "bytes": 841,
-          "path": "trellis2_gguf/pipelines/samplers/__pycache__/base.cpython-311.pyc",
-          "sha256": "f1c64bb92cfb5eb80a7735f855e68416e4ee0a3261cfa59b969e9cf39893cebd"
-        },
-        {
-          "bytes": 2258,
-          "path": "trellis2_gguf/pipelines/samplers/__pycache__/classifier_free_guidance_mixin.cpython-311.pyc",
-          "sha256": "5344b611800f061457f82d035ebd3ec68844bcd4c7df1f50ba2d9f95c9f5ab15"
-        },
-        {
-          "bytes": 37012,
-          "path": "trellis2_gguf/pipelines/samplers/__pycache__/flow_euler.cpython-311.pyc",
-          "sha256": "06ed90d2477431957bd5c806509245ce938ea1d5e50e2f660c585971127af942"
-        },
-        {
-          "bytes": 1283,
-          "path": "trellis2_gguf/pipelines/samplers/__pycache__/guidance_interval_mixin.cpython-311.pyc",
-          "sha256": "5ca67c984d5fbb94179b4ac85642d5f01a0d691e89e521dcc4e041527c0f935c"
         },
         {
           "bytes": 305,
@@ -2898,11 +1638,6 @@
           "sha256": "53d28a650ef53022270d4a6e9e4a8f66714b1cf8edef0b1d7303e1eb8290a576"
         },
         {
-          "bytes": 1586,
-          "path": "trellis2_gguf/renderers/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "3d63a32cbbe919cf1d44318e570e6f486d2c44377e8dcda5362333ec699ac520"
-        },
-        {
           "bytes": 24597,
           "path": "trellis2_gguf/renderers/mesh_renderer.py",
           "sha256": "b09c89073e1f3c80812af6ff674a7a53e2964f04bbfbb692c6708b6b2acb9c94"
@@ -2923,24 +1658,9 @@
           "sha256": "861585d0d741e2cb592cef0d252ccc08fe414356fb44f7e84a79185eed841d28"
         },
         {
-          "bytes": 1523,
-          "path": "trellis2_gguf/representations/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "a50149f992c4606eb63b8992484ad64ce25641745d09cba6763fb0bc620f44d5"
-        },
-        {
           "bytes": 129,
           "path": "trellis2_gguf/representations/mesh/__init__.py",
           "sha256": "8c029bd5340eccdb86b43df2070e078b80f642177a2134f1b9996f756fe40722"
-        },
-        {
-          "bytes": 479,
-          "path": "trellis2_gguf/representations/mesh/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "e5e097b73107a126e6f86270abf1da572ea0907139b905b980236b8c1a0bef08"
-        },
-        {
-          "bytes": 16722,
-          "path": "trellis2_gguf/representations/mesh/__pycache__/base.cpython-311.pyc",
-          "sha256": "351855952300ca8c8197134e051a0aeb4f076018fa65d180873e454faff3d66b"
         },
         {
           "bytes": 9960,
@@ -2951,16 +1671,6 @@
           "bytes": 30,
           "path": "trellis2_gguf/representations/voxel/__init__.py",
           "sha256": "f3282f1059f0aa66d8490b7c37b1eef7079c94eef9fbe4c2d8e4ed730ab495dd"
-        },
-        {
-          "bytes": 278,
-          "path": "trellis2_gguf/representations/voxel/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "c269a65f7354bb2abf1387f943f232d59820ad19f8c8d6fc7d99dfc8e6fee22b"
-        },
-        {
-          "bytes": 3549,
-          "path": "trellis2_gguf/representations/voxel/__pycache__/voxel_model.cpython-311.pyc",
-          "sha256": "d472feb021c93e732f17912026986b69db3d93b99cd86cf1e180c5fdf9cbc659"
         },
         {
           "bytes": 1586,
@@ -3026,26 +1736,6 @@
           "bytes": 0,
           "path": "trellis2_gguf/utils/__init__.py",
           "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        },
-        {
-          "bytes": 207,
-          "path": "trellis2_gguf/utils/__pycache__/__init__.cpython-311.pyc",
-          "sha256": "d3f76d28701787d9f696a9861836e9f0a4ed8101bb494ebf2a2096a7edc4c300"
-        },
-        {
-          "bytes": 13514,
-          "path": "trellis2_gguf/utils/__pycache__/elastic_utils.cpython-311.pyc",
-          "sha256": "38f2d6394b1cc6641c13ccb460a2821af9064f6cb852ef825b23dd47587364ae"
-        },
-        {
-          "bytes": 61818,
-          "path": "trellis2_gguf/utils/__pycache__/gguf_utils.cpython-311.pyc",
-          "sha256": "6ee0b01add02d11e6fabcbb659b9f14663e33ebf7fb8e4bf17d2d89a63213a63"
-        },
-        {
-          "bytes": 8020,
-          "path": "trellis2_gguf/utils/__pycache__/sdnq_utils.cpython-311.pyc",
-          "sha256": "a04c7aa7ccc49a51543e2347ff543b2fc1da0c868305e0591a7e6b5dff67b023"
         },
         {
           "bytes": 9113,
@@ -3116,51 +1806,6 @@
           "bytes": 1341,
           "path": "trellis2_gguf/utils/vis_utils.py",
           "sha256": "5d233119c5d765d0fce62ea11187baff5139f546633dc06d5fb8b43fdd245697"
-        },
-        {
-          "bytes": 15257651,
-          "path": "wheels/Linux/Torch270/cumesh-1.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "b515c2a2703e8e39dc5d1485c8e28b6754e0c40506f7da002c475f2455b6ed89"
-        },
-        {
-          "bytes": 3015079,
-          "path": "wheels/Linux/Torch270/flex_gemm-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "63ebe410b623f24d718358feb64c90413dba2ec2d30ff3d4803413146965c96d"
-        },
-        {
-          "bytes": 15689443,
-          "path": "wheels/Linux/Torch270/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "14b598ba5c7267ec817268ef2e881f4fce6a65074a5faa8517901197dbfec9dc"
-        },
-        {
-          "bytes": 331071,
-          "path": "wheels/Linux/Torch270/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "952f053c03c5828508658155b042fe7710951813e006d2d73facbd0412cbba68"
-        },
-        {
-          "bytes": 15849692,
-          "path": "wheels/Linux/Torch291/cumesh-1.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "27668741afab474db8c1029512c3461230bc5673b8eec543abac04bd8d6940c1"
-        },
-        {
-          "bytes": 231154,
-          "path": "wheels/Linux/Torch291/flex_gemm-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "e4275dd544ca0a32138ce7175d748fe05ec738d730e628ca3b8b3e6d12070cd3"
-        },
-        {
-          "bytes": 1194302,
-          "path": "wheels/Linux/Torch291/nvdiffrast-0.4.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "a7324115048057d0fe2e16a19cfa7da5eea9619ffb23e3b856f08a8268feded2"
-        },
-        {
-          "bytes": 934170,
-          "path": "wheels/Linux/Torch291/nvdiffrec_render-0.0.0-cp312-cp312-linux_x86_64.whl",
-          "sha256": "ae1fbb1d90d98ac9c7ccda4389c539d8569f3c47209aa366ddacbed2f9ba613e"
-        },
-        {
-          "bytes": 290030,
-          "path": "wheels/Linux/Torch291/o_voxel-0.0.1-cp312-cp312-linux_x86_64.whl",
-          "sha256": "bcea5e9939c64d2eb69f1b7825746598257d1056bf07e5a2aeb244e9fee77ec2"
         }
       ],
       "git_head_info_only": "b3b9e951874c5fb5c936566c93b908299be08b2c"
