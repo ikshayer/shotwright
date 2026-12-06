@@ -180,7 +180,7 @@ class ProjectRoot:
     """The only object allowed to turn a relative name into a writable location."""
 
     def __init__(self, root: Path | str, *, use_windows_share_delete_reads: bool = False) -> None:
-        resolved = Path(root).resolve(strict=False)
+        resolved = _without_extended_prefix(Path(root).resolve(strict=False))
         if not resolved.is_dir():
             raise ContainmentError(str(root), "project root does not exist or is not a directory; create it first")
         self._root = resolved

@@ -289,3 +289,37 @@ def test_append_line_rejects_the_same_escaping_and_reserved_paths_as_write_text(
         root.write_text(relative, "x")
     with pytest.raises(ContainmentError):
         root.append_line(relative, "x")
+
+
+def test_job_lock_that_cannot_be_opened_raises_instead_of_retrying_forever(tmp_path: Path) -> None:
+    from orchestrator.jobs.lease import _ProcessLock
+
+    missing_parent = tmp_path / "no-such-directory" / "job.lock"
+    finished: list[BaseException] = []
+
+    def enter() -> None:
+        try:
+            with _ProcessLock(missing_parent):
+                pass
+        except BaseException as exc:  # noqa: BLE001 - the test records what escaped.
+            finished.append(exc)
+
+    worker = threading.Thread(target=enter, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "lock acquisition retried a permanent open failure forever"
+    assert len(finished) == 1 and isinstance(finished[0], FileNotFoundError)
+
+
+def test_contended_job_lock_waits_and_then_acquires(tmp_path: Path) -> None:
+    from orchestrator.jobs.lease import _ProcessLock
+
+    path = tmp_path / "job.lock"
+    acquired = threading.Event()
+    with _ProcessLock(path):
+        worker = threading.Thread(
+            target=lambda: (_ProcessLock(path).__enter__(), acquired.set()), daemon=True,
+        )
+        worker.start()
+        assert not acquired.wait(0.3), "a held lock was acquired twice"
+    assert acquired.wait(10), "the waiting contender never acquired the released lock"

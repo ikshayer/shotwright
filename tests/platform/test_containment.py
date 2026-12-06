@@ -141,6 +141,15 @@ def test_extended_length_prefix_from_a_racing_resolve_is_still_contained(root, m
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
+def test_root_given_in_extended_length_form_still_contains_its_children(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot("\\\\?\\" + str(project))
+    assert str(root.path) == str(project.resolve())
+    assert root.resolve("state/jobs") == project.resolve() / "state" / "jobs"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
 def test_extended_length_prefix_does_not_admit_an_outside_path(root, tmp_path, monkeypatch):
     outside = tmp_path / "outside"
 

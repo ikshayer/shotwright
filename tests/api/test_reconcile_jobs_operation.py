@@ -52,3 +52,48 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     assert "reconcile_jobs" in command_names()
     assert runner.events == ["startup", "explicit"]
     assert result["protected_jobs"] == [{"job_id": "live", "reason": "owner process is alive"}]
+
+
+def test_http_reconciliation_never_runs_on_the_event_loop(tmp_path: Path) -> None:
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from orchestrator.api.app import create_app
+    from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+
+    (tmp_path / "p1").mkdir()
+    ProjectStore(ProjectRoot(tmp_path / "p1")).save(
+        Project(project_id="p1", title="event loop test"), expected_version=0,
+    )
+
+    def on_event_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    class Runner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bool]] = []
+
+        def ensure_project_reconciled(self, project_id: str, *, store) -> None:
+            self.calls.append(("startup", on_event_loop()))
+
+        def reconcile_project(self, project_id: str) -> dict[str, object]:
+            self.calls.append(("explicit", on_event_loop()))
+            return {"project_id": project_id, "failed_jobs": [], "protected_jobs": [],
+                    "runtime_removed": [], "runtime_skipped": [],
+                    "stale_gpu_lease_released": False, "errors": []}
+
+    runner = Runner()
+    app = create_app(Settings(project_root=tmp_path), TOKEN, job_runner=runner)  # type: ignore[arg-type]
+    with TestClient(app, base_url=LOOPBACK_BASE) as client:
+        headers = {TOKEN_HEADER: TOKEN}
+        assert client.get("/projects/p1", headers=headers).status_code == 200
+        assert client.post("/projects/p1/jobs/reconcile", headers=headers, json={}).status_code == 200
+
+    assert runner.calls, "no reconciliation reached the runner"
+    assert [name for name, on_loop in runner.calls if on_loop] == []
+    assert ("explicit", False) in runner.calls

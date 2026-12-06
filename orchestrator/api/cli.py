@@ -68,10 +68,6 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
 
 
 #: User-facing labels for locally owned asynchronous jobs, especially on interruption.
-_SPEECH_OPERATIONS = frozenset({
-    "generate_piper_speech", "generate_indextts2_speech", "apply_audio_post_profile",
-    "apply_performance_edit", "generate_stable_audio",
-})
 _LOCALLY_OWNED_JOBS = {
     "assemble_cut": "Cut assembly",
     "generate_h3_candidate": "H3",
@@ -141,9 +137,9 @@ def _command_callback(operation_name: str):
                     kind = JobErrorKind(job.error_kind or JobErrorKind.INTERNAL.value)
                     raise JobError(kind, f"job {job.job_id} ended in state {job.state}",
                                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                result = {"job_id": job.job_id, "state": job.state}
-                if operation_name in _SPEECH_OPERATIONS:
-                    result.update({"run_id": submitted["run_id"], "asset_id": submitted["asset_id"]})
+                # Keep every identifier the submission returned (run_id, asset_id, ...); the
+                # next step in a chain needs them, and HTTP callers already receive them.
+                result = {**submitted, "job_id": job.job_id, "state": job.state}
                 if operation_name == "generate_h3_candidate":
                     if root is None:
                         raise RuntimeError("project root is required to read the H3 candidate receipt")

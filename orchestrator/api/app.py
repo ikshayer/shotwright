@@ -249,6 +249,8 @@ class OperationContext:
                 queue_for=runtime, adapters=runtime.registry,
             )
         self.job_runner = job_runner
+        #: Projects this context has already reconciled; later operations skip the call.
+        self._reconciled_projects: set[str] = set()
 
     def _project_root(self, project_id: str, *, create: bool = False) -> ProjectRoot:
         if self.root is None:
@@ -266,6 +268,32 @@ class OperationContext:
     def _store(self, project_id: str, *, create: bool = False) -> ProjectStore:
         return ProjectStore(self._project_root(project_id, create=create))
 
+    def ensure_project_reconciled(self, operation: str, data: dict[str, Any]) -> None:
+        """Reconcile an existing project once per process before its first operation.
+
+        It can wait on job locks and delete orphan runtimes, so the HTTP surface calls it
+        from a worker thread before the operation itself runs; afterwards it is a cheap
+        no-op.
+        """
+        project_id = data.get("project_id")
+        ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
+        if (operation in {"create_project", "reconcile_jobs", "report_jobs"}
+                or not isinstance(project_id, str)
+                or project_id in self._reconciled_projects
+                or not callable(ensure_reconciled)
+                or self.root is None):
+            return
+        project_path = self.root.resolve(project_id)
+        if not project_path.is_dir():
+            return
+        project_root = ProjectRoot(
+            project_path,
+            use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
+        )
+        if project_root.resolve("project.json").is_file():
+            ensure_reconciled(project_id, store=ProjectStore(project_root))
+            self._reconciled_projects.add(project_id)
+
     def invoke(self, operation: str, data: dict[str, Any]) -> Any:
         declared = next((item for item in OPERATIONS if item.name == operation), None)
         if (
@@ -275,20 +303,7 @@ class OperationContext:
             and not self.settings.approvals.agent_may_approve
         ):
             raise CreatorOnly()
-        project_id = data.get("project_id")
-        ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
-        if (operation not in {"create_project", "reconcile_jobs", "report_jobs"}
-                and isinstance(project_id, str)
-                and callable(ensure_reconciled)
-                and self.root is not None):
-            project_path = self.root.resolve(project_id)
-            if project_path.is_dir():
-                project_root = ProjectRoot(
-                    project_path,
-                    use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
-                )
-                if project_root.resolve("project.json").is_file():
-                    ensure_reconciled(project_id, store=ProjectStore(project_root))
+        self.ensure_project_reconciled(operation, data)
         if operation == "health":
             return run_doctor(self.settings, deep=False) if data.get("detailed") else {"status": "ok"}
         if operation == "doctor":
@@ -1666,10 +1681,14 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         data.update({key: value for key, value in values.items() if value is not None})
         if files:
             data["uploads"] = [await _describe_upload(item) for item in files]
+        # First-use reconciliation can wait on job locks and delete orphan runtimes; keep
+        # it off the event loop. Later calls for the same project return immediately.
+        await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
         if operation.name in {"export", "doctor", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
-                              "acquire_freesound_sound"} or operation.returns_images or (
+                              "acquire_freesound_sound",
+                              "reconcile_jobs", "report_jobs"} or operation.returns_images or (
                                   operation.name == "health" and data.get("detailed")
                               ):
             # Media and environment probes must leave the API event loop responsive.

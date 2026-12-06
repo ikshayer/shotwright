@@ -534,7 +534,7 @@ def test_credits_match_each_surface_detail_to_one_of_multiple_asset_placements(
             placement_object = next(
                 obj for obj in scene_objects if obj.get("asset_id") == model.asset_id
             )
-            placement_object["surface_detail"]["strength"] = 0.99
+            placement_object["surface_detail"]["normal_sha256"] = "0" * 64
             root.write_text(
                 assembled.scene_path,
                 json.dumps(artifact, sort_keys=True, indent=2, allow_nan=False),
@@ -568,10 +568,60 @@ def test_credits_match_each_surface_detail_to_one_of_multiple_asset_placements(
     append_scene_output(
         "credits-unbound-material", "credits-multiple-bad", corrupt_detail=True,
     )
-    with pytest.raises(JobError, match="do not match any placement"):
+    with pytest.raises(JobError, match="does not match material Asset"):
         importlib.import_module("orchestrator.service.credits").collect_credits_for_shots(
             store, [shot],
         )
+
+
+def test_credits_for_a_retained_scene_survive_a_later_location_material_revision(
+    tmp_path: Path,
+) -> None:
+    root, store = _project(tmp_path / "retained-scene-credits")
+    original_material = _material_asset(root, store, "mat-original")
+    replacement_material = _material_asset(root, store, "mat-replacement")
+    model = _model_asset(root, store)
+    location = create_location(store, _location(material_id=original_material.asset_id))
+    shot = store.load(Shot, "shot-1", episode_id="ep1")
+    store.revise(
+        shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
+        expected_version=shot.version,
+    )
+    shot = store.load(Shot, "shot-1", episode_id="ep1")
+    adapter = BlenderAdapter(root, parse_settings({"project_root": str(root.path)}))
+    request = compose_render_request(
+        store, shot_id=shot.shot_id, episode_id=shot.episode_id, run_id="retained", mode="master",
+    )
+    assembled = adapter.assemble_scene(
+        request,
+        Job(job_id="job-retained", type="build_scene", shot_id=shot.shot_id,
+            episode_id=shot.episode_id, run_id=request.run_id),
+    )
+    scene_bytes = root.read_bytes(assembled.scene_path)
+    store.append_shot_output(
+        ShotOutput(
+            output_id="retained-scene", episode_id=shot.episode_id, shot_id=shot.shot_id,
+            record_version=shot.version, kind=ShotOutputKind.SCENE,
+            relative_path=assembled.scene_path,
+            content_sha256=hashlib.sha256(scene_bytes).hexdigest(),
+        ),
+        expected_version=0,
+    )
+
+    before, token = store.load_with_version(Location, location.location_id)
+    revised = Location.model_validate(before.model_copy(update={
+        **before.next_version(),
+        "placements": [_placement(replacement_material.asset_id, strength=0.9)],
+    }).model_dump(mode="python"))
+    revise_location(store, revised, expected_version=token)
+
+    report = importlib.import_module("orchestrator.service.credits").collect_credits_for_shots(
+        store, [shot],
+    )
+    credited = {row["asset_id"] for row in report["entries"]}
+    assert original_material.asset_id in credited
+    assert replacement_material.asset_id not in credited
+    assert model.asset_id in credited
 
 
 def test_amendment_one_material_asset_record_round_trips_with_manifest_hash(tmp_path: Path) -> None:

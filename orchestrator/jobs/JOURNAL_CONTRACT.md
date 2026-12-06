@@ -332,3 +332,11 @@ appends `completed`. CPU success persistence also precedes its completion snapsh
 success persistence fails, the job is terminally failed and the existing per-kind terminal
 hook runs. This keeps the journal's meaning of `completed` intact and closes the crash
 window without adding a completed-job repair state or changing terminal precedence.
+
+The same rule holds for failure. The runner calls `JobQueue.run` with
+`journal_terminal=False`, writes the per-kind terminal receipts and Shot lifecycle change,
+and only then journals `failed` or `cancelled`. Reconciliation replays only `queued` and
+`running` jobs, so a terminal entry journalled first would leave a crash before the
+receipt permanently unrepaired. A crash after the receipt and before the journal entry
+leaves the job `running`; reconciliation replays the hook, which returns the existing
+receipt.

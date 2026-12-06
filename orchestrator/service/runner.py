@@ -310,6 +310,10 @@ class JobRunner:
 
     def ensure_project_reconciled(self, project_id: str, *, store: ProjectStore | None = None) -> None:
         """Reconcile a project once when this service process first encounters it."""
+        # Lock-free fast path: once a project is reconciled, never wait behind another
+        # project's reconciliation (the HTTP event loop reaches this through `invoke`).
+        if project_id in self._reconciled_projects:
+            return
         with self._reconcile_lock:
             if project_id in self._reconciled_projects:
                 return
@@ -888,6 +892,9 @@ class JobRunner:
                             on_success=lambda returned: self._persist_job_success(
                                 store, root, request, job, returned,
                             ),
+                            # The failure path below writes terminal receipts first, then
+                            # journals failed/cancelled.
+                            journal_terminal=False,
                         )
                     finally:
                         queue.attempt_limit = previous_attempt_limit

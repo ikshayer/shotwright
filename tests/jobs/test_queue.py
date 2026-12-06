@@ -175,6 +175,24 @@ def test_success_hook_persists_receipt_before_completed_snapshot(tmp_path: Path)
     assert persisted(env.root, job.job_id)["state"] == "completed"
 
 
+@pytest.mark.parametrize("journal_terminal, expected_state", [(True, "failed"), (False, "running")])
+def test_terminal_journalling_can_be_left_to_the_caller_until_receipts_exist(
+    tmp_path: Path, journal_terminal: bool, expected_state: str,
+) -> None:
+    env = build(tmp_path)
+    job = make_job()
+    env.queue.attempt_limit = 1
+
+    def fail(_job: Job) -> str:
+        raise JobError(JobErrorKind.INTERNAL, "adapter failed")
+
+    with pytest.raises(JobError):
+        env.queue.run(job, fail, journal_terminal=journal_terminal)
+    # With journal_terminal=False the caller writes its terminal receipts first and only
+    # then journals the terminal state, so a crash in between stays reconcilable.
+    assert persisted(env.root, job.job_id)["state"] == expected_state
+
+
 def test_refused_job_is_persisted_as_failed_with_its_error_kind(tmp_path: Path) -> None:
     env = build(tmp_path)
     job = make_job(required_ram_gb=8.0)

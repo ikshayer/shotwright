@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -187,6 +188,11 @@ class ComfyWorkerControl:
         return process.pid
 
 
+#: msvcrt.locking reports a byte range held by another handle as EACCES or EDEADLOCK.
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLOCK})
+_LOCK_OPEN_RETRY_SECONDS = 5.0
+
+
 class _ProcessLock:
     """Cross-process lock using the OS byte-range lock APIs."""
 
@@ -195,27 +201,45 @@ class _ProcessLock:
         self._handle = None
 
     def __enter__(self) -> Self:
+        # Only contention is waited out. A lock file that cannot be opened or seeded (no
+        # space, a permanent permission error) raises, so a journal write reports the
+        # failure instead of retrying forever. A PermissionError while opening is retried
+        # briefly: on Windows a scanner or a deleting process can hold the file a moment.
+        open_deadline = time.monotonic() + _LOCK_OPEN_RETRY_SECONDS
         while True:
             try:
-                self._handle = open(self._path, "a+b")
+                handle = open(self._path, "a+b")
+            except PermissionError:
+                if time.monotonic() >= open_deadline:
+                    raise
+                time.sleep(0.005)
+                continue
+            try:
                 if os.name == "nt":
                     import msvcrt
-                    self._handle.seek(0)
-                    if self._handle.read(1) == b"":
-                        self._handle.seek(0)
-                        self._handle.write(b"0")
-                        self._handle.flush()
-                    self._handle.seek(0)
-                    msvcrt.locking(self._handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    # While another handle holds the byte, reading or writing it fails
+                    # with EACCES too, so contention can surface before `locking`.
+                    handle.seek(0)
+                    if handle.read(1) == b"":
+                        handle.seek(0)
+                        handle.write(b"0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX)
-                return self
-            except OSError:
-                if self._handle is not None:
-                    self._handle.close()
-                    self._handle = None
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                handle.close()
+                if os.name != "nt" or exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
                 time.sleep(0.005)
+                continue
+            except BaseException:
+                handle.close()
+                raise
+            self._handle = handle
+            return self
 
     def __exit__(self, *_: object) -> None:
         if self._handle is not None:

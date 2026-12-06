@@ -230,6 +230,9 @@ class SurfaceDetailBinding(_FrozenModel):
     roughness_path: str
     roughness_sha256: str
     strength: float = Field(default=0.35, ge=0, le=1)
+    #: The material Asset these maps came from, kept with the scene so its credits do
+    #: not depend on the Location's current placement. None only in older scenes.
+    material_asset_id: str | None = None
 
     @field_validator("normal_path", "roughness_path")
     @classmethod
@@ -243,6 +246,13 @@ class SurfaceDetailBinding(_FrozenModel):
     def _valid_map_sha256(cls, value: str) -> str:
         if not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("surface-detail map checksums must be 64 lowercase hexadecimal characters")
+        return value
+
+    @field_validator("material_asset_id")
+    @classmethod
+    def _nonempty_material_asset_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("surface-detail material_asset_id must not be empty")
         return value
 
     @field_validator("strength", mode="before")

@@ -586,6 +586,7 @@ def _asset_bindings_for_scene(
                 roughness_path=roughness.path,
                 roughness_sha256=roughness.sha256,
                 strength=placement.surface_detail.normal_strength,
+                material_asset_id=placement.surface_detail.material_asset_id,
             )
             bindings[placement_binding_key(asset_id, object_name)] = base_binding.model_copy(
                 update={"surface_detail": surface_detail}

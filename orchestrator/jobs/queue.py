@@ -168,7 +168,8 @@ class JobQueue:
     def run(self, job: Job, worker_fn: Callable[[Job], T], *,
             partial_artifacts: Sequence[Path] = (),
             startup_allowance_seconds: float | None = None,
-            on_success: Callable[[T], None] | None = None) -> T:
+            on_success: Callable[[T], None] | None = None,
+            journal_terminal: bool = True) -> T:
         if startup_allowance_seconds is not None:
             try:
                 finite_allowance = math.isfinite(startup_allowance_seconds)
@@ -359,12 +360,17 @@ class JobQueue:
         # succeeds, so a terminal record still naming a pid means the lease is genuinely
         # still held by it — which is precisely the case an operator has to clean up.
         # Clearing unconditionally here erased that, in the one record that reports it.
+        # A caller with terminal receipts to write passes journal_terminal=False and
+        # journals the terminal state itself, after those receipts. Journalling it here
+        # first would let a crash in between leave a terminal job with no receipt, which
+        # restart reconciliation (it only replays queued/running jobs) cannot repair.
         if last_error.kind is JobErrorKind.CANCELLED:
             try:
                 self.quarantine.quarantine(partial_artifacts)
             finally:
-                self._transition(job, "cancelled", error=last_error)
-        else:
+                if journal_terminal:
+                    self._transition(job, "cancelled", error=last_error)
+        elif journal_terminal:
             self._transition(job, "failed", error=last_error)
         raise last_error
 

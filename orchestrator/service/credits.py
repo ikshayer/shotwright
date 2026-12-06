@@ -97,6 +97,23 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                     if surface_detail is not None:
                         if not isinstance(surface_detail, dict):
                             raise ValueError(f"scene object {asset_id!r} has an invalid surface-detail binding")
+                        recorded_material_id = surface_detail.get("material_asset_id")
+                        if recorded_material_id is not None:
+                            # The scene names the material it used: credit that one, so a
+                            # later Location revision cannot break a retained scene.
+                            material_asset_id, material_asset = _scene_surface_material(
+                                store, asset_id, recorded_material_id, surface_detail,
+                            )
+                            bind(
+                                used,
+                                material_asset_id,
+                                material_asset.checksum,
+                                material_asset.file_path,
+                                "material",
+                            )
+                            continue
+                        # Scenes built before the binding recorded its material: match the
+                        # maps against the Location's current placements.
                         if not shot.location_id:
                             raise ValueError("surface-detail binding has no Shot Location identity")
                         if placements_by_asset is None:
@@ -133,7 +150,9 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                                 "roughness_sha256": roughness.sha256,
                                 "strength": detail_record.normal_strength,
                             }
-                            if surface_detail == expected_surface_detail:
+                            recorded_maps = {key: value for key, value in surface_detail.items()
+                                             if key != "material_asset_id"}
+                            if recorded_maps == expected_surface_detail:
                                 matched_material = (material_asset_id, material_asset)
                                 break
                         if matched_material is None:
@@ -286,6 +305,29 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
         "publication_blockers": blockers,
         "plain_text": "\n".join(lines).rstrip() + ("\n" if lines else ""),
     }
+
+
+def _scene_surface_material(
+    store: ProjectStore, asset_id: str, material_asset_id: Any, surface_detail: dict[str, Any],
+) -> tuple[str, Asset]:
+    """Resolve the material a scene recorded and prove its maps are the ones it used."""
+    from orchestrator.service.props import load_verified_material_manifest
+
+    if not isinstance(material_asset_id, str) or not material_asset_id:
+        raise ValueError(f"scene object {asset_id!r} names an invalid surface-detail material")
+    try:
+        material_asset = store.load(Asset, material_asset_id)
+    except RecordNotFound as exc:
+        raise ValueError(f"surface-detail material Asset {material_asset_id!r} is missing") from exc
+    manifest = load_verified_material_manifest(store, material_asset_id)
+    for role in ("normal", "roughness"):
+        recorded = (surface_detail.get(f"{role}_path"), surface_detail.get(f"{role}_sha256"))
+        if recorded != (manifest.maps[role].path, manifest.maps[role].sha256):
+            raise ValueError(
+                f"scene surface-detail {role} map for Asset {asset_id!r} does not match "
+                f"material Asset {material_asset_id!r}"
+            )
+    return material_asset_id, material_asset
 
 
 def _load_verified_asset(store: ProjectStore, asset_id: str, bound_hash: Any, bound_path: Any, expected_type: str | None) -> Asset:
