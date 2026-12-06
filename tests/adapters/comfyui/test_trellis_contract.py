@@ -345,6 +345,7 @@ def test_non_runtime_node_files_are_neither_locked_nor_staged(tmp_path: Path) ->
     node_names, _hashes = _node_fixture(adapter)
     node = adapter.node_source_root / "ComfyUI-Trellis2"
     for relative in (".git/objects/pack/pack-1.pack", "wheels/Windows/natten.whl",
+                     "example_workflows/Gen Mesh Only with Trellis2 DCx.json",
                      "__pycache__/nodes.cpython-311.pyc", "sub/__pycache__/x.cpython-311.pyc",
                      "stray.pyc"):
         (node / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -587,6 +588,69 @@ def test_trellis_tampered_pinned_target_refuses_before_owned_worker_launch(
         adapter.invoke(request, _job(), queue=queue)
     assert caught.value.kind is JobErrorKind.CORRUPT_ARTIFACT
     assert control.launch_attempts == []
+
+
+def test_reference_is_staged_before_object_info_lists_image_choices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Found live: ComfyUI lists an image input's choices from its input directory when it
+    # serves /object_info, so fetching the schema before copying the reference made the
+    # graph validator refuse the reference's own file name.
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    adapter.settings = SimpleNamespace(trellis=SimpleNamespace(execution_timeout_seconds=60))
+    adapter._run_lock = threading.Lock()
+    adapter._epoch = 0
+    events: list[str] = []
+
+    class Control:
+        child_pid = None
+
+        def activate(self, *_args, **_kwargs) -> None:
+            pass
+
+        def begin_callback(self, *_args) -> None:
+            pass
+
+        def ensure_ready(self, *_args, **_kwargs) -> dict:
+            return {"system": {"comfyui_version": trellis_runner.COMFYUI_VERSION}}
+
+        def deactivate(self, _epoch: int) -> bool:
+            return True
+
+    class Stop(Exception):
+        pass
+
+    class Transport:
+        def request(self, method: str, path: str, **_kwargs: Any) -> dict:
+            events.append(f"{method} {path}")
+            raise Stop
+
+    control = Control()
+    adapter._control = control
+    adapter.transport = Transport()
+    monkeypatch.setattr(adapter, "_verify_model_pins", lambda job: ({}, {}))
+    monkeypatch.setattr(adapter, "_verify_custom_nodes", lambda job: ({}, 0, {}))
+    monkeypatch.setattr(adapter, "_prepare_runtime", lambda *args: None)
+    monkeypatch.setattr(adapter, "_remove_runtime", lambda: None)
+    monkeypatch.setattr(adapter, "_copy_reference_input",
+                        lambda request, job: events.append("copy reference") or "reference.png")
+    queue = SimpleNamespace(root=adapter.root, lease=SimpleNamespace(worker=control, _owned=True,
+                                                                    _record={"token": "t"}))
+    request = trellis_runner.TrellisMeshRequest(
+        run_id="run-1", reference_asset_id="reference-1",
+        reference_path="props/references/reference-1/image.png",
+        reference_sha256="0" * 64, detail="standard", seed=7,
+    )
+
+    with pytest.raises(Stop):
+        adapter.invoke(request, _job(), queue=queue)
+    assert events == ["copy reference", "GET /object_info"]
 
 
 @pytest.mark.parametrize(

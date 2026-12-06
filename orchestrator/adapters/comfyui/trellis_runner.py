@@ -259,9 +259,11 @@ class TrellisAdapter:
             if version != COMFYUI_VERSION:
                 raise self._error(JobErrorKind.WORKER_UNREACHABLE,
                                   f"unexpected TRELLIS ComfyUI version {version!r}", job)
+            # ComfyUI lists an image input's choices from its input directory when
+            # /object_info is served, so the reference must be in place before the fetch.
+            input_name = self._copy_reference_input(request, job)
             object_info = self.transport.request("GET", "/object_info", timeout=self._remaining(job))
             self._fence(job)
-            input_name = self._copy_reference_input(request, job)
             output_prefix = f"props/{request.run_id}/mesh"
             graph = build_trellis_workflow(
                 TrellisWorkflowRequest(detail=request.detail, seed=request.seed),

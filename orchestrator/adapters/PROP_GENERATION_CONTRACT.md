@@ -836,6 +836,11 @@ was the nodes' `.git` packs and about 230 MB was prebuilt install wheels for oth
 and Torch builds. ComfyUI loads neither; `install.py` runs only from ComfyUI-Manager.
 
 The lock and the staged copy now exclude `.git/` and `__pycache__/` at any depth, a top-level
-`wheels/`, and `*.pyc` (`profiles.is_trellis_node_runtime_file`). Every other file is still
-locked by size and SHA-256, and an unlocked runtime file still refuses. The copy is 5.3 MiB.
-The 200 MiB limit stands.
+`wheels/` and `example_workflows/`, and `*.pyc` (`profiles.is_trellis_node_runtime_file`).
+Every other file is still locked by size and SHA-256, and an unlocked runtime file still
+refuses. The copy is 5.3 MiB. The 200 MiB limit stands.
+
+The first live mesh job refused the lock itself: two `example_workflows/` files have spaces in
+their names, which the lock's path pattern rightly rejects. Those files are UI templates that
+ComfyUI serves to its browser front end and never executes, so they left the lock with the
+other non-runtime files; the path pattern is unchanged.

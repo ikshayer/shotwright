@@ -224,10 +224,11 @@ TRELLIS_CUSTOM_NODE_GIT_HEADS: Mapping[str, str] = MappingProxyType({
     "ComfyUI-GGUF": "6ea2651e7df66d7585f6ffee804b20e92fb38b8a",
 })
 TRELLIS_CUSTOM_NODE_LOCK_PATH = Path(__file__).with_name("trellis_nodes.lock.json")
-# Never loaded by ComfyUI: version-control data, bytecode caches and the install-time
-# wheel bundles. They are neither locked nor staged (Amendment 2, A2.7).
+# Never loaded by ComfyUI's API execution: version-control data, bytecode caches, the
+# install-time wheel bundles and the UI's example workflows. They are neither locked nor
+# staged (Amendment 2, A2.7).
 _TRELLIS_NODE_NON_RUNTIME_PARTS = frozenset({".git", "__pycache__"})
-_TRELLIS_NODE_NON_RUNTIME_TOP = frozenset({"wheels"})
+_TRELLIS_NODE_NON_RUNTIME_TOP = frozenset({"wheels", "example_workflows"})
 
 
 def is_trellis_node_runtime_file(relative: str) -> bool:
