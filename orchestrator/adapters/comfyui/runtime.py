@@ -145,7 +145,8 @@ class OwnedComfyWorker(ComfyWorkerControl):
                  popen: Callable[..., subprocess.Popen[bytes]], runtime_dir: Path, server_log: Path,
                  cwd: Path | None = None, port: int | None = None,
                  profile: ComfyUIProfile | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 runtime_process_state: Callable[[str, int | None], None] | None = None) -> None:
         if profile is None:
             if cwd is None or port is None:
                 raise ValueError("legacy ComfyUI worker construction requires cwd and port")
@@ -167,6 +168,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
         self.command_factory, self.transport, self._popen, self.clock = command_factory, transport, popen, clock
         self.profile = profile
         self.runtime_dir, self.port, self.server_log = runtime_dir, port, server_log
+        self.runtime_process_state = runtime_process_state
         self._child: subprocess.Popen[bytes] | None = None
         self._identity: object | None = None
         self._lock = threading.RLock()
@@ -235,6 +237,8 @@ class OwnedComfyWorker(ComfyWorkerControl):
                 if _port_open(self.port):
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI port is occupied by an unowned process")
                 if guard is not None: guard()
+                if self.runtime_process_state is not None:
+                    self.runtime_process_state("starting", None)
                 try:
                     command = self.command_factory()
                     self._launch_argv = tuple(command)
@@ -246,9 +250,33 @@ class OwnedComfyWorker(ComfyWorkerControl):
                 except OSError as exc:
                     if self._log_stream is not None:
                         self._log_stream.close(); self._log_stream = None
+                    if self.runtime_process_state is not None:
+                        try:
+                            self.runtime_process_state("stopped", None)
+                        except Exception as marker_error:  # noqa: BLE001 - preserve launch failure and report marker failure.
+                            exc.add_note(
+                                f"runtime ownership marker update also failed: "
+                                f"{type(marker_error).__name__}: {marker_error}"
+                            )
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, f"ComfyUI launch failed: {exc}", cause=exc) from exc
                 self._identity = identity
                 child = self._child
+                if self.runtime_process_state is not None:
+                    try:
+                        self.runtime_process_state("running", child.pid)
+                    except Exception as exc:
+                        if not self._stop_child():
+                            self._unsafe_stop = True
+                            raise JobError(
+                                JobErrorKind.WORKER_UNREACHABLE,
+                                "ComfyUI child could not be stopped after runtime ownership recording failed",
+                                cause=exc,
+                            ) from exc
+                        raise JobError(
+                            JobErrorKind.WORKER_UNREACHABLE,
+                            "ComfyUI child runtime ownership could not be recorded",
+                            cause=exc,
+                        ) from exc
         if guard is not None:
             try: guard()
             except Exception as exc:
@@ -502,6 +530,8 @@ class OwnedComfyWorker(ComfyWorkerControl):
             self._log_stream = None
         if stopped:
             self._endpoint_verified = False
+            if self.runtime_process_state is not None and child is not None:
+                self.runtime_process_state("stopped", None)
         return stopped
 
     def respawn(self) -> int:

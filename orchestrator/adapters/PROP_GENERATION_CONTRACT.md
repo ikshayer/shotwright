@@ -407,7 +407,7 @@ Steps 50, guidance 4.0 and 256×256 are fixed. Widen them only with measured evi
 | `port` | `8189`, and must differ from `binaries.comfyui_port`. |
 | `rembg_model_path` | Absolute. Required when enabled. |
 | `required_vram_gb`, `required_ram_gb`, `required_disk_gb` | Per detail level, as a mapping `{clutter, standard, hero}`. Required when enabled; no silent default. Measured starting values: VRAM 3 / 5 / 7, RAM 6 / 8 / 11, disk 2 / 2 / 2. |
-| `startup_allowance_seconds` | Unmeasured. Default 300. The implementer measures nothing; the parent measures live and amends. |
+| `startup_allowance_seconds` | Default 300. Measured live (A2.8): the server listened 31 s and 75 s after its runtime was created, and the prompt was accepted 55 s and 105 s after submission. |
 | `execution_timeout_seconds` | `1200` |
 
 ### `[matfuse]` (`MatfuseSettings`)
@@ -825,9 +825,9 @@ Seven findings accepted, one deferred.
 6. **MatFuse disk exhaustion is classified** (finding 8). The worker exits with a
    dedicated status on `ENOSPC`, and the runner maps it to `DISK_EXHAUSTED`.
 
-**Deferred (finding 3):** GPU take kinds journal `completed` before persistence, and
-nothing reconciles in-flight jobs on restart. This predates this feature; TTS takes share
-it. It needs one general restart reconciliation for every take kind, not a prop-only patch.
+Finding 3 is resolved by the general job ownership, restart reconciliation, and
+pre-completion persistence rules in
+[`orchestrator/jobs/JOURNAL_CONTRACT.md`](../jobs/JOURNAL_CONTRACT.md).
 
 ### A2.7 Only runtime node files are locked and staged (live run, 2026-12-06)
 
@@ -844,3 +844,37 @@ The first live mesh job refused the lock itself: two `example_workflows/` files 
 their names, which the lock's path pattern rightly rejects. Those files are UI templates that
 ComfyUI serves to its browser front end and never executes, so they left the lock with the
 other non-runtime files; the path pattern is unchanged.
+
+### A2.8 Live measurements and the faults they found (parent, 2026-12-06)
+
+Measured on the reference machine (RTX 5070 Ti laptop, 12 GB), each job run alone through
+the CLI:
+
+| Job | Wall time | Notes |
+|---|---|---|
+| `generate_prop_reference` | 169 s and 229 s | ComfyUI started cold each time |
+| `generate_prop_mesh`, `standard` | 440 s | Generation 366 s; about 25k faces |
+| `generate_prop_mesh`, `hero` | 461 s | Generation 339 s; 99,901 faces, 13 MB GLB |
+| `render_prop_turntable` | 16 to 17 s | |
+| `generate_surface_maps` | 88 s | |
+
+Server start, from runtime creation to listening, took 31 s (`standard`) and 75 s (`hero`).
+Submission to accepted prompt took 55 s and 105 s. The 300 s `startup_allowance_seconds`
+default therefore keeps about a threefold margin over the slowest start, and stays. Peak VRAM
+and RAM for TRELLIS were not captured: the job's `resource_metrics` were empty.
+
+The live runs found three faults, each fixed with a regression test:
+
+1. `/object_info` was read before the reference image was copied into the runtime's input
+   folder, so the image-choice list did not contain it and validation refused the job. The
+   copy now happens first.
+2. Removing the runtime after a successful mesh raised `PermissionError`: Windows held the
+   Triton `.pyd` briefly after the worker exited, and the failure discarded a completed mesh.
+   Removal now retries for up to 30 s on `PermissionError`, then fails as before.
+3. A prop reference job inside the service runner acquired the GPU slot twice and refused.
+   ComfyUI image jobs now run inside the runner's lease (`ComfyAdapter.generate_managed`).
+
+One `standard` mesh run was killed with its CLI process by the host's low-memory guard,
+with about 15 GB of RAM free at the start. It left a `running` journal entry and a 1 GB
+runtime behind. Restart reconciliation (`JOURNAL_CONTRACT.md`, Amendment 3) now handles
+that case for jobs submitted by this build.

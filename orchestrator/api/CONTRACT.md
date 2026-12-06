@@ -36,6 +36,7 @@ Every operation below must be reachable from **both** the HTTP API and the CLI.
 | degrade media | `service.runner` / PostProfile adapter |
 | sample references | *adapter absent* |
 | report jobs | `jobs.queue` |
+| reconcile jobs | `service.runner.JobRunner.reconcile_project` |
 | apply typed feedback | `service` |
 | score rubric | `domain.entities.RubricScores` |
 | export | *adapter absent* |

@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -42,6 +41,7 @@ from orchestrator.adapters.comfyui.trellis_workflow import (
 )
 from orchestrator.domain.entities import Job
 from orchestrator.jobs.queue import JobQueue
+from orchestrator.jobs.runtime_ownership import record_runtime_owner, remove_contained_tree
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -204,7 +204,11 @@ class TrellisAdapter:
             self._command, self.transport, popen=popen, profile=self.profile,
             runtime_dir=root.resolve(self._runtime_rel),
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            runtime_process_state=self._runtime_process_state,
         )
+
+    def _runtime_process_state(self, state: str, pid: int | None) -> None:
+        record_runtime_owner(self.root, self._runtime_rel, worker_state=state, worker_pid=pid)
 
     @property
     def worker(self) -> OwnedComfyWorker:
@@ -425,6 +429,8 @@ class TrellisAdapter:
             "cache/torch", "cache/triton", "cache/cuda", "models", "custom_nodes",
             "rembg/models/bria-rmbg",
         )
+        self.root.make_dir(self._runtime_rel)
+        record_runtime_owner(self.root, self._runtime_rel)
         for relative in directories:
             self.root.make_dir(f"{self._runtime_rel}/{relative}")
         self.root.write_text(f"{self._runtime_rel}/models.yaml", "{}\n")
@@ -703,7 +709,7 @@ class TrellisAdapter:
             deadline = time.monotonic() + RUNTIME_REMOVAL_RETRY_SECONDS
             while True:
                 try:
-                    shutil.rmtree(runtime)
+                    remove_contained_tree(self.root, self._runtime_rel)
                     return
                 except PermissionError:
                     if time.monotonic() >= deadline:

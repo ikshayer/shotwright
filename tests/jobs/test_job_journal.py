@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ import pytest
 
 from orchestrator.api.app import OperationContext
 from orchestrator.domain.entities import Job
+from orchestrator.jobs.lease import current_process_identity
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.store.json_store import ProjectStore
@@ -49,30 +52,17 @@ def _append(root: ProjectRoot, job_id: str, state: str, *, attempts: int = 0) ->
     ],
 )
 def test_cancel_and_worker_transition_resolve_by_forced_append_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    first_state: str, later_state: str, expected: str,
+    tmp_path: Path, first_state: str, later_state: str, expected: str,
 ) -> None:
     """Two real threads append in a gate-forced order; resolution cannot depend on scheduling."""
     root = ProjectRoot(tmp_path)
     queue = object.__new__(JobQueue)
     queue.root = root
     queue.store = ProjectStore(root)
+    queue.owner_pid, queue.owner_create_time = current_process_identity()
     first_done = threading.Event()
     start = threading.Event()
     errors: list[str] = []
-    original_append = root.append_line
-
-    def ordered_append(relative: str, text: str) -> Path:
-        payload = json.loads(text)
-        state = payload["state"]
-        if state == later_state and not first_done.wait(5):
-            raise TimeoutError(f"{later_state} append did not observe {first_state} first")
-        result = original_append(relative, text)
-        if state == first_state:
-            first_done.set()
-        return result
-
-    monkeypatch.setattr(root, "append_line", ordered_append, raising=False)
     first_job = Job(job_id="race", type="flux_still", state=first_state)
     later_job = Job(job_id="race", type="flux_still", state=later_state)
 
@@ -82,6 +72,7 @@ def test_cancel_and_worker_transition_resolve_by_forced_append_order(
                 raise TimeoutError("race start gate was not released")
             # This is the cancel-side transition at the shared queue persistence seam.
             queue._transition(first_job, first_state)
+            first_done.set()
         except BaseException as exc:  # noqa: BLE001 - re-asserted on the main thread
             errors.append(f"cancel writer: {type(exc).__name__}: {exc}")
 
@@ -89,6 +80,8 @@ def test_cancel_and_worker_transition_resolve_by_forced_append_order(
         try:
             if not start.wait(5):
                 raise TimeoutError("race start gate was not released")
+            if not first_done.wait(5):
+                raise TimeoutError(f"{later_state} append did not observe {first_state} first")
             queue._transition(later_job, later_state)
         except BaseException as exc:  # noqa: BLE001 - re-asserted on the main thread
             errors.append(f"worker writer: {type(exc).__name__}: {exc}")
@@ -225,6 +218,42 @@ def test_concurrent_appends_remain_parseable_while_reader_resolves(tmp_path: Pat
         assert snapshot["state"] in ALLOWED_STATES, (
             f"journal line {number} contains unknown state {snapshot['state']!r}"
         )
+
+
+def test_process_shared_job_lock_preserves_appends_from_two_cli_processes(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
+    script = (
+        "import sys\n"
+        "from orchestrator.domain.entities import Job\n"
+        "from orchestrator.jobs.journal import append_job\n"
+        "from orchestrator.platform.containment import ProjectRoot\n"
+        "root = ProjectRoot(sys.argv[1])\n"
+        "for attempt in range(40):\n"
+        "    append_job(root, Job(job_id='shared', type='fixture', state='running', attempts=attempt))\n"
+    )
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(root.path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    try:
+        for process in processes:
+            _stdout, stderr = process.communicate(timeout=20)
+            assert process.returncode == 0, f"journal writer process failed: {stderr}"
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.communicate(timeout=5)
+
+    journal = root.resolve("state/jobs/shared.jsonl")
+    lines = journal.read_bytes().splitlines()
+    assert len(lines) == 80, f"expected 80 process-shared snapshots, observed {len(lines)}"
+    assert all(json.loads(line)["state"] == "running" for line in lines)
 
 
 def test_legacy_record_is_read_without_rewriting_and_reported_with_journal_once(tmp_path: Path) -> None:

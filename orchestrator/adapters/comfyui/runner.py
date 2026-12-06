@@ -17,6 +17,7 @@ from PIL import Image
 from orchestrator.domain.entities import GenerationRun, Job
 from orchestrator.jobs.lease import WorkerControl
 from orchestrator.jobs.queue import JobQueue
+from orchestrator.jobs.runtime_ownership import record_runtime_owner
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -85,7 +86,11 @@ class ComfyAdapter:
             lambda: self._command(), self.transport, popen=popen,
             profile=self.profile, runtime_dir=root.resolve(self._runtime_rel),
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            runtime_process_state=self._runtime_process_state,
         )
+
+    def _runtime_process_state(self, state: str, pid: int | None) -> None:
+        record_runtime_owner(self.root, self._runtime_rel, worker_state=state, worker_pid=pid)
 
     @property
     def worker(self) -> WorkerControl:
@@ -348,7 +353,9 @@ class ComfyAdapter:
         attempt_rel = f"{run_rel}/attempt-{attempt:04d}"
         self.root.make_dir(attempt_rel)
         runtime_rel = self._runtime_rel
-        for rel in (runtime_rel, f"{runtime_rel}/input", f"{runtime_rel}/output", f"{runtime_rel}/temp",
+        self.root.make_dir(runtime_rel)
+        record_runtime_owner(self.root, runtime_rel)
+        for rel in (f"{runtime_rel}/input", f"{runtime_rel}/output", f"{runtime_rel}/temp",
                     f"{runtime_rel}/user", f"{runtime_rel}/frontend", f"{runtime_rel}/user/custom_nodes",
                     f"{runtime_rel}/cache", f"{runtime_rel}/cache/hub", f"{runtime_rel}/cache/torch",
                     f"{runtime_rel}/cache/triton", f"{runtime_rel}/cache/cuda"):

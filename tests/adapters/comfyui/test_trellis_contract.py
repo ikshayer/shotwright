@@ -659,8 +659,6 @@ def test_runtime_removal_waits_out_a_brief_windows_file_lock(
 ) -> None:
     # Found live: the exited worker's Triton .pyd was still locked when cleanup ran, and the
     # PermissionError failed a mesh that had already been generated and validated.
-    import shutil
-
     import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
     from orchestrator.platform.containment import ProjectRoot
 
@@ -672,16 +670,16 @@ def test_runtime_removal_waits_out_a_brief_windows_file_lock(
     (runtime / "cache" / "triton").mkdir(parents=True)
     (runtime / "cache" / "triton" / "launcher.pyd").write_bytes(b"pyd")
     calls: list[int] = []
-    real_rmtree = shutil.rmtree
+    real_remove = trellis_runner.remove_contained_tree
 
-    def rmtree(path: Path) -> None:
+    def remove(root, relative: str) -> None:
         calls.append(1)
         if locked_for is None or len(calls) <= locked_for:
             raise PermissionError(5, "Access is denied")
-        real_rmtree(path)
+        real_remove(root, relative)
 
     clock = [0.0]
-    monkeypatch.setattr(trellis_runner.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(trellis_runner, "remove_contained_tree", remove)
     monkeypatch.setattr(trellis_runner.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(trellis_runner.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
 
@@ -772,7 +770,7 @@ def test_project_prop_kinds_use_gpu_queue_and_one_attempt(
             self.attempt_limit = 7
             self.observed_limits: list[int | None] = []
 
-        def run(self, job, invoke, *, startup_allowance_seconds=None):
+        def run(self, job, invoke, *, startup_allowance_seconds=None, on_success=None):
             self.observed_limits.append(self.attempt_limit)
             return invoke(job)
 

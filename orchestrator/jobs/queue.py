@@ -15,7 +15,7 @@ from typing import Protocol, TypeVar
 
 from orchestrator.domain.entities import Job
 from orchestrator.jobs.journal import append_job
-from orchestrator.jobs.lease import GpuLease, NvmlProbe
+from orchestrator.jobs.lease import GpuLease, NvmlProbe, current_process_identity
 from orchestrator.platform.containment import ATOMIC_WRITE_DIRECTORY, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
 from orchestrator.platform.settings import Settings
@@ -93,6 +93,7 @@ class JobQueue:
             raise ValueError("attempt_limit must be a positive integer when supplied")
         self.root, self.settings, self.lease, self.store = root, settings, lease, store
         self.nvml, self.host, self.quarantine, self.clock = nvml, host, quarantine, clock
+        self.owner_pid, self.owner_create_time = current_process_identity()
         self.attempt_limit = attempt_limit
         self._budget_lock = threading.Lock()
         self._watch_context = threading.local()
@@ -166,7 +167,8 @@ class JobQueue:
 
     def run(self, job: Job, worker_fn: Callable[[Job], T], *,
             partial_artifacts: Sequence[Path] = (),
-            startup_allowance_seconds: float | None = None) -> T:
+            startup_allowance_seconds: float | None = None,
+            on_success: Callable[[T], None] | None = None) -> T:
         if startup_allowance_seconds is not None:
             try:
                 finite_allowance = math.isfinite(startup_allowance_seconds)
@@ -302,6 +304,15 @@ class JobQueue:
                         release_failed = True
                         raise
                     acquired_here = False
+                    if on_success is not None:
+                        try:
+                            on_success(result)
+                        except Exception as exc:  # noqa: BLE001 - success persistence is terminal for this attempt.
+                            last_error = JobError.from_exception(
+                                exc, job_id=job.job_id, shot_id=job.shot_id,
+                                run_id=job.run_id, origin="runner",
+                            )
+                            break
                     self._transition(job, "completed")
                     return result
             except Exception as exc:  # noqa: BLE001 - worker callables may expose arbitrary failure types.
@@ -524,6 +535,8 @@ class JobQueue:
             raise self._budget_exhausted(job, "per-episode")
 
     def _transition(self, job: Job, state: str, *, error: JobError | None = None) -> None:
+        if job.owner_pid is None and job.owner_create_time is None:
+            job.owner_pid, job.owner_create_time = self.owner_pid, self.owner_create_time
         job.state = state
         job.error_kind = error.kind.value if error else None
         if error is None:

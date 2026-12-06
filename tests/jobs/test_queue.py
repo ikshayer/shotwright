@@ -159,6 +159,22 @@ def test_run_returns_worker_result_and_persists_each_transition(tmp_path: Path) 
     assert lease_is_free(env)
 
 
+def test_success_hook_persists_receipt_before_completed_snapshot(tmp_path: Path) -> None:
+    env = build(tmp_path)
+    job = make_job()
+    observed_states: list[str] = []
+
+    def persist_receipt(_result: str) -> None:
+        record = persisted(env.root, job.job_id)
+        observed_states.append(str(record["state"]))
+        env.root.write_text("receipts/job-1.json", '{"status":"persisted"}\n')
+
+    assert env.queue.run(job, lambda _job: "artifact", on_success=persist_receipt) == "artifact"
+    assert observed_states == ["running"]
+    assert json.loads(env.root.read_text("receipts/job-1.json")) == {"status": "persisted"}
+    assert persisted(env.root, job.job_id)["state"] == "completed"
+
+
 def test_refused_job_is_persisted_as_failed_with_its_error_kind(tmp_path: Path) -> None:
     env = build(tmp_path)
     job = make_job(required_ram_gb=8.0)

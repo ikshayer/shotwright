@@ -273,6 +273,20 @@ class OperationContext:
             and not self.settings.approvals.agent_may_approve
         ):
             raise CreatorOnly()
+        project_id = data.get("project_id")
+        ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
+        if (operation not in {"create_project", "reconcile_jobs", "report_jobs"}
+                and isinstance(project_id, str)
+                and callable(ensure_reconciled)
+                and self.root is not None):
+            project_path = self.root.resolve(project_id)
+            if project_path.is_dir():
+                project_root = ProjectRoot(
+                    project_path,
+                    use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
+                )
+                if project_root.resolve("project.json").is_file():
+                    ensure_reconciled(project_id, store=ProjectStore(project_root))
         if operation == "health":
             return run_doctor(self.settings, deep=False) if data.get("detailed") else {"status": "ok"}
         if operation == "doctor":
@@ -898,8 +912,16 @@ class OperationContext:
         if operation == "apply_performance_edit":
             return self._submit_performance_edit(data)
         if operation == "report_jobs":
+            reconcile = getattr(self.job_runner, "reconcile_project", None)
+            if callable(reconcile):
+                reconcile(data["project_id"])
             queue = self.job_queues.get(data["project_id"])
             return self._read_job_reports(data["project_id"], root=queue.root if queue else None)
+        if operation == "reconcile_jobs":
+            reconcile = getattr(self.job_runner, "reconcile_project", None)
+            if not callable(reconcile):
+                raise RuntimeError("default JobRunner was not configured")
+            return reconcile(data["project_id"])
         if operation == "assemble_cut":
             if self.job_runner is None:
                 raise RuntimeError("default JobRunner was not configured")

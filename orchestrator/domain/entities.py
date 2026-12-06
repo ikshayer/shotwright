@@ -1501,6 +1501,11 @@ class StyleBible(VersionedEntity):
 class Job(Entity):
     job_id: str
     type: str
+    #: The orchestrator process that submitted this job.  The creation time prevents a
+    #: recycled PID from being mistaken for the original owner during restart recovery.
+    #: Optional for schema compatibility with project-local journals written by older builds.
+    owner_pid: int | None = None
+    owner_create_time: float | None = None
     required_vram_gb: float = Field(0.0, ge=0)
     required_ram_gb: float = Field(0.0, ge=0)
     required_disk_gb: float = Field(0.0, ge=0)
