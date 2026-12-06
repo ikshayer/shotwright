@@ -10,7 +10,6 @@ worker identity that exists before the job starts and can be terminated by the w
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import stat
 import subprocess
@@ -20,8 +19,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import psutil
-
+from orchestrator.adapters.worker_supervision import (
+    PerJobWorkerControl,
+    WorkerAttempt,
+    kill_process_tree,
+    read_json_result,
+    wait_for_worker,
+    write_json_request,
+)
 from orchestrator.domain.entities import Asset, Job
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -58,8 +63,6 @@ _POLL_SECONDS = 0.2
 _RESULT_KEYS = frozenset({
     "load_seconds", "generation_seconds", "max_memory_allocated_bytes", "max_memory_reserved_bytes",
 })
-_TERMINATE_GRACE_SECONDS = 5.0
-_ATTEMPT_DRAIN_SECONDS = 10.0
 _SETTINGS_HINT = "set enabled = true and explicit reservations under [indextts2] in settings.toml"
 _VERIFIED_WEIGHT_FILES: set[tuple[Path, int, int, str]] = set()
 _VERIFICATION_CACHE_LOCK = threading.Lock()
@@ -74,144 +77,15 @@ _WORKER_ERROR_KINDS = {
 }
 
 
-class _Attempt:
-    """One job's claim on the worker identity, and the process it launched."""
+_Attempt = WorkerAttempt
+_kill_process_tree = kill_process_tree
+
+
+class IndexTTS2WorkerControl(PerJobWorkerControl):
+    """Lease-facing control for the IndexTTS-2 per-job subprocess."""
 
     def __init__(self) -> None:
-        self.process: Any = None
-        self.stopped = False
-        self.stops_seen = 0
-        self.thread = threading.current_thread()
-        self.finished = threading.Event()
-
-
-def _kill_process_tree(process: Any) -> bool:
-    """Terminate, then kill, `process` and its descendants. True once it has exited."""
-    if process.poll() is not None:
-        return True
-    descendants: list[psutil.Process] = []
-    if isinstance(process, subprocess.Popen):
-        # Only a real child is swept: an injected test double's pid names nothing of ours.
-        try:
-            descendants = psutil.Process(process.pid).children(recursive=True)
-        except psutil.NoSuchProcess:
-            descendants = []
-    process.terminate()
-    try:
-        process.wait(timeout=_TERMINATE_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        try:
-            process.wait(timeout=_TERMINATE_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            return False
-    for child in descendants:
-        try:
-            child.kill()
-        except psutil.NoSuchProcess:
-            continue
-    return process.poll() is not None
-
-
-class IndexTTS2WorkerControl:
-    """Lease-facing worker control (`jobs.lease.WorkerControl`) for per-job subprocesses.
-
-    `pid()` is the orchestrator process, a stable identity the lease can record before any
-    worker exists. `terminate()` and `unload()` end the current attempt's process, which
-    is what releases the GPU; `respawn()` has nothing to restart because the next job
-    launches its own process.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._attempt: _Attempt | None = None
-        self._unsafe = False
-        self._closed = False
-        #: Incremented by every terminate()/unload(), with or without a live attempt. A job
-        #: reads it before checking its lease, so a stop delivered at any later moment --
-        #: including before begin(), when there is no attempt to mark -- refuses the launch.
-        self._stops = 0
-
-    def pid(self) -> int | None:
-        return os.getpid()
-
-    def stop_count(self) -> int:
-        with self._lock:
-            return self._stops
-
-    def begin(self, stops_seen: int | None = None) -> _Attempt:
-        with self._lock:
-            if self._closed:
-                raise JobError(JobErrorKind.CANCELLED, "IndexTTS-2 worker control is closed")
-            if stops_seen is not None and stops_seen != self._stops:
-                raise JobError(JobErrorKind.CANCELLED,
-                               "IndexTTS-2 worker was stopped before this job began")
-            previous = self._attempt
-            if previous is not None and previous.process is not None and previous.process.poll() is None:
-                raise JobError(JobErrorKind.WORKER_UNREACHABLE,
-                               "a previous IndexTTS-2 process is still running; GPU is not free")
-            self._unsafe = False
-            self._attempt = _Attempt()
-            self._attempt.stops_seen = self._stops
-            return self._attempt
-
-    def launch(self, attempt: _Attempt, spawn: Callable[[], Any],
-               lease_owned: Callable[[], bool],
-               cancelled: Callable[[], bool] | None = None) -> Any:
-        """Start the process unless the attempt was stopped first (no launch after a kill).
-
-        The attempt is begun before any preparation, so a `terminate()` that lands while the
-        job is still preparing marks this attempt and the launch is refused here. A job
-        cancellation requested during preparation is refused here too.
-        """
-        with self._lock:
-            if (attempt.stopped or self._attempt is not attempt
-                    or attempt.stops_seen != self._stops):
-                raise JobError(JobErrorKind.CANCELLED, "IndexTTS-2 attempt stopped before launch")
-            if cancelled is not None and cancelled():
-                raise JobError(JobErrorKind.CANCELLED, "IndexTTS-2 job cancelled before launch")
-            if not lease_owned():
-                raise JobError(JobErrorKind.CANCELLED, "GPU lease was lost before IndexTTS-2 launch")
-            attempt.process = spawn()
-            return attempt.process
-
-    def finish(self, attempt: _Attempt) -> None:
-        attempt.finished.set()
-
-    def terminate(self) -> bool:
-        with self._lock:
-            self._stops += 1
-            attempt = self._attempt
-            if attempt is None:
-                return not self._unsafe
-            attempt.stopped = True
-            process = attempt.process
-        stopped = True if process is None else _kill_process_tree(process)
-        if (stopped and attempt.thread is not threading.current_thread()
-                and not attempt.finished.wait(_ATTEMPT_DRAIN_SECONDS)):
-            # The process is gone but its supervising thread has not finished recording
-            # the failure. Not unsafe for the GPU, merely unfinished bookkeeping.
-            pass
-        with self._lock:
-            self._unsafe = not stopped
-        return stopped
-
-    def unload(self) -> None:
-        if not self.terminate():
-            raise JobError(JobErrorKind.WORKER_UNREACHABLE,
-                           "IndexTTS-2 process did not stop; GPU lease retained")
-
-    def respawn(self) -> int:
-        with self._lock:
-            if self._unsafe:
-                raise RuntimeError("cannot re-arm IndexTTS-2 after unresolved process cleanup")
-        return os.getpid()
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-        if not self.terminate():
-            raise JobError(JobErrorKind.WORKER_UNREACHABLE, "IndexTTS-2 worker cleanup is unresolved")
+        super().__init__("IndexTTS-2")
 
 
 class IndexTTS2Adapter:
@@ -533,14 +407,14 @@ class IndexTTS2Adapter:
                                   alpha=emotion.strength)
         repo_dir = self.repository.resolve(INDEXTTS2_REPOSITORY)
         checkpoints = self.repository.resolve(INDEXTTS2_CHECKPOINTS)
-        self.root.write_bytes(request_rel, json.dumps({
+        write_json_request(self.root, request_rel, {
             "repo_dir": str(repo_dir), "model_dir": str(checkpoints),
             "cfg_path": str(self.repository.resolve(INDEXTTS2_CONFIG)),
             "use_fp16": cfg.use_fp16, "speaker_path": str(self.root.resolve(speaker_rel)),
             "text": request.text, "emotion": emotion_record,
             "output_path": str(self.root.resolve(files.temporary_take)),
             "result_path": str(self.root.resolve(result_rel)),
-        }, ensure_ascii=False).encode("utf-8"))
+        })
         argv = [str(self.repository.resolve(INDEXTTS2_PYTHON)), "-B", "-I", str(WORKER_SCRIPT),
                 str(self.root.resolve(request_rel))]
         environment = os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
@@ -555,51 +429,49 @@ class IndexTTS2Adapter:
             except OSError as exc:
                 raise job_error(JobErrorKind.WORKER_UNREACHABLE,
                                 f"IndexTTS-2 launch failed: {exc}", job, exc) from exc
-            while True:
-                try:
-                    # No pipes are attached, so this is a bounded wait for exit.
-                    process.communicate(timeout=_POLL_SECONDS)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                now = time.monotonic()
-                if attempt.stopped or (cancel is not None and cancel()):
-                    _kill_process_tree(process)
-                    raise job_error(JobErrorKind.CANCELLED, "IndexTTS-2 synthesis cancelled", job)
+            def deadline() -> tuple[float, str]:
                 if loaded_at is None:
-                    if self._model_loaded(result_rel):
-                        loaded_at = now
-                        job.progress = 0.5
-                    elif now - started > cfg.startup_allowance_seconds:
-                        _kill_process_tree(process)
-                        raise job_error(JobErrorKind.BUDGET_EXCEEDED,
-                                        f"IndexTTS-2 had not loaded its models within "
-                                        f"{cfg.startup_allowance_seconds:g} s "
-                                        "([indextts2].startup_allowance_seconds)", job)
-                elif now - loaded_at > cfg.execution_timeout_seconds:
-                    _kill_process_tree(process)
-                    raise job_error(JobErrorKind.BUDGET_EXCEEDED,
-                                    f"IndexTTS-2 generation exceeded {cfg.execution_timeout_seconds:g} s "
-                                    "([indextts2].execution_timeout_seconds)", job)
+                    return (
+                        started + cfg.startup_allowance_seconds,
+                        f"IndexTTS-2 had not loaded its models within "
+                        f"{cfg.startup_allowance_seconds:g} s "
+                        "([indextts2].startup_allowance_seconds)",
+                    )
+                return (
+                    loaded_at + cfg.execution_timeout_seconds,
+                    f"IndexTTS-2 generation exceeded {cfg.execution_timeout_seconds:g} s "
+                    "([indextts2].execution_timeout_seconds)",
+                )
+
+            def update_progress(now: float) -> None:
+                nonlocal loaded_at
+                if loaded_at is None and self._model_loaded(result_rel):
+                    loaded_at = now
+                    job.progress = 0.5
+
+            returncode = wait_for_worker(
+                process,
+                attempt,
+                cancel=cancel,
+                cancellation_message="IndexTTS-2 synthesis cancelled",
+                deadline=deadline,
+                on_poll=update_progress,
+                poll_seconds=_POLL_SECONDS,
+                job=job,
+            )
         if attempt.stopped:
             raise job_error(JobErrorKind.CANCELLED, "IndexTTS-2 process was stopped by the GPU lease", job)
-        return self._read_outcome(process.returncode, result_rel, files, job)
+        return self._read_outcome(returncode, result_rel, files, job)
 
     def _model_loaded(self, result_rel: str) -> bool:
         document = self._read_result(result_rel)
         return document is not None and "load_seconds" in document
 
     def _read_result(self, result_rel: str) -> dict[str, Any] | None:
-        path = self.root.resolve(result_rel)
-        if not path.is_file():
-            return None
-        try:
-            document = json.loads(self.root.read_text(result_rel, encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return None  # Replaced atomically by the worker; an unreadable moment is retried.
-        return document if isinstance(document, dict) else None
+        return read_json_result(self.root, result_rel)
 
-    def _read_outcome(self, returncode: int, result_rel: str, files: RunFiles, job: Job) -> dict[str, Any]:
+    def _read_outcome(self, returncode: int | None, result_rel: str, files: RunFiles,
+                      job: Job) -> dict[str, Any]:
         document = self._read_result(result_rel)
         if returncode != 0:
             tail = last_lines(self.root.resolve(files.stderr).read_bytes())

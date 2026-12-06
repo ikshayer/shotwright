@@ -1,0 +1,505 @@
+"""TRELLIS graph and GLB contract tests (PROP_GENERATION_CONTRACT.md, Amendment 1 wins)."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import struct
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image
+from orchestrator.platform.errors import JobError, JobErrorKind
+
+OBJECT_INFO = Path(__file__).parents[2] / "fixtures" / "props_p" / "trellis_object_info.json"
+TRELLIS_CLASSES = {
+    "Trellis2LoadImageWithTransparency_GGUF",
+    "Trellis2PreProcessImage_GGUF",
+    "Trellis2LoadModel_GGUF",
+    "Trellis2MeshWithVoxelGenerator_GGUF",
+    "Trellis2PostProcessAndUnWrapAndRasterizer_GGUF",
+    "Trellis2ExportMesh_GGUF",
+}
+def _one_pixel_png() -> bytes:
+    output = io.BytesIO()
+    Image.new("RGBA", (1, 1), (255, 255, 255, 255)).save(output, format="PNG")
+    return output.getvalue()
+
+
+_PNG_1X1 = _one_pixel_png()
+
+
+def object_info() -> dict[str, Any]:
+    """The recorded input/output subset from the installed GGUF node source."""
+    return json.loads(OBJECT_INFO.read_text(encoding="utf-8"))
+
+
+def _expect_rejection(call, *args: Any, **kwargs: Any) -> None:
+    """Catch a domain validation error, not a missing seam or a Python call error."""
+    with pytest.raises(Exception) as caught:
+        call(*args, **kwargs)
+    assert not isinstance(caught.value, (ImportError, TypeError, AttributeError, AssertionError))
+
+
+def _workflow(detail: str = "standard", *, info: dict[str, Any] | None = None) -> dict[str, Any]:
+    # The contract specifies the graph-builder seam but leaves its request model open.
+    from orchestrator.adapters.comfyui.trellis_workflow import (
+        TrellisWorkflowRequest, build_trellis_workflow,
+    )
+
+    request = TrellisWorkflowRequest(detail=detail, seed=9137)
+    return build_trellis_workflow(
+        request, object_info() if info is None else info,
+        input_name="prop-reference.png", output_prefix="props/mesh-1/mesh",
+    )
+
+
+def _node(graph: dict[str, Any], class_type: str) -> dict[str, Any]:
+    found = [node for node in graph.values() if node.get("class_type") == class_type]
+    assert len(found) == 1, f"expected one {class_type}, found {len(found)}"
+    return found[0]["inputs"]
+
+
+def _bare_trellis_adapter(tmp_path: Path):
+    """Construct the adapter's pure validation seams without creating a worker."""
+    from orchestrator.adapters.comfyui.trellis_runner import TrellisAdapter
+
+    adapter = object.__new__(TrellisAdapter)
+    adapter._deadline = time.monotonic() + 60
+    adapter._cancel = None
+    adapter._queue = None
+    adapter._token = None
+    adapter._active_prompt = None
+    adapter.node_source_root = tmp_path / "node-source"
+    adapter.lock_path = tmp_path / "trellis_nodes.lock.json"
+    adapter.root = None
+    adapter.profile = None
+    adapter.settings = None
+    adapter._runtime_rel = "runtime/trellis-test"
+    return adapter
+
+
+def _node_fixture(adapter: Any) -> tuple[tuple[str, ...], dict[str, str]]:
+    from orchestrator.adapters.comfyui.profiles import TRELLIS_CUSTOM_NODE_NAMES
+
+    names = tuple(TRELLIS_CUSTOM_NODE_NAMES)
+    lock_nodes: dict[str, Any] = {}
+    hashes: dict[str, str] = {}
+    for index, name in enumerate(names):
+        content = f"approved node source {index}".encode()
+        target = adapter.node_source_root / name / "nodes.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        hashes[name] = digest
+        lock_nodes[name] = {"files": [{"path": "nodes.py", "sha256": digest, "bytes": len(content)}]}
+    adapter.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    adapter.lock_path.write_text(json.dumps({"nodes": lock_nodes}), encoding="utf-8")
+    return names, hashes
+
+
+def _job():
+    from orchestrator.domain.entities import Job
+
+    return Job(job_id="job-1", type="prop_mesh", run_id="run-1", target_id="run-1")
+
+
+@pytest.mark.parametrize(
+    ("detail", "pipeline", "target_faces", "texture_size", "dual_resolution"),
+    [
+        ("clutter", "512", 10_000, 512, "512"),
+        ("standard", "1024_cascade", 25_000, 1024, "1024"),
+        ("hero", "1024_cascade", 100_000, 2048, "1024"),
+    ],
+)
+def test_graph_matches_each_measured_detail_level(
+    detail: str, pipeline: str, target_faces: int, texture_size: int, dual_resolution: str,
+) -> None:
+    info = object_info()
+    untouched = copy.deepcopy(info)
+    graph = _workflow(detail, info=info)
+    assert {node["class_type"] for node in graph.values()} == TRELLIS_CLASSES
+    assert info == untouched, "the pure graph builder mutated the recorded /object_info schema"
+
+    load = _node(graph, "Trellis2LoadImageWithTransparency_GGUF")
+    preprocess = _node(graph, "Trellis2PreProcessImage_GGUF")
+    model = _node(graph, "Trellis2LoadModel_GGUF")
+    generate = _node(graph, "Trellis2MeshWithVoxelGenerator_GGUF")
+    post = _node(graph, "Trellis2PostProcessAndUnWrapAndRasterizer_GGUF")
+    export = _node(graph, "Trellis2ExportMesh_GGUF")
+
+    assert load["image"] == "prop-reference.png"
+    assert preprocess["remove_background"] is True and preprocess["padding"] == 0
+    assert model["modelname"] == "TRELLIS.2-4B"
+    assert model["model_format"] == "GGUF Q8_0"
+    assert model["backend"] == "flash_attn"
+    assert model["low_vram"] is True and model["keep_models_loaded"] is False
+    assert (generate["seed"], generate["pipeline_type"]) == (9137, pipeline)
+    assert (generate["sparse_structure_steps"], generate["shape_steps"], generate["texture_steps"]) == (12, 12, 12)
+    assert generate["max_num_tokens"] == 49_152
+    assert generate["sparse_structure_resolution"] == 32 and generate["max_views"] == 4
+    assert generate["use_tiled_decoder"] is True
+    assert post["target_face_num"] == target_faces
+    assert post["texture_size"] == texture_size
+    assert post["dual_contouring_resolution"] == dual_resolution
+    assert post["remesh"] is True and post["simplify_method"] == "Cumesh"
+    assert post["uv_unwrap_method"] == "Xatlas"
+    assert post["remove_floaters"] is True and post["remove_inner_faces"] is True
+    assert export["file_format"] == "glb"
+    assert export["filename_prefix"] == "props/mesh-1/mesh"
+
+
+@pytest.mark.parametrize("drift", ["node", "input"])
+def test_graph_rejects_unknown_node_or_input_schema(drift: str) -> None:
+    info = object_info()
+    if drift == "node":
+        del info["Trellis2LoadModel_GGUF"]
+    else:
+        del info["Trellis2MeshWithVoxelGenerator_GGUF"]["input"]["required"]["max_views"]
+    with pytest.raises(JobError) as caught:
+        _workflow(info=info)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+
+
+def _pack_glb(document: dict[str, Any], binary: bytes = b"\0\0\0\0") -> bytes:
+    encoded = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    encoded += b" " * ((-len(encoded)) % 4)
+    binary += b"\0" * ((-len(binary)) % 4)
+    total = 12 + 8 + len(encoded) + 8 + len(binary)
+    return b"".join((
+        struct.pack("<4sII", b"glTF", 2, total),
+        struct.pack("<I4s", len(encoded), b"JSON"), encoded,
+        struct.pack("<I4s", len(binary), b"BIN\0"), binary,
+    ))
+
+
+def _synthetic_glb(*, faces: int = 10, include_mesh: bool = True, include_texture: bool = True) -> bytes:
+    vertex_count = max(3, faces * 3)
+    positions = b"\0" * (vertex_count * 12)
+    uvs = b"\0" * (vertex_count * 8)
+    indices = b"".join(struct.pack("<I", i % vertex_count) for i in range(faces * 3))
+    texture = _PNG_1X1 if include_texture else b""
+    binary = positions + uvs + indices + texture
+    document: dict[str, Any] = {
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions)},
+            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(uvs)},
+            {"buffer": 0, "byteOffset": len(positions) + len(uvs), "byteLength": len(indices)},
+            {"buffer": 0, "byteOffset": len(positions) + len(uvs) + len(indices),
+             "byteLength": len(texture)},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": vertex_count, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": vertex_count, "type": "VEC2"},
+            {"bufferView": 2, "componentType": 5125, "count": faces * 3, "type": "SCALAR"},
+        ],
+        "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0,
+        }]}]
+        if include_mesh else [],
+        "images": [{"bufferView": 3, "mimeType": "image/png"}] if include_texture else [],
+        "textures": [{"source": 0}, {"source": 0}] if include_texture else [],
+        "materials": [{"pbrMetallicRoughness": {
+            "baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1},
+        }}]
+        if include_texture else [{}],
+    }
+    return _pack_glb(document, binary)
+
+
+def _rewrite_json(blob: bytes, edit) -> bytes:
+    json_len = struct.unpack("<I", blob[12:16])[0]
+    document = json.loads(blob[20:20 + json_len].decode("utf-8").rstrip(" \0\r\n\t"))
+    edit(document)
+    binary_header = 20 + json_len
+    binary_len = struct.unpack("<I", blob[binary_header:binary_header + 4])[0]
+    binary = blob[binary_header + 8:binary_header + 8 + binary_len]
+    return _pack_glb(document, binary)
+
+
+def test_trellis_glb_reader_accepts_a_small_textured_glb_with_target_faces(tmp_path: Path) -> None:
+    # The reader is shared from the glTF module; the contract does not name its symbol.
+    from orchestrator.adapters.assets.gltf import inspect_glb
+
+    path = tmp_path / "mesh.glb"
+    path.write_bytes(_synthetic_glb(faces=10))
+    facts = inspect_glb(path, require_mesh_texture=True, target_face_num=10)
+    assert facts.face_count == 10
+    assert facts.mesh_count >= 1 and facts.image_count >= 1
+
+
+@pytest.mark.parametrize(
+    ("blob", "target", "message"),
+    [
+        (struct.pack("<4sII", b"nope", 2, 20) + b"\0" * 8, 10, "magic"),
+        (_synthetic_glb(include_mesh=False), 10, "mesh"),
+        (_synthetic_glb(include_texture=False), 10, "texture"),
+        (_synthetic_glb(faces=8), 10, "face"),
+        (_synthetic_glb(faces=12), 10, "face"),
+    ],
+)
+def test_trellis_glb_reader_rejects_bad_magic_missing_resources_and_face_drift(
+    tmp_path: Path, blob: bytes, target: int, message: str,
+) -> None:
+    from orchestrator.adapters.assets.gltf import inspect_glb
+
+    path = tmp_path / "invalid.glb"
+    path.write_bytes(blob)
+    with pytest.raises(Exception, match=message) as caught:
+        inspect_glb(path, require_mesh_texture=True, target_face_num=target)
+    assert not isinstance(caught.value, (ImportError, TypeError, AttributeError, AssertionError))
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["declared_size", "external_image", "external_buffer", "too_many_images", "too_many_buffers"],
+)
+def test_shared_glb_validator_enforces_structural_bounds_and_self_containment(
+    tmp_path: Path, mutation: str,
+) -> None:
+    # The shared validator is exposed as inspect_glb(Path); its module path is open.
+    from orchestrator.adapters.assets.gltf import inspect_glb
+
+    blob = _synthetic_glb()
+    if mutation == "declared_size":
+        blob = blob[:8] + struct.pack("<I", len(blob) + 4) + blob[12:]
+    elif mutation == "external_image":
+        blob = _rewrite_json(blob, lambda doc: doc["images"].__setitem__(0, {"uri": "file:///outside.png"}))
+    elif mutation == "external_buffer":
+        blob = _rewrite_json(blob, lambda doc: doc["buffers"][0].update(uri="../../outside.bin"))
+    elif mutation == "too_many_images":
+        blob = _rewrite_json(blob, lambda doc: doc["images"].extend(doc["images"] * 64))
+    else:
+        blob = _rewrite_json(blob, lambda doc: doc["buffers"].extend(doc["buffers"] * 64))
+    path = tmp_path / "bad.glb"
+    path.write_bytes(blob)
+    _expect_rejection(inspect_glb, path, require_mesh_texture=False)
+
+
+def test_glb_size_cap_is_checked_without_allocating_a_256_mib_fixture(tmp_path: Path) -> None:
+    from orchestrator.adapters.assets.gltf import inspect_glb
+
+    path = tmp_path / "oversized.glb"
+    with path.open("wb") as stream:
+        stream.truncate(256 * 1024 * 1024 + 1)
+    _expect_rejection(inspect_glb, path, require_mesh_texture=False)
+
+
+@pytest.mark.parametrize("fault", ["changed", "missing", "extra_file", "extra_directory"])
+def test_custom_node_copy_must_match_the_exact_per_file_manifest(tmp_path: Path, fault: str) -> None:
+    # A1.2: a per-file content lock replaces Git HEAD as the integrity check.
+    adapter = _bare_trellis_adapter(tmp_path)
+    node_names, _hashes = _node_fixture(adapter)
+    job = _job()
+
+    if fault == "changed":
+        (adapter.node_source_root / "ComfyUI-Trellis2-GGUF" / "nodes.py").write_bytes(b"modified")
+    elif fault == "missing":
+        (adapter.node_source_root / "ComfyUI-GGUF" / "nodes.py").unlink()
+    elif fault == "extra_file":
+        (adapter.node_source_root / "ComfyUI-GGUF" / "unlocked.py").write_bytes(b"extra file")
+    else:
+        extra = adapter.node_source_root / "ComfyUI-Unapproved"
+        extra.mkdir()
+        (extra / "nodes.py").write_bytes(b"unapproved node")
+        files, _size, _heads = adapter._verify_custom_nodes(job)
+        # Source installs may contain other custom nodes; only the locked three are
+        # returned for the per-run custom_nodes copy, so the extra node cannot launch.
+        assert set(files) == set(node_names)
+        return
+    with pytest.raises(JobError) as caught:
+        adapter._verify_custom_nodes(job)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+
+
+def test_exact_custom_node_copy_is_accepted_and_runtime_cleanup_preserves_install_files(tmp_path: Path) -> None:
+    # A1.2/A1.3: verified nodes are copied into the run; BRIA staging and cleanup are local.
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    node_names, _hashes = _node_fixture(adapter)
+    files, _size, _heads = adapter._verify_custom_nodes(_job())
+    assert set(files) == set(node_names)
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    adapter._runtime_rel = "runtime/trellis-test"
+    adapter.root.make_dir(adapter._runtime_rel)
+    runtime = adapter.root.resolve(adapter._runtime_rel)
+    adapter.root.write_bytes(f"{adapter._runtime_rel}/staged.txt", b"runtime copy")
+    install_bria = tmp_path / "trellis-install" / "cache" / "onnx" / "bria-rmbg.onnx"
+    install_bria.parent.mkdir(parents=True)
+    install_bria.write_bytes(b"install-owned bytes")
+    adapter._remove_runtime()
+    assert not runtime.exists()
+    assert install_bria.read_bytes() == b"install-owned bytes"
+
+
+def test_each_trellis_weight_pin_rejects_a_mismatched_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pin verification is implemented on TrellisAdapter; only its runner is skipped.
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    install_root = tmp_path / "trellis-install"
+    model_root = install_root / "ComfyUI" / "models" / "Trellis2"
+    model_root.mkdir(parents=True)
+    adapter.profile = SimpleNamespace(root=install_root)
+    bria_path = tmp_path / "bria-rmbg.onnx"
+    adapter.settings = SimpleNamespace(trellis=SimpleNamespace(rembg_model_path=bria_path))
+
+    def pin(relative: str, content: bytes) -> SimpleNamespace:
+        return SimpleNamespace(
+            path=relative,
+            bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            source="test fixture",
+        )
+
+    weight_relative, dino_relative = "shape/test.gguf", "Vision/test.safetensors"
+    weight_bytes, dino_bytes, bria_bytes = b"weight-pin", b"dino-pin", b"bria-pin"
+    monkeypatch.setattr(trellis_runner, "TRELLIS_WEIGHT_PINS", {weight_relative: pin(weight_relative, weight_bytes)})
+    monkeypatch.setattr(trellis_runner, "TRELLIS_DINO_PIN", pin(dino_relative, dino_bytes))
+    monkeypatch.setattr(trellis_runner, "TRELLIS_BRIA_PIN", pin("bria-rmbg.onnx", bria_bytes))
+
+    for mismatch in ("weight", "dino", "bria"):
+        weight_path = model_root / weight_relative
+        dino_path = model_root / dino_relative
+        weight_path.parent.mkdir(parents=True, exist_ok=True)
+        dino_path.parent.mkdir(parents=True, exist_ok=True)
+        weight_path.write_bytes(weight_bytes)
+        dino_path.write_bytes(dino_bytes)
+        bria_path.write_bytes(bria_bytes)
+        selected = {"weight": weight_path, "dino": dino_path, "bria": bria_path}[mismatch]
+        selected.write_bytes(b"X" * selected.stat().st_size)
+        with pytest.raises(JobError) as caught:
+            adapter._verify_model_pins(_job())
+        assert caught.value.kind is JobErrorKind.CORRUPT_ARTIFACT
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [[], ["outside.glb"], ["mesh.glb", "other.glb"], ["notes.txt"]],
+)
+def test_trellis_requires_exactly_one_contained_glb_output(
+    tmp_path: Path, outputs: list[str],
+) -> None:
+    # ASSUMPTION: resolve_single_glb_output(output_dir, candidate_paths) enforces containment.
+    from orchestrator.adapters.comfyui.trellis_runner import resolve_single_glb_output
+
+    output_dir = tmp_path / "runtime" / "output"
+    output_dir.mkdir(parents=True)
+    (tmp_path / "outside.glb").write_bytes(b"outside candidate")
+    for relative in ("mesh.glb", "other.glb", "notes.txt"):
+        (output_dir / relative).write_bytes(b"candidate")
+    candidates = [
+        (tmp_path / relative) if relative == "outside.glb" else output_dir / relative
+        for relative in outputs
+    ]
+    _expect_rejection(resolve_single_glb_output, output_dir, candidates)
+
+
+def test_trellis_accepts_one_glb_inside_its_owned_output_directory(tmp_path: Path) -> None:
+    # ASSUMPTION: resolve_single_glb_output(output_dir, candidate_paths) returns a Path.
+    from orchestrator.adapters.comfyui.trellis_runner import resolve_single_glb_output
+
+    output_dir = tmp_path / "runtime" / "output"
+    output_dir.mkdir(parents=True)
+    mesh = output_dir / "mesh.glb"
+    mesh.write_bytes(_synthetic_glb())
+    assert resolve_single_glb_output(output_dir, [mesh]) == mesh
+
+
+def test_shared_glb_validator_enforces_trellis_mesh_texture_and_face_checks(tmp_path: Path) -> None:
+    from orchestrator.adapters.assets.gltf import inspect_glb
+
+    bad_cases = (
+        (_synthetic_glb(include_mesh=False), 10),
+        (_synthetic_glb(include_texture=False), 10),
+        (_synthetic_glb(faces=8), 10),
+        (_synthetic_glb(faces=12), 10),
+    )
+    for index, (blob, target_faces) in enumerate(bad_cases):
+        path = tmp_path / f"bad-trellis-{index}.glb"
+        path.write_bytes(blob)
+        _expect_rejection(
+            inspect_glb, path, require_mesh_texture=True, target_face_num=target_faces,
+        )
+
+
+def test_project_prop_kinds_use_gpu_queue_and_one_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A1.1/A1.10: a fake JobQueue observes the limit set by JobRunner for project jobs.
+    from orchestrator.domain.entities import Job
+    from orchestrator.platform.containment import ProjectRoot
+    from orchestrator.platform.settings import Settings
+    from orchestrator.service.runner import (
+        AdapterKind, AdapterRegistry, AdapterRequest, AdapterResult, JobRunner, _GPU_KINDS,
+    )
+    from orchestrator.store.json_store import ProjectStore
+
+    kind_names = ("PROP_REFERENCE", "PROP_MESH", "PROP_TURNTABLE", "SURFACE_MAPS")
+    kinds = [getattr(AdapterKind, name) for name in kind_names]
+    assert set(kinds) <= _GPU_KINDS
+    shot_request = AdapterRequest(
+        kind=AdapterKind.RENDER, payload={}, record_id="shot-1", record_version=1,
+        episode_id="episode-1",
+    )
+    assert shot_request.binding == "shot"
+
+    class CapturingQueue:
+        def __init__(self) -> None:
+            self.attempt_limit = 7
+            self.observed_limits: list[int | None] = []
+
+        def run(self, job, invoke, *, startup_allowance_seconds=None):
+            self.observed_limits.append(self.attempt_limit)
+            return invoke(job)
+
+    class Adapter:
+        def invoke(self, request, job, *, queue):
+            return AdapterResult("unused-project-artifact", value={"ok": True})
+
+        def close(self) -> None:
+            pass
+
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    root = ProjectRoot(project_path)
+    store = ProjectStore(root)
+    settings = Settings.model_validate({"project_root": root.path})
+    queue = CapturingQueue()
+    for index, kind in enumerate(kinds):
+        adapter = Adapter()
+        runner = JobRunner(
+            lambda _project_id: store, settings,
+            queue_for=lambda _project_id: queue,
+            adapters=AdapterRegistry({kind: adapter}),
+        )
+        request = AdapterRequest(
+            kind=kind, payload={}, record_id=f"target-{index}", record_version=0,
+            binding="project",
+        )
+        job = Job(
+            job_id=f"job-{index}", type=kind.value, state="queued", run_id=f"run-{index}",
+            target_id=request.record_id,
+        )
+        # Avoid persistence: this test isolates only the queue configuration and binding path.
+        monkeypatch.setattr(JobRunner, "_record_result", lambda *_args: None)
+        try:
+            runner._execute_job("p1", request, job, ("p1", job.job_id))
+        finally:
+            runner.close()
+        assert queue.observed_limits[-1] == 1
+        assert queue.attempt_limit == 7, "the previous queue policy must be restored after the run"
+        assert job.shot_id is None and job.episode_id is None and job.target_id == request.record_id

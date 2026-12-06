@@ -10,14 +10,64 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from orchestrator.jobs.lease import ComfyWorkerControl
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
 COMFYUI_VERSION = "0.44.0"
+
+
+@dataclass(frozen=True, slots=True)
+class ComfyUIProfile:
+    """Install and launch policy for one owned ComfyUI runtime.
+
+    ``startup_allowance_seconds`` is unset for the established main profile, which keeps
+    its 150 second readiness cap. Secondary profiles can set their configured allowance
+    without inheriting that cap.
+    """
+
+    root: Path
+    python_exe: Path
+    port: int
+    extra_env: Mapping[str, str] = field(default_factory=dict)
+    custom_nodes_enabled: bool = False
+    startup_allowance_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.root, Path) or not self.root.is_absolute():
+            raise ValueError("ComfyUI profile root must be an absolute path")
+        if not isinstance(self.python_exe, Path) or not self.python_exe.is_absolute():
+            raise ValueError("ComfyUI profile Python executable must be an absolute path")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("invalid ComfyUI profile port")
+        if type(self.custom_nodes_enabled) is not bool:
+            raise ValueError("custom_nodes_enabled must be a boolean")
+        if self.startup_allowance_seconds is not None:
+            allowance = self.startup_allowance_seconds
+            if (isinstance(allowance, bool) or not isinstance(allowance, (int, float))
+                    or not math.isfinite(allowance) or allowance <= 0):
+                raise ValueError("startup_allowance_seconds must be a positive finite number")
+        if not isinstance(self.extra_env, Mapping) or any(
+                not isinstance(key, str) or not key or "=" in key or "\0" in key
+                or not isinstance(value, str) or "\0" in value
+                for key, value in self.extra_env.items()):
+            raise ValueError("ComfyUI profile extra_env must map safe names to strings")
+        object.__setattr__(self, "extra_env", MappingProxyType(dict(self.extra_env)))
+
+
+def main_comfyui_profile(settings: Settings) -> ComfyUIProfile:
+    """Build the unchanged main ComfyUI profile from existing binary settings."""
+    root = settings.binaries.comfyui_root
+    return ComfyUIProfile(
+        root=root,
+        python_exe=root / "python_embeded" / "python.exe",
+        port=settings.binaries.comfyui_port,
+    )
 
 
 class HttpTransport:
@@ -63,18 +113,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def build_command(settings: Settings, *, runtime_dir: Path, model_config: Path,
-                  gpu_device: int, memory_mode: str) -> list[str]:
-    root = settings.binaries.comfyui_root
-    command = [str(root / "python_embeded" / "python.exe"), "-s", "-B",
-               str(root / "ComfyUI" / "main.py"), "--listen", "127.0.0.1",
-               "--port", str(settings.binaries.comfyui_port), "--disable-auto-launch",
-               "--preview-method", "none", "--disable-all-custom-nodes",
-               "--disable-api-nodes", "--cuda-device", str(gpu_device), "--base-directory", str(runtime_dir),
+def build_command(settings: Settings | None = None, *, profile: ComfyUIProfile | None = None,
+                  runtime_dir: Path, model_config: Path, gpu_device: int,
+                  memory_mode: str) -> list[str]:
+    """Build the launch command for a profile, retaining the legacy main-profile call."""
+    if profile is None:
+        if settings is None:
+            raise ValueError("settings or an explicit ComfyUI profile is required")
+        profile = main_comfyui_profile(settings)
+    command = [str(profile.python_exe), "-s", "-B",
+               str(profile.root / "ComfyUI" / "main.py"), "--listen", "127.0.0.1",
+               "--port", str(profile.port), "--disable-auto-launch",
+               "--preview-method", "none"]
+    if not profile.custom_nodes_enabled:
+        command.append("--disable-all-custom-nodes")
+    command.extend(["--disable-api-nodes", "--cuda-device", str(gpu_device), "--base-directory", str(runtime_dir),
                "--input-directory", str(runtime_dir / "input"), "--output-directory", str(runtime_dir / "output"),
                "--temp-directory", str(runtime_dir / "temp"), "--user-directory", str(runtime_dir / "user"),
                "--front-end-root", str(runtime_dir / "frontend"), "--extra-model-paths-config", str(model_config),
-               "--database-url", "sqlite:///:memory:", "--cache-none"]
+               "--database-url", "sqlite:///:memory:", "--cache-none"])
     if memory_mode == "lowvram": command.append("--lowvram")
     elif memory_mode == "novram": command.append("--novram")
     elif memory_mode != "normal": raise ValueError("unsupported memory mode")
@@ -85,11 +142,30 @@ def build_command(settings: Settings, *, runtime_dir: Path, model_config: Path,
 class OwnedComfyWorker(ComfyWorkerControl):
     """Lease supervisor PID is this process; an owned child is started lazily."""
     def __init__(self, command_factory: Callable[[], list[str]], transport: HttpTransport, *,
-                 popen: Callable[..., subprocess.Popen[bytes]], cwd: Path, runtime_dir: Path, port: int,
-                 server_log: Path,
+                 popen: Callable[..., subprocess.Popen[bytes]], runtime_dir: Path, server_log: Path,
+                 cwd: Path | None = None, port: int | None = None,
+                 profile: ComfyUIProfile | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        super().__init__(["python"], port=port, cwd=cwd)
+        if profile is None:
+            if cwd is None or port is None:
+                raise ValueError("legacy ComfyUI worker construction requires cwd and port")
+            root = cwd.parent
+            profile = ComfyUIProfile(
+                root=root,
+                python_exe=root / "python_embeded" / "python.exe",
+                port=port,
+            )
+        else:
+            if port is not None and port != profile.port:
+                raise ValueError("worker port must match the ComfyUI profile")
+            if cwd is not None and cwd != profile.root / "ComfyUI":
+                raise ValueError("worker cwd must match the ComfyUI profile root")
+            port = profile.port
+            cwd = profile.root / "ComfyUI"
+        assert cwd is not None and port is not None
+        super().__init__([str(profile.python_exe)], port=port, cwd=cwd)
         self.command_factory, self.transport, self._popen, self.clock = command_factory, transport, popen, clock
+        self.profile = profile
         self.runtime_dir, self.port, self.server_log = runtime_dir, port, server_log
         self._child: subprocess.Popen[bytes] | None = None
         self._identity: object | None = None
@@ -166,7 +242,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                     self._log_stream = self.server_log.open("ab", buffering=0)
                     self._child = self._popen(command, cwd=str(self._cwd), stdin=subprocess.DEVNULL,
                                               stdout=self._log_stream, stderr=subprocess.STDOUT, shell=False,
-                                              env=_offline_env(self.runtime_dir))
+                                              env=_offline_env(self.runtime_dir, self.profile.extra_env))
                 except OSError as exc:
                     if self._log_stream is not None:
                         self._log_stream.close(); self._log_stream = None
@@ -285,7 +361,10 @@ class OwnedComfyWorker(ComfyWorkerControl):
             writer()
 
     def _wait_ready(self, deadline: float, child: subprocess.Popen[bytes], guard: Callable[[], None] | None) -> dict:
-        boot_deadline = min(deadline, self.clock() + 150.0)
+        allowance = self.profile.startup_allowance_seconds
+        if allowance is None:
+            allowance = 150.0
+        boot_deadline = min(deadline, self.clock() + allowance)
         while self.clock() < boot_deadline:
             if guard is not None:
                 guard()
@@ -458,7 +537,7 @@ def _endpoint_matches(argv: object, runtime_dir: Path, port: int, gpu_device: st
             and actual_port == str(port) and actual_gpu == str(gpu_device))
 
 
-def _offline_env(runtime_dir: Path) -> dict[str, str]:
+def _offline_env(runtime_dir: Path, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     cache = runtime_dir / "cache"
     env.update({"PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
@@ -466,4 +545,6 @@ def _offline_env(runtime_dir: Path) -> dict[str, str]:
                 "TMP": str(runtime_dir / "temp"), "TMPDIR": str(runtime_dir / "temp"),
                 "XDG_CACHE_HOME": str(cache), "TORCH_HOME": str(cache / "torch"),
                 "TRITON_CACHE_DIR": str(cache / "triton"), "CUDA_CACHE_PATH": str(cache / "cuda")})
+    if extra_env:
+        env.update(extra_env)
     return env

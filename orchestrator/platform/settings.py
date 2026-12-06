@@ -16,7 +16,7 @@ import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -370,6 +370,120 @@ class StableAudioSettings(_Section):
         return self
 
 
+_TRELLIS_DETAIL_LEVELS = frozenset({"clutter", "standard", "hero"})
+
+
+def _strict_reservations_by_detail(value: object, label: str) -> object:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != _TRELLIS_DETAIL_LEVELS:
+        levels = ", ".join(sorted(_TRELLIS_DETAIL_LEVELS))
+        raise ValueError(f"{label} must specify exactly these detail levels: {levels}")
+    for level, number in value.items():
+        _strict_finite_number(number, f"{label}.{level}")
+        if number <= 0:  # type: ignore[operator]
+            raise ValueError(f"{label}.{level} must be finite and positive")
+    return value
+
+
+class TrellisSettings(_Section):
+    """Admission and pinned runtime paths for the isolated TRELLIS.2 ComfyUI."""
+
+    enabled: bool = False
+    comfyui_root: Path | None = None
+    python_exe: Path | None = None
+    port: int = Field(8189, ge=1, le=65535)
+    rembg_model_path: Path | None = None
+    required_vram_gb: dict[Literal["clutter", "standard", "hero"], float] | None = Field(
+        None, description="Explicit clutter/standard/hero VRAM GiB reservations; measured starting values are 3/5/7."
+    )
+    required_ram_gb: dict[Literal["clutter", "standard", "hero"], float] | None = Field(
+        None, description="Explicit clutter/standard/hero RAM GiB reservations; measured starting values are 6/8/11."
+    )
+    required_disk_gb: dict[Literal["clutter", "standard", "hero"], float] | None = Field(
+        None, description="Explicit clutter/standard/hero disk GiB reservations; measured starting values are 2/2/2."
+    )
+    startup_allowance_seconds: float = Field(300.0, gt=0)
+    execution_timeout_seconds: float = Field(1200.0, gt=0)
+
+    @field_validator("comfyui_root", "python_exe", "rembg_model_path")
+    @classmethod
+    def _absolute_trellis_paths(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("TRELLIS paths must be absolute")
+        return value
+
+    @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", mode="before")
+    @classmethod
+    def _strict_trellis_reservations(cls, value: object, info: Any) -> object:
+        return _strict_reservations_by_detail(value, f"trellis.{info.field_name}")
+
+    @field_validator("startup_allowance_seconds", "execution_timeout_seconds", mode="before")
+    @classmethod
+    def _strict_trellis_timeouts(cls, value: object, info: Any) -> object:
+        _strict_finite_number(value, f"trellis.{info.field_name}")
+        if value <= 0:  # type: ignore[operator]
+            raise ValueError(f"trellis.{info.field_name} must be finite and positive")
+        return value
+
+    @model_validator(mode="after")
+    def _enabled_trellis_is_configured(self) -> TrellisSettings:
+        if self.enabled and any(value is None for value in (
+            self.comfyui_root, self.python_exe, self.rembg_model_path,
+            self.required_vram_gb, self.required_ram_gb, self.required_disk_gb,
+        )):
+            raise ValueError(
+                "enabled TRELLIS requires comfyui_root, python_exe, rembg_model_path, "
+                "and explicit VRAM/RAM/disk reservations for clutter, standard, and hero"
+            )
+        return self
+
+
+class MatfuseSettings(_Section):
+    """Admission and pinned local model paths for the MatFuse worker."""
+
+    enabled: bool = False
+    python_exe: Path | None = None
+    model_dir: Path | None = None
+    clip_dir: Path | None = None
+    required_vram_gb: float | None = Field(None, description="Explicit VRAM GiB reservation; measured starting value is 3.")
+    required_ram_gb: float | None = Field(None, description="Explicit RAM GiB reservation; measured starting value is 4.")
+    required_disk_gb: float | None = Field(None, description="Explicit disk GiB reservation; measured starting value is 0.1.")
+    execution_timeout_seconds: float = Field(300.0, gt=0)
+
+    @field_validator("python_exe", "model_dir", "clip_dir")
+    @classmethod
+    def _absolute_matfuse_paths(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("MatFuse paths must be absolute")
+        return value
+
+    @field_validator(
+        "required_vram_gb", "required_ram_gb", "required_disk_gb", "execution_timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _strict_matfuse_numbers(cls, value: object, info: Any) -> object:
+        if value is None:
+            return None
+        _strict_finite_number(value, f"matfuse.{info.field_name}")
+        if value <= 0:  # type: ignore[operator]
+            raise ValueError(f"matfuse.{info.field_name} must be finite and positive")
+        return value
+
+    @model_validator(mode="after")
+    def _enabled_matfuse_is_configured(self) -> MatfuseSettings:
+        if self.enabled and any(value is None for value in (
+            self.python_exe, self.model_dir, self.clip_dir,
+            self.required_vram_gb, self.required_ram_gb, self.required_disk_gb,
+        )):
+            raise ValueError(
+                "enabled MatFuse requires python_exe, model_dir, clip_dir, "
+                "and explicit VRAM/RAM/disk reservations"
+            )
+        return self
+
+
 class QwenReviewSettings(_Section):
     """Admission and watchdog policy for queued advisory Qwen reviews."""
 
@@ -432,6 +546,8 @@ class Settings(_Section):
     indextts2: Indextts2Settings = Indextts2Settings()
     freesound: FreesoundSettings = FreesoundSettings()
     stable_audio: StableAudioSettings = StableAudioSettings()
+    trellis: TrellisSettings = TrellisSettings()
+    matfuse: MatfuseSettings = MatfuseSettings()
     qwen_review: QwenReviewSettings = QwenReviewSettings()
     credentials: dict[str, str] = Field(
         default_factory=dict,
@@ -456,6 +572,8 @@ class Settings(_Section):
                 "budget.min_free_disk_gb must be smaller than budget.disk_ceiling_gb "
                 f"(got {self.budget.min_free_disk_gb} >= {self.budget.disk_ceiling_gb})"
             )
+        if self.trellis.enabled and self.trellis.port == self.binaries.comfyui_port:
+            raise ValueError("trellis.port must differ from binaries.comfyui_port")
         token_file = self.freesound.token_file
         if token_file is not None:
             candidate = token_file.resolve(strict=False)
@@ -541,6 +659,34 @@ def check_paths_exist(settings: Settings) -> list[SettingIssue]:
         issues.append(SettingIssue("binaries.ffmpeg_exe", f"{b.ffmpeg_exe} not found on disk or PATH; install FFmpeg or set the path"))
     if not b.comfyui_root.is_dir():
         issues.append(SettingIssue("binaries.comfyui_root", f"{b.comfyui_root} is not a directory; set the ComfyUI install path"))
+    if settings.trellis.enabled:
+        trellis = settings.trellis
+        if trellis.comfyui_root is not None and not trellis.comfyui_root.is_dir():
+            issues.append(SettingIssue(
+                "trellis.comfyui_root", f"{trellis.comfyui_root} is not a directory; set the TRELLIS ComfyUI install path"
+            ))
+        if trellis.python_exe is not None and not trellis.python_exe.is_file():
+            issues.append(SettingIssue(
+                "trellis.python_exe", f"{trellis.python_exe} does not exist; set the TRELLIS Python executable"
+            ))
+        if trellis.rembg_model_path is not None and not trellis.rembg_model_path.is_file():
+            issues.append(SettingIssue(
+                "trellis.rembg_model_path", f"{trellis.rembg_model_path} does not exist; set the pinned BRIA ONNX path"
+            ))
+    if settings.matfuse.enabled:
+        matfuse = settings.matfuse
+        if matfuse.python_exe is not None and not matfuse.python_exe.is_file():
+            issues.append(SettingIssue(
+                "matfuse.python_exe", f"{matfuse.python_exe} does not exist; set the MatFuse Python executable"
+            ))
+        if matfuse.model_dir is not None and not matfuse.model_dir.is_dir():
+            issues.append(SettingIssue(
+                "matfuse.model_dir", f"{matfuse.model_dir} is not a directory; set the pinned MatFuse model directory"
+            ))
+        if matfuse.clip_dir is not None and not matfuse.clip_dir.is_dir():
+            issues.append(SettingIssue(
+                "matfuse.clip_dir", f"{matfuse.clip_dir} is not a directory; set the pinned CLIP model directory"
+            ))
     if not settings.image_models.weights_dir.is_dir():
         issues.append(SettingIssue("image_models.weights_dir", f"{settings.image_models.weights_dir} is not a directory; set the pinned image weights path"))
     if not settings.project_root.is_dir():

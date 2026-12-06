@@ -751,3 +751,50 @@ half of the finding is resolved by A1.7.)
 - **Tests** load a legacy Asset, Location and Job without the fields, and round-trip new records.
 - **Placement invalidation** keeps going through `invalidation.py:277`. A `surface_detail` change
   is a placement change.
+
+## Amendment 2: implementation adjudication (parent, 2026-12-05; binding, later wins)
+
+Rulings on what the fix round reported, plus one guard the implementation had loosened.
+
+### A2.1 The shared GLB validator stays strictly self-contained
+
+The implementation accepted `data:` URIs for buffers and images and up to 64 buffers. The
+pre-existing validator rejected any URI and allowed one buffer. Loosening a guard is not
+in scope, so A1.4's bounds become:
+- at most **one** buffer, which must be the BIN chunk, with no `uri`;
+- images only by `bufferView` with a supported `mimeType`, never by `uri`;
+- the 64-image, 256 MiB, chunk-length and §4.2 mesh checks stand.
+
+`pack_gltf` still turns a multi-file `.gltf` (including its data URIs) into this form, so
+sourcing is unaffected. The TRELLIS test fixture now embeds its texture in the BIN chunk.
+
+### A2.2 The sourcing fixture was malformed; its data is corrected, not its assertions
+
+`test_polyhaven_multifile_model_is_registered_standalone_and_bindable` packed a triangle
+primitive with `attributes: {}`, which the glTF 2.0 schema forbids (`minProperties: 1`). A1.4
+requires the validator at registration, and it rightly rejects it. This is the one exception
+to §3's "existing tests unchanged": the fixture now carries a single-triangle `POSITION`
+accessor, and every assertion is as before.
+
+### A2.3 Facing-before-fit landmarks include the fit
+
+`test_asymmetric_mesh_facing_precedes_exact_fit_at_all_four_yaws` expected the landmark at
+its centred position without the fit scale that the same test asserts on the root. The
+expected landmarks now include that scale: `(1, 2, 1)`, `(-1, 2, 1)`, `(-1, -2, 1)` and
+`(1, -2, 1)` for 0°, 90°, 180° and 270°. The rotation direction is unchanged, and a
+clockwise rotation still fails at 90° and 270°.
+
+### A2.4 Reference jobs reserve like `generate_media`
+
+§5 makes the reference job use the existing image reservations. `generate_media` reserves
+the profile's VRAM and no RAM or disk unless the caller supplies them, so the reference job
+does the same. The API test asserts this parity. Whether image jobs should reserve RAM is a
+separate question for all image jobs, not this feature.
+
+### A2.5 Names left open, now fixed by the implementation
+
+- **Reference payload:** the reference job's payload is a `PropReferenceRequest` wrapping
+  `image_request: PropImageRequest`.
+- **Shared validator:** it is `orchestrator.adapters.assets.gltf.inspect_glb(raw | Path, *,
+  max_bytes, require_mesh_texture, target_face_num)`.
+- **Template wording:** the product-photo template's casing is the service's.

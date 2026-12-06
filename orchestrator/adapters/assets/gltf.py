@@ -8,7 +8,8 @@ import re
 import struct
 import zipfile
 import zlib
-from pathlib import PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 
@@ -17,14 +18,62 @@ class GltfError(ValueError):
 
 
 GLTF_PACKER_VERSION = "1.0.0"
+MAX_GLB_BYTES = 256 * 1024 * 1024
+MAX_GLB_BUFFERS = 1
+MAX_GLB_IMAGES = 64
+
+
+@dataclass(frozen=True)
+class GlbInfo:
+    """Structural facts from a self-contained GLB 2.0 file."""
+
+    document: dict
+    mesh_count: int
+    image_count: int
+    face_count: int
+    buffer_count: int
+    size_bytes: int
 
 
 def validate_glb(raw: bytes, *, max_bytes: int) -> None:
-    """Validate GLB 2 framing and the self-contained buffers/images this pipeline accepts."""
-    if type(raw) is not bytes or type(max_bytes) is not int or max_bytes <= 0:
+    """Validate a GLB 2 file, enforcing the shared project asset limits."""
+    inspect_glb(raw, max_bytes=max_bytes, require_mesh_texture=False)
+
+
+def inspect_glb(
+    raw: bytes | Path,
+    *,
+    max_bytes: int = MAX_GLB_BYTES,
+    require_mesh_texture: bool = True,
+    target_face_num: int | None = None,
+) -> GlbInfo:
+    """Validate and inspect a self-contained GLB without external resources.
+
+    ``target_face_num`` enables the TRELLIS output tolerance check. Generic GLB
+    consumers can omit it while still sharing the same framing and resource checks.
+    """
+    if not isinstance(raw, (bytes, Path)) or type(max_bytes) is not int or max_bytes <= 0:
         raise GltfError("GLB input or size limit is invalid")
-    if len(raw) > max_bytes or len(raw) < 20:
+    size_limit = min(max_bytes, MAX_GLB_BYTES)
+    if isinstance(raw, Path):
+        if raw.is_symlink() or not raw.is_file():
+            raise GltfError("GLB path must be a regular non-symlink file")
+        try:
+            size = raw.stat().st_size
+        except OSError as exc:
+            raise GltfError("GLB file could not be inspected") from exc
+        if size < 20 or size > size_limit:
+            raise GltfError("GLB is empty, truncated, or exceeds configured size limit")
+        try:
+            raw = raw.read_bytes()
+        except OSError as exc:
+            raise GltfError("GLB file could not be read") from exc
+        if len(raw) != size:
+            raise GltfError("GLB changed while being read")
+    if len(raw) > size_limit or len(raw) < 20:
         raise GltfError("GLB is empty, truncated, or exceeds configured size limit")
+    if target_face_num is not None and (type(target_face_num) is not int or target_face_num <= 0):
+        raise ValueError("target_face_num must be a positive integer")
     try:
         magic, version, declared_total = struct.unpack_from("<4sII", raw, 0)
     except struct.error as exc:
@@ -44,66 +93,132 @@ def validate_glb(raw: bytes, *, max_bytes: int) -> None:
             raise GltfError("GLB contains an unsupported chunk type")
         chunks.append((kind, raw[offset:offset + length]))
         offset += length
-    if not chunks or chunks[0][0] != 0x4E4F534A or sum(kind == 0x4E4F534A for kind, _ in chunks) != 1:
-        raise GltfError("GLB must contain exactly one leading JSON chunk")
-    if sum(kind == 0x004E4942 for kind, _ in chunks) > 1:
-        raise GltfError("GLB contains multiple BIN chunks")
-    json_bytes = chunks[0][1].rstrip(b" ")
+    json_chunks = [data for kind, data in chunks if kind == 0x4E4F534A]
+    bins = [data for kind, data in chunks if kind == 0x004E4942]
+    if (not chunks or chunks[0][0] != 0x4E4F534A or len(json_chunks) != 1
+            or len(bins) > 1):
+        raise GltfError("GLB must contain one leading JSON chunk and at most one BIN chunk")
     try:
         document = json.loads(
-            json_bytes.decode("utf-8"),
+            json_chunks[0].rstrip(b" ").decode("utf-8"),
             parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("non-finite JSON number")),
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise GltfError("GLB JSON chunk is malformed") from exc
-    if not isinstance(document, dict) or not isinstance(document.get("asset"), dict) or document["asset"].get("version") != "2.0":
+    if (not isinstance(document, dict) or not isinstance(document.get("asset"), dict)
+            or document["asset"].get("version") != "2.0"):
         raise GltfError("GLB JSON must declare asset.version 2.0")
-    bins = [data for kind, data in chunks if kind == 0x004E4942]
+
+    # Self-contained means every byte lives in this file's single BIN chunk: no
+    # buffer or image may carry a URI, embedded data URIs included.
     buffers = document.get("buffers", [])
-    if not isinstance(buffers, list) or len(buffers) > 1:
-        raise GltfError("GLB must use at most one buffer")
-    declared_buffer_length = 0
+    if not isinstance(buffers, list) or len(buffers) > MAX_GLB_BUFFERS:
+        raise GltfError(f"GLB must contain at most {MAX_GLB_BUFFERS} buffer, its BIN chunk")
+    buffer_data: list[bytes] = []
     if buffers:
         buffer = buffers[0]
         if not isinstance(buffer, dict) or "uri" in buffer:
             raise GltfError("GLB buffer must be self-contained and must not declare a URI")
-        declared_buffer_length = buffer.get("byteLength")
-        if type(declared_buffer_length) is not int or declared_buffer_length < 0 or len(bins) != 1:
+        byte_length = buffer.get("byteLength")
+        if type(byte_length) is not int or byte_length < 0 or len(bins) != 1:
             raise GltfError("GLB buffer declaration does not match its BIN chunk")
-        if not declared_buffer_length <= len(bins[0]) <= declared_buffer_length + 3:
+        if not byte_length <= len(bins[0]) <= byte_length + 3:
             raise GltfError("GLB BIN chunk length does not match the declared buffer length")
-        if any(bins[0][declared_buffer_length:]):
+        if any(bins[0][byte_length:]):
             raise GltfError("GLB BIN padding must contain zero bytes")
+        buffer_data.append(bins[0][:byte_length])
     elif bins:
         raise GltfError("GLB BIN chunk has no declared buffer")
+
     views = document.get("bufferViews", [])
     if not isinstance(views, list):
         raise GltfError("GLB bufferViews must be an array")
-    if views and not buffers:
-        raise GltfError("GLB bufferViews require a declared BIN buffer")
     for view in views:
         if not isinstance(view, dict):
             raise GltfError("GLB bufferView entry must be an object")
         index = view.get("buffer", 0)
         start = view.get("byteOffset", 0)
         length = view.get("byteLength")
-        if type(index) is not int or index != 0 or type(start) is not int or type(length) is not int or start < 0 or length < 0 or start + length > declared_buffer_length:
+        if (type(index) is not int or not 0 <= index < len(buffer_data)
+                or type(start) is not int or type(length) is not int or start < 0 or length < 0
+                or start + length > len(buffer_data[index])):
             raise GltfError("GLB bufferView references an invalid buffer range")
+
     images = document.get("images", [])
-    if not isinstance(images, list):
-        raise GltfError("GLB images must be an array")
+    if not isinstance(images, list) or len(images) > MAX_GLB_IMAGES:
+        raise GltfError(f"GLB must contain at most {MAX_GLB_IMAGES} images")
     for image in images:
-        if not isinstance(image, dict) or "uri" in image:
+        if not isinstance(image, dict):
+            raise GltfError("GLB image entry must be an object")
+        if "uri" in image:
             raise GltfError("GLB images must be embedded without URI references")
         index = image.get("bufferView")
         mime = image.get("mimeType")
-        if type(index) is not int or not 0 <= index < len(views) or not isinstance(mime, str) or mime not in {"image/jpeg", "image/png", "image/ktx2", "image/webp"}:
+        if type(index) is not int or not 0 <= index < len(views) or not isinstance(mime, str):
             raise GltfError("GLB image must reference a bufferView and supported mimeType")
         view = views[index]
         start = view.get("byteOffset", 0)
-        end = start + view["byteLength"]
-        if not bins or end > declared_buffer_length or not _image_matches_mime(bins[0][start:min(end, start + 12)], mime):
-            raise GltfError("GLB image bufferView range or MIME type is invalid")
+        data = buffer_data[view.get("buffer", 0)][start:start + view["byteLength"]]
+        if (not isinstance(mime, str)
+                or mime not in {"image/jpeg", "image/png", "image/ktx2", "image/webp"}
+                or not _image_matches_mime(data[:12], mime)):
+            raise GltfError("GLB image bytes or MIME type are invalid")
+
+    meshes = document.get("meshes", [])
+    if not isinstance(meshes, list):
+        raise GltfError("GLB meshes must be an array")
+    accessors = document.get("accessors", [])
+    if not isinstance(accessors, list):
+        raise GltfError("GLB accessors must be an array")
+    face_count = _mesh_face_count(meshes, accessors)
+    if require_mesh_texture and (not meshes or not images):
+        raise GltfError("GLB must contain at least one mesh and one texture image")
+    if target_face_num is not None and abs(face_count - target_face_num) * 10 > target_face_num:
+        raise GltfError("GLB face count differs from target_face_num by more than 10 percent")
+    return GlbInfo(
+        document=document,
+        mesh_count=len(meshes),
+        image_count=len(images),
+        face_count=face_count,
+        buffer_count=len(buffers),
+        size_bytes=len(raw),
+    )
+
+
+def _mesh_face_count(meshes: list, accessors: list) -> int:
+    """Count triangle primitives from their index or POSITION accessors."""
+    faces = 0
+    for mesh in meshes:
+        if not isinstance(mesh, dict):
+            raise GltfError("GLB mesh primitives are malformed")
+        primitives = mesh.get("primitives")
+        if not isinstance(primitives, list) or not primitives:
+            raise GltfError("GLB mesh must contain at least one primitive")
+        for primitive in primitives:
+            if not isinstance(primitive, dict):
+                raise GltfError("GLB mesh primitive must be an object")
+            mode = primitive.get("mode", 4)
+            if type(mode) is not int or mode not in range(7):
+                raise GltfError("GLB mesh primitive mode is invalid")
+            if mode not in {4, 5, 6}:
+                continue
+            attributes = primitive.get("attributes")
+            if not isinstance(attributes, dict):
+                raise GltfError("GLB triangle primitive has no attributes")
+            accessor_index = primitive.get("indices", attributes.get("POSITION"))
+            if (type(accessor_index) is not int or not 0 <= accessor_index < len(accessors)
+                    or not isinstance(accessors[accessor_index], dict)):
+                raise GltfError("GLB triangle primitive references an invalid accessor")
+            count = accessors[accessor_index].get("count")
+            if type(count) is not int or count < 0:
+                raise GltfError("GLB triangle primitive accessor count is invalid")
+            if mode == 4:
+                if count % 3:
+                    raise GltfError("GLB triangle list accessor count is not divisible by three")
+                faces += count // 3
+            else:
+                faces += max(0, count - 2)
+    return faces
 
 
 def pack_gltf(document: dict, resources: dict[str, bytes], *, max_bytes: int) -> bytes:
@@ -239,9 +354,11 @@ def pack_gltf(document: dict, resources: dict[str, bytes], *, max_bytes: int) ->
     if total > max_bytes:
         raise GltfError("packed GLB exceeds configured size limit")
     out = bytearray(struct.pack("<4sII", b"glTF", 2, total))
-    out.extend(struct.pack("<II", len(json_chunk), 0x4E4F534A)); out.extend(json_chunk)
+    out.extend(struct.pack("<II", len(json_chunk), 0x4E4F534A))
+    out.extend(json_chunk)
     if bin_payload:
-        out.extend(struct.pack("<II", len(bin_payload), 0x004E4942)); out.extend(bin_payload)
+        out.extend(struct.pack("<II", len(bin_payload), 0x004E4942))
+        out.extend(bin_payload)
     return bytes(out)
 
 

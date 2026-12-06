@@ -208,6 +208,10 @@ _REFERENCE_OPERATIONS = frozenset({
     "revise_reference", "remove_reference", "sample_references", "get_style_bible",
     "write_style_bible", "approve_style_bible",
 })
+_PROP_OPERATIONS = frozenset({
+    "generate_prop_reference", "generate_prop_mesh", "render_prop_turntable",
+    "register_prop", "generate_surface_maps", "get_prop_reference", "get_prop_turntable",
+})
 
 
 def _annotate_recorded_review_failure(exc: Exception, review_id: str) -> None:
@@ -282,6 +286,8 @@ class OperationContext:
             return generate_episode_sound(store, request).model_dump(mode="json")
         if operation in _REFERENCE_OPERATIONS:
             return self._reference_operation(operation, data)
+        if operation in _PROP_OPERATIONS:
+            return self._prop_operation(operation, data)
         if operation == "create_project":
             project = Project.model_validate(data)
             store = self._store(project.project_id, create=True)
@@ -1048,6 +1054,68 @@ class OperationContext:
             raise MissingAdapter(operation)
         raise MissingAdapter(item.adapter)
 
+    def _prop_operation(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+        from orchestrator.service import props
+
+        store = self._store(data["project_id"])
+        if operation == "get_prop_reference":
+            return props.get_prop_reference(store, data["asset_id"])
+        if operation == "get_prop_turntable":
+            return props.get_prop_turntable(store, data["turntable_run_id"])
+        if operation == "register_prop":
+            body = props.RegisterPropBody.model_validate({
+                key: data[key] for key in props.RegisterPropBody.model_fields if key in data
+            })
+            asset = props.register_prop(store, mesh_run_id=data["run_id"], body=body)
+            return asset.model_dump(mode="json")
+        if self.job_runner is None:
+            raise RuntimeError("default JobRunner was not configured")
+        if operation == "generate_prop_reference":
+            body = props.PropReferenceBody.model_validate({
+                key: data[key] for key in props.PropReferenceBody.model_fields if key in data
+            })
+            job, payload = props.submit_prop_reference(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            image_request = getattr(payload, "image_request", None)
+            run_id = getattr(payload, "run_id", None) or getattr(image_request, "run_id", None)
+        elif operation == "generate_prop_mesh":
+            body = props.PropMeshBody.model_validate({
+                key: data[key] for key in props.PropMeshBody.model_fields if key in data
+            })
+            job, payload = props.submit_prop_mesh(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            run_id = payload.run_id
+        elif operation == "render_prop_turntable":
+            turntable_run_id = uuid.uuid4().hex
+            job, payload = props.submit_prop_turntable(
+                self.job_runner, data["project_id"], store, self.settings,
+                mesh_run_id=data["run_id"], turntable_run_id=turntable_run_id,
+            )
+            run_id = payload.turntable_run_id
+        else:
+            body = props.SurfaceMapsBody.model_validate({
+                key: data[key] for key in props.SurfaceMapsBody.model_fields if key in data
+            })
+            job, payload = props.submit_surface_maps(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            run_id = payload.run_id
+        response = {
+            "job_id": job.job_id,
+            "state": job.state,
+            "target_id": job.target_id,
+            "shot_id": job.shot_id,
+            "episode_id": job.episode_id,
+        }
+        if isinstance(run_id, str):
+            response["run_id"] = run_id
+        return response
+
     def _validated_reference_upload(self, data: dict[str, Any]) -> tuple[UploadedFile, ValidatedUpload]:
         """Reject a bad reference file before touching the project, as every upload route does."""
         uploads = data.get("uploads", [])
@@ -1560,7 +1628,9 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         if operation.name in {"export", "doctor", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
-                              "acquire_freesound_sound"} or (operation.name == "health" and data.get("detailed")):
+                              "acquire_freesound_sound"} or operation.returns_images or (
+                                  operation.name == "health" and data.get("detailed")
+                              ):
             # Media and environment probes must leave the API event loop responsive.
             return await run_in_threadpool(operation.invoke, context, data)
         if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
@@ -1777,9 +1847,18 @@ class _DefaultRuntime:
                 if kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
                     from orchestrator.adapters.blender.runner import BlenderAdapter
                     adapter = BlenderAdapter(project_root, self.settings)
-                elif kind is AdapterKind.GENERATE:
+                elif kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
                     from orchestrator.adapters.comfyui.runner import ComfyAdapter
                     adapter = ComfyAdapter(project_root, self.settings)
+                elif kind is AdapterKind.PROP_MESH:
+                    from orchestrator.adapters.comfyui.trellis_runner import TrellisAdapter
+                    adapter = TrellisAdapter(project_root, self.settings)
+                elif kind is AdapterKind.PROP_TURNTABLE:
+                    from orchestrator.adapters.blender.runner import BlenderAdapter
+                    adapter = BlenderAdapter(project_root, self.settings)
+                elif kind is AdapterKind.SURFACE_MAPS:
+                    from orchestrator.adapters.matfuse.runner import MatFuseAdapter
+                    adapter = MatFuseAdapter(project_root, self.settings)
                 elif kind is AdapterKind.H3_CANDIDATE:
                     from orchestrator.adapters.minimax_h3 import MinimaxH3Adapter
                     adapter = MinimaxH3Adapter(project_root, effective_h3_settings(self.settings))
@@ -1840,7 +1919,10 @@ class _DefaultRuntime:
                              execution_slot=GpuExecutionSlot(repo_root))
             queue = JobQueue(root, queue_settings, lease, ProjectStore(root), nvml=self._nvml,
                              host=SystemHostResources(), quarantine=ProjectQuarantine(root),
-                             attempt_limit=1 if kind is AdapterKind.AUDIO_REVIEW else None)
+                             attempt_limit=1 if kind is AdapterKind.AUDIO_REVIEW or kind in {
+                                 AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH,
+                                 AdapterKind.PROP_TURNTABLE, AdapterKind.SURFACE_MAPS,
+                             } else None)
             self._queues[key] = queue
             return queue
 

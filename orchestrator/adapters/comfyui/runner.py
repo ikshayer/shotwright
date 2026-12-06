@@ -21,8 +21,14 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
-from .runtime import COMFYUI_VERSION, HttpTransport, OwnedComfyWorker, build_command
-from .workflow import ImageRequest, build_workflow, family_sampler, graph_seed
+from .runtime import (
+    COMFYUI_VERSION,
+    HttpTransport,
+    OwnedComfyWorker,
+    build_command,
+    main_comfyui_profile,
+)
+from .workflow import ImageRequest, PropImageRequest, build_prop_workflow, build_workflow, family_sampler, graph_seed
 
 #: The watchdog's startup clock runs until the first progress update, and this adapter
 #: does considerably more than boot a server before then: it verifies the hash of every
@@ -72,35 +78,54 @@ class ComfyAdapter:
         self._output_dirs: set[Path] = set()
         self._runtime_rel = f"runtime/comfyui-{uuid.uuid4().hex}"
         # Supervisor creates no files and launches only after a persisted queue lease exists.
-        self._control = OwnedComfyWorker(lambda: self._command(), self.transport,
-                                          popen=popen, cwd=settings.binaries.comfyui_root / "ComfyUI",
-                                          runtime_dir=root.resolve(self._runtime_rel), port=settings.binaries.comfyui_port,
-                                          server_log=root.resolve(f"{self._runtime_rel}/server.log"))
+        self.profile = main_comfyui_profile(settings)
+        self._control = OwnedComfyWorker(
+            lambda: self._command(), self.transport, popen=popen,
+            profile=self.profile, runtime_dir=root.resolve(self._runtime_rel),
+            server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+        )
 
     @property
     def worker(self) -> WorkerControl:
         return self._control
 
     def _command(self) -> list[str]:
-        return build_command(self.settings, runtime_dir=self.root.resolve(self._runtime_rel),
+        return build_command(profile=self.profile, runtime_dir=self.root.resolve(self._runtime_rel),
                              model_config=self.root.resolve(f"{self._runtime_rel}/models.yaml"),
                              gpu_device=self._gpu, memory_mode=self._memory)
 
     def generate(self, request: ImageRequest, job: Job, *, queue: JobQueue,
                  cancel: Callable[[], bool] | None = None) -> ImageResult:
+        return self._generate(request, job, queue=queue, cancel=cancel)
+
+    def generate_prop(self, request: PropImageRequest, job: Job, *, queue: JobQueue,
+                      cancel: Callable[[], bool] | None = None) -> ImageResult:
+        return self._generate(request, job, queue=queue, cancel=cancel)
+
+    def _generate(self, request: ImageRequest | PropImageRequest, job: Job, *, queue: JobQueue,
+                  cancel: Callable[[], bool] | None = None) -> ImageResult:
         if not self._lock.acquire(blocking=False): raise RuntimeError("ComfyAdapter already has an active generation")
         self._epoch += 1; epoch = self._epoch
         try:
-            request = ImageRequest.model_validate(request.model_dump(mode="python"))
+            if isinstance(request, PropImageRequest):
+                request = PropImageRequest.model_validate(request.model_dump(mode="python"))
+            else:
+                request = ImageRequest.model_validate(request.model_dump(mode="python"))
             Job.model_validate(job.model_dump(mode="python"))
             if queue.root.path != self.root.path or queue.lease.worker is not self.worker or queue.settings is not self.settings:
                 raise ValueError("queue must share adapter ProjectRoot, settings, and worker lease")
-            if (job.shot_id, job.run_id) != (request.shot_id, request.run_id): raise ValueError("job IDs must match request")
+            if isinstance(request, PropImageRequest):
+                if (job.target_id, job.run_id) != (request.asset_id, request.run_id):
+                    raise ValueError("project job target and run id must match the prop image request")
+                run_rel = f"props/references/{request.asset_id}/{request.run_id}"
+            else:
+                if (job.shot_id, job.run_id) != (request.shot_id, request.run_id):
+                    raise ValueError("job IDs must match request")
+                run_rel = f"generated/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
             self._control.activate(epoch, lambda: queue.lease, self._interrupt)
             self._deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
             self._queue_clock = queue.clock
             self._queue_deadline = queue.clock() + self.settings.budget.per_shot_wall_clock_seconds
-            run_rel = f"generated/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
             try: self.root.write_with(run_rel, lambda p: p.mkdir(parents=True, exist_ok=False))
             except FileExistsError as exc: raise FileExistsError(f"generation run already exists: {run_rel}") from exc
             self._cancel = cancel
@@ -193,7 +218,7 @@ class ComfyAdapter:
                 raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                                "ComfyUI attempt supervisor did not quiesce; lease must remain held")
 
-    def _run_attempt(self, request: ImageRequest, job: Job, queue: JobQueue, run_rel: str, epoch: int,
+    def _run_attempt(self, request: ImageRequest | PropImageRequest, job: Job, queue: JobQueue, run_rel: str, epoch: int,
                      token: str, stop: threading.Event, partial_paths: list[Path],
                      telemetry: list[float]) -> ImageResult:
         self._fence(epoch, queue, token, stop)
@@ -206,7 +231,10 @@ class ComfyAdapter:
                     f"{runtime_rel}/cache", f"{runtime_rel}/cache/hub", f"{runtime_rel}/cache/torch",
                     f"{runtime_rel}/cache/triton", f"{runtime_rel}/cache/cuda"):
             self.root.make_dir(rel)
-        output_name = f"{request.shot_id}-v{request.shot_version:04d}-{request.run_id}-a{attempt:04d}"
+        if isinstance(request, PropImageRequest):
+            output_name = f"{request.asset_id}-{request.run_id}-a{attempt:04d}"
+        else:
+            output_name = f"{request.shot_id}-v{request.shot_version:04d}-{request.run_id}-a{attempt:04d}"
         self._output_dirs = [self.root.resolve(f"{runtime_rel}/output/{output_name}")]
         out_rel = f"{runtime_rel}/output/{output_name}"
         self.root.make_dir(out_rel)
@@ -232,7 +260,9 @@ class ComfyAdapter:
         object_info = self.transport.request("GET", "/object_info", timeout=self._remaining())
         self._fence(epoch, queue, token, stop)
         prefix = f"{output_name}/image"
-        graph = build_workflow(request, object_info, output_prefix=prefix)
+        graph = (build_prop_workflow(request, object_info, output_prefix=prefix)
+                 if isinstance(request, PropImageRequest)
+                 else build_workflow(request, object_info, output_prefix=prefix))
         self.root.write_text(f"{attempt_rel}/object-info.json", json.dumps(object_info, sort_keys=True, indent=2))
         graph_bytes = json.dumps(graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         self.root.write_bytes(f"{attempt_rel}/workflow.json", graph_bytes)

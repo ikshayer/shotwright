@@ -211,7 +211,7 @@ class SceneSpec(_FrozenModel):
                 raise ValueError(
                     f"object {obj.name!r} references unknown material {obj.material!r}"
                 )
-        names = [o.name for o in self.objects] + [l.name for l in self.lights]
+        names = [o.name for o in self.objects] + [light.name for light in self.lights]
         if len(names) != len(set(names)):
             raise ValueError("object and light names must be globally unique")
         if math.dist(self.camera_location, self.camera_target) <= 1e-9:
@@ -222,12 +222,45 @@ class SceneSpec(_FrozenModel):
         return self
 
 
+class SurfaceDetailBinding(_FrozenModel):
+    """Contained MatFuse maps that a placed model may overlay on its own UVs."""
+
+    normal_path: str
+    normal_sha256: str
+    roughness_path: str
+    roughness_sha256: str
+    strength: float = Field(default=0.35, ge=0, le=1)
+
+    @field_validator("normal_path", "roughness_path")
+    @classmethod
+    def _nonempty_map_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("surface-detail map paths must not be empty")
+        return value
+
+    @field_validator("normal_sha256", "roughness_sha256")
+    @classmethod
+    def _valid_map_sha256(cls, value: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("surface-detail map checksums must be 64 lowercase hexadecimal characters")
+        return value
+
+    @field_validator("strength", mode="before")
+    @classmethod
+    def _strict_strength(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("surface-detail strength must be a number between 0 and 1")
+        return value
+
+
 class AssetBinding(_FrozenModel):
     """Project-local identity needed to bind a scene asset to its immutable bytes."""
 
     asset_id: str
     file_path: str
     checksum: str
+    front_yaw_deg: Literal[0, 90, 180, 270] | None = None
+    surface_detail: SurfaceDetailBinding | None = None
 
     @field_validator("asset_id", "file_path")
     @classmethod
@@ -242,6 +275,13 @@ class AssetBinding(_FrozenModel):
         if not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("asset binding checksum must be 64 lowercase hexadecimal characters")
         return value
+
+
+def placement_binding_key(asset_id: str, object_name: str) -> str:
+    """Key a placement-specific binding when one mesh has different surface maps."""
+    if not asset_id or not object_name:
+        raise ValueError("placement binding identity must be nonempty")
+    return f"{asset_id}::placement::{object_name}"
 
 
 class SharedLocation(_FrozenModel):
@@ -403,15 +443,18 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         plan["event_sec"] = request.event_sec
         plan["anomaly"] = request.anomaly.model_dump(mode="json")
 
-    referenced_assets: set[str] = set()
+    referenced_bindings: set[str] = set()
     for item in scene_data["objects"]:
         asset_id = item.get("asset_id")
         if asset_id is None:
             continue
         if not isinstance(asset_id, str):
             raise TypeError(f"object {item.get('name')!r} has an invalid asset id")
-        referenced_assets.add(asset_id)
-        binding = request.asset_bindings.get(asset_id)
+        binding_key = placement_binding_key(asset_id, item["name"])
+        binding = request.asset_bindings.get(binding_key)
+        if binding is None:
+            binding_key = asset_id
+            binding = request.asset_bindings.get(binding_key)
         if binding is None:
             raise ValueError(
                 f"object {item['name']!r} references unregistered asset {asset_id!r}"
@@ -421,8 +464,13 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
                 f"asset binding key {asset_id!r} does not match its record id "
                 f"{binding.asset_id!r}"
             )
+        referenced_bindings.add(binding_key)
         item["asset_checksum"] = binding.checksum
         item["asset_file_path"] = binding.file_path
+        if binding.front_yaw_deg is not None:
+            item["front_yaw_deg"] = binding.front_yaw_deg
+        if binding.surface_detail is not None:
+            item["surface_detail"] = binding.surface_detail.model_dump(mode="json")
     for material in plan["scene"]["materials"]:
         textures = material.get("textures")
         if textures is None:
@@ -432,7 +480,7 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
             raise TypeError(f"material {material.get('name')!r} has invalid texture maps")
         texture_bindings: dict[str, dict[str, str]] = {}
         for role, asset_id in maps.items():
-            referenced_assets.add(asset_id)
+            referenced_bindings.add(asset_id)
             binding = request.asset_bindings.get(asset_id)
             if binding is None or binding.asset_id != asset_id:
                 raise ValueError(f"material {material.get('name')!r} map {role!r} references unregistered asset {asset_id!r}")
@@ -445,13 +493,13 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
     environment = scene_data.get("environment")
     if environment is not None:
         asset_id = environment["asset_id"]
-        referenced_assets.add(asset_id)
+        referenced_bindings.add(asset_id)
         binding = request.asset_bindings.get(asset_id)
         if binding is None or binding.asset_id != asset_id:
             raise ValueError(f"environment references unregistered asset {asset_id!r}")
         environment["binding"] = {"asset_id": asset_id, "asset_checksum": binding.checksum,
                                   "asset_file_path": binding.file_path}
-    unused_bindings = set(request.asset_bindings) - referenced_assets
+    unused_bindings = set(request.asset_bindings) - referenced_bindings
     if unused_bindings:
         raise ValueError(
             "render request carries unused asset binding(s): "
@@ -1732,12 +1780,12 @@ def american_living_room(*, look: Literal["bright", "low_key"] = "bright") -> Sc
         names[n] = names.get(n, 0) + 1
         return n if names[n] == 1 else f"{n} {names[n]:02d}"
 
-    def b(n, l, d, m, v=0, r=(0, 0, 0)):
+    def b(n, location, d, m, v=0, r=(0, 0, 0)):
         o.append(
             ObjectSpec(
                 name=unique(n),
                 kind="box",
-                location=l,
+                location=location,
                 dimensions=d,
                 material=m,
                 bevel=v,
@@ -1745,8 +1793,8 @@ def american_living_room(*, look: Literal["bright", "low_key"] = "bright") -> Sc
             )
         )
 
-    def c(n, l, d, m):
-        o.append(ObjectSpec(name=unique(n), kind="cylinder", location=l, dimensions=d, material=m))
+    def c(n, location, d, m):
+        o.append(ObjectSpec(name=unique(n), kind="cylinder", location=location, dimensions=d, material=m))
 
     # Shell leaves a cased rear hall doorway and a framed window opening.
     # Individual staggered oak boards, with small dark seams between runs.

@@ -685,6 +685,10 @@ def _run(plan_path: str) -> None:
     import bpy
     from mathutils import Euler, Matrix, Vector
 
+    if plan.get("operation") == "prop_turntable":
+        _run_turntable(plan, bpy, Euler, Matrix, Vector)
+        return
+
     started = time.monotonic()
     output = plan["outputs"]
     camera_settings = plan["camera"]
@@ -916,6 +920,240 @@ def _write_json(path: str, value: object) -> None:
         json.dump(value, stream, sort_keys=True, indent=2)
 
 
+def _run_turntable(plan, bpy, Euler, Matrix, Vector) -> None:
+    """Render the four fixed-camera views for one prop run."""
+    outputs = plan.get("outputs")
+    runtime = plan.get("runtime")
+    if not isinstance(outputs, dict) or not isinstance(runtime, dict):
+        raise RuntimeError("turntable plan is missing outputs or runtime")
+    mesh_path = plan.get("mesh_path")
+    mesh_sha256 = plan.get("mesh_sha256")
+    if (
+        not isinstance(mesh_path, str) or not os.path.isabs(mesh_path)
+        or not isinstance(mesh_sha256, str) or len(mesh_sha256) != 64
+    ):
+        raise RuntimeError("turntable plan has an invalid mesh identity")
+    for key in ("views", "metadata"):
+        if key not in outputs:
+            raise RuntimeError(f"turntable plan is missing outputs.{key}")
+    views = outputs["views"]
+    if not isinstance(views, list) or len(views) != 4:
+        raise RuntimeError("turntable plan must enumerate four view paths")
+    if not all(isinstance(path, str) and os.path.isabs(path) for path in views):
+        raise RuntimeError("turntable view paths must be absolute")
+    metadata_path = outputs["metadata"]
+    if not isinstance(metadata_path, str) or not os.path.isabs(metadata_path):
+        raise RuntimeError("turntable metadata path must be absolute")
+    engine = plan.get("engine")
+    if engine != "eevee":
+        raise RuntimeError(f"unsupported turntable engine {engine!r}")
+    gpu_device = plan.get("gpu_device")
+    if not isinstance(gpu_device, str) or not gpu_device.strip():
+        raise RuntimeError("turntable GPU device is missing")
+    yaw_order = plan.get("yaw_order")
+    if yaw_order != [0, 90, 180, 270]:
+        raise RuntimeError("turntable yaw order must be [0, 90, 180, 270]")
+    camera_settings = plan.get("camera")
+    if (
+        not isinstance(camera_settings, dict)
+        or camera_settings.get("projection") != "orthographic"
+        or camera_settings.get("position_axis") != "-Y"
+        or camera_settings.get("look_direction") != "+Y"
+    ):
+        raise RuntimeError("turntable requires its fixed -Y orthographic camera convention")
+    camera_offset = camera_settings.get("position_offset_m")
+    ortho_scale = camera_settings.get("ortho_scale_m")
+    if (
+        not isinstance(camera_offset, list) or len(camera_offset) != 3
+        or any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) for value in camera_offset)
+        or isinstance(ortho_scale, bool) or not isinstance(ortho_scale, (int, float))
+        or not math.isfinite(ortho_scale) or ortho_scale <= 0
+    ):
+        raise RuntimeError("turntable camera offset or orthographic scale is invalid")
+
+    metadata = {
+        "schema_version": 1,
+        "status": "running",
+        "engine": None,
+        "actual_device": "initializing",
+        "tool_version": bpy.app.version_string,
+        "build_hash": getattr(bpy.app, "build_hash", b"").decode("utf-8", "replace")
+        if isinstance(getattr(bpy.app, "build_hash", b""), bytes)
+        else str(getattr(bpy.app, "build_hash", "")),
+        "elapsed_seconds": None,
+        "mesh_run_id": plan.get("mesh_run_id"),
+        "turntable_run_id": plan.get("turntable_run_id"),
+    }
+    started = time.monotonic()
+    _write_json(metadata_path, metadata)
+    try:
+        with open(mesh_path, "rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != mesh_sha256:
+                raise RuntimeError("mesh.glb SHA-256 changed after turntable admission")
+            stream.seek(0)
+            header = stream.read(12)
+        if len(header) < 12 or header[:4] != b"glTF" or int.from_bytes(header[4:8], "little") != 2:
+            raise RuntimeError("turntable input is not a GLB 2.0 file")
+        if not hasattr(bpy.ops.import_scene, "gltf"):
+            raise RuntimeError("Blender's bundled glTF importer is unavailable")
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        scene = bpy.context.scene
+        filepaths = bpy.context.preferences.filepaths
+        filepaths.use_auto_save_temporary_files = False
+        if hasattr(filepaths, "use_auto_save"):
+            filepaths.use_auto_save = False
+        filepaths.save_version = 0
+        filepaths.file_preview_type = "NONE"
+        if hasattr(filepaths, "use_file_compression"):
+            filepaths.use_file_compression = False
+
+        scene.render.engine = "BLENDER_EEVEE"
+        if scene.render.engine != "BLENDER_EEVEE":
+            raise RuntimeError("Blender did not retain the configured EEVEE engine")
+        import gpu
+
+        gpu.init()
+        renderer = gpu.platform.renderer_get()
+        metadata["actual_device"] = renderer
+        if (
+            "nvidia" not in renderer.lower()
+            and "geforce" not in renderer.lower()
+            and "rtx" not in renderer.lower()
+        ):
+            raise RuntimeError("Eevee renderer is not the requested NVIDIA GPU: " + renderer)
+        requested = gpu_device.lower().replace("nvidia", "").replace("geforce", "").strip()
+        actual = renderer.lower().replace("nvidia", "").replace("geforce", "").strip()
+        if requested not in actual and actual not in requested:
+            raise RuntimeError(
+                f"Eevee renderer mismatch: requested {gpu_device!r}, actual {renderer!r}"
+            )
+        metadata["engine"] = scene.render.engine
+
+        before_import = set(scene.objects)
+        result = bpy.ops.import_scene.gltf(filepath=mesh_path)
+        if "FINISHED" not in result:
+            raise RuntimeError("glTF importer did not finish for the turntable mesh")
+        imported = [obj for obj in scene.objects if obj not in before_import]
+        meshes = [obj for obj in imported if obj.type == "MESH"]
+        if not meshes:
+            raise RuntimeError("turntable mesh.glb imported no mesh geometry")
+        corners = [
+            obj.matrix_world @ Vector(corner)
+            for obj in meshes
+            for corner in obj.bound_box
+        ]
+        if not corners:
+            raise RuntimeError("turntable mesh has no finite bounds")
+        minimum = Vector(tuple(min(point[axis] for point in corners) for axis in range(3)))
+        maximum = Vector(tuple(max(point[axis] for point in corners) for axis in range(3)))
+        extents = tuple(float(maximum[axis] - minimum[axis]) for axis in range(3))
+        longest = max(extents)
+        if not math.isfinite(longest) or longest <= 1e-9:
+            raise RuntimeError("turntable mesh has degenerate bounds")
+
+        root = bpy.data.objects.new("Prop turntable root", None)
+        scene.collection.objects.link(root)
+        root.matrix_world = Matrix.Identity(4)
+        original_worlds = {obj: obj.matrix_world.copy() for obj in imported}
+        for obj in imported:
+            obj.parent = root
+            obj.matrix_world = original_worlds[obj]
+        center_x = (minimum.x + maximum.x) * 0.5
+        center_y = (minimum.y + maximum.y) * 0.5
+        scale = 1.0 / longest
+        normalization = (
+            Matrix.Translation((-center_x * scale, -center_y * scale, -minimum.z * scale))
+            @ Matrix.Scale(scale, 4)
+        )
+        for obj in imported:
+            obj.matrix_world = normalization @ original_worlds[obj]
+        root["prop_mesh_run_id"] = str(plan["mesh_run_id"])
+        root["prop_mesh_sha256"] = mesh_sha256
+        bpy.context.view_layer.update()
+
+        world = bpy.data.worlds.new("Prop turntable neutral world")
+        world.use_nodes = True
+        background = world.node_tree.nodes.get("Background")
+        if background is None:
+            raise RuntimeError("turntable neutral world has no Background node")
+        background.inputs["Color"].default_value = (0.62, 0.62, 0.62, 1.0)
+        background.inputs["Strength"].default_value = 0.8
+        scene.world = world
+
+        target = Vector((0.0, 0.0, extents[2] * scale * 0.5))
+        camera_data = bpy.data.cameras.new("Prop turntable camera")
+        camera = bpy.data.objects.new("Prop turntable camera", camera_data)
+        scene.collection.objects.link(camera)
+        camera.location = tuple(
+            target[axis] + float(camera_offset[axis]) for axis in range(3)
+        )
+        camera.rotation_euler = (target - camera.location).to_track_quat("-Z", "Y").to_euler()
+        camera_data.type = "ORTHO"
+        camera_data.ortho_scale = float(ortho_scale)
+        scene.camera = camera
+
+        def area_light(name, location, energy, size):
+            light_data = bpy.data.lights.new(name=name, type="AREA")
+            light_data.energy = energy
+            light_data.shape = "DISK"
+            light_data.size = size
+            light = bpy.data.objects.new(name, light_data)
+            scene.collection.objects.link(light)
+            light.location = location
+            light.rotation_euler = (
+                (target - light.location).to_track_quat("-Z", "Y").to_euler()
+            )
+
+        area_light("Prop key", (-2.0, -2.5, 2.5), 300.0, 3.0)
+        area_light("Prop fill", (2.0, -1.0, 1.8), 220.0, 3.0)
+        area_light("Prop rim", (0.0, 2.0, 2.2), 180.0, 2.5)
+
+        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.exposure = 0.0
+        scene.view_settings.gamma = 1.0
+        scene.render.resolution_x = 512
+        scene.render.resolution_y = 512
+        scene.render.resolution_percentage = 100
+        scene.render.pixel_aspect_x = 1.0
+        scene.render.pixel_aspect_y = 1.0
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGB"
+        scene.render.image_settings.color_depth = "8"
+        scene.render.film_transparent = False
+        scene.render.use_file_extension = False
+        scene.render.use_overwrite = False
+        scene.render.use_stamp = False
+        if (
+            (scene.render.resolution_x, scene.render.resolution_y) != (512, 512)
+            or scene.render.resolution_percentage != 100
+            or scene.render.image_settings.file_format != "PNG"
+        ):
+            raise RuntimeError("turntable render settings were clamped")
+        scene.eevee.taa_render_samples = 32
+        if scene.eevee.taa_render_samples != 32:
+            raise RuntimeError("turntable EEVEE render samples were clamped")
+
+        for yaw, view_path in zip(yaw_order, views, strict=True):
+            if os.path.exists(view_path):
+                raise RuntimeError(f"turntable output already exists: {view_path}")
+            root.rotation_euler = Euler((0.0, 0.0, math.radians(yaw)), "XYZ")
+            bpy.context.view_layer.update()
+            scene.render.filepath = view_path
+            bpy.ops.render.render(write_still=True)
+            if not os.path.isfile(view_path):
+                raise RuntimeError(f"Blender did not write yaw {yaw} turntable view")
+        metadata["status"] = "completed"
+    except BaseException as exc:
+        metadata["status"] = "failed"
+        metadata["error"] = repr(exc)
+        raise
+    finally:
+        metadata["elapsed_seconds"] = time.monotonic() - started
+        _write_json(metadata_path, metadata)
+
+
 def _temperature_color(base: tuple[float, float, float], kelvin: int) -> tuple[float, float, float]:
     # Planckian approximation scaled against the measured fixture color, normalized to [0,1].
     temp = max(1000, min(40000, kelvin)) / 100.0
@@ -1139,6 +1377,14 @@ def _fingerprint(scene: object) -> str:
                 tuple(round(v, 7) for v in obj.rotation_euler),
             )
         )
+        get_custom_property = getattr(obj, "get", None)
+        binding_identity = (
+            get_custom_property("cctv_prop_binding")
+            if callable(get_custom_property)
+            else None
+        )
+        if isinstance(binding_identity, str):
+            rows[-1] += (("prop_binding", binding_identity),)
         if obj.type == "MESH":
             rows[-1] += (
                 len(obj.data.vertices),
@@ -1248,6 +1494,32 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
     if not meshes:
         raise RuntimeError(f"Asset {spec.get('asset_id')!r} imported no mesh geometry")
 
+    front_yaw = spec.get("front_yaw_deg")
+    if front_yaw is not None:
+        if type(front_yaw) is not int or front_yaw not in {0, 90, 180, 270}:
+            raise RuntimeError(
+                f"Asset {spec.get('asset_id')!r} has unsupported front_yaw_deg {front_yaw!r}"
+            )
+    surface_detail = spec.get("surface_detail")
+    if surface_detail is not None:
+        _apply_surface_detail(bpy, imported, surface_detail, spec.get("asset_id"))
+
+    root = None
+    oriented_worlds = None
+    if front_yaw is not None:
+        # Rotate the imported root before measuring bounds; the absent-frame path
+        # below intentionally retains the historic import and fit sequence.
+        root = bpy.data.objects.new(spec["name"], None)
+        scene.collection.objects.link(root)
+        root.matrix_world = Matrix.Identity(4)
+        original_worlds = {obj: obj.matrix_world.copy() for obj in imported}
+        for obj in imported:
+            obj.parent = root
+            obj.matrix_world = original_worlds[obj]
+        root.rotation_euler = Euler((0.0, 0.0, math.radians(front_yaw)), "XYZ")
+        bpy.context.view_layer.update()
+        oriented_worlds = {obj: obj.matrix_world.copy() for obj in imported}
+
     corners = [obj.matrix_world @ Vector(corner) for obj in meshes for corner in obj.bound_box]
     minimum = Vector(tuple(min(point[axis] for point in corners) for axis in range(3)))
     maximum = Vector(tuple(max(point[axis] for point in corners) for axis in range(3)))
@@ -1259,22 +1531,143 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
         ) from exc
     center = (minimum + maximum) * 0.5
 
-    root = bpy.data.objects.new(spec["name"], None)
-    scene.collection.objects.link(root)
-    root.matrix_world = Matrix.Identity(4)
+    if root is None:
+        root = bpy.data.objects.new(spec["name"], None)
+        scene.collection.objects.link(root)
+        root.matrix_world = Matrix.Identity(4)
+        original_worlds = {obj: obj.matrix_world.copy() for obj in imported}
+    else:
+        assert oriented_worlds is not None
+        root.matrix_world = Matrix.Identity(4)
     center_transform = Matrix.Translation(-center)
-    original_worlds = {obj: obj.matrix_world.copy() for obj in imported}
     for obj in imported:
         obj.parent = root
-        obj.matrix_world = center_transform @ original_worlds[obj]
+        source_world = oriented_worlds[obj] if oriented_worlds is not None else original_worlds[obj]
+        obj.matrix_world = center_transform @ source_world
     root["cctv_source_min"] = list(minimum)
     root["cctv_source_max"] = list(maximum)
     root["cctv_source_dimensions"] = [maximum[i]-minimum[i] for i in range(3)]
+    prop_binding = {}
+    if front_yaw is not None:
+        root["cctv_prop_front_yaw_deg"] = front_yaw
+        prop_binding["front_yaw_deg"] = front_yaw
+    if surface_detail is not None:
+        prop_binding["surface_detail"] = {
+            "normal_path": surface_detail["normal_path"],
+            "normal_sha256": surface_detail["normal_sha256"],
+            "roughness_path": surface_detail["roughness_path"],
+            "roughness_sha256": surface_detail["roughness_sha256"],
+            "strength": float(surface_detail["strength"]),
+        }
+    if prop_binding:
+        root["cctv_prop_binding"] = json.dumps(
+            prop_binding, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
     root.location = tuple(spec["location"])
     root.scale = factors
     root.rotation_euler = Euler(tuple(spec.get("rotation", (0, 0, 0))), "XYZ")
     bpy.context.view_layer.update()
     return root, imported
+
+
+def _apply_surface_detail(bpy, imported, binding, asset_id):
+    """Overlay verified MatFuse maps on each imported material's native UVs."""
+    if not isinstance(binding, dict):
+        raise RuntimeError(f"Asset {asset_id!r} has malformed surface-detail binding")
+    normal_path = binding.get("normal_path")
+    roughness_path = binding.get("roughness_path")
+    normal_sha = binding.get("normal_sha256")
+    roughness_sha = binding.get("roughness_sha256")
+    strength = binding.get("strength")
+    if (
+        not isinstance(normal_path, str) or not os.path.isabs(normal_path)
+        or not isinstance(roughness_path, str) or not os.path.isabs(roughness_path)
+        or not isinstance(normal_sha, str) or len(normal_sha) != 64
+        or not isinstance(roughness_sha, str) or len(roughness_sha) != 64
+        or isinstance(strength, bool) or not isinstance(strength, (int, float))
+        or not math.isfinite(strength) or not 0 <= strength <= 1
+    ):
+        raise RuntimeError(f"Asset {asset_id!r} has invalid surface-detail paths, hashes or strength")
+
+    def verify(path, expected, role):
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    digest.update(block)
+        except OSError as exc:
+            raise RuntimeError(f"Asset {asset_id!r} {role} map could not be read: {exc}") from exc
+        if digest.hexdigest() != expected:
+            raise RuntimeError(f"Asset {asset_id!r} {role} map SHA-256 changed before use")
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+            if len(image.size) < 2 or int(image.size[0]) <= 0 or int(image.size[1]) <= 0:
+                raise RuntimeError("decoded map has zero dimensions")
+            image.colorspace_settings.name = "Non-Color"
+            if image.colorspace_settings.name != "Non-Color":
+                raise RuntimeError("map did not retain Non-Color interpretation")
+            image.pack()
+            if image.packed_file is None:
+                raise RuntimeError("map did not pack into the Blender file")
+            return image
+        except Exception as exc:
+            raise RuntimeError(f"Asset {asset_id!r} {role} map could not be decoded: {exc}") from exc
+
+    normal_image = verify(normal_path, normal_sha, "normal")
+    roughness_image = verify(roughness_path, roughness_sha, "roughness")
+    copied_materials = {}
+    touched = False
+    for obj in imported:
+        if obj.type != "MESH":
+            continue
+        if not getattr(obj.data, "uv_layers", None):
+            raise RuntimeError(f"Asset {asset_id!r} surface-detail overlay requires GLB UVs")
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None:
+                continue
+            key = material.as_pointer()
+            overlay_material = copied_materials.get(key)
+            if overlay_material is None:
+                overlay_material = material.copy()
+                overlay_material.name = f"{material.name} · surface detail"
+                slot.material = overlay_material
+                copied_materials[key] = overlay_material
+                overlay_material.use_nodes = True
+                tree = overlay_material.node_tree
+                if tree is None:
+                    raise RuntimeError(f"Asset {asset_id!r} material has no node tree")
+                nodes, links = tree.nodes, tree.links
+                principled = [node for node in nodes if node.type == "BSDF_PRINCIPLED"]
+                if not principled:
+                    raise RuntimeError(
+                        f"Asset {asset_id!r} material has no Principled BSDF to receive detail maps"
+                    )
+                coordinates = nodes.new("ShaderNodeTexCoord")
+                normal_texture = nodes.new("ShaderNodeTexImage")
+                normal_texture.image = normal_image
+                roughness_texture = nodes.new("ShaderNodeTexImage")
+                roughness_texture.image = roughness_image
+                normal_map = nodes.new("ShaderNodeNormalMap")
+                normal_map.space = "TANGENT"
+                normal_map.inputs["Strength"].default_value = float(strength)
+                if hasattr(normal_map, "convention"):
+                    normal_map.convention = "OPENGL"
+                    if normal_map.convention != "OPENGL":
+                        raise RuntimeError("surface-detail normal map did not retain OpenGL convention")
+                links.new(coordinates.outputs["UV"], normal_texture.inputs["Vector"])
+                links.new(coordinates.outputs["UV"], roughness_texture.inputs["Vector"])
+                links.new(normal_texture.outputs["Color"], normal_map.inputs["Color"])
+                for shader in principled:
+                    if shader.inputs.get("Normal") is None or shader.inputs.get("Roughness") is None:
+                        raise RuntimeError("Principled BSDF lacks Normal or Roughness sockets")
+                    links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
+                    links.new(roughness_texture.outputs["Color"], shader.inputs["Roughness"])
+            else:
+                slot.material = overlay_material
+            touched = True
+    if not touched:
+        raise RuntimeError(f"Asset {asset_id!r} has no material slots for its surface-detail maps")
 
 
 if __name__ == "__main__":

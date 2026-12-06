@@ -10,12 +10,32 @@ The guidance is ordered by how much each item contributed.
 
 ## 1. Generate objects from photographs, do not model them
 
-Hand-built geometry was the largest single tell. Replace it with generated assets:
+Hand-built geometry was the largest single tell. Replace it with generated assets, one
+reviewed step at a time:
 
-- **Z-Image** (RealGen) makes a *documentary product photograph of one real, aged object* on
-  a plain studio backdrop. **TRELLIS** turns that reference into a mesh. **MatFuse**
-  supplies tiling normal and roughness for finishes; flat textiles (rugs, wall carpets) use
-  the photograph itself as the texture.
+1. Call **`generate_prop_reference`** (Z-Image RealGen) with one subject, then wait for the
+   job and inspect the returned image with **`get_prop_reference`**. When `prompt` is
+   omitted, the service records this fixed template with the subject inserted:
+
+   `Documentary product photograph of one real, aged object: {subject}. Plain light-grey studio backdrop, even diffuse light, no hard shadows, whole object in frame.`
+
+2. Judge the image before calling **`generate_prop_mesh`**. That operation accepts only a
+   completed prop reference made by `generate_prop_reference`; uploaded, registered or
+   sourced photographs need a separate rights contract and must not be sent to TRELLIS.
+3. After meshing, call **`render_prop_turntable`**, wait for the job, then inspect its
+   immutable sheet with **`get_prop_turntable`**. The cells are yaw 0/90/180/270, with the
+   camera fixed on −Y; choose the cell whose front faces the camera.
+4. Call **`register_prop`** with that `turntable_run_id` and yaw, plus dimensions measured
+   from a real-world reference size. Then place the resulting model Asset and set the
+   placement's authoritative `dimensions`.
+5. Optionally call **`generate_surface_maps`** and set the placement's `surface_detail` to
+   its material Asset. MatFuse makes diffuse, normal, roughness and specular maps; the
+   placement overlay uses only normal and roughness, keeping the GLB's own colour and
+   metallic maps.
+
+For flat textiles such as rugs and wall carpets, use the reviewed photograph as the texture
+instead of reconstructing the fabric as a mesh.
+
 - A photograph of a real object carries the wear nobody thinks to model: chipped varnish,
   dust in a moulding, a bald walking line in a rug, rust at a thread.
 - Prompt for exactly one object, its era, its material and its decay. Say what must **not**
@@ -24,13 +44,16 @@ Hand-built geometry was the largest single tell. Replace it with generated asset
 
 ## 2. Review the reference before you build on it
 
-- Generate several seeds and compare them on a contact sheet. Re-rolling is cheap; fixing a
-  wrong reference downstream is not.
+- Inspect each generated reference before meshing. If the form, proportion or composition is
+  wrong, stop before the more expensive TRELLIS step; generation jobs are not automatically
+  retried.
 - **Reject wrong form, proportion or composition outright.** Rejected in AT-18: a door with
   its frame attached, a floor-standing medicine cabinet, a 3:1 runner where a 3:2 carpet was
   needed, a son whose "dark circles" rendered as eyeliner.
-- Render a **turntable** of every TRELLIS mesh (yaw 0/90/180/270) and record the yaw whose
-  front faces the camera. Do not guess orientation.
+- Render a **turntable** of every TRELLIS mesh (yaw 0/90/180/270) with
+  `render_prop_turntable`, then use `get_prop_turntable` to choose and record the yaw whose
+  front faces the camera. The render is a new immutable turntable run; never infer the
+  facing from the mesh alone.
 - Expect reconstruction artefacts (a sliver of backdrop shadow inside a picture frame's
   opening) and remove them by rule, not by hand.
 
@@ -39,6 +62,13 @@ Hand-built geometry was the largest single tell. Replace it with generated asset
 - **Ray-cast the real surface across the object's whole footprint** and stand off the most
   protruding hit. Walls have peeling paper and crack curves; a single centre ray leaves
   objects floating or buried.
+- `register_prop` stores `nominal_dimensions_m` as a starting size. The placement's
+  `dimensions` remain authoritative: turntable yaw θ means a +θ rotation about +Z
+  (counter-clockwise from above) to turn the front toward −Y. The worker applies that
+  facing rotation, then fits and places the model using the placement dimensions.
+- For a MatFuse overlay, set `surface_detail` to
+  `{"material_asset_id": "<material-id>", "normal_strength": 0.35}`. Strength may be
+  adjusted from 0 to 1; the normal and roughness maps use the model's own UVs.
 - Scale uniformly by default. Allow **bounded** non-uniform stretch only (about 1.3× at
   most); beyond that mouldings and rails visibly change thickness.
 - Measure features on the mesh itself (a frame's opening, a shade's mouth) instead of
@@ -103,12 +133,17 @@ counts:
 
 Never relax a guard to get a run through.
 
-- **Z-Image VRAM margin:** foreign VRAM drifts by gigabytes. Run one object per worker and
-  retry; do not lower the 512 MiB margin.
-- **TRELLIS disk:** each run stages a ~1 GB copy of the background-removal model. Delete it
-  only after verifying it byte-identical to the pinned source.
-- **MatFuse** must run under its own environment's interpreter.
-- **Windows PowerShell 5.1:** launch workers through `cmd /c ... > log 2>&1` (with
-  `$ErrorActionPreference = 'Stop'`, a native tool's first stderr line kills the worker),
-  and write JSON as UTF-8 **without** a BOM.
+- **Z-Image VRAM margin:** foreign VRAM drifts by gigabytes. Run one reference image per
+  worker and do not lower the 512 MiB margin. Prop jobs are not automatically retried; inspect
+  the failed job before submitting a new request.
+- **TRELLIS isolation:** its managed ComfyUI uses a per-run base directory, a verified copy
+  of exactly the approved custom nodes, and links to hash-verified model files. The BRIA
+  background-removal model is staged inside that runtime. Retained outputs are copied out
+  before the runtime is removed; the install and user-profile model files are never cleaned
+  up by the adapter.
+- **MatFuse** must run under its own configured environment's interpreter, offline. Its
+  decay prompts can return unrelated planks, bricks, stone or bark; inspect the maps before
+  using the material.
+- Managed workers capture stdout and stderr in the run log; never pipe a worker's stderr
+  through PowerShell's error stream. Write JSON as UTF-8 **without** a BOM.
 - A job killed for low memory is reported and restarted only with the user's go-ahead.

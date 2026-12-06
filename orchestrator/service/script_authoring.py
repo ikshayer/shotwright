@@ -318,6 +318,7 @@ def _validate_actual_scene_plan(store: ProjectStore, shot: Shot, location: Locat
         camera_profile = camera_profile_for_render(store, shot)
         bindings = _asset_bindings_for_scene(
             store, scene, figure_asset_id=getattr(shot.anomaly, "figure_asset_id", None),
+            location=location,
         )
         request = RenderRequest(
             shot_id=shot.shot_id, shot_version=shot.version, run_id="derive-validation",
@@ -360,6 +361,8 @@ def _shot_direction_values(beat: Beat, direction: Any, location: Location) -> di
         "anomaly": direction.anomaly, "location_id": location.location_id,
         "dependencies": list(dict.fromkeys([location.location_id, *location.asset_ids,
             *(p.asset_id for p in location.placements),
+            *(p.surface_detail.material_asset_id for p in location.placements
+              if p.surface_detail is not None),
             *(asset_id for textures in location.material_overrides.values() for asset_id in textures.maps.values()),
             *([location.environment.asset_id] if location.environment is not None else [])])),
     }
@@ -367,10 +370,20 @@ def _shot_direction_values(beat: Beat, direction: Any, location: Location) -> di
 
 
 def _validate_location_assets(store: ProjectStore, location: Location) -> None:
+    from orchestrator.service.props import validate_surface_detail
+
     for placement in location.placements:
         asset = store.verify_asset(placement.asset_id, usage="geometry")
         if asset.type not in {"model", "geometry", "mesh"}:
             raise _invalid(f"Location geometry binding {placement.asset_id!r} has wrong type {asset.type!r}")
+        if placement.surface_detail is not None:
+            try:
+                validate_surface_detail(store, placement.surface_detail)
+            except (OSError, TypeError, ValueError, RecordNotFound) as exc:
+                raise _invalid(
+                    f"Location surface-detail binding for {placement.asset_id!r} is invalid: {exc}",
+                    cause=exc,
+                ) from exc
     for textures in location.material_overrides.values():
         for asset_id in textures.maps.values():
             asset = store.verify_asset(asset_id, usage="texture")

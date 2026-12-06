@@ -1,6 +1,7 @@
 """Pinned local model profiles for ComfyUI still-image generation."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Mapping
@@ -36,6 +37,225 @@ class ModelProfile(_Frozen):
     lora_strength: float | None
     required_vram_gb: float
     summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactPin:
+    """Pinned file identity for non-image ComfyUI and subprocess adapters."""
+
+    path: str
+    sha256: str
+    bytes: int
+    source: str
+
+
+TRELLIS_GGUF_SOURCE = "https://huggingface.co/Aero-Ex/Trellis2-GGUF"
+TRELLIS_GGUF_REVISION = "edf81aef93af0823ac8721da3c9cd3c52d539f87"
+
+
+def _huggingface_pin(
+    repository: str,
+    revision: str,
+    path: str,
+    size: int,
+    sha256: str,
+    *,
+    source_path: str | None = None,
+) -> ArtifactPin:
+    return ArtifactPin(
+        path=path,
+        sha256=sha256,
+        bytes=size,
+        source=f"https://huggingface.co/{repository}/resolve/{revision}/{source_path or path}",
+    )
+
+
+def _trellis_gguf_pin(path: str, size: int, sha256: str) -> ArtifactPin:
+    return _huggingface_pin(
+        "Aero-Ex/Trellis2-GGUF", TRELLIS_GGUF_REVISION, path, size, sha256
+    )
+
+
+TRELLIS_GGUF_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    "refiner/ss_flow_img_dit_1_3B_64_bf16_Q8_0.gguf": _trellis_gguf_pin(
+        "refiner/ss_flow_img_dit_1_3B_64_bf16_Q8_0.gguf", 1_425_960_128,
+        "77fe692f2361b82dadcdad202b41118ba5cee18dbd7b4b44900e15bb01f0d88e",
+    ),
+    "shape/slat_flow_img2shape_dit_1_3B_1024_bf16_Q8_0.gguf": _trellis_gguf_pin(
+        "shape/slat_flow_img2shape_dit_1_3B_1024_bf16_Q8_0.gguf", 1_426_255_136,
+        "6e93d61b657aa2e33c259ec519f993be9d37297499875b78c137c7b954074fa3",
+    ),
+    "shape/slat_flow_img2shape_dit_1_3B_512_bf16_Q8_0.gguf": _trellis_gguf_pin(
+        "shape/slat_flow_img2shape_dit_1_3B_512_bf16_Q8_0.gguf", 1_426_255_136,
+        "b4ff432308ef886927b54ad2a42b61126e804f2dd9f3bfa2dfba5a43dc9569db",
+    ),
+    "texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_Q8_0.gguf": _trellis_gguf_pin(
+        "texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_Q8_0.gguf", 1_426_451_744,
+        "9534022bef479385757b060509260f8583a468a0bdb943ac10deb87984f2c582",
+    ),
+    "texture/slat_flow_imgshape2tex_dit_1_3B_512_bf16_Q8_0.gguf": _trellis_gguf_pin(
+        "texture/slat_flow_imgshape2tex_dit_1_3B_512_bf16_Q8_0.gguf", 1_426_451_744,
+        "ed803025b96c609db6dbbf65ab3cc676d3fedab3cdc6231e67a3e085e5f421f0",
+    ),
+})
+
+TRELLIS_SAFETENSOR_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    "decoders/Stage1/ss_dec_conv3d_16l8_fp16.safetensors": _huggingface_pin(
+        "Aero-Ex/Trellis2-GGUF", TRELLIS_GGUF_REVISION,
+        "decoders/Stage1/ss_dec_conv3d_16l8_fp16.safetensors", 147_591_972,
+        "1c76d4a40519aa2d711cc263a8404105231ac26db31d946bed48b84fee79009a",
+    ),
+    "decoders/Stage2/shape_dec_next_dc_f16c32_fp16.safetensors": _huggingface_pin(
+        "Aero-Ex/Trellis2-GGUF", TRELLIS_GGUF_REVISION,
+        "decoders/Stage2/shape_dec_next_dc_f16c32_fp16.safetensors", 948_490_494,
+        "e3b718d3e43e4f8780e9a24ac6fff231811a67e3b058e336e10fe654c911d581",
+    ),
+    "decoders/Stage2/tex_dec_next_dc_f16c32_fp16.safetensors": _huggingface_pin(
+        "Aero-Ex/Trellis2-GGUF", TRELLIS_GGUF_REVISION,
+        "decoders/Stage2/tex_dec_next_dc_f16c32_fp16.safetensors", 948_458_812,
+        "97ea69addea2ecd9312910f5f548234665eef51c088386180b7cd5b258645e3c",
+    ),
+    "encoders/shape_enc_next_dc_f16c32_fp16.safetensors": _huggingface_pin(
+        "Aero-Ex/Trellis2-GGUF", TRELLIS_GGUF_REVISION,
+        "encoders/shape_enc_next_dc_f16c32_fp16.safetensors", 708_797_208,
+        "f37c5ff5b983b68e9946060000f09bc131f3e84318a2c8b7430a81e4b4636c41",
+    ),
+})
+
+TRELLIS_WEIGHT_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    **TRELLIS_GGUF_PINS,
+    **TRELLIS_SAFETENSOR_PINS,
+})
+
+TRELLIS_DINO_INSTALLED_PATH = "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/model.safetensors"
+TRELLIS_DINO_PIN = ArtifactPin(
+    path=TRELLIS_DINO_INSTALLED_PATH,
+    sha256="dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179",
+    bytes=1_212_559_808,
+    source=(
+        f"{TRELLIS_GGUF_SOURCE}/resolve/{TRELLIS_GGUF_REVISION}/"
+        "Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors"
+    ),
+)
+TRELLIS_BRIA_PIN = ArtifactPin(
+    path="bria-rmbg.onnx",
+    sha256="5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958",
+    bytes=1_024_331_469,
+    source="spikes/30_at18_found_footage/generate_trellis_sofa.py:BRIA_SHA",
+)
+
+TRELLIS_CUSTOM_NODE_NAMES = (
+    "ComfyUI-Trellis2",
+    "ComfyUI-Trellis2-GGUF",
+    "ComfyUI-GGUF",
+)
+TRELLIS_CUSTOM_NODE_GIT_HEADS: Mapping[str, str] = MappingProxyType({
+    "ComfyUI-Trellis2": "b0e84c0f29857a444e8bcb5b9be2ea218e96efd0",
+    "ComfyUI-Trellis2-GGUF": "b3b9e951874c5fb5c936566c93b908299be08b2c",
+    "ComfyUI-GGUF": "6ea2651e7df66d7585f6ffee804b20e92fb38b8a",
+})
+TRELLIS_CUSTOM_NODE_LOCK_PATH = Path(__file__).with_name("trellis_nodes.lock.json")
+
+MATFUSE_REPOSITORY = "gvecchio/MatFuse"
+MATFUSE_REVISION = "5b8131f9559c5f35b52a5d4e49df380fa7cf3fd5"
+
+
+def _matfuse_pin(path: str, size: int, sha256: str) -> ArtifactPin:
+    return _huggingface_pin(MATFUSE_REPOSITORY, MATFUSE_REVISION, path, size, sha256)
+
+
+MATFUSE_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    "condition_encoder/diffusion_pytorch_model.safetensors": _matfuse_pin(
+        "condition_encoder/diffusion_pytorch_model.safetensors", 2_230_464,
+        "1bf932008656551c46a064549570965c19c48539c9e6d5a54c2a40a6414518cb",
+    ),
+    "unet/diffusion_pytorch_model.safetensors": _matfuse_pin(
+        "unet/diffusion_pytorch_model.safetensors", 1_580_197_816,
+        "de0fd0026e9621a105c46aea51a671dae90b5e1233ddf0c4e26a54eb0097e3d1",
+    ),
+    "vae/diffusion_pytorch_model.safetensors": _matfuse_pin(
+        "vae/diffusion_pytorch_model.safetensors", 528_848_272,
+        "ad0962b5d9ad812c2ee8fe146e28ee73bba4382be388cc6703e3b4bb6ce6d06b",
+    ),
+    "condition_encoder/config.json": _matfuse_pin(
+        "condition_encoder/config.json", 349,
+        "8601de1b1a73be50bc2226ee3de436c258acfde1c8467f18686865caf7c05781",
+    ),
+    "condition_encoders.py": _matfuse_pin(
+        "condition_encoders.py", 14_865,
+        "8486eedd468ac57b2b634327360111646265ae4b77dbf48af4c7bb3f54cc66e5",
+    ),
+    "model_index.json": _matfuse_pin(
+        "model_index.json", 388,
+        "be9e191905729c53dbee9675fc653a8e0dc1d34c1d7bc0c2f516f7688c8906df",
+    ),
+    "pipeline_matfuse.py": _matfuse_pin(
+        "pipeline_matfuse.py", 21_569,
+        "854150ce859ac60d59826aac00daf73af8a286afd5fa20aa3ee4b106a96d2105",
+    ),
+    "scheduler/scheduler_config.json": _matfuse_pin(
+        "scheduler/scheduler_config.json", 521,
+        "07e9594f10516fbedd2ef8dfb08fed6fe0bb7e9d063878e435305745efe4cf30",
+    ),
+    "unet/config.json": _matfuse_pin(
+        "unet/config.json", 1_809,
+        "64ebcc286f7d92e678a001f8ecc16d4542ba53574d2341c4e96c21cfe10532cf",
+    ),
+    "vae/config.json": _matfuse_pin(
+        "vae/config.json", 366,
+        "a6cac9113d3116b90d68457727290a9b0a135350e6e1ab8d13e2f2b62fa8fbc6",
+    ),
+    "vae_matfuse.py": _matfuse_pin(
+        "vae_matfuse.py", 19_373,
+        "2aff66b05ace3824c749b0ea3c9ed1c5bac6541077d29202c2a0e23c150cd7c1",
+    ),
+})
+
+MATFUSE_CLIP_REPOSITORY = "sentence-transformers/clip-ViT-B-16"
+MATFUSE_CLIP_REVISION = "42c4db70fce292a90130d00f1870933906461299"
+
+
+def _matfuse_clip_pin(path: str, size: int, sha256: str) -> ArtifactPin:
+    return _huggingface_pin(
+        MATFUSE_CLIP_REPOSITORY, MATFUSE_CLIP_REVISION, path, size, sha256,
+        source_path=f"0_CLIPModel/{path}",
+    )
+
+
+MATFUSE_CLIP_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    "config.json": _matfuse_clip_pin(
+        "config.json", 4_307,
+        "a468260d644a3e661dc382c18ffe6d6fdbafdc19933657bb61f299de77a3c9e5",
+    ),
+    "merges.txt": _matfuse_clip_pin(
+        "merges.txt", 524_657,
+        "f526393189112391ce6f9795d4695f704121ce452c3aad1f5335cc41337eba85",
+    ),
+    "model.safetensors": _matfuse_clip_pin(
+        "model.safetensors", 598_532_764,
+        "846bf12e84b91c2a65b44833a915241443b39356f1000ac1345c61d7bf8a209e",
+    ),
+    "preprocessor_config.json": _matfuse_clip_pin(
+        "preprocessor_config.json", 354,
+        "20882a3f366cf91fe2e567ccd9520659ef701dfe2228aff23289c10cf4274676",
+    ),
+    "special_tokens_map.json": _matfuse_clip_pin(
+        "special_tokens_map.json", 389,
+        "f8c0d6c39aee3f8431078ef6646567b0aba7f2246e9c54b8b99d55c22b707cbf",
+    ),
+    "tokenizer.json": _matfuse_clip_pin(
+        "tokenizer.json", 2_224_003,
+        "a83e0809aa4c3af7208b2df632a7a69668c6d48775b3c3fe4e1b1199d1f8b8f4",
+    ),
+    "tokenizer_config.json": _matfuse_clip_pin(
+        "tokenizer_config.json", 732,
+        "3d427e1d52fa8b424ac20e620b202e3c3dd7007df33f313e07c66ca22bbdc0f5",
+    ),
+    "vocab.json": _matfuse_clip_pin(
+        "vocab.json", 862_328,
+        "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+    ),
+})
 
 
 STABLE_AUDIO_PINS = (

@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from orchestrator.adapters.blender.runner import RenderRequest
 from orchestrator.adapters.comfyui.workflow import ImageRequest
@@ -57,6 +57,10 @@ class AdapterKind(StrEnum):
     PERFORMANCE_EDIT = "performance_edit"
     ASSEMBLE = "cut_assembly"
     AUDIO_REVIEW = "qwen_audio_review"
+    PROP_REFERENCE = "prop_reference"
+    PROP_MESH = "prop_mesh"
+    PROP_TURNTABLE = "prop_turntable"
+    SURFACE_MAPS = "surface_maps"
 
 
 #: Kinds that never take the GPU lease: they pass CPU admission and run outside the GPU lock.
@@ -69,6 +73,8 @@ _GPU_KINDS = frozenset({
     AdapterKind.RENDER, AdapterKind.GENERATE, AdapterKind.H3_CANDIDATE,
     AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
     AdapterKind.GENERATE_AUDIO,
+    AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH, AdapterKind.PROP_TURNTABLE,
+    AdapterKind.SURFACE_MAPS,
 })
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
@@ -83,6 +89,11 @@ _TAKE_KINDS = frozenset({
     AdapterKind.PERFORMANCE_EDIT,
     AdapterKind.GENERATE_AUDIO,
 })
+_PROP_KINDS = frozenset({
+    AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH, AdapterKind.PROP_TURNTABLE,
+    AdapterKind.SURFACE_MAPS,
+})
+_PROP_ASSET_KINDS = frozenset({AdapterKind.PROP_REFERENCE, AdapterKind.SURFACE_MAPS})
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,7 @@ class AdapterRequest:
     required_vram_gb: float = 0.0
     required_ram_gb: float = 0.0
     required_disk_gb: float = 0.0
+    binding: Literal["shot", "project"] = "shot"
 
     @property
     def is_analog_degrade(self) -> bool:
@@ -175,6 +187,30 @@ class _AdapterShim:
                 request, job, queue=queue,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
             )
+        if self.kind in _PROP_KINDS:
+            prop_request = _payload_body(payload)
+            cancel = self.cancel_check or _cancel_callback(request.payload)
+            if self.kind is AdapterKind.PROP_REFERENCE:
+                image_request = getattr(prop_request, "image_request", None)
+                if image_request is None:
+                    raise JobError(JobErrorKind.INVALID_MANIFEST,
+                                   "prop reference payload has no PropImageRequest")
+                result = self.adapter.generate_prop(image_request, job, queue=queue, cancel=cancel)
+                if not result.image_paths:
+                    raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                                   "ComfyUI returned no prop reference image")
+                return AdapterResult(artifact_path=result.image_paths[0], value=result)
+            if self.kind is AdapterKind.PROP_TURNTABLE:
+                result = self.adapter.render_turntable_managed(
+                    prop_request, job, queue=queue, cancel=cancel,
+                )
+                return AdapterResult(artifact_path=result.image_path, value=result)
+            result = self.adapter.invoke(prop_request, job, queue=queue, cancel=cancel)
+            artifact = (
+                result.mesh_path if self.kind is AdapterKind.PROP_MESH
+                else result.result_path
+            )
+            return AdapterResult(artifact_path=artifact, value=result)
         if isinstance(payload, dict):
             payload = payload.get("request", payload)
         if self.kind is AdapterKind.SCENE:
@@ -254,7 +290,14 @@ class JobRunner:
             record_id=request.record_id, record_version=request.record_version,
             episode_id=request.episode_id, required_vram_gb=request.required_vram_gb,
             required_ram_gb=request.required_ram_gb, required_disk_gb=request.required_disk_gb,
+            binding=request.binding,
         )
+        if request.binding not in {"shot", "project"}:
+            raise ValueError("AdapterRequest.binding must be 'shot' or 'project'")
+        if request.binding == "project" and request.kind not in _PROP_KINDS:
+            raise ValueError("project binding is supported only for prop-generation jobs")
+        if request.binding == "shot" and request.kind in _PROP_KINDS:
+            raise ValueError("prop-generation jobs require binding='project'")
         store = self.store_for(project_id)
         if request.kind is AdapterKind.DEGRADE:
             from orchestrator.service.dependencies import _pending_error
@@ -271,6 +314,7 @@ class JobRunner:
                 record_id=episode_id,
                 record_version=request.record_version,
                 episode_id=episode_id,
+                binding=request.binding,
                 required_vram_gb=request.required_vram_gb,
                 required_ram_gb=request.required_ram_gb,
                 required_disk_gb=request.required_disk_gb,
@@ -318,6 +362,7 @@ class JobRunner:
                 record_id=request.record_id,
                 record_version=degradation.shot_version,
                 episode_id=episode_id,
+                binding=request.binding,
                 required_vram_gb=request.required_vram_gb,
                 required_ram_gb=request.required_ram_gb,
                 required_disk_gb=request.required_disk_gb,
@@ -327,7 +372,32 @@ class JobRunner:
                 from orchestrator.service.dependencies import _pending_error
 
                 _pending_error(store)
-            if request.kind is AdapterKind.AUDIO_REVIEW:
+            if request.binding == "project":
+                if request.record_version != 0 or request.episode_id is not None:
+                    raise ValueError("project-bound prop jobs use record_version=0 and no episode_id")
+                from orchestrator.domain.entities import Asset, GenerationRun
+
+                target_type = Asset if request.kind in _PROP_ASSET_KINDS else GenerationRun
+                try:
+                    existing_target = store.load(target_type, request.record_id)
+                except RecordNotFound:
+                    existing_target = None
+                if existing_target is not None:
+                    target_path = (
+                        "assets/registry" if target_type is Asset else "generations"
+                    )
+                    raise VersionConflict(
+                        f"{target_path}/{request.record_id}", 0, 1, existing_target,
+                    )
+                job = Job(
+                    job_id=uuid.uuid4().hex, type=request.kind.value,
+                    required_vram_gb=request.required_vram_gb,
+                    required_ram_gb=request.required_ram_gb,
+                    required_disk_gb=request.required_disk_gb,
+                    shot_id=None, episode_id=None, target_id=request.record_id,
+                    run_id=_job_run_id(request),
+                )
+            elif request.kind is AdapterKind.AUDIO_REVIEW:
                 payload = request.payload
                 audio_review_id = payload["audio_review_id"]
                 job = Job(
@@ -429,6 +499,7 @@ class JobRunner:
                 active_request = self._active.get(key)
                 if active_request is not None and (
                     active_request.kind is AdapterKind.ASSEMBLE or active_request.is_analog_degrade
+                    or active_request.kind in _PROP_KINDS
                 ):
                     # These adapters stop and join their native processes before
                     # returning. Leave the journal nonterminal until they finish.
@@ -520,7 +591,7 @@ class JobRunner:
                         JobErrorKind.CANCELLED, "job cancelled before adapter start", active
                     )
                 try:
-                    if (request.kind not in _SIDECAR_KINDS
+                    if (request.binding == "shot" and request.kind not in _SIDECAR_KINDS
                             and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}):
                         _begin_shot_work(store, request, active)
                     if callable(set_cancel_check):
@@ -530,7 +601,7 @@ class JobRunner:
                         set_cancel_check(lambda: self._is_cancelled(key))
                     value = adapter.invoke(request, active, queue=queue)
                     is_analog_degrade = request.is_analog_degrade
-                    if request.kind in _TAKE_KINDS or is_analog_degrade:
+                    if request.kind in _TAKE_KINDS or request.kind in _PROP_KINDS or is_analog_degrade:
                         # Decided before the queue or the CPU path journals "completed": a
                         # cancel already recorded wins and skips registration; otherwise
                         # the job is finalizing and a later cancel leaves it to complete. Done
@@ -557,7 +628,7 @@ class JobRunner:
             if request.kind in _GPU_KINDS:
                 with self._gpu_lock:
                     previous_attempt_limit = queue.attempt_limit
-                    if request.kind is AdapterKind.GENERATE_AUDIO:
+                    if request.kind is AdapterKind.GENERATE_AUDIO or request.kind in _PROP_KINDS:
                         queue.attempt_limit = 1
                     try:
                         value = queue.run(
@@ -595,6 +666,14 @@ class JobRunner:
                 finally:
                     with self._condition:
                         self._finalizing.discard(key)
+            elif request.kind in _PROP_KINDS:
+                try:
+                    from orchestrator.service.props import persist_prop_success
+
+                    persist_prop_success(store, job, request, result.value)
+                finally:
+                    with self._condition:
+                        self._finalizing.discard(key)
             elif request.kind is not AdapterKind.AUDIO_REVIEW:
                 self._record_result(store, root, request, job, result)
         except JobError as exc:
@@ -611,6 +690,11 @@ class JobRunner:
                 store, job, request,
                 status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc,
             )
+            if request.kind in _PROP_KINDS:
+                self._persist_prop_terminal(
+                    store, job, request, exc,
+                    status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed",
+                )
             pending_cascade_refusal = (
                 exc.kind is JobErrorKind.INVALID_MANIFEST
                 and exc.message.startswith("pending cascade plan(s)")
@@ -618,7 +702,8 @@ class JobRunner:
             if (exc.kind is not JobErrorKind.CANCELLED
                     and not pending_cascade_refusal
                     and request.kind not in _SIDECAR_KINDS
-                    and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}):
+                    and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+                    and request.kind not in _PROP_KINDS):
                 lifecycle_error = _fail_shot_after_job_error(store, request)
                 if lifecycle_error is not None:
                     exc.message = (
@@ -649,8 +734,12 @@ class JobRunner:
                 except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
                     exc.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
             self._persist_take_terminal(store, job, request, status="failed", error=exc)
+            if request.kind in _PROP_KINDS:
+                self._persist_prop_terminal(store, job, request, error,
+                                            status="failed")
             lifecycle_error = (None if request.kind in _SIDECAR_KINDS
                                or request.kind in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+                               or request.kind in _PROP_KINDS
                                else _fail_shot_after_job_error(store, request))
             if lifecycle_error is not None:
                 error.message = (
@@ -675,7 +764,26 @@ class JobRunner:
             return self.settings.qwen_review.startup_allowance_seconds
         if kind is AdapterKind.GENERATE_AUDIO:
             return self.settings.stable_audio.startup_allowance_seconds
+        if kind is AdapterKind.PROP_MESH:
+            return self.settings.trellis.startup_allowance_seconds
         return self.settings.resources.startup_allowance_seconds
+
+    @staticmethod
+    def _persist_prop_terminal(
+        store: ProjectStore, job: Job, request: AdapterRequest, error: BaseException, *, status: str,
+    ) -> None:
+        """Record a failed/cancelled prop run without replacing the primary job error."""
+        if job.attempts < 1:
+            return
+        try:
+            from orchestrator.service.props import persist_prop_terminal
+
+            persist_prop_terminal(store, job, request, error, status=status)
+        except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
+            error.add_note(
+                f"prop terminal GenerationRun persistence failed: "
+                f"{type(receipt_error).__name__}: {receipt_error}"
+            )
 
     @staticmethod
     def _persist_audio_review_terminal(
@@ -879,6 +987,17 @@ def _job_run_id(request: AdapterRequest) -> str:
     ImageRequest from a pinned profile or passed an explicit request dict through.
     """
     payload = request.payload
+    if request.kind in _PROP_KINDS:
+        prop_request = _payload_body(payload)
+        if request.kind is AdapterKind.PROP_REFERENCE:
+            image_request = getattr(prop_request, "image_request", None)
+            run_id = getattr(image_request, "run_id", None)
+        elif request.kind is AdapterKind.PROP_TURNTABLE:
+            run_id = getattr(prop_request, "turntable_run_id", None)
+        else:
+            run_id = getattr(prop_request, "run_id", None)
+        if isinstance(run_id, str) and run_id.strip():
+            return run_id
     if isinstance(payload, (RenderRequest, DegradeRequest, ImageRequest)):
         return payload.run_id
     if request.kind in _SIDECAR_KINDS and isinstance(payload, dict):

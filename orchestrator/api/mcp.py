@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import http.client
 import importlib.metadata
 import importlib.resources
@@ -496,8 +497,8 @@ class McpServer:
             response = self._transport.request(method, path, query=query, json_body=body)
         except TransportError as error:
             return _tool_error(str(error))
-        if tool["name"] == "sample_references" and 200 <= response.status < 300:
-            return _render_reference_samples(response)
+        if tool.get("returns_images") is True and 200 <= response.status < 300:
+            return _render_image_envelope(response)
         return _render(response)
 
 
@@ -559,24 +560,38 @@ def _render(response: HttpResponse) -> dict[str, Any]:
     return {"content": [block], "isError": is_error}
 
 
-def _render_reference_samples(response: HttpResponse) -> dict[str, Any]:
-    """Keep frame timestamps in JSON and expose their images to a multimodal client."""
+def _render_image_envelope(response: HttpResponse) -> dict[str, Any]:
+    """Keep descriptive image metadata in JSON and expose pixels as MCP image blocks."""
     try:
         body = json.loads(response.body)
-        frames = body["frames"]
-        if not isinstance(frames, list):
-            raise TypeError("frames is not a list")
-        images = []
-        for frame in frames:
-            data = frame.pop("data_base64")
-            mime_type = frame["mime_type"]
+        if not isinstance(body, dict):
+            raise TypeError("response body is not an object")
+        entries_key = "images" if "images" in body else "frames"
+        entries = body[entries_key]
+        if not isinstance(entries, list):
+            raise TypeError(f"{entries_key} is not a list")
+        images: list[dict[str, str]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise TypeError("image entry is not an object")
+            data = entry.pop("data_base64")
+            mime_type = entry.get("mime_type")
             if not isinstance(data, str) or mime_type not in _IMAGE_TYPES:
-                raise TypeError("frame has invalid data or MIME type")
+                raise TypeError("image entry has invalid data or MIME type")
+            try:
+                base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise TypeError("image entry has invalid base64 data") from error
             images.append({"type": "image", "data": data, "mimeType": mime_type})
     except (ValueError, TypeError, KeyError, AttributeError) as error:
-        return _tool_error(f"Invalid reference sample response: {error}")
+        return _tool_error(f"Invalid image response envelope: {error}")
     summary = json.dumps({"http_status": response.status, "body": body}, ensure_ascii=False)
     return {"content": [{"type": "text", "text": summary}, *images], "isError": False}
+
+
+def _render_reference_samples(response: HttpResponse) -> dict[str, Any]:
+    """Backward-compatible helper name for reference-sample callers."""
+    return _render_image_envelope(response)
 
 
 def _is_id(value: Any) -> bool:

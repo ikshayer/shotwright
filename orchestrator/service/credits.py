@@ -7,7 +7,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from orchestrator.domain.entities import Asset, Episode, Shot, ShotOutputKind
+from orchestrator.domain.entities import Asset, Episode, Location, Shot, ShotOutputKind
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
@@ -16,6 +16,7 @@ _LICENSE_URLS = {
     "CC-BY-3.0": "https://creativecommons.org/licenses/by/3.0/",
     "CC0-1.0": "https://creativecommons.org/publicdomain/zero/1.0/",
 }
+_PUBLICATION_BLOCKING_LICENSE_IDS = frozenset({"unverified-generated-output"})
 
 
 def collect_episode_credits(store: ProjectStore, *, episode_id: str) -> dict[str, Any]:
@@ -63,6 +64,7 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
             if not isinstance(object_rows, list) or not isinstance(material_rows, list):
                 raise TypeError("persisted SceneSpec requires object and material lists")
             used: dict[str, tuple[str | None, str | None, str | None]] = {}
+            placements_by_asset: dict[str, Any] | None = None
 
             def bind(target: dict[str, tuple[str | None, str | None, str | None]],
                      asset_id: Any, checksum: Any, file_path: Any, kind: str) -> None:
@@ -91,6 +93,59 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                     if not isinstance(asset_id, str) or not asset_id:
                         raise ValueError("scene object has an invalid asset identity")
                     bind(used, asset_id, obj.get("asset_checksum"), obj.get("asset_file_path"), "model")
+                    surface_detail = obj.get("surface_detail")
+                    if surface_detail is not None:
+                        if not isinstance(surface_detail, dict):
+                            raise ValueError(f"scene object {asset_id!r} has an invalid surface-detail binding")
+                        if not shot.location_id:
+                            raise ValueError("surface-detail binding has no Shot Location identity")
+                        if placements_by_asset is None:
+                            try:
+                                location = store.load(Location, shot.location_id)
+                            except RecordNotFound as exc:
+                                raise ValueError(
+                                    f"surface-detail binding refers to missing Location {shot.location_id!r}"
+                                ) from exc
+                            placements_by_asset = {
+                                placement.asset_id: placement for placement in location.placements
+                            }
+                        placement = placements_by_asset.get(asset_id)
+                        detail_record = getattr(placement, "surface_detail", None)
+                        material_asset_id = getattr(detail_record, "material_asset_id", None)
+                        if not isinstance(material_asset_id, str) or not material_asset_id:
+                            raise ValueError(
+                                f"scene object {asset_id!r} has surface-detail maps without a bound material Asset"
+                            )
+                        try:
+                            material_asset = store.load(Asset, material_asset_id)
+                        except RecordNotFound as exc:
+                            raise ValueError(
+                                f"surface-detail material Asset {material_asset_id!r} is missing"
+                            ) from exc
+                        from orchestrator.service.props import load_verified_material_manifest
+
+                        manifest = load_verified_material_manifest(store, material_asset_id)
+                        normal = manifest.maps["normal"]
+                        roughness = manifest.maps["roughness"]
+                        expected_surface_detail = {
+                            "normal_path": normal.path,
+                            "normal_sha256": normal.sha256,
+                            "roughness_path": roughness.path,
+                            "roughness_sha256": roughness.sha256,
+                            "strength": detail_record.normal_strength,
+                        }
+                        if surface_detail != expected_surface_detail:
+                            raise ValueError(
+                                f"scene surface-detail maps for Asset {asset_id!r} do not match "
+                                f"material Asset {material_asset_id!r}"
+                            )
+                        bind(
+                            used,
+                            material_asset_id,
+                            material_asset.checksum,
+                            material_asset.file_path,
+                            "material",
+                        )
             for material in material_rows:
                 if not isinstance(material, dict):
                     raise TypeError("scene material row is invalid")
@@ -161,7 +216,18 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
             attribution = (asset.attribution or "").strip()
             source_url = (asset.source_url or "").strip()
             blocker = None
-            if license_key not in _LICENSE_URLS:
+            model_license = (asset.model_or_voice_license or "").strip()
+            if license_key in _PUBLICATION_BLOCKING_LICENSE_IDS:
+                blocker = (
+                    f"Asset {asset_id!r} uses publication-blocking license id "
+                    f"{license_key!r}; verify its generated-model licences before publication"
+                )
+            elif "unverified" in model_license.casefold():
+                blocker = (
+                    f"Asset {asset_id!r} has unverified model or voice licences: "
+                    f"{model_license}"
+                )
+            elif license_key not in _LICENSE_URLS:
                 blocker = f"Unrecognized or restricted license {asset.license!r} for Asset {asset_id!r}"
             elif publication_required and (not attribution or not source_url or not license_url):
                 raise _invalid(
@@ -176,6 +242,8 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                 "source_url": source_url or None,
                 "license": asset.license,
                 "license_url": license_url,
+                "model_or_voice_license": model_license or None,
+                "provider": asset.provider,
                 # This is the finished-video obligation derived from the license.
                 # Poly Haven's separate API attribution flag remains provenance metadata
                 # and never turns a CC0 asset into a publication-required credit.
@@ -203,6 +271,8 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
         if row["source_url"]:
             lines.append(f"Source: {row['source_url']}")
         lines.append(f"License: {row['license']}")
+        if row["model_or_voice_license"]:
+            lines.append(f"Model/voice license: {row['model_or_voice_license']}")
         if row["license_url"]:
             lines.append(f"License URL: {row['license_url']}")
         lines.append(f"Publication credit required: {'yes' if row['publication_required'] else 'no'}")
@@ -224,6 +294,7 @@ def _load_verified_asset(store: ProjectStore, asset_id: str, bound_hash: Any, bo
         allowed_types = {
             "model": {"model", "geometry", "mesh"},
             "texture": {"texture"}, "hdri": {"hdri"}, "audio": {"audio", "voice"},
+            "material": {"material"},
         }.get(expected_type, {expected_type})
         if asset.type not in allowed_types:
             raise _invalid(f"persisted {expected_type} binding {asset_id!r} resolves to wrong registry type {asset.type!r}")
