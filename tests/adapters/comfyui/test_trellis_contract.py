@@ -653,6 +653,49 @@ def test_reference_is_staged_before_object_info_lists_image_choices(
     assert events == ["copy reference", "GET /object_info"]
 
 
+@pytest.mark.parametrize(("locked_for", "removed"), [(2, True), (None, False)])
+def test_runtime_removal_waits_out_a_brief_windows_file_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked_for: int | None, removed: bool,
+) -> None:
+    # Found live: the exited worker's Triton .pyd was still locked when cleanup ran, and the
+    # PermissionError failed a mesh that had already been generated and validated.
+    import shutil
+
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    runtime = project_path / adapter._runtime_rel
+    (runtime / "cache" / "triton").mkdir(parents=True)
+    (runtime / "cache" / "triton" / "launcher.pyd").write_bytes(b"pyd")
+    calls: list[int] = []
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Path) -> None:
+        calls.append(1)
+        if locked_for is None or len(calls) <= locked_for:
+            raise PermissionError(5, "Access is denied")
+        real_rmtree(path)
+
+    clock = [0.0]
+    monkeypatch.setattr(trellis_runner.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(trellis_runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(trellis_runner.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    if removed:
+        adapter._remove_runtime()
+        assert not runtime.exists()
+        assert len(calls) == locked_for + 1
+    else:
+        with pytest.raises(PermissionError):
+            adapter._remove_runtime()
+        assert runtime.exists()
+        assert clock[0] >= trellis_runner.RUNTIME_REMOVAL_RETRY_SECONDS
+
+
 @pytest.mark.parametrize(
     "outputs",
     [[], ["outside.glb"], ["mesh.glb", "other.glb"], ["notes.txt"]],

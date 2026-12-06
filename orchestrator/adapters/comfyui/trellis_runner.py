@@ -47,6 +47,8 @@ from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
 MAX_CUSTOM_NODE_COPY_BYTES = 200 * 1024 * 1024
+RUNTIME_REMOVAL_RETRY_SECONDS = 30.0
+RUNTIME_REMOVAL_RETRY_INTERVAL_SECONDS = 0.5
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
@@ -695,7 +697,18 @@ class TrellisAdapter:
         if runtime.exists():
             if runtime.is_symlink() or not _is_relative_to(runtime.resolve(strict=True), self.root.path.resolve()):
                 raise JobError(JobErrorKind.INVALID_MANIFEST, "TRELLIS runtime path escaped the project")
-            shutil.rmtree(runtime)
+            # Windows can keep a just-exited worker's Triton launcher .pyd locked for a moment
+            # (image section teardown, antivirus scan of the new DLL). Retry briefly before
+            # reporting the leftover runtime; found live, where it failed a completed mesh.
+            deadline = time.monotonic() + RUNTIME_REMOVAL_RETRY_SECONDS
+            while True:
+                try:
+                    shutil.rmtree(runtime)
+                    return
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(RUNTIME_REMOVAL_RETRY_INTERVAL_SECONDS)
 
     @staticmethod
     def _error(kind: JobErrorKind, message: str, job: Job) -> JobError:
