@@ -768,6 +768,18 @@ in scope, so A1.4's bounds become:
 `pack_gltf` still turns a multi-file `.gltf` (including its data URIs) into this form, so
 sourcing is unaffected. The TRELLIS test fixture now embeds its texture in the BIN chunk.
 
+**Correction (2026-12-06, PR #4 review).** The premise above was wrong for generic
+registration. The validator that rejected every URI was the sourcing packer's
+(`adapters/assets/gltf.py`). `register_asset` on `main` accepted embedded `data:` URIs, so
+routing it through this validator tightened generic registration by mistake. The shared
+validator now takes `allow_data_uris`:
+- off (the default) for generated props: TRELLIS output, `register_prop` and the
+  turntable import keep the strict BIN-only form above;
+- on for generic model registration, uploads and the Blender import gate: at most 64
+  buffers, each the BIN chunk or a base64 `data:` URI, and images by bufferView or
+  `data:` URI, with decoded bytes held within the 256 MiB limit and image bytes checked
+  against their MIME type. External URIs are refused in both modes.
+
 ### A2.2 The sourcing fixture was malformed; its data is corrected, not its assertions
 
 `test_polyhaven_multifile_model_is_registered_standalone_and_bindable` packed a triangle

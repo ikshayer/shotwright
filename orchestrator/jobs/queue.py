@@ -194,7 +194,8 @@ class JobQueue:
                 raise self._budget_exhausted(job, "per-episode")
             self.preflight(job)
         except JobError as error:
-            self._transition(job, "failed", error=error)
+            if journal_terminal:
+                self._transition(job, "failed", error=error)
             raise
         deadline = self.clock() + self.settings.budget.per_shot_wall_clock_seconds
         last_error: JobError | None = None

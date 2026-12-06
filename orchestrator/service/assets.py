@@ -199,7 +199,10 @@ def register_asset_record(
         raise AssetRegistrationInvalid("staged asset must be a regular non-symlink file")
     if clean_type == "model" and path.suffix.lower() == ".glb":
         try:
-            inspect_glb(path, require_mesh_texture=model_frame is not None)
+            # A prop (with a model frame) keeps the strict BIN-only form TRELLIS writes;
+            # generic models may embed data: URIs, as registration always allowed.
+            prop = model_frame is not None
+            inspect_glb(path, require_mesh_texture=prop, allow_data_uris=not prop)
         except GltfError as exc:
             raise AssetRegistrationInvalid(f"staged model GLB is invalid: {exc}") from exc
     checksum = _sha256(store._root, file_path)
@@ -322,7 +325,8 @@ def _validate_format(
         raw = stream.read(size + 1)
         if len(raw) != size:
             raise GltfError("GLB stream length changed during validation")
-        inspect_glb(raw, max_bytes=MAX_GLB_BYTES, require_mesh_texture=False)
+        inspect_glb(raw, max_bytes=MAX_GLB_BYTES, require_mesh_texture=False,
+                    allow_data_uris=True)
     except (GltfError, OSError, ValueError) as exc:
         raise UploadRejected(f"Asset {filename!r} is not a valid glTF 2.0 file: {exc}") from exc
     finally:

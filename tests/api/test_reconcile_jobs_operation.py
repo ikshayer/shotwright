@@ -44,6 +44,9 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     context = OperationContext(Settings(project_root=tmp_path), root, job_runner=runner)  # type: ignore[arg-type]
     operation = next(item for item in OPERATIONS if item.name == "reconcile_jobs")
     context.invoke("load_project", {"project_id": "p1"})
+    assert runner.events == [], "a read must not reconcile"
+    context.ensure_project_reconciled("cancel_job", {"project_id": "p1", "job_id": "j"})
+    context.ensure_project_reconciled("cancel_job", {"project_id": "p1", "job_id": "j"})
     result = context.invoke("reconcile_jobs", {"project_id": "p1"})
 
     assert operation.method == "POST"
@@ -54,7 +57,7 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     assert result["protected_jobs"] == [{"job_id": "live", "reason": "owner process is alive"}]
 
 
-def test_http_reconciliation_never_runs_on_the_event_loop(tmp_path: Path) -> None:
+def test_http_reconciliation_needs_a_mutation_and_never_runs_on_the_event_loop(tmp_path: Path) -> None:
     import asyncio
 
     from fastapi.testclient import TestClient
@@ -89,11 +92,16 @@ def test_http_reconciliation_never_runs_on_the_event_loop(tmp_path: Path) -> Non
 
     runner = Runner()
     app = create_app(Settings(project_root=tmp_path), TOKEN, job_runner=runner)  # type: ignore[arg-type]
-    with TestClient(app, base_url=LOOPBACK_BASE) as client:
+    with TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False) as client:
         headers = {TOKEN_HEADER: TOKEN}
-        assert client.get("/projects/p1", headers=headers).status_code == 200
+        # Tokenless reads must stay side-effect free.
+        assert client.get("/projects/p1").status_code == 200
+        client.get("/projects/p1/jobs")
+        assert runner.calls == []
+        # A mutating request reconciles first (the fake runner cannot cancel; only the
+        # reconciliation matters here), and the explicit operation reconciles too.
+        client.post("/projects/p1/jobs/missing/cancel", headers=headers, json={})
         assert client.post("/projects/p1/jobs/reconcile", headers=headers, json={}).status_code == 200
 
-    assert runner.calls, "no reconciliation reached the runner"
+    assert [name for name, _ in runner.calls] == ["startup", "explicit"]
     assert [name for name, on_loop in runner.calls if on_loop] == []
-    assert ("explicit", False) in runner.calls

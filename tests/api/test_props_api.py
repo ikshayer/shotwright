@@ -24,6 +24,16 @@ from tests.api.test_mcp_adapter import AppTransport, _rpc, _tool_result
 from tests.service import test_prop_mesh_and_register as prop_fixtures
 
 
+def _on_event_loop() -> bool:
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 class CaptureRunner:
     """Capture route submissions while keeping the HTTP/store code real."""
 
@@ -32,6 +42,7 @@ class CaptureRunner:
 
     def submit(self, project_id: str, request: Any) -> SimpleNamespace:
         self.submissions.append((project_id, request))
+        self.submitted_on_event_loop = _on_event_loop()
         payload = request.payload
         inner = payload.get("request") if isinstance(payload, dict) else None
         run_id = getattr(inner, "run_id", None) or getattr(payload, "run_id", None) or "prop-run"
@@ -112,6 +123,7 @@ def test_reference_submission_is_a_project_job_bound_to_its_asset_id(props_api) 
         headers=_auth(),
     )
     assert response.status_code == 202, response.text
+    assert runner.submitted_on_event_loop is False, "prop submission blocked the event loop"
     assert response.json()["state"] == "queued"
     assert response.json()["target_id"] == "pan-reference"
     assert response.json()["shot_id"] is None and response.json()["episode_id"] is None

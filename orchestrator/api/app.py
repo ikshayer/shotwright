@@ -269,15 +269,20 @@ class OperationContext:
         return ProjectStore(self._project_root(project_id, create=create))
 
     def ensure_project_reconciled(self, operation: str, data: dict[str, Any]) -> None:
-        """Reconcile an existing project once per process before its first operation.
+        """Reconcile an existing project once per process before its first mutation.
 
-        It can wait on job locks and delete orphan runtimes, so the HTTP surface calls it
-        from a worker thread before the operation itself runs; afterwards it is a cheap
-        no-op.
+        Reconciliation fails dead jobs, moves Shots and deletes orphan runtimes, so it
+        runs only ahead of mutating operations, which the HTTP surface authenticates;
+        reads stay side-effect free because they need no token. It can wait on job locks,
+        so the HTTP surface calls it from a worker thread before the operation itself
+        runs; afterwards it is a cheap no-op.
         """
         project_id = data.get("project_id")
         ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
-        if (operation in {"create_project", "reconcile_jobs", "report_jobs"}
+        declared = next((item for item in OPERATIONS if item.name == operation), None)
+        if (declared is None
+                or not declared.mutating
+                or operation in {"create_project", "reconcile_jobs"}
                 or not isinstance(project_id, str)
                 or project_id in self._reconciled_projects
                 or not callable(ensure_reconciled)
@@ -929,9 +934,6 @@ class OperationContext:
         if operation == "apply_performance_edit":
             return self._submit_performance_edit(data)
         if operation == "report_jobs":
-            reconcile = getattr(self.job_runner, "reconcile_project", None)
-            if callable(reconcile):
-                reconcile(data["project_id"])
             queue = self.job_queues.get(data["project_id"])
             return self._read_job_reports(data["project_id"], root=queue.root if queue else None)
         if operation == "reconcile_jobs":
@@ -1681,18 +1683,25 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         data.update({key: value for key, value in values.items() if value is not None})
         if files:
             data["uploads"] = [await _describe_upload(item) for item in files]
-        # First-use reconciliation can wait on job locks and delete orphan runtimes; keep
-        # it off the event loop. Later calls for the same project return immediately.
+        # First-use reconciliation (mutating operations only) can wait on job locks and
+        # delete orphan runtimes; keep it off the event loop. Later calls return at once.
         await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
         if operation.name in {"export", "doctor", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
                               "acquire_freesound_sound",
-                              "reconcile_jobs", "report_jobs"} or operation.returns_images or (
+                              "reconcile_jobs"} or operation.returns_images or (
                                   operation.name == "health" and data.get("detailed")
                               ):
             # Media and environment probes must leave the API event loop responsive.
             return await run_in_threadpool(operation.invoke, context, data)
+        if operation.name in _PROP_OPERATIONS:
+            # Prop submissions verify artifacts and register_prop copies and revalidates a
+            # GLB under the store lock; neither may block polling or cancellation.
+            result = await run_in_threadpool(operation.invoke, context, data)
+            if operation.name in ASYNC_ADAPTER_OPERATIONS:
+                return JSONResponse(status_code=202, content=result)
+            return result
         if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
             # Frame decoding runs off the event loop.
             result = await run_in_threadpool(operation.invoke, context, data)

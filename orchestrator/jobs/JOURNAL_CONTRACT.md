@@ -307,8 +307,14 @@ to terminal `failed`, with `WORKER_UNREACHABLE` and a diagnostic naming the owne
 replays the same terminal persistence hook used by the runner: Shot lifecycle failure,
 audio-review report, H3 receipt, take receipt, or prop discard/receipt as applicable.
 The structured `reconcile_jobs` response lists failed jobs and separately lists live or
-ambiguous jobs it protected. `report_jobs` also performs a fresh reconciliation before it
-returns records.
+ambiguous jobs it protected.
+
+Reconciliation runs only when a caller may change the project: on the explicit
+`reconcile_jobs` operation, and once per process before the first mutating operation on a
+project. Reads, including `report_jobs`, never reconcile. Over HTTP a read needs no
+loopback token, so a read that reconciled would let any local page fail jobs, move Shots
+and delete runtimes. The HTTP surface runs reconciliation in a worker thread, off the
+event loop.
 
 Before a new job's first journal snapshot, its typed adapter request is saved under
 `state/jobs/requests/<job_id>.json` through `ProjectRoot`. This supplies the original

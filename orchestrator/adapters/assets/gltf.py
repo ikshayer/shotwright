@@ -20,6 +20,7 @@ class GltfError(ValueError):
 GLTF_PACKER_VERSION = "1.0.0"
 MAX_GLB_BYTES = 256 * 1024 * 1024
 MAX_GLB_BUFFERS = 1
+MAX_EMBEDDED_GLB_BUFFERS = 64
 MAX_GLB_IMAGES = 64
 
 
@@ -46,11 +47,19 @@ def inspect_glb(
     max_bytes: int = MAX_GLB_BYTES,
     require_mesh_texture: bool = True,
     target_face_num: int | None = None,
+    allow_data_uris: bool = False,
 ) -> GlbInfo:
     """Validate and inspect a self-contained GLB without external resources.
 
     ``target_face_num`` enables the TRELLIS output tolerance check. Generic GLB
     consumers can omit it while still sharing the same framing and resource checks.
+
+    By default every byte must live in the single BIN chunk (generated props).
+    ``allow_data_uris`` is for generic registration and import, which accepted embedded
+    resources before this validator was shared: up to ``MAX_EMBEDDED_GLB_BUFFERS``
+    buffers, each the BIN chunk or a base64 ``data:`` URI, and images by bufferView or
+    ``data:`` URI. External URIs are refused either way, and decoded data stays within
+    the file's size limit.
     """
     if not isinstance(raw, (bytes, Path)) or type(max_bytes) is not int or max_bytes <= 0:
         raise GltfError("GLB input or size limit is invalid")
@@ -109,25 +118,44 @@ def inspect_glb(
             or document["asset"].get("version") != "2.0"):
         raise GltfError("GLB JSON must declare asset.version 2.0")
 
-    # Self-contained means every byte lives in this file's single BIN chunk: no
-    # buffer or image may carry a URI, embedded data URIs included.
+    # Self-contained means no external file is ever referenced. Strictly (the default)
+    # every byte also lives in this file's single BIN chunk, data URIs included.
     buffers = document.get("buffers", [])
-    if not isinstance(buffers, list) or len(buffers) > MAX_GLB_BUFFERS:
-        raise GltfError(f"GLB must contain at most {MAX_GLB_BUFFERS} buffer, its BIN chunk")
+    buffer_limit = MAX_EMBEDDED_GLB_BUFFERS if allow_data_uris else MAX_GLB_BUFFERS
+    if not isinstance(buffers, list) or len(buffers) > buffer_limit:
+        raise GltfError(
+            f"GLB must contain at most {MAX_GLB_BUFFERS} buffer, its BIN chunk"
+            if not allow_data_uris else f"GLB must contain at most {buffer_limit} buffers"
+        )
     buffer_data: list[bytes] = []
-    if buffers:
-        buffer = buffers[0]
-        if not isinstance(buffer, dict) or "uri" in buffer:
+    decoded_budget = size_limit
+    bin_claimed = False
+    for position, buffer in enumerate(buffers):
+        if not isinstance(buffer, dict) or ("uri" in buffer and not allow_data_uris):
             raise GltfError("GLB buffer must be self-contained and must not declare a URI")
         byte_length = buffer.get("byteLength")
-        if type(byte_length) is not int or byte_length < 0 or len(bins) != 1:
-            raise GltfError("GLB buffer declaration does not match its BIN chunk")
-        if not byte_length <= len(bins[0]) <= byte_length + 3:
-            raise GltfError("GLB BIN chunk length does not match the declared buffer length")
-        if any(bins[0][byte_length:]):
-            raise GltfError("GLB BIN padding must contain zero bytes")
-        buffer_data.append(bins[0][:byte_length])
-    elif bins:
+        if type(byte_length) is not int or byte_length < 0:
+            raise GltfError("GLB buffer declares an invalid byteLength")
+        if "uri" not in buffer:
+            # Only the first buffer may be the GLB-stored BIN chunk (glTF 2.0 §4.4.3.3).
+            if position != 0 or len(bins) != 1:
+                raise GltfError("GLB buffer declaration does not match its BIN chunk")
+            if not byte_length <= len(bins[0]) <= byte_length + 3:
+                raise GltfError("GLB BIN chunk length does not match the declared buffer length")
+            if any(bins[0][byte_length:]):
+                raise GltfError("GLB BIN padding must contain zero bytes")
+            buffer_data.append(bins[0][:byte_length])
+            bin_claimed = True
+            continue
+        uri = buffer.get("uri")
+        if not isinstance(uri, str) or not uri.startswith("data:"):
+            raise GltfError("GLB buffer must not reference an external URI")
+        data = _resource_bytes(uri, {}, decoded_budget)
+        decoded_budget -= len(data)
+        if len(data) < byte_length:
+            raise GltfError("GLB data URI buffer is shorter than its byteLength")
+        buffer_data.append(data[:byte_length])
+    if bins and not bin_claimed:
         raise GltfError("GLB BIN chunk has no declared buffer")
 
     views = document.get("bufferViews", [])
@@ -151,14 +179,21 @@ def inspect_glb(
         if not isinstance(image, dict):
             raise GltfError("GLB image entry must be an object")
         if "uri" in image:
-            raise GltfError("GLB images must be embedded without URI references")
-        index = image.get("bufferView")
-        mime = image.get("mimeType")
-        if type(index) is not int or not 0 <= index < len(views) or not isinstance(mime, str):
-            raise GltfError("GLB image must reference a bufferView and supported mimeType")
-        view = views[index]
-        start = view.get("byteOffset", 0)
-        data = buffer_data[view.get("buffer", 0)][start:start + view["byteLength"]]
+            uri = image.get("uri")
+            if (not allow_data_uris or not isinstance(uri, str) or not uri.startswith("data:")
+                    or "bufferView" in image):
+                raise GltfError("GLB images must be embedded without URI references")
+            mime = image.get("mimeType") or _data_uri_mime(uri)
+            data = _resource_bytes(uri, {}, decoded_budget)
+            decoded_budget -= len(data)
+        else:
+            index = image.get("bufferView")
+            mime = image.get("mimeType")
+            if type(index) is not int or not 0 <= index < len(views) or not isinstance(mime, str):
+                raise GltfError("GLB image must reference a bufferView and supported mimeType")
+            view = views[index]
+            start = view.get("byteOffset", 0)
+            data = buffer_data[view.get("buffer", 0)][start:start + view["byteLength"]]
         if (not isinstance(mime, str)
                 or mime not in {"image/jpeg", "image/png", "image/ktx2", "image/webp"}
                 or not _image_matches_mime(data[:12], mime)):

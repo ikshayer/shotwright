@@ -1220,6 +1220,8 @@ class BlenderAdapter:
                     inspect_glb(
                         self.root.resolve(asset.file_path),
                         require_mesh_texture=False,
+                        # Registered generic models may embed data: URIs.
+                        allow_data_uris=True,
                     )
                 except (GltfError, OSError, ValueError) as exc:
                     raise JobError(

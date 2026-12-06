@@ -193,6 +193,16 @@ def test_terminal_journalling_can_be_left_to_the_caller_until_receipts_exist(
     assert persisted(env.root, job.job_id)["state"] == expected_state
 
 
+def test_admission_refusal_also_leaves_terminal_journalling_to_the_caller(tmp_path: Path) -> None:
+    env = build(tmp_path)
+    job = make_job(required_ram_gb=8.0)
+    env.host.ram_gb = 0.5  # refused at admission, before any lease
+    with pytest.raises(JobError):
+        env.queue.run(job, lambda _j: None, journal_terminal=False)
+    record = persisted(env.root, job.job_id)
+    assert record is None or record["state"] != "failed"
+
+
 def test_refused_job_is_persisted_as_failed_with_its_error_kind(tmp_path: Path) -> None:
     env = build(tmp_path)
     job = make_job(required_ram_gb=8.0)

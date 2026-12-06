@@ -530,7 +530,15 @@ class OwnedComfyWorker(ComfyWorkerControl):
             self._log_stream = None
         if stopped:
             self._endpoint_verified = False
-            if self.runtime_process_state is not None and child is not None:
+            # Forget the exited child so a later close() or respawn() does not report the
+            # same stop again: by then a TRELLIS runtime, and its marker, may be gone.
+            transitioned = False
+            if child is not None:
+                with self._lock:
+                    if self._child is child:
+                        self._child = None
+                        transitioned = True
+            if transitioned and self.runtime_process_state is not None:
                 self.runtime_process_state("stopped", None)
         return stopped
 
