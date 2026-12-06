@@ -56,6 +56,12 @@ instead of reconstructing the fabric as a mesh.
   facing from the mesh alone.
 - Expect reconstruction artefacts (a sliver of backdrop shadow inside a picture frame's
   opening) and remove them by rule, not by hand.
+- Read every turntable cell for **loose fragments**. A rotary telephone's coiled cord came
+  back with a small detached curl beside the base; a fragment like that floats or clips once
+  placed, so check it before registering.
+- Fine surface damage in the reference does not always survive meshing. The same telephone's
+  cracked casing came back nearly smooth and glossy. If the wear matters to the shot, add it
+  with a surface-detail overlay or choose another reference.
 
 ## 3. Fit to the room that is actually there
 
@@ -141,6 +147,19 @@ Never relax a guard to get a run through.
   background-removal model is staged inside that runtime. Retained outputs are copied out
   before the runtime is removed; the install and user-profile model files are never cleaned
   up by the adapter.
+- **Budget the chain.** Measured on a 12 GB laptop GPU (RTX 5070 Ti), each step run alone:
+
+  | Step | Wall time | Output |
+  |---|---|---|
+  | Prop reference (Z-Image), ComfyUI cold | 3–4 min | 768 × 768 image |
+  | Mesh, `standard` detail | about 7.5 min | about 25k faces |
+  | Mesh, `hero` detail | about 7.7 min | about 100k faces, 13 MB GLB |
+  | Turntable | about 20 s | four-view sheet |
+  | Surface maps (MatFuse) | about 1.5 min | four 256 px maps |
+
+  TRELLIS's server takes 0.5–1.5 min to start of that. Close other memory-heavy programs
+  before a mesh job: one `standard` mesh was stopped by the host's low-memory guard with
+  about 15 GB of RAM free at the start.
 - **MatFuse** must run under its own configured environment's interpreter, offline. Its
   decay prompts can return unrelated planks, bricks, stone or bark; inspect the maps before
   using the material.
