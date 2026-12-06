@@ -64,7 +64,7 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
             if not isinstance(object_rows, list) or not isinstance(material_rows, list):
                 raise TypeError("persisted SceneSpec requires object and material lists")
             used: dict[str, tuple[str | None, str | None, str | None]] = {}
-            placements_by_asset: dict[str, Any] | None = None
+            placements_by_asset: dict[str, list[Any]] | None = None
 
             def bind(target: dict[str, tuple[str | None, str | None, str | None]],
                      asset_id: Any, checksum: Any, file_path: Any, kind: str) -> None:
@@ -106,39 +106,42 @@ def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dic
                                 raise ValueError(
                                     f"surface-detail binding refers to missing Location {shot.location_id!r}"
                                 ) from exc
-                            placements_by_asset = {
-                                placement.asset_id: placement for placement in location.placements
-                            }
-                        placement = placements_by_asset.get(asset_id)
-                        detail_record = getattr(placement, "surface_detail", None)
-                        material_asset_id = getattr(detail_record, "material_asset_id", None)
-                        if not isinstance(material_asset_id, str) or not material_asset_id:
-                            raise ValueError(
-                                f"scene object {asset_id!r} has surface-detail maps without a bound material Asset"
-                            )
-                        try:
-                            material_asset = store.load(Asset, material_asset_id)
-                        except RecordNotFound as exc:
-                            raise ValueError(
-                                f"surface-detail material Asset {material_asset_id!r} is missing"
-                            ) from exc
+                            placements_by_asset = {}
+                            for placement in location.placements:
+                                placements_by_asset.setdefault(placement.asset_id, []).append(placement)
                         from orchestrator.service.props import load_verified_material_manifest
 
-                        manifest = load_verified_material_manifest(store, material_asset_id)
-                        normal = manifest.maps["normal"]
-                        roughness = manifest.maps["roughness"]
-                        expected_surface_detail = {
-                            "normal_path": normal.path,
-                            "normal_sha256": normal.sha256,
-                            "roughness_path": roughness.path,
-                            "roughness_sha256": roughness.sha256,
-                            "strength": detail_record.normal_strength,
-                        }
-                        if surface_detail != expected_surface_detail:
+                        matched_material: tuple[str, Asset] | None = None
+                        for placement in placements_by_asset.get(asset_id, []):
+                            detail_record = getattr(placement, "surface_detail", None)
+                            material_asset_id = getattr(detail_record, "material_asset_id", None)
+                            if not isinstance(material_asset_id, str) or not material_asset_id:
+                                continue
+                            try:
+                                material_asset = store.load(Asset, material_asset_id)
+                            except RecordNotFound as exc:
+                                raise ValueError(
+                                    f"surface-detail material Asset {material_asset_id!r} is missing"
+                                ) from exc
+                            manifest = load_verified_material_manifest(store, material_asset_id)
+                            normal = manifest.maps["normal"]
+                            roughness = manifest.maps["roughness"]
+                            expected_surface_detail = {
+                                "normal_path": normal.path,
+                                "normal_sha256": normal.sha256,
+                                "roughness_path": roughness.path,
+                                "roughness_sha256": roughness.sha256,
+                                "strength": detail_record.normal_strength,
+                            }
+                            if surface_detail == expected_surface_detail:
+                                matched_material = (material_asset_id, material_asset)
+                                break
+                        if matched_material is None:
                             raise ValueError(
                                 f"scene surface-detail maps for Asset {asset_id!r} do not match "
-                                f"material Asset {material_asset_id!r}"
+                                "any placement in its Location"
                             )
+                        material_asset_id, material_asset = matched_material
                         bind(
                             used,
                             material_asset_id,

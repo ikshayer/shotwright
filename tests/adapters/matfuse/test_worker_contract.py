@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib
 import json
@@ -16,6 +17,7 @@ from orchestrator.domain.entities import Job
 from orchestrator.jobs.lease import GpuLease, MemoryReading
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine
 from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import parse_settings
 from orchestrator.store.json_store import ProjectStore
 
@@ -45,8 +47,8 @@ class _Host:
 class _Child:
     pid = 7373
 
-    def __init__(self, *, hang: bool = False) -> None:
-        self.returncode: int | None = None if hang else 0
+    def __init__(self, *, hang: bool = False, returncode: int = 0) -> None:
+        self.returncode: int | None = None if hang else returncode
         self.terminated = False
         self.killed = False
 
@@ -256,6 +258,92 @@ def test_pin_mismatch_is_refused_before_child_launch(
         )
 
     assert calls == [], "MatFuse launched before verifying both pinned model directories"
+
+
+def test_stop_during_pin_verification_fences_launch_and_releases_owned_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, settings, _python, _model_dir, _clip_dir = _settings_and_dirs(tmp_path)
+    calls: list[object] = []
+
+    def unexpected_popen(*_args: object, **_kwargs: object) -> _Child:
+        calls.append(object())
+        return _Child()
+
+    module, adapter, queue = _adapter(root, settings, unexpected_popen, monkeypatch)
+    original_verify = adapter._verify_pins
+    owned_during_verification: list[bool] = []
+    owned_when_stopped: list[bool] = []
+
+    def stop_after_verifying(model_dir: Path, clip_dir: Path, job: Job):
+        owned_during_verification.append(queue.lease._owned)
+        records = original_verify(model_dir, clip_dir, job)
+        owned_when_stopped.append(queue.lease._owned)
+        assert adapter.worker.terminate()
+        return records
+
+    adapter._verify_pins = stop_after_verifying
+    request = _request(module, "material-1", "run-1")
+    job = Job(job_id="matfuse-stopped-during-pins", type="surface_maps",
+              target_id="material-1", run_id="run-1")
+
+    with pytest.raises(JobError) as captured:
+        queue.run(
+            job, lambda active: adapter.invoke(request, active, queue=queue),
+            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
+        )
+
+    assert captured.value.kind is JobErrorKind.CANCELLED
+    assert owned_during_verification == [True]
+    assert owned_when_stopped == [True]
+    assert calls == [], "a stop during pin verification must fence the later worker launch"
+    assert queue.lease._owned is False, "the queue must release its lease after the fenced launch"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected_kind"),
+    [
+        (28, JobErrorKind.DISK_EXHAUSTED),
+        (42, JobErrorKind.WORKER_UNREACHABLE),
+    ],
+)
+def test_worker_exit_status_classifies_only_disk_exhaustion_as_disk_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    exit_code: int, expected_kind: JobErrorKind,
+) -> None:
+    root, settings, _python, _model_dir, _clip_dir = _settings_and_dirs(tmp_path)
+    calls: list[object] = []
+
+    def exited_popen(*_args: object, **_kwargs: object) -> _Child:
+        calls.append(object())
+        return _Child(returncode=exit_code)
+
+    module, adapter, queue = _adapter(root, settings, exited_popen, monkeypatch)
+    queue.attempt_limit = 1
+    request = _request(module, "material-1", "run-1")
+    job = Job(job_id=f"matfuse-exit-{exit_code}", type="surface_maps",
+              target_id="material-1", run_id="run-1")
+
+    with pytest.raises(JobError) as captured:
+        queue.run(
+            job, lambda active: adapter.invoke(request, active, queue=queue),
+            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
+        )
+
+    assert len(calls) == 1
+    assert captured.value.kind is expected_kind
+    assert queue.lease._owned is False
+
+
+def test_worker_main_returns_dedicated_status_for_enospc(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = importlib.import_module("orchestrator.adapters.matfuse.worker")
+
+    def raise_enospc(_request_path: Path) -> None:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(worker, "run", raise_enospc)
+
+    assert worker.main(["request.json"]) == worker.EXIT_DISK_EXHAUSTED
 
 
 def test_execution_timeout_covers_worker_start_and_model_loading(

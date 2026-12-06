@@ -24,6 +24,7 @@ from orchestrator.adapters.comfyui.profiles import (
     TRELLIS_CUSTOM_NODE_GIT_HEADS,
     TRELLIS_CUSTOM_NODE_LOCK_PATH,
     TRELLIS_CUSTOM_NODE_NAMES,
+    TRELLIS_CONFIG_PINS,
     TRELLIS_DINO_PIN,
     TRELLIS_WEIGHT_PINS,
 )
@@ -46,6 +47,13 @@ from orchestrator.platform.settings import Settings
 
 MAX_CUSTOM_NODE_COPY_BYTES = 200 * 1024 * 1024
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _trellis_model_pin_specs() -> dict[str, Any]:
+    pins: dict[str, Any] = dict(TRELLIS_WEIGHT_PINS)
+    pins.update(TRELLIS_CONFIG_PINS)
+    pins[TRELLIS_DINO_PIN.path] = TRELLIS_DINO_PIN
+    return pins
 
 
 def resolve_single_glb_output(output_dir: Path, candidate_paths: Iterable[Path]) -> Path:
@@ -416,17 +424,64 @@ class TrellisAdapter:
             self.root.make_dir(f"{self._runtime_rel}/{relative}")
         self.root.write_text(f"{self._runtime_rel}/models.yaml", "{}\n")
         source_models = self.profile.root / "ComfyUI" / "models" / "Trellis2"
-        model_target = source_models.resolve(strict=True)
-        for pin_path in pins:
-            candidate = model_target / pin_path
-            if not _is_relative_to(candidate.resolve(strict=True), model_target):
-                raise self._error(JobErrorKind.INVALID_MANIFEST,
-                                  "a pinned TRELLIS weight is outside the configured model directory", job)
-        link_rel = f"{self._runtime_rel}/models/Trellis2"
-        link_path = self.root.resolve(link_rel)
-        if link_path.exists() or link_path.is_symlink():
-            raise self._error(JobErrorKind.INVALID_MANIFEST, "TRELLIS model link destination already exists", job)
-        self.root.write_with(link_rel, lambda path: os.symlink(model_target, path, target_is_directory=True))
+        model_pin_specs = _trellis_model_pin_specs()
+        if set(pins) != set(model_pin_specs):
+            raise self._error(
+                JobErrorKind.INVALID_MANIFEST,
+                "TRELLIS verified model pin set differs from the configured pins",
+                job,
+            )
+        model_dir_rel = f"{self._runtime_rel}/models/Trellis2"
+        model_dir_path = self.root.resolve(model_dir_rel)
+        if model_dir_path.exists() or model_dir_path.is_symlink():
+            raise self._error(
+                JobErrorKind.INVALID_MANIFEST,
+                "TRELLIS model directory already exists",
+                job,
+            )
+        self.root.make_dir(model_dir_rel)
+        for pin_path, pin in model_pin_specs.items():
+            # _verify_model_pins read and hashed each source immediately before this
+            # method. Keep that verified digest bound to the declared pin, then resolve
+            # again so directory junctions are accepted and the link targets the file.
+            if pins[pin_path] != pin.sha256:
+                raise self._error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"verified TRELLIS model digest differs from its pin: {pin_path}",
+                    job,
+                )
+            try:
+                target = (source_models / pin_path).resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise self._error(
+                    JobErrorKind.MISSING_MODEL_ARTIFACT,
+                    f"pinned TRELLIS model file is missing: {pin_path}",
+                    job,
+                ) from exc
+            if not target.is_file():
+                raise self._error(
+                    JobErrorKind.MISSING_MODEL_ARTIFACT,
+                    f"pinned TRELLIS model target is not a regular file: {pin_path}",
+                    job,
+                )
+            if target.stat().st_size != pin.bytes:
+                raise self._error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"pinned TRELLIS model size changed before linking: {pin_path}",
+                    job,
+                )
+            destination_rel = f"{model_dir_rel}/{pin_path}"
+            parent_relative = Path(pin_path).parent.as_posix()
+            if parent_relative != ".":
+                self.root.make_dir(f"{model_dir_rel}/{parent_relative}")
+            destination = self.root.resolve(destination_rel)
+            if destination.exists() or destination.is_symlink():
+                raise self._error(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"TRELLIS model link destination already exists: {pin_path}",
+                    job,
+                )
+            self.root.write_with(destination_rel, lambda path, target=target: _link_model_file(target, path))
         for node_name, files in node_files.items():
             for pinned in files:
                 destination_rel = f"{self._runtime_rel}/custom_nodes/{node_name}/{pinned.relative}"
@@ -453,8 +508,7 @@ class TrellisAdapter:
 
     def _verify_model_pins(self, job: Job) -> tuple[dict[str, str], dict[str, Any]]:
         base = self.profile.root / "ComfyUI" / "models" / "Trellis2"
-        expected: dict[str, Any] = dict(TRELLIS_WEIGHT_PINS)
-        expected[TRELLIS_DINO_PIN.path] = TRELLIS_DINO_PIN
+        expected = _trellis_model_pin_specs()
         manifest: dict[str, Any] = {}
         digests: dict[str, str] = {}
         for relative, pin in expected.items():
@@ -654,6 +708,17 @@ def _sha256(path: Path, *, checkpoint: Callable[[], None] | None = None) -> str:
             if checkpoint is not None and index % 64 == 0:
                 checkpoint()
     return digest.hexdigest()
+
+
+def _link_model_file(target: Path, destination: Path) -> None:
+    """Link one pinned model file without requiring Windows symlink privileges."""
+    try:
+        os.link(target, destination)
+    except OSError as hard_link_error:
+        try:
+            os.symlink(target, destination)
+        except OSError as symlink_error:
+            raise symlink_error from hard_link_error
 
 
 def _sha256_bytes(content: bytes) -> str:

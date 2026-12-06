@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gc
 import importlib.util
 import json
@@ -16,6 +17,8 @@ _REPOSITORY = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPOSITORY))
 
 from orchestrator.platform.containment import ProjectRoot  # noqa: E402
+
+EXIT_DISK_EXHAUSTED = errno.ENOSPC
 
 
 def _load_module(name: str, path: Path):
@@ -174,7 +177,19 @@ def run(request_path: Path) -> None:
     torch.cuda.empty_cache()
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1:
         raise SystemExit("usage: worker.py REQUEST.json")
-    run(Path(sys.argv[1]))
+    try:
+        run(Path(args[0]))
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC:
+            raise
+        print(f"MatFuse worker ran out of disk space (ENOSPC): {exc}", file=sys.stderr)
+        return EXIT_DISK_EXHAUSTED
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

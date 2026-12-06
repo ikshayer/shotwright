@@ -137,6 +137,75 @@ TRELLIS_DINO_PIN = ArtifactPin(
         "Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors"
     ),
 )
+
+
+def _trellis_dino_metadata_pin(path: str, size: int, sha256: str) -> ArtifactPin:
+    source_path = path.removeprefix("dinov3/")
+    return ArtifactPin(
+        path=path,
+        sha256=sha256,
+        bytes=size,
+        source=(
+            "https://huggingface.co/Aero-Ex/Dinov3/resolve/main/"
+            f"{source_path}"
+        ),
+    )
+
+
+# These are the non-weight files opened by the pinned TRELLIS.2 GGUF and DINOv3
+# loaders. The JSON sidecars are resolved beside each model weight; pinning only the
+# weight files would let unreviewed loader configuration enter the runtime.
+TRELLIS_CONFIG_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
+    "pipeline.json": _trellis_gguf_pin(
+        "pipeline.json", 4_186,
+        "222c359ab1ed9bc6735a640a34f95d47f8681b9bc4aaa101bfb80274676253c6",
+    ),
+    "decoders/Stage1/ss_dec_conv3d_16l8_fp16.json": _trellis_gguf_pin(
+        "decoders/Stage1/ss_dec_conv3d_16l8_fp16.json", 245,
+        "646781293f1cda74720de85d1cef50a957fb4aebd9a4bd014e454e32f2330ac5",
+    ),
+    "decoders/Stage2/shape_dec_next_dc_f16c32_fp16.json": _trellis_gguf_pin(
+        "decoders/Stage2/shape_dec_next_dc_f16c32_fp16.json", 678,
+        "5f1b856dffce79466fb18f5f0eefc08f08c673b24b3c05b20359c0b6d318a209",
+    ),
+    "decoders/Stage2/tex_dec_next_dc_f16c32_fp16.json": _trellis_gguf_pin(
+        "decoders/Stage2/tex_dec_next_dc_f16c32_fp16.json", 705,
+        "22074e4ab5b28e2b72d33a3fe61bf416134b89e12d0fc5c729f37da75da0c4d1",
+    ),
+    "encoders/shape_enc_next_dc_f16c32_fp16.json": _trellis_gguf_pin(
+        "encoders/shape_enc_next_dc_f16c32_fp16.json", 653,
+        "5a960a5c419d70f8d4a7a6b6e52ae689cd948c88bd7ed92346adfbf82cd12007",
+    ),
+    "refiner/ss_flow_img_dit_1_3B_64_bf16.json": _trellis_gguf_pin(
+        "refiner/ss_flow_img_dit_1_3B_64_bf16.json", 467,
+        "6cdfb636854f60ffcadd8c49244169cd449f34c5ccdb55b5ff7c04678f9c399e",
+    ),
+    "shape/slat_flow_img2shape_dit_1_3B_512_bf16.json": _trellis_gguf_pin(
+        "shape/slat_flow_img2shape_dit_1_3B_512_bf16.json", 458,
+        "ddbd7a1d34ce9a8e7af2f6ef9ae686d9ab49f69e62dacb98d8409b511cdbd5e2",
+    ),
+    "shape/slat_flow_img2shape_dit_1_3B_1024_bf16.json": _trellis_gguf_pin(
+        "shape/slat_flow_img2shape_dit_1_3B_1024_bf16.json", 458,
+        "7ebd6d367393f52fee9e92c2b3d727a9026a338549c6a6fa84c7ea122140ffdd",
+    ),
+    "texture/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json": _trellis_gguf_pin(
+        "texture/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json", 458,
+        "3093796257a62f838d2e5578ac4580ca3b7d88d10b87d348065d3fdfcc4c2077",
+    ),
+    "texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json": _trellis_gguf_pin(
+        "texture/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json", 458,
+        "31f4fdad9974930e5e9324ac9dfb6ef7de6b30cea51854ba515ef827a8d353b2",
+    ),
+    "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/config.json": _trellis_dino_metadata_pin(
+        "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/config.json", 745,
+        "135ecd23e34a70b6fbed8b083fdecb319b7e3a54e3d849258bbe4ddcf1783bb5",
+    ),
+    "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/preprocessor_config.json": _trellis_dino_metadata_pin(
+        "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/preprocessor_config.json", 585,
+        "960c41d1f3a7778b936365769a2d90550b318a6c0a53a0296957adacfe5e0dd7",
+    ),
+})
+
 TRELLIS_BRIA_PIN = ArtifactPin(
     path="bria-rmbg.onnx",
     sha256="5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958",

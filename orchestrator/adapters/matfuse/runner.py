@@ -33,6 +33,8 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
+from .worker import EXIT_DISK_EXHAUSTED
+
 _MAP_ROLES = ("diffuse", "normal", "roughness", "specular")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -83,6 +85,7 @@ class MatFuseAdapter:
 
     def invoke(self, request: MatFuseRequest, job: Job, *, queue: JobQueue,
                cancel=None) -> MatFuseResult:
+        stops_seen = self.control.stop_count()
         if not self._lock.acquire(blocking=False):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "MatFuse adapter already has an active run")
         started = time.monotonic()
@@ -121,7 +124,7 @@ class MatFuseAdapter:
                 "clip_dir": str(policy.clip_dir),
             }
             write_json_request(self.root, request_rel, payload)
-            attempt = self.control.begin(self.control.stop_count())
+            attempt = self.control.begin(stops_seen)
             if self._cancelled(cancel):
                 raise self._error(JobErrorKind.CANCELLED, "MatFuse job cancelled before worker launch", job)
             log_stream = self.root.resolve(log_rel).open("ab", buffering=0)
@@ -167,7 +170,9 @@ class MatFuseAdapter:
                 job=job,
             )
             if returncode != 0:
-                raise self._error(JobErrorKind.WORKER_UNREACHABLE,
+                kind = (JobErrorKind.DISK_EXHAUSTED if returncode == EXIT_DISK_EXHAUSTED
+                        else JobErrorKind.WORKER_UNREACHABLE)
+                raise self._error(kind,
                                   f"MatFuse worker exited with status {returncode}; see the project job log", job)
             result = read_json_result(self.root, result_rel)
             if result is None:

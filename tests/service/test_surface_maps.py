@@ -113,10 +113,12 @@ def _material_asset(
     asset_type: str = "material",
     corrupt_role: str | None = None,
 ) -> Asset:
-    directory = f"assets/materials/{material_id}"
+    run_id = f"{material_id}-run"
+    asset_directory = f"assets/materials/{material_id}"
+    map_directory = f"props/surface-maps/{material_id}/{run_id}"
     map_rows: dict[str, dict[str, str]] = {}
     for index, role in enumerate(_MAP_ROLES):
-        relative = f"{directory}/{role}.png"
+        relative = f"{map_directory}/{role}.png"
         data = _png((index * 40, 80, 120))
         root.write_bytes(relative, data)
         map_rows[role] = {
@@ -131,9 +133,9 @@ def _material_asset(
         "size": 256,
         "prompt": "chipped enamel with fine oxidation",
         "seed": 70707,
-        "run_id": f"{material_id}-run",
+        "run_id": run_id,
     }
-    manifest_path = f"{directory}/material.json"
+    manifest_path = f"{asset_directory}/material.json"
     manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     root.write_bytes(manifest_path, manifest_bytes)
     asset = Asset(
@@ -213,6 +215,121 @@ def _location(*, material_id: str, location_id: str = "prop-room") -> Location:
         scene_look="bright",
         placements=[_placement(material_id)],
     )
+
+
+@pytest.mark.parametrize("mismatch", ["run_id", "prompt", "seed", "map_path"])
+def test_surface_map_recovery_requires_matching_manifest_run_prompt_seed_and_map_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    root, store = _project(tmp_path / mismatch)
+    material_id = "recovery-material"
+    asset = _material_asset(root, store, material_id)
+    request = MatFuseRequest(
+        material_id=material_id,
+        run_id="requested-run",
+        prompt="requested prompt",
+        seed=17,
+    )
+    run_dir = f"props/surface-maps/{material_id}/{request.run_id}"
+    map_paths = {
+        role: f"{run_dir}/{role}.png"
+        for role in _MAP_ROLES
+    }
+    manifest_values: dict[str, Any] = {
+        "schema_version": 1,
+        "maps": {
+            role: {"path": map_paths[role], "sha256": "a" * 64}
+            for role in _MAP_ROLES
+        },
+        "size": 256,
+        "prompt": request.prompt,
+        "seed": request.seed,
+        "run_id": request.run_id,
+    }
+    if mismatch == "run_id":
+        manifest_values["run_id"] = "prior-run"
+    elif mismatch == "prompt":
+        manifest_values["prompt"] = "different prompt"
+    elif mismatch == "seed":
+        manifest_values["seed"] = request.seed + 1
+    elif mismatch == "map_path":
+        manifest_values["maps"] = {
+            role: {"path": f"assets/materials/{material_id}/{role}.png", "sha256": "a" * 64}
+            for role in _MAP_ROLES
+        }
+    else:
+        raise AssertionError(f"unknown mismatch case: {mismatch}")
+    manifest = importlib.import_module("orchestrator.service.props").MaterialManifest.model_validate(
+        manifest_values
+    )
+    service = importlib.import_module("orchestrator.service.props")
+    monkeypatch.setattr(service, "load_verified_material_manifest", lambda _store, _material_id: manifest)
+    job = Job(
+        job_id=f"job-{mismatch}", type="surface_maps", target_id=material_id,
+        run_id=request.run_id, attempts=1,
+    )
+
+    recovered = service._recover_completed_asset_run(
+        store, job, AdapterKind.SURFACE_MAPS, request, asset,
+    )
+
+    assert recovered is None
+
+
+def test_surface_maps_recovery_never_relabels_a_prior_run_for_shared_material(
+    tmp_path: Path,
+) -> None:
+    root, store = _project(tmp_path / "shared-material-recovery")
+    service = importlib.import_module("orchestrator.service.props")
+    material_id = "shared-material"
+    first_request = MatFuseRequest(
+        material_id=material_id,
+        run_id="first-run",
+        prompt="first surface prompt",
+        seed=11,
+    )
+    first_result = _stage_matfuse_result(root, first_request)
+    first_job = Job(
+        job_id="job-first-run", type="surface_maps", target_id=material_id,
+        run_id=first_request.run_id, attempts=1,
+    )
+    service.persist_surface_maps_success(store, first_job, first_request, first_result)
+
+    second_request = MatFuseRequest(
+        material_id=material_id,
+        run_id="second-run",
+        prompt="second surface prompt",
+        seed=22,
+    )
+    second_job = Job(
+        job_id="job-second-run", type="surface_maps", target_id=material_id,
+        run_id=second_request.run_id, attempts=1,
+    )
+    second_adapter_request = AdapterRequest(
+        kind=AdapterKind.SURFACE_MAPS,
+        payload={"request": second_request, "expected_version": 0},
+        record_id=material_id,
+        record_version=0,
+        required_vram_gb=3.0,
+        required_ram_gb=4.0,
+        required_disk_gb=0.1,
+        binding="project",
+    )
+
+    terminal = service.persist_prop_terminal(
+        store,
+        second_job,
+        second_adapter_request,
+        RuntimeError("second run did not complete"),
+        status="failed",
+    )
+
+    assert terminal is not None and terminal.run_id == second_request.run_id
+    assert terminal.status == "failed"
+    assert store.load(GenerationRun, first_request.run_id).status == "completed"
+    assert store.load(GenerationRun, second_request.run_id).status == "failed"
 
 
 def test_location_creation_rejects_missing_wrong_type_and_bad_manifest(tmp_path: Path) -> None:
@@ -374,6 +491,89 @@ def test_material_asset_and_model_asset_are_publication_blockers_in_placed_scene
     assert any("unverified-generated-output" in blocker for blocker in report["publication_blockers"])
 
 
+def test_credits_match_each_surface_detail_to_one_of_multiple_asset_placements(
+    tmp_path: Path,
+) -> None:
+    root, store = _project(tmp_path / "multiple-placement-credits")
+    first_material = _material_asset(root, store, "mat-first")
+    second_material = _material_asset(root, store, "mat-second")
+    model = _model_asset(root, store)
+    placements = [
+        _placement(first_material.asset_id, strength=0.2).model_copy(
+            update={"position": (0.0, 0.0, 0.0)}
+        ),
+        _placement(second_material.asset_id, strength=0.8).model_copy(
+            update={"position": (1.0, 0.0, 0.0)}
+        ),
+    ]
+    location = create_location(
+        store,
+        _location(material_id=first_material.asset_id).model_copy(update={"placements": placements}),
+    )
+    shot = store.load(Shot, "shot-1", episode_id="ep1")
+    store.revise(
+        shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
+        expected_version=shot.version,
+    )
+    shot = store.load(Shot, "shot-1", episode_id="ep1")
+    adapter = BlenderAdapter(root, parse_settings({"project_root": str(root.path)}))
+
+    def append_scene_output(run_id: str, output_id: str, *, corrupt_detail: bool = False) -> None:
+        request = compose_render_request(
+            store, shot_id=shot.shot_id, episode_id=shot.episode_id,
+            run_id=run_id, mode="master",
+        )
+        assembled = adapter.assemble_scene(
+            request,
+            Job(job_id=f"job-{run_id}", type="build_scene", shot_id=shot.shot_id,
+                episode_id=shot.episode_id, run_id=request.run_id),
+        )
+        if corrupt_detail:
+            artifact = json.loads(root.read_text(assembled.scene_path, encoding="utf-8"))
+            scene_objects = artifact["plan"]["scene"]["objects"]
+            placement_object = next(
+                obj for obj in scene_objects if obj.get("asset_id") == model.asset_id
+            )
+            placement_object["surface_detail"]["strength"] = 0.99
+            root.write_text(
+                assembled.scene_path,
+                json.dumps(artifact, sort_keys=True, indent=2, allow_nan=False),
+            )
+        scene_bytes = root.read_bytes(assembled.scene_path)
+        output_count = len(store.list_shot_outputs(
+            shot.shot_id, episode_id=shot.episode_id, record_version=shot.version,
+            kind=ShotOutputKind.SCENE,
+        ))
+        store.append_shot_output(
+            ShotOutput(
+                output_id=output_id,
+                episode_id=shot.episode_id,
+                shot_id=shot.shot_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.SCENE,
+                relative_path=assembled.scene_path,
+                content_sha256=hashlib.sha256(scene_bytes).hexdigest(),
+            ),
+            expected_version=output_count,
+        )
+
+    append_scene_output("credits-multiple-materials", "credits-multiple-good")
+    report = importlib.import_module("orchestrator.service.credits").collect_credits_for_shots(
+        store, [shot],
+    )
+    assert {row["asset_id"] for row in report["entries"]} == {
+        model.asset_id, first_material.asset_id, second_material.asset_id,
+    }
+
+    append_scene_output(
+        "credits-unbound-material", "credits-multiple-bad", corrupt_detail=True,
+    )
+    with pytest.raises(JobError, match="do not match any placement"):
+        importlib.import_module("orchestrator.service.credits").collect_credits_for_shots(
+            store, [shot],
+        )
+
+
 def test_amendment_one_material_asset_record_round_trips_with_manifest_hash(tmp_path: Path) -> None:
     root, store = _project(tmp_path / "material-roundtrip")
     asset = _material_asset(root, store)
@@ -434,6 +634,16 @@ def test_matfuse_success_persists_one_material_asset_and_completed_receipt_atomi
         reopened._root.read_bytes(persisted_asset.file_path)
     ).hexdigest()
     assert persisted_run.status == "completed"
+    manifest = json.loads(reopened._root.read_text(persisted_asset.file_path, encoding="utf-8"))
+    expected_run_dir = f"props/surface-maps/{request.material_id}/{request.run_id}/"
+    assert all(
+        map_row["path"].startswith(expected_run_dir)
+        for map_row in manifest["maps"].values()
+    )
+    assert not any(
+        reopened._root.resolve(f"assets/materials/{request.material_id}/{role}.png").exists()
+        for role in _MAP_ROLES
+    ), "material maps remain in their run directory without asset-directory duplicates"
     assert command_count == 1
     registry_files = sorted(root.resolve("assets/registry").glob("*.json"))
     assert [path.stem for path in registry_files] == ["atomic-material"], (

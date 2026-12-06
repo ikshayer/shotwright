@@ -798,3 +798,33 @@ separate question for all image jobs, not this feature.
 - **Shared validator:** it is `orchestrator.adapters.assets.gltf.inspect_glb(raw | Path, *,
   max_bytes, require_mesh_texture, target_face_num)`.
 - **Template wording:** the product-photo template's casing is the service's.
+
+### A2.6 Review of the implementation (gpt-6.1-sol high, 2026-12-05)
+
+Seven findings accepted, one deferred.
+
+1. **TRELLIS models are exposed file by file (findings 1 and 5).** Linking the whole
+   `models/Trellis2` directory both exposes unverified files the loader may prefer and fails
+   on the reference install, whose subdirectories are junctions into `D:\Work\trellis2-gguf`.
+   The runtime's `models/Trellis2` becomes a real directory holding one link per **pinned**
+   file, each pointing at that file's resolved target. Each target must be a regular file
+   whose size and SHA-256 match its pin. Containment is by pin, not by directory. Every
+   file the pinned loaders open is pinned: the weights, their sibling config JSONs,
+   `pipeline.json` and the DINOv3 files. Nothing unpinned is visible.
+2. **MatFuse captures the stop count when the job starts** (finding 2), as IndexTTS-2 does,
+   so a stop delivered during preparation is honoured.
+3. **Surface-map recovery is bound to its run** (finding 4). It recovers only when the
+   material manifest's `run_id`, prompt and seed match the request and every map lives
+   under that run's directory.
+4. **Credits match each placement, not each Asset** (finding 6). Multiple placements of
+   one model with different surface details are valid. Each scene object's binding must
+   match one placement of that Asset, and each matched material is credited.
+5. **The GLB validator checks geometry storage** (finding 7). A triangle primitive needs
+   a `POSITION` attribute. Every accessor counted for faces must fit in its bufferView,
+   given component type, element type, stride and offset.
+6. **MatFuse disk exhaustion is classified** (finding 8). The worker exits with a
+   dedicated status on `ENOSPC`, and the runner maps it to `DISK_EXHAUSTED`.
+
+**Deferred (finding 3):** GPU take kinds journal `completed` before persistence, and
+nothing reconciles in-flight jobs on restart. This predates this feature; TTS takes share
+it. It needs one general restart reconciliation for every take kind, not a prop-only patch.

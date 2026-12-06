@@ -712,13 +712,15 @@ def load_verified_material_manifest(store: ProjectStore, material_asset_id: str)
         manifest = MaterialManifest.model_validate(_json_object(manifest_bytes, "material manifest"))
     except (OSError, ValueError, ValidationError) as exc:
         raise _invalid(f"material Asset {material_asset_id!r} manifest is invalid: {exc}", cause=exc) from exc
-    expected_dir = f"assets/materials/{material_asset_id}"
+    run_dir_parts = PurePosixPath(
+        f"props/surface-maps/{material_asset_id}/{manifest.run_id}"
+    ).parts
     for role in _MATERIAL_ROLES:
         item = manifest.maps[role]
-        expected_path = f"{expected_dir}/{role}.png"
-        if item.path != expected_path:
+        item_parts = PurePosixPath(item.path).parts
+        if item_parts[:len(run_dir_parts)] != run_dir_parts or len(item_parts) <= len(run_dir_parts):
             raise _invalid(
-                f"material Asset {material_asset_id!r} {role} path must be {expected_path!r}",
+                f"material Asset {material_asset_id!r} {role} path must lie under its MatFuse run directory",
             )
         _reject_symlink(root, item.path)
         try:
@@ -1062,7 +1064,7 @@ def _persist_surface_maps_success(
         "schema_version": 1,
         "maps": {
             role: {
-                "path": f"{asset_dir}/{role}.png",
+                "path": result.map_paths[role],
                 "sha256": hashlib.sha256(source_maps[role]).hexdigest(),
             }
             for role in _MATERIAL_ROLES
@@ -1089,13 +1091,7 @@ def _persist_surface_maps_success(
         asset_target = root.resolve(manifest_path)
         if asset_target.exists():
             raise _invalid(f"material registration destination already exists: {manifest_path}")
-        for role in _MATERIAL_ROLES:
-            target = root.resolve(manifest.maps[role].path)
-            if target.exists():
-                raise _invalid(f"material map destination already exists: {manifest.maps[role].path}")
         root.make_dir(asset_dir)
-        for role in _MATERIAL_ROLES:
-            root.write_bytes(manifest.maps[role].path, source_maps[role])
         root.write_bytes(manifest_path, manifest_bytes)
         asset = register_asset_record(
             store,
@@ -1478,6 +1474,23 @@ def _recover_completed_asset_run(
         except JobError:
             return None
         run_dir = f"props/surface-maps/{request.material_id}/{request.run_id}"
+        if (
+            manifest.run_id != request.run_id
+            or manifest.prompt != request.prompt
+            or manifest.seed != request.seed
+        ):
+            return None
+        try:
+            resolved_run_dir = root.resolve(run_dir).resolve()
+            for role in _MATERIAL_ROLES:
+                resolved_map_path = root.resolve(manifest.maps[role].path).resolve()
+                if (
+                    resolved_map_path == resolved_run_dir
+                    or not resolved_map_path.is_relative_to(resolved_run_dir)
+                ):
+                    return None
+        except (OSError, ValueError):
+            return None
         paths = [
             *[manifest.maps[role].path for role in _MATERIAL_ROLES],
             asset.file_path or "",

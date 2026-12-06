@@ -170,7 +170,7 @@ def inspect_glb(
     accessors = document.get("accessors", [])
     if not isinstance(accessors, list):
         raise GltfError("GLB accessors must be an array")
-    face_count = _mesh_face_count(meshes, accessors)
+    face_count = _mesh_face_count(meshes, accessors, views)
     if require_mesh_texture and (not meshes or not images):
         raise GltfError("GLB must contain at least one mesh and one texture image")
     if target_face_num is not None and abs(face_count - target_face_num) * 10 > target_face_num:
@@ -185,8 +185,8 @@ def inspect_glb(
     )
 
 
-def _mesh_face_count(meshes: list, accessors: list) -> int:
-    """Count triangle primitives from their index or POSITION accessors."""
+def _mesh_face_count(meshes: list, accessors: list, views: list) -> int:
+    """Count triangles after checking the POSITION and index storage ranges."""
     faces = 0
     for mesh in meshes:
         if not isinstance(mesh, dict):
@@ -203,15 +203,19 @@ def _mesh_face_count(meshes: list, accessors: list) -> int:
             if mode not in {4, 5, 6}:
                 continue
             attributes = primitive.get("attributes")
-            if not isinstance(attributes, dict):
-                raise GltfError("GLB triangle primitive has no attributes")
-            accessor_index = primitive.get("indices", attributes.get("POSITION"))
-            if (type(accessor_index) is not int or not 0 <= accessor_index < len(accessors)
-                    or not isinstance(accessors[accessor_index], dict)):
-                raise GltfError("GLB triangle primitive references an invalid accessor")
-            count = accessors[accessor_index].get("count")
-            if type(count) is not int or count < 0:
-                raise GltfError("GLB triangle primitive accessor count is invalid")
+            if not isinstance(attributes, dict) or "POSITION" not in attributes:
+                raise GltfError("GLB triangle primitive has no POSITION attribute")
+            position_count = _mesh_accessor_count(
+                attributes["POSITION"], accessors, views, expected_type="VEC3",
+                label="POSITION",
+            )
+            if "indices" in primitive:
+                count = _mesh_accessor_count(
+                    primitive["indices"], accessors, views, expected_type="SCALAR",
+                    label="indices", index_accessor=True,
+                )
+            else:
+                count = position_count
             if mode == 4:
                 if count % 3:
                     raise GltfError("GLB triangle list accessor count is not divisible by three")
@@ -219,6 +223,54 @@ def _mesh_face_count(meshes: list, accessors: list) -> int:
             else:
                 faces += max(0, count - 2)
     return faces
+
+
+def _mesh_accessor_count(
+    accessor_index: object,
+    accessors: list,
+    views: list,
+    *,
+    expected_type: str,
+    label: str,
+    index_accessor: bool = False,
+) -> int:
+    """Return a mesh accessor count only when its byte range fits its bufferView."""
+    if (type(accessor_index) is not int or not 0 <= accessor_index < len(accessors)
+            or not isinstance(accessors[accessor_index], dict)):
+        raise GltfError(f"GLB triangle primitive references an invalid {label} accessor")
+    accessor = accessors[accessor_index]
+    if accessor.get("type") != expected_type:
+        raise GltfError(f"GLB triangle primitive {label} accessor type is invalid")
+    component_type = accessor.get("componentType")
+    component_sizes = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+    component_size = component_sizes.get(component_type) if type(component_type) is int else None
+    if component_size is None or (index_accessor and component_type not in {5121, 5123, 5125}):
+        raise GltfError(f"GLB triangle primitive {label} accessor componentType is invalid")
+    count = accessor.get("count")
+    if type(count) is not int or count < 0:
+        raise GltfError(f"GLB triangle primitive {label} accessor count is invalid")
+    view_index = accessor.get("bufferView")
+    if type(view_index) is not int or not 0 <= view_index < len(views):
+        raise GltfError(f"GLB triangle primitive {label} accessor has an invalid bufferView")
+    view = views[view_index]
+    if not isinstance(view, dict):
+        raise GltfError(f"GLB triangle primitive {label} accessor has an invalid bufferView")
+    byte_offset = accessor.get("byteOffset", 0)
+    if type(byte_offset) is not int or byte_offset < 0:
+        raise GltfError(f"GLB triangle primitive {label} accessor byteOffset is invalid")
+    element_count = 1 if expected_type == "SCALAR" else 3
+    element_size = component_size * element_count
+    stride = view.get("byteStride", element_size)
+    if (type(stride) is not int or stride < element_size or stride % component_size
+            or ("byteStride" in view and (not 4 <= stride <= 252 or stride % 4))):
+        raise GltfError(f"GLB triangle primitive {label} accessor byteStride is invalid")
+    view_length = view.get("byteLength")
+    if type(view_length) is not int or view_length < 0:
+        raise GltfError(f"GLB triangle primitive {label} accessor bufferView is invalid")
+    required_end = byte_offset if count == 0 else byte_offset + (count - 1) * stride + element_size
+    if required_end > view_length:
+        raise GltfError(f"GLB triangle primitive {label} accessor exceeds its bufferView")
+    return count
 
 
 def pack_gltf(document: dict, resources: dict[str, bytes], *, max_bytes: int) -> bytes:

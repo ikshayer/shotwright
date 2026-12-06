@@ -6,7 +6,10 @@ import copy
 import hashlib
 import io
 import json
+import os
 import struct
+import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,6 +104,21 @@ def _node_fixture(adapter: Any) -> tuple[tuple[str, ...], dict[str, str]]:
     adapter.lock_path.parent.mkdir(parents=True, exist_ok=True)
     adapter.lock_path.write_text(json.dumps({"nodes": lock_nodes}), encoding="utf-8")
     return names, hashes
+
+
+def _create_directory_junction(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise OSError(f"could not create fixture junction: {result.stderr or result.stdout}")
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def _job():
@@ -343,10 +361,10 @@ def test_exact_custom_node_copy_is_accepted_and_runtime_cleanup_preserves_instal
     assert install_bria.read_bytes() == b"install-owned bytes"
 
 
-def test_each_trellis_weight_pin_rejects_a_mismatched_file(
+def test_each_trellis_model_pin_rejects_a_mismatched_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Pin verification is implemented on TrellisAdapter; only its runner is skipped.
+    # Pin verification runs before runtime preparation and before the owned worker launches.
     import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
 
     adapter = _bare_trellis_adapter(tmp_path)
@@ -365,25 +383,186 @@ def test_each_trellis_weight_pin_rejects_a_mismatched_file(
             source="test fixture",
         )
 
-    weight_relative, dino_relative = "shape/test.gguf", "Vision/test.safetensors"
-    weight_bytes, dino_bytes, bria_bytes = b"weight-pin", b"dino-pin", b"bria-pin"
+    weight_relative, config_relative = "shape/test.gguf", "pipeline.json"
+    dino_relative = "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/model.safetensors"
+    weight_bytes, config_bytes = b"weight-pin", b"pipeline-pin"
+    dino_bytes, bria_bytes = b"dino-pin", b"bria-pin"
     monkeypatch.setattr(trellis_runner, "TRELLIS_WEIGHT_PINS", {weight_relative: pin(weight_relative, weight_bytes)})
+    monkeypatch.setattr(trellis_runner, "TRELLIS_CONFIG_PINS", {config_relative: pin(config_relative, config_bytes)})
     monkeypatch.setattr(trellis_runner, "TRELLIS_DINO_PIN", pin(dino_relative, dino_bytes))
     monkeypatch.setattr(trellis_runner, "TRELLIS_BRIA_PIN", pin("bria-rmbg.onnx", bria_bytes))
 
-    for mismatch in ("weight", "dino", "bria"):
+    for mismatch in ("weight", "config", "dino", "bria"):
         weight_path = model_root / weight_relative
+        config_path = model_root / config_relative
         dino_path = model_root / dino_relative
         weight_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
         dino_path.parent.mkdir(parents=True, exist_ok=True)
         weight_path.write_bytes(weight_bytes)
+        config_path.write_bytes(config_bytes)
         dino_path.write_bytes(dino_bytes)
         bria_path.write_bytes(bria_bytes)
-        selected = {"weight": weight_path, "dino": dino_path, "bria": bria_path}[mismatch]
+        selected = {
+            "weight": weight_path,
+            "config": config_path,
+            "dino": dino_path,
+            "bria": bria_path,
+        }[mismatch]
         selected.write_bytes(b"X" * selected.stat().st_size)
         with pytest.raises(JobError) as caught:
             adapter._verify_model_pins(_job())
         assert caught.value.kind is JobErrorKind.CORRUPT_ARTIFACT
+
+
+def test_prepare_runtime_links_only_pinned_files_from_junctioned_model_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    install_root = tmp_path / "trellis-install"
+    model_root = install_root / "ComfyUI" / "models" / "Trellis2"
+    model_root.mkdir(parents=True)
+    external_models = tmp_path / "trellis2-gguf" / "shape"
+    external_models.mkdir(parents=True)
+    junction = model_root / "shape"
+    _create_directory_junction(junction, external_models)
+
+    def pin(relative: str, content: bytes) -> SimpleNamespace:
+        return SimpleNamespace(
+            path=relative,
+            bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            source="test fixture",
+        )
+
+    weight_relative, config_relative = "shape/test.gguf", "shape/test.json"
+    dino_relative = "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/model.safetensors"
+    weight_bytes, config_bytes, dino_bytes, bria_bytes = (
+        b"weight-pin", b"config-pin", b"dino-pin", b"bria-pin",
+    )
+    weight_path = external_models / "test.gguf"
+    config_path = external_models / "test.json"
+    unpinned_path = external_models / "unlisted.gguf"
+    weight_path.write_bytes(weight_bytes)
+    config_path.write_bytes(config_bytes)
+    unpinned_path.write_bytes(b"must not appear in runtime")
+    dino_path = model_root / dino_relative
+    dino_path.parent.mkdir(parents=True)
+    dino_path.write_bytes(dino_bytes)
+    pipeline_path = model_root / "pipeline.json"
+    pipeline_path.write_bytes(b"pipeline-config")
+    bria_path = tmp_path / "bria-rmbg.onnx"
+    bria_path.write_bytes(bria_bytes)
+
+    monkeypatch.setattr(trellis_runner, "TRELLIS_WEIGHT_PINS", {weight_relative: pin(weight_relative, weight_bytes)})
+    monkeypatch.setattr(trellis_runner, "TRELLIS_CONFIG_PINS", {
+        config_relative: pin(config_relative, config_bytes),
+        "pipeline.json": pin("pipeline.json", b"pipeline-config"),
+    })
+    monkeypatch.setattr(trellis_runner, "TRELLIS_DINO_PIN", pin(dino_relative, dino_bytes))
+    monkeypatch.setattr(trellis_runner, "TRELLIS_BRIA_PIN", pin("bria-rmbg.onnx", bria_bytes))
+    adapter.profile = SimpleNamespace(root=install_root)
+    adapter.settings = SimpleNamespace(trellis=SimpleNamespace(rembg_model_path=bria_path))
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+
+    verified_pins, _manifest = adapter._verify_model_pins(_job())
+    adapter._prepare_runtime({}, verified_pins, "props/meshes/run-1", _job())
+
+    runtime_models = project_path / adapter._runtime_rel / "models" / "Trellis2"
+    assert runtime_models.is_dir()
+    assert not runtime_models.is_symlink()
+    for relative, expected_target in (
+        (weight_relative, weight_path),
+        (config_relative, config_path),
+        (dino_relative, dino_path),
+        ("pipeline.json", pipeline_path),
+    ):
+        linked = runtime_models / relative
+        assert linked.is_file()
+        assert os.path.samefile(linked, expected_target.resolve(strict=True))
+    assert not (runtime_models / "shape" / unpinned_path.name).exists()
+
+
+def test_trellis_tampered_pinned_target_refuses_before_owned_worker_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    adapter._run_lock = threading.Lock()
+    adapter._epoch = 0
+    install_root = tmp_path / "trellis-install"
+    model_root = install_root / "ComfyUI" / "models" / "Trellis2"
+    model_root.mkdir(parents=True)
+    weight_relative, dino_relative = (
+        "shape/test.gguf",
+        "dinov3/facebook/dinov3-vitl16-pretrain-lvd1689m/model.safetensors",
+    )
+    weight_bytes, dino_bytes, bria_bytes = b"expected-weight", b"expected-dino", b"expected-bria"
+
+    def pin(relative: str, content: bytes) -> SimpleNamespace:
+        return SimpleNamespace(
+            path=relative,
+            bytes=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            source="test fixture",
+        )
+
+    weight_path = model_root / weight_relative
+    weight_path.parent.mkdir(parents=True)
+    weight_path.write_bytes(b"tampered-weight")
+    dino_path = model_root / dino_relative
+    dino_path.parent.mkdir(parents=True)
+    dino_path.write_bytes(dino_bytes)
+    bria_path = tmp_path / "bria-rmbg.onnx"
+    bria_path.write_bytes(bria_bytes)
+    monkeypatch.setattr(trellis_runner, "TRELLIS_WEIGHT_PINS", {weight_relative: pin(weight_relative, weight_bytes)})
+    monkeypatch.setattr(trellis_runner, "TRELLIS_CONFIG_PINS", {})
+    monkeypatch.setattr(trellis_runner, "TRELLIS_DINO_PIN", pin(dino_relative, dino_bytes))
+    monkeypatch.setattr(trellis_runner, "TRELLIS_BRIA_PIN", pin("bria-rmbg.onnx", bria_bytes))
+
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    adapter.profile = SimpleNamespace(root=install_root)
+    adapter.settings = SimpleNamespace(
+        trellis=SimpleNamespace(execution_timeout_seconds=60, rembg_model_path=bria_path),
+    )
+
+    class LaunchProbe:
+        child_pid = None
+
+        def __init__(self) -> None:
+            self.launch_attempts: list[str] = []
+
+        def activate(self, *_args, **_kwargs) -> None:
+            self.launch_attempts.append("activate")
+
+        def deactivate(self, _epoch: int) -> bool:
+            return True
+
+    control = LaunchProbe()
+    adapter._control = control
+    queue = SimpleNamespace(root=adapter.root, lease=SimpleNamespace(worker=control))
+    request = trellis_runner.TrellisMeshRequest(
+        run_id="run-1",
+        reference_asset_id="reference-1",
+        reference_path="props/references/reference-1/image.png",
+        reference_sha256="0" * 64,
+        detail="standard",
+        seed=7,
+    )
+
+    with pytest.raises(JobError) as caught:
+        adapter.invoke(request, _job(), queue=queue)
+    assert caught.value.kind is JobErrorKind.CORRUPT_ARTIFACT
+    assert control.launch_attempts == []
 
 
 @pytest.mark.parametrize(
