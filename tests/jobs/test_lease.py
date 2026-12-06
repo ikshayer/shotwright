@@ -221,6 +221,31 @@ def test_heartbeat_keeps_lease_from_expiring(root: ProjectRoot) -> None:
         challenger.acquire(0.2)
 
 
+@pytest.mark.parametrize("holder_alive", [False, True])
+def test_heartbeat_from_before_a_reboot_counts_as_expired(
+    root: ProjectRoot, holder_alive: bool
+) -> None:
+    # The heartbeat is a monotonic reading, which restarts at boot. A record written late
+    # in the previous boot carries a heartbeat ahead of the new clock and must not stay
+    # held forever. The owner still has to be proven dead before it is reclaimed.
+    clock = Clock(step=0.001)
+    clock.now = 900_000.0
+    nvml = FakeNvml()
+    make_lease(root, nvml, FakeWorker(nvml, pid=111), clock=clock).acquire(1.0)
+    clock.now = 60.0
+    nvml2 = FakeNvml()
+    challenger = make_lease(
+        root, nvml2, FakeWorker(nvml2, pid=222), clock=clock, pid_alive=lambda _p: holder_alive
+    )
+    if holder_alive:
+        with pytest.raises(JobError) as info:
+            challenger.acquire(0.2)
+        assert info.value.kind is JobErrorKind.WORKER_UNREACHABLE
+    else:
+        challenger.acquire(1.0)
+        assert 222 in json_values(root)
+
+
 def test_default_pid_alive_treats_unknown_pid_as_dead(root: ProjectRoot) -> None:
     """Windows raises OSError (winerror 87) for an unknown pid; reclaim must not propagate it."""
     clock = Clock(step=0.001)

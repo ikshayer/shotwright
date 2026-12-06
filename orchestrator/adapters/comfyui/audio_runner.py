@@ -20,6 +20,7 @@ from orchestrator.adapters.comfyui.profiles import STABLE_AUDIO_PINS, PinSpec
 from orchestrator.domain.entities import GenerationRun, Job
 from orchestrator.jobs.lease import WorkerControl
 from orchestrator.jobs.queue import JobQueue
+from orchestrator.jobs.runtime_ownership import record_runtime_owner
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -78,7 +79,11 @@ class StableAudioAdapter:
             runtime_dir=root.resolve(self._runtime_rel),
             port=settings.binaries.comfyui_port,
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            runtime_process_state=self._runtime_process_state,
         )
+
+    def _runtime_process_state(self, state: str, pid: int | None) -> None:
+        record_runtime_owner(self.root, self._runtime_rel, worker_state=state, worker_pid=pid)
 
     @property
     def worker(self) -> WorkerControl:
@@ -235,8 +240,10 @@ class StableAudioAdapter:
         attempt_rel = f"{run_rel}/attempt-0001"
         self.root.make_dir(attempt_rel)
         runtime_rel = self._runtime_rel
+        self.root.make_dir(runtime_rel)
+        record_runtime_owner(self.root, runtime_rel)
         for relative in (
-            runtime_rel, f"{runtime_rel}/input", f"{runtime_rel}/output", f"{runtime_rel}/temp",
+            f"{runtime_rel}/input", f"{runtime_rel}/output", f"{runtime_rel}/temp",
             f"{runtime_rel}/user", f"{runtime_rel}/frontend", f"{runtime_rel}/user/custom_nodes",
             f"{runtime_rel}/cache", f"{runtime_rel}/cache/hub", f"{runtime_rel}/cache/torch",
             f"{runtime_rel}/cache/triton", f"{runtime_rel}/cache/cuda",

@@ -1,0 +1,513 @@
+"""Restart recovery and runtime ownership, with no adapter or GPU processes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import psutil
+
+from orchestrator.domain.base import ShotStatus
+from orchestrator.domain.entities import GenerationRun, Job, Project, Shot
+from orchestrator.domain.state import TransitionContext, check_transition
+from orchestrator.jobs.journal import append_job, read_job
+from orchestrator.jobs.runtime_ownership import RUNTIME_OWNER_FILE
+from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.settings import Settings
+from orchestrator.service.runner import (
+    AdapterKind,
+    AdapterRegistry,
+    AdapterRequest,
+    JobRunner,
+    _write_recovery_request,
+)
+from orchestrator.store.json_store import ProjectStore
+
+
+def _environment(tmp_path: Path) -> SimpleNamespace:
+    project_path = tmp_path / "project"
+    project_path.mkdir(parents=True)
+    root = ProjectRoot(project_path)
+    store = ProjectStore(root)
+    store.save(Project(project_id="p1", title="reconciliation test"), expected_version=0)
+    settings = Settings(project_root=project_path)
+    runner = JobRunner(
+        lambda _project_id: store,
+        settings,
+        queue_for=lambda _project_id: None,
+        adapters=AdapterRegistry(),
+    )
+    return SimpleNamespace(root=root, store=store, settings=settings, runner=runner)
+
+
+def _dead_process_identity() -> tuple[int, float]:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        pid = process.pid
+        created = psutil.Process(pid).create_time()
+        process.terminate()
+        process.wait(timeout=10)
+        return pid, created
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def _live_process() -> tuple[subprocess.Popen[bytes], float]:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return process, psutil.Process(process.pid).create_time()
+
+
+def _journal_job(root: ProjectRoot, job: Job, request: AdapterRequest | None = None) -> None:
+    root.make_dir("state/jobs")
+    if request is not None:
+        _write_recovery_request(root, job.job_id, request)
+    append_job(root, job)
+
+
+def _scene_request() -> AdapterRequest:
+    return AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={"request": {"shot_id": "missing-shot"}},
+        record_id="missing-shot",
+        record_version=1,
+        episode_id="missing-episode",
+    )
+
+
+def _write_runtime_owner(
+    root: ProjectRoot,
+    relative: str,
+    pid: int,
+    created: float,
+    *,
+    worker_state: str = "stopped",
+) -> None:
+    root.make_dir(relative)
+    root.write_text(
+        f"{relative}/{RUNTIME_OWNER_FILE}",
+        json.dumps({
+            "schema_version": 1,
+            "owner_pid": pid,
+            "owner_create_time": created,
+            "worker_state": worker_state,
+            "worker_pid": None,
+            "worker_create_time": None,
+        }),
+    )
+
+
+def test_dead_prop_job_discards_staged_mesh_and_writes_terminal_receipt(tmp_path: Path) -> None:
+    from orchestrator.adapters.comfyui.trellis_runner import TrellisMeshRequest
+
+    env = _environment(tmp_path)
+    owner_pid, owner_created = _dead_process_identity()
+    job = Job(
+        job_id="dead-prop-job",
+        type=AdapterKind.PROP_MESH.value,
+        owner_pid=owner_pid,
+        owner_create_time=owner_created,
+        target_id="mesh-run-1",
+        run_id="mesh-run-1",
+        attempts=1,
+        state="running",
+    )
+    request = AdapterRequest(
+        kind=AdapterKind.PROP_MESH,
+        payload={"request": TrellisMeshRequest(
+            run_id="mesh-run-1",
+            reference_asset_id="ref-1",
+            reference_path="props/references/ref-1/run-ref/reference.png",
+            reference_sha256="a" * 64,
+            detail="standard",
+            seed=70707,
+        )},
+        record_id="mesh-run-1",
+        record_version=0,
+        binding="project",
+    )
+    staged_mesh = "props/meshes/mesh-run-1/mesh.glb"
+    env.root.write_bytes(staged_mesh, b"partial mesh")
+    _journal_job(env.root, job, request)
+
+    env.root.make_dir("jobs")
+    env.root.write_with("jobs/gpu_lease.lock", lambda path: path.open("xb").close())
+    env.root.write_text("jobs/gpu_lease.json", json.dumps({
+        "pid": owner_pid,
+        "pid_create_time": owner_created,
+        "heartbeat": time.monotonic() - 120,
+        "ttl": 1,
+        "token": "old-lease",
+    }))
+
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+        recovered = Job.model_validate(read_job(env.root, job.job_id))
+        receipt = env.store.load(GenerationRun, "mesh-run-1")
+
+        assert recovered.state == "failed"
+        assert recovered.error_kind == "worker_unreachable"
+        assert str(owner_pid) in (recovered.error_message or "")
+        assert not env.root.resolve(staged_mesh).exists()
+        assert receipt.status == "failed"
+        assert report["failed_jobs"][0]["job_id"] == job.job_id
+        assert report["stale_gpu_lease_released"] is True
+        assert not env.root.resolve("jobs/gpu_lease.json").exists()
+        assert env.root.resolve("jobs/gpu_lease.lock").exists()
+    finally:
+        env.runner.close()
+
+
+def test_job_owned_by_live_other_process_is_left_queued_or_running(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    owner, created = _live_process()
+    job = Job(
+        job_id="live-owner-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=owner.pid,
+        owner_create_time=created,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="running",
+        attempts=1,
+    )
+    _journal_job(env.root, job)
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+        current = read_job(env.root, job.job_id)
+        assert current is not None and current["state"] == "running"
+        assert report["failed_jobs"] == []
+        assert report["protected_jobs"] == [{
+            "job_id": job.job_id,
+            "state": "running",
+            "owner_pid": owner.pid,
+            "owner_create_time": created,
+            "reason": "owner process is alive",
+        }]
+    finally:
+        owner.terminate()
+        owner.wait(timeout=10)
+        env.runner.close()
+
+
+def test_reused_pid_with_different_creation_time_is_reconciled_as_dead(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    owner, created = _live_process()
+    job = Job(
+        job_id="reused-pid-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=owner.pid,
+        owner_create_time=created - 2,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="running",
+        attempts=1,
+    )
+    _journal_job(env.root, job, _scene_request())
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+        recovered = read_job(env.root, job.job_id)
+        assert recovered is not None and recovered["state"] == "failed"
+        assert recovered["owner_pid"] == owner.pid
+        assert report["failed_jobs"][0]["job_id"] == job.job_id
+        assert report["protected_jobs"] == []
+    finally:
+        owner.terminate()
+        owner.wait(timeout=10)
+        env.runner.close()
+
+
+def test_dead_shot_job_uses_the_existing_shot_failure_transition(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    owner_pid, owner_created = _dead_process_identity()
+    shot = Shot(
+        shot_id="s1", episode_id="ep1", duration_sec=5, status=ShotStatus.BUILDING,
+    )
+    shot = shot.model_copy(update={"status": ShotStatus.DRAFT})
+    env.store.create(shot)
+    for next_status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING):
+        check_transition(
+            shot.status,
+            next_status,
+            TransitionContext(framing_status=shot.framing_status),
+        )
+        _current, token = env.store.load_with_version(Shot, "s1", episode_id="ep1")
+        env.store.update(shot.model_copy(update={"status": next_status}), expected_version=token)
+        shot = env.store.load(Shot, "s1", episode_id="ep1")
+    job = Job(
+        job_id="dead-scene-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=owner_pid,
+        owner_create_time=owner_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="scene-run",
+        state="running",
+        attempts=1,
+    )
+    request = AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={"request": {"shot_id": "s1", "run_id": "scene-run"}},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    _journal_job(env.root, job, request)
+    try:
+        env.runner.reconcile_project("p1", store=env.store)
+        assert env.store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.FAILED
+    finally:
+        env.runner.close()
+
+
+def test_dead_tts_job_rehydrates_request_and_persists_failed_take_receipt(tmp_path: Path) -> None:
+    from orchestrator.adapters.tts import PiperRequest
+
+    env = _environment(tmp_path)
+    owner_pid, owner_created = _dead_process_identity()
+    tts_request = PiperRequest(
+        shot_id="s1", shot_version=1, run_id="tts-run", text="A short line", voice_id="voice-1",
+    )
+    job = Job(
+        job_id="dead-tts-job",
+        type=AdapterKind.TTS_PIPER.value,
+        owner_pid=owner_pid,
+        owner_create_time=owner_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="tts-run",
+        state="running",
+        attempts=1,
+    )
+    request = AdapterRequest(
+        kind=AdapterKind.TTS_PIPER,
+        payload={"request": tts_request, "expected_version": 1},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    _journal_job(env.root, job, request)
+    try:
+        env.runner.reconcile_project("p1", store=env.store)
+        assert env.store.load(GenerationRun, "tts-run").status == "failed"
+    finally:
+        env.runner.close()
+
+
+def test_dead_stable_audio_job_persists_failed_audio_receipt(tmp_path: Path) -> None:
+    from orchestrator.adapters.comfyui.audio_workflow import StableAudioRequest
+
+    env = _environment(tmp_path)
+    owner_pid, owner_created = _dead_process_identity()
+    audio_request = StableAudioRequest(
+        shot_id="s1",
+        episode_id="ep1",
+        shot_version=1,
+        run_id="audio-run",
+        prompt="A distant hum",
+        seconds=2.0,
+        seed=17,
+    )
+    job = Job(
+        job_id="dead-audio-job",
+        type=AdapterKind.GENERATE_AUDIO.value,
+        owner_pid=owner_pid,
+        owner_create_time=owner_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="audio-run",
+        state="running",
+        attempts=1,
+    )
+    request = AdapterRequest(
+        kind=AdapterKind.GENERATE_AUDIO,
+        payload={"request": audio_request, "expected_version": 1},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    _journal_job(env.root, job, request)
+    try:
+        env.runner.reconcile_project("p1", store=env.store)
+        assert env.store.load(GenerationRun, "audio-run").status == "failed"
+    finally:
+        env.runner.close()
+
+
+def test_old_journal_without_owner_identity_loads_but_remains_ambiguous(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    old_job = Job(
+        job_id="old-job",
+        type=AdapterKind.SCENE.value,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="queued",
+    )
+    old_record = old_job.model_dump(mode="json")
+    old_record.pop("owner_pid")
+    old_record.pop("owner_create_time")
+    env.root.make_dir("state/jobs")
+    env.root.append_line(
+        f"state/jobs/{old_job.job_id}.jsonl",
+        json.dumps(old_record, sort_keys=True),
+    )
+    try:
+        loaded = read_job(env.root, old_job.job_id)
+        assert loaded is not None
+        assert Job.model_validate(loaded).owner_pid is None
+        report = env.runner.reconcile_project("p1", store=env.store)
+        current = read_job(env.root, old_job.job_id)
+        assert current is not None and current["state"] == "queued"
+        assert report["protected_jobs"][0]["reason"] == "owner identity is missing or cannot be verified"
+        assert report["failed_jobs"] == []
+    finally:
+        env.runner.close()
+
+
+def test_orphan_runtime_cleanup_preserves_live_owner_and_never_follows_link(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    dead_pid, dead_created = _dead_process_identity()
+    owner, live_created = _live_process()
+    orphan = "runtime/trellis-orphan"
+    live = "runtime/comfyui-live"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "keep.txt"
+    outside_file.write_text("outside", encoding="utf-8")
+    _write_runtime_owner(env.root, orphan, dead_pid, dead_created)
+    _write_runtime_owner(env.root, live, owner.pid, live_created)
+    env.root.write_text(f"{orphan}/staged.txt", "orphan")
+    link = env.root.path / orphan / "external"
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        command = subprocess.list2cmdline(["mklink", "/J", str(link), str(outside)])
+        subprocess.run(["cmd.exe", "/c", command], check=True, capture_output=True, text=True)
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+        assert not env.root.resolve(orphan).exists()
+        assert env.root.resolve(live).is_dir()
+        assert outside_file.read_text(encoding="utf-8") == "outside"
+        assert [item["path"] for item in report["runtime_removed"]] == [orphan]
+        assert any(item["path"] == live for item in report["runtime_skipped"])
+    finally:
+        owner.terminate()
+        owner.wait(timeout=10)
+        env.runner.close()
+
+
+def test_starting_runtime_cleanup_requires_dead_owners_kill_on_close_job(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from orchestrator.jobs import runtime_ownership
+    from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes, record_runtime_owner
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot(project)
+    protected = "runtime/comfyui-starting-unprotected"
+    killable = "runtime/comfyui-starting-killable"
+
+    monkeypatch.setattr(runtime_ownership, "process_identity_status", lambda *_args: "dead")
+    monkeypatch.setattr(runtime_ownership, "process_in_kill_on_close_job", lambda: False)
+    root.make_dir(protected)
+    record_runtime_owner(root, protected, worker_state="starting")
+
+    monkeypatch.setattr(runtime_ownership, "process_in_kill_on_close_job", lambda: True)
+    root.make_dir(killable)
+    record_runtime_owner(root, killable, worker_state="starting")
+
+    report = cleanup_orphan_runtimes(root)
+
+    assert not root.resolve(killable).exists()
+    assert root.resolve(protected).is_dir()
+    assert [item["path"] for item in report["removed"]] == [killable]
+    assert [item["path"] for item in report["skipped"]] == [protected]
+    assert "unknown" in report["skipped"][0]["reason"]
+
+
+def test_runtime_root_link_cannot_redirect_cleanup_elsewhere_in_project(tmp_path: Path) -> None:
+    from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot(project)
+    redirected = project / "runtime-target"
+    candidate = redirected / "comfyui-outside-runtime"
+    candidate.mkdir(parents=True)
+    dead_pid, dead_created = _dead_process_identity()
+    (candidate / RUNTIME_OWNER_FILE).write_text(json.dumps({
+        "schema_version": 1,
+        "owner_pid": dead_pid,
+        "owner_create_time": dead_created,
+        "worker_state": "not_started",
+        "worker_pid": None,
+        "worker_create_time": None,
+    }), encoding="utf-8")
+    runtime_root = project / "runtime"
+    try:
+        os.symlink(redirected, runtime_root, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        command = subprocess.list2cmdline(["mklink", "/J", str(runtime_root), str(redirected)])
+        subprocess.run(["cmd.exe", "/c", command], check=True, capture_output=True, text=True)
+
+    report = cleanup_orphan_runtimes(root)
+
+    assert candidate.is_dir()
+    assert [item["path"] for item in report["skipped"]] == ["runtime"]
+
+
+def test_kill_on_close_inference_never_removes_a_runtime_whose_worker_is_alive(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from orchestrator.jobs.runtime_ownership import RUNTIME_OWNER_FILE, cleanup_orphan_runtimes
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot(project)
+    owner_pid, owner_created = _dead_process_identity()
+    worker, worker_created = _live_process()
+    relative = "runtime/comfyui-live-worker"
+    root.make_dir(relative)
+    root.write_text(f"{relative}/{RUNTIME_OWNER_FILE}", json.dumps({
+        "schema_version": 1,
+        "owner_pid": owner_pid,
+        "owner_create_time": owner_created,
+        "owner_kill_on_close": True,
+        "worker_state": "running",
+        "worker_pid": worker.pid,
+        "worker_create_time": worker_created,
+    }))
+    try:
+        report = cleanup_orphan_runtimes(root)
+        assert root.resolve(relative).is_dir()
+        assert report["removed"] == []
+        assert report["skipped"] == [{"path": relative, "reason": "adapter worker process is alive"}]
+    finally:
+        worker.terminate()
+        worker.wait(timeout=10)

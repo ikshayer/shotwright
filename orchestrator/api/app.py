@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hmac
 import html
 import math
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -208,6 +210,10 @@ _REFERENCE_OPERATIONS = frozenset({
     "revise_reference", "remove_reference", "sample_references", "get_style_bible",
     "write_style_bible", "approve_style_bible",
 })
+_PROP_OPERATIONS = frozenset({
+    "generate_prop_reference", "generate_prop_mesh", "render_prop_turntable",
+    "register_prop", "generate_surface_maps", "get_prop_reference", "get_prop_turntable",
+})
 
 
 def _annotate_recorded_review_failure(exc: Exception, review_id: str) -> None:
@@ -243,6 +249,8 @@ class OperationContext:
                 queue_for=runtime, adapters=runtime.registry,
             )
         self.job_runner = job_runner
+        #: Projects this context has already reconciled; later operations skip the call.
+        self._reconciled_projects: set[str] = set()
 
     def _project_root(self, project_id: str, *, create: bool = False) -> ProjectRoot:
         if self.root is None:
@@ -260,6 +268,32 @@ class OperationContext:
     def _store(self, project_id: str, *, create: bool = False) -> ProjectStore:
         return ProjectStore(self._project_root(project_id, create=create))
 
+    def ensure_project_reconciled(self, operation: str, data: dict[str, Any]) -> None:
+        """Reconcile an existing project once per process before its first operation.
+
+        It can wait on job locks and delete orphan runtimes, so the HTTP surface calls it
+        from a worker thread before the operation itself runs; afterwards it is a cheap
+        no-op.
+        """
+        project_id = data.get("project_id")
+        ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
+        if (operation in {"create_project", "reconcile_jobs", "report_jobs"}
+                or not isinstance(project_id, str)
+                or project_id in self._reconciled_projects
+                or not callable(ensure_reconciled)
+                or self.root is None):
+            return
+        project_path = self.root.resolve(project_id)
+        if not project_path.is_dir():
+            return
+        project_root = ProjectRoot(
+            project_path,
+            use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
+        )
+        if project_root.resolve("project.json").is_file():
+            ensure_reconciled(project_id, store=ProjectStore(project_root))
+            self._reconciled_projects.add(project_id)
+
     def invoke(self, operation: str, data: dict[str, Any]) -> Any:
         declared = next((item for item in OPERATIONS if item.name == operation), None)
         if (
@@ -269,6 +303,7 @@ class OperationContext:
             and not self.settings.approvals.agent_may_approve
         ):
             raise CreatorOnly()
+        self.ensure_project_reconciled(operation, data)
         if operation == "health":
             return run_doctor(self.settings, deep=False) if data.get("detailed") else {"status": "ok"}
         if operation == "doctor":
@@ -282,6 +317,8 @@ class OperationContext:
             return generate_episode_sound(store, request).model_dump(mode="json")
         if operation in _REFERENCE_OPERATIONS:
             return self._reference_operation(operation, data)
+        if operation in _PROP_OPERATIONS:
+            return self._prop_operation(operation, data)
         if operation == "create_project":
             project = Project.model_validate(data)
             store = self._store(project.project_id, create=True)
@@ -892,8 +929,16 @@ class OperationContext:
         if operation == "apply_performance_edit":
             return self._submit_performance_edit(data)
         if operation == "report_jobs":
+            reconcile = getattr(self.job_runner, "reconcile_project", None)
+            if callable(reconcile):
+                reconcile(data["project_id"])
             queue = self.job_queues.get(data["project_id"])
             return self._read_job_reports(data["project_id"], root=queue.root if queue else None)
+        if operation == "reconcile_jobs":
+            reconcile = getattr(self.job_runner, "reconcile_project", None)
+            if not callable(reconcile):
+                raise RuntimeError("default JobRunner was not configured")
+            return reconcile(data["project_id"])
         if operation == "assemble_cut":
             if self.job_runner is None:
                 raise RuntimeError("default JobRunner was not configured")
@@ -1047,6 +1092,68 @@ class OperationContext:
         if item is None:
             raise MissingAdapter(operation)
         raise MissingAdapter(item.adapter)
+
+    def _prop_operation(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+        from orchestrator.service import props
+
+        store = self._store(data["project_id"])
+        if operation == "get_prop_reference":
+            return props.get_prop_reference(store, data["asset_id"])
+        if operation == "get_prop_turntable":
+            return props.get_prop_turntable(store, data["turntable_run_id"])
+        if operation == "register_prop":
+            body = props.RegisterPropBody.model_validate({
+                key: data[key] for key in props.RegisterPropBody.model_fields if key in data
+            })
+            asset = props.register_prop(store, mesh_run_id=data["run_id"], body=body)
+            return asset.model_dump(mode="json")
+        if self.job_runner is None:
+            raise RuntimeError("default JobRunner was not configured")
+        if operation == "generate_prop_reference":
+            body = props.PropReferenceBody.model_validate({
+                key: data[key] for key in props.PropReferenceBody.model_fields if key in data
+            })
+            job, payload = props.submit_prop_reference(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            image_request = getattr(payload, "image_request", None)
+            run_id = getattr(payload, "run_id", None) or getattr(image_request, "run_id", None)
+        elif operation == "generate_prop_mesh":
+            body = props.PropMeshBody.model_validate({
+                key: data[key] for key in props.PropMeshBody.model_fields if key in data
+            })
+            job, payload = props.submit_prop_mesh(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            run_id = payload.run_id
+        elif operation == "render_prop_turntable":
+            turntable_run_id = uuid.uuid4().hex
+            job, payload = props.submit_prop_turntable(
+                self.job_runner, data["project_id"], store, self.settings,
+                mesh_run_id=data["run_id"], turntable_run_id=turntable_run_id,
+            )
+            run_id = payload.turntable_run_id
+        else:
+            body = props.SurfaceMapsBody.model_validate({
+                key: data[key] for key in props.SurfaceMapsBody.model_fields if key in data
+            })
+            job, payload = props.submit_surface_maps(
+                self.job_runner, data["project_id"], store, self.settings,
+                body=body, run_id=uuid.uuid4().hex,
+            )
+            run_id = payload.run_id
+        response = {
+            "job_id": job.job_id,
+            "state": job.state,
+            "target_id": job.target_id,
+            "shot_id": job.shot_id,
+            "episode_id": job.episode_id,
+        }
+        if isinstance(run_id, str):
+            response["run_id"] = run_id
+        return response
 
     def _validated_reference_upload(self, data: dict[str, Any]) -> tuple[UploadedFile, ValidatedUpload]:
         """Reject a bad reference file before touching the project, as every upload route does."""
@@ -1437,7 +1544,24 @@ def create_app(
     context = OperationContext(
         configured, root, job_queues=job_queues, job_runner=runner, actor="agent"
     )
-    app = FastAPI(title="CCTV Production Pipeline API", version="0.1.0")
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            shutdown = getattr(runner, "shutdown", None)
+            if callable(shutdown):
+                await run_in_threadpool(shutdown)
+            else:
+                close = getattr(runner, "close", None)
+                if callable(close):
+                    await run_in_threadpool(close)
+
+    app = FastAPI(
+        title="CCTV Production Pipeline API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
     app.state.settings = configured
     app.state.loopback_token = token
     app.state.context = context
@@ -1557,10 +1681,16 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         data.update({key: value for key, value in values.items() if value is not None})
         if files:
             data["uploads"] = [await _describe_upload(item) for item in files]
+        # First-use reconciliation can wait on job locks and delete orphan runtimes; keep
+        # it off the event loop. Later calls for the same project return immediately.
+        await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
         if operation.name in {"export", "doctor", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
-                              "acquire_freesound_sound"} or (operation.name == "health" and data.get("detailed")):
+                              "acquire_freesound_sound",
+                              "reconcile_jobs", "report_jobs"} or operation.returns_images or (
+                                  operation.name == "health" and data.get("detailed")
+                              ):
             # Media and environment probes must leave the API event loop responsive.
             return await run_in_threadpool(operation.invoke, context, data)
         if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
@@ -1777,9 +1907,18 @@ class _DefaultRuntime:
                 if kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
                     from orchestrator.adapters.blender.runner import BlenderAdapter
                     adapter = BlenderAdapter(project_root, self.settings)
-                elif kind is AdapterKind.GENERATE:
+                elif kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
                     from orchestrator.adapters.comfyui.runner import ComfyAdapter
                     adapter = ComfyAdapter(project_root, self.settings)
+                elif kind is AdapterKind.PROP_MESH:
+                    from orchestrator.adapters.comfyui.trellis_runner import TrellisAdapter
+                    adapter = TrellisAdapter(project_root, self.settings)
+                elif kind is AdapterKind.PROP_TURNTABLE:
+                    from orchestrator.adapters.blender.runner import BlenderAdapter
+                    adapter = BlenderAdapter(project_root, self.settings)
+                elif kind is AdapterKind.SURFACE_MAPS:
+                    from orchestrator.adapters.matfuse.runner import MatFuseAdapter
+                    adapter = MatFuseAdapter(project_root, self.settings)
                 elif kind is AdapterKind.H3_CANDIDATE:
                     from orchestrator.adapters.minimax_h3 import MinimaxH3Adapter
                     adapter = MinimaxH3Adapter(project_root, effective_h3_settings(self.settings))
@@ -1840,7 +1979,10 @@ class _DefaultRuntime:
                              execution_slot=GpuExecutionSlot(repo_root))
             queue = JobQueue(root, queue_settings, lease, ProjectStore(root), nvml=self._nvml,
                              host=SystemHostResources(), quarantine=ProjectQuarantine(root),
-                             attempt_limit=1 if kind is AdapterKind.AUDIO_REVIEW else None)
+                             attempt_limit=1 if kind is AdapterKind.AUDIO_REVIEW or kind in {
+                                 AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH,
+                                 AdapterKind.PROP_TURNTABLE, AdapterKind.SURFACE_MAPS,
+                             } else None)
             self._queues[key] = queue
             return queue
 

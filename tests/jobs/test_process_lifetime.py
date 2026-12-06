@@ -1,0 +1,98 @@
+"""Process lifetime guard tests use sleeping Python children only; no runtime or GPU."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import psutil
+import pytest
+
+from orchestrator.jobs import process_lifetime
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_assign_failure_warns_and_does_not_fail_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FailedAssignmentApi:
+        closed: list[object] = []
+
+        def create_job(self) -> object:
+            return 42
+
+        def set_kill_on_close(self, job: object) -> bool:
+            return True
+
+        def assign_current_process(self, job: object) -> bool:
+            return 0
+
+        def close_handle(self, handle: object) -> None:
+            self.closed.append(handle)
+
+    api = FailedAssignmentApi()
+    monkeypatch.setattr(process_lifetime, "_IS_WINDOWS", True)
+    monkeypatch.setattr(process_lifetime, "_WindowsJobApi", lambda: api)
+    monkeypatch.setattr(process_lifetime, "_JOB_HANDLE", None)
+    monkeypatch.setattr(process_lifetime, "_SETUP_ATTEMPTED", False)
+
+    with caplog.at_level(logging.WARNING, logger="orchestrator.jobs.process_lifetime"):
+        assert process_lifetime.ensure_process_job_object() is False
+
+    assert api.closed == [42]
+    assert caplog.text.count("could not assign the orchestrator") == 1
+    assert "AssignProcessToJobObject" in caplog.text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects are platform-specific")
+def test_killing_parent_terminates_sleeping_child(tmp_path: Path) -> None:
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        "import subprocess, sys, time\n"
+        "from orchestrator.jobs.process_lifetime import ensure_process_job_object\n"
+        "if not ensure_process_job_object():\n"
+        "    raise SystemExit('could not install process Job Object')\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script)],
+        cwd=REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    child_pid: int | None = None
+    try:
+        assert parent.stdout is not None
+        line = parent.stdout.readline()
+        assert line, "parent exited without reporting the child PID"
+        child_pid = int(line.strip())
+        assert psutil.pid_exists(child_pid)
+
+        parent.kill()
+        parent.wait(timeout=5)
+
+        deadline = time.monotonic() + 5
+        while psutil.pid_exists(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not psutil.pid_exists(child_pid), "child survived its parent's Job Object handle"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        if child_pid is not None and psutil.pid_exists(child_pid):
+            try:
+                psutil.Process(child_pid).kill()
+            except psutil.NoSuchProcess:
+                pass
+        if parent.stdout is not None:
+            parent.stdout.close()

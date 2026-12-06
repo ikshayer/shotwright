@@ -96,6 +96,25 @@ and the horror craft guidance (`horror-direction`, `cinematography`, `sound-desi
 
 Run the tests with `pytest`.
 
+### Props
+
+Set props are generated rather than modelled, one reviewed GPU job at a time. Each step
+writes an immutable receipt, and the agent inspects the result before paying for the next:
+
+```mermaid
+flowchart LR
+    A["generate_prop_reference<br/>Z-Image photo"] -->|inspect image| B["generate_prop_mesh<br/>TRELLIS.2 GLB"]
+    B --> C["render_prop_turntable<br/>four views in Blender"]
+    C -->|choose front, measure size| D["register_prop<br/>model Asset"]
+    D --> E["placement in the scene"]
+    F["generate_surface_maps<br/>MatFuse material"] -.->|optional surface detail| E
+```
+
+TRELLIS runs in its own managed ComfyUI with hash-pinned weights and custom nodes, and
+MatFuse runs under its own interpreter; both are configured in the `[trellis]` and
+`[matfuse]` settings sections and checked by `doctor`. The practical guidance and measured
+timings are in the `scene-realism` reference.
+
 ## Layout
 
 | Path | What lives there |
@@ -103,7 +122,7 @@ Run the tests with `pytest`.
 | `orchestrator/api` | FastAPI app, route table, CLI, generated tool manifest |
 | `orchestrator/domain` | Entities and invariants: projects, episodes, shots, scenes, assets |
 | `orchestrator/service` | Business logic: scripts, dependencies, sourcing, credits, H3, compose |
-| `orchestrator/adapters` | External tools: `blender`, `comfyui` (images and Stable Audio 3 Medium), `minimax_h3`, `tts`, `audiopost`, `perfedit`, `postprofile`, `timeline`, `export`, `assets`, `freesound` |
+| `orchestrator/adapters` | External tools: `blender`, `comfyui` (images, TRELLIS.2 meshes and Stable Audio 3 Medium), `matfuse`, `minimax_h3`, `tts`, `audiopost`, `perfedit`, `postprofile`, `timeline`, `export`, `assets`, `freesound` |
 | `orchestrator/adapters/qwen` | Local Qwen2.5-Omni review helper, standalone and advisory-only |
 | `orchestrator/jobs` | Job queue and journal |
 | `orchestrator/store` | On-disk project store |

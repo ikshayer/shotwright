@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-import struct
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
-from orchestrator.domain.entities import Asset, VoiceConsent
+from orchestrator.adapters.assets.gltf import GltfError, MAX_GLB_BYTES, inspect_glb
+from orchestrator.domain.entities import Asset, ModelFrame, VoiceConsent
 from orchestrator.platform.containment import (
     MediaKind,
     ProjectRoot,
@@ -29,8 +28,6 @@ class AssetRegistrationInvalid(ValueError):
 
 
 _ASSET_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_GLB_MAGIC = b"glTF"
-_GLB_JSON_CHUNK = 0x4E4F534A
 _ASSET_TYPES_BY_MEDIA_KIND: dict[MediaKind, frozenset[str]] = {
     "model": frozenset({"model"}),
     "image": frozenset({"texture", "hdri", "reference", "image"}),
@@ -106,43 +103,139 @@ def register_asset(
     root = store._root
 
     with _open_source(source) as stream, store.command():
-        try:
-            current, token = store.load_with_version(Asset, selected_id)
-        except RecordNotFound:
-            pass
-        else:
-            raise VersionConflict(
-                f"assets/registry/{selected_id}", expected_version, token, current
-            )
+        _require_new_asset(store, selected_id, expected_version)
         if root.resolve(relative_path).exists():
             raise AssetRegistrationInvalid(
                 f"asset destination already exists without a registry record: {relative_path}"
             )
         stream.seek(0)
         root.write_stream(relative_path, stream)
-        checksum = _sha256(root, relative_path)
-        record = Asset(
+        return register_asset_record(
+            store,
+            file_path=relative_path,
             asset_id=selected_id,
-            type=declared_type,
+            asset_type=declared_type,
             generated=generated,
             source_url=clean_source_url or None,
-            provider=provider.strip() if isinstance(provider, str) and provider.strip() else None,
+            provider=provider,
             license=clean_license,
-            model_or_voice_license=(
-                model_or_voice_license.strip()
-                if isinstance(model_or_voice_license, str) and model_or_voice_license.strip()
-                else None
-            ),
-            file_path=relative_path,
-            checksum=checksum,
-            attribution=attribution.strip() if isinstance(attribution, str) and attribution.strip() else None,
+            model_or_voice_license=model_or_voice_license,
+            attribution=attribution,
             attribution_surface_required=attribution_surface_required,
-            reuse_scope=reuse_scope.strip(),
+            reuse_scope=reuse_scope,
+            expected_version=expected_version,
             voice_consent=voice_consent,
             voice_consent_basis=clean_basis,
         )
-        store.save(record, expected_version=expected_version)
-        return record
+
+
+def register_asset_record(
+    store: ProjectStore,
+    *,
+    file_path: str,
+    asset_id: str,
+    asset_type: str,
+    generated: bool,
+    license: str,
+    provider: str | None = None,
+    source_url: str | None = None,
+    model_or_voice_license: str | None = None,
+    attribution: str | None = None,
+    attribution_surface_required: bool = False,
+    reuse_scope: str = "project",
+    expected_version: int = 0,
+    expected_checksum: str | None = None,
+    model_frame: ModelFrame | None = None,
+    voice_consent: VoiceConsent | None = None,
+    voice_consent_basis: str | None = None,
+) -> Asset:
+    """Record an already staged, contained asset inside the caller's command.
+
+    The caller writes ``file_path`` through ``ProjectRoot`` before calling this
+    primitive. It rechecks the path, checksum and id while the existing
+    ``store.command()`` is active, then saves only the Asset record. It never opens
+    another command, which lets a service persist the Asset and its receipt in a
+    deliberate order.
+    """
+    if type(expected_version) is not int or expected_version != 0:
+        raise AssetRegistrationInvalid("a new asset requires expected_version=0")
+    if not _ASSET_ID.fullmatch(asset_id):
+        raise AssetRegistrationInvalid("asset_id must match [A-Za-z0-9_-]{1,64}")
+    if not isinstance(asset_type, str) or not asset_type.strip():
+        raise AssetRegistrationInvalid("asset type must not be empty")
+    if type(generated) is not bool:
+        raise AssetRegistrationInvalid("generated must be a boolean")
+    clean_type = asset_type.strip()
+    clean_license = license.strip() if isinstance(license, str) else ""
+    clean_source_url = source_url.strip() if isinstance(source_url, str) else ""
+    clean_provider = provider.strip() if isinstance(provider, str) else ""
+    clean_model_license = (
+        model_or_voice_license.strip()
+        if isinstance(model_or_voice_license, str)
+        else ""
+    )
+    clean_attribution = attribution.strip() if isinstance(attribution, str) else ""
+    clean_scope = reuse_scope.strip() if isinstance(reuse_scope, str) else ""
+    if not clean_license:
+        raise AssetRegistrationInvalid("license is required to record the asset's reuse right")
+    if not clean_scope:
+        raise AssetRegistrationInvalid("reuse_scope must not be empty")
+    if not generated and not clean_source_url and voice_consent != "creator_own_voice":
+        raise AssetRegistrationInvalid(
+            "source_url is required for externally sourced assets; set generated=true "
+            "for a locally generated asset"
+        )
+    clean_basis = _validate_voice_consent(clean_type, voice_consent, voice_consent_basis)
+    if model_frame is not None and clean_type != "model":
+        raise AssetRegistrationInvalid("model_frame applies only to a model asset")
+    active_roots = getattr(ProjectStore._commands_local, "roots", set())
+    if store._root.path.resolve() not in active_roots:
+        raise AssetRegistrationInvalid("register_asset_record must run inside store.command()")
+    if not isinstance(file_path, str) or not file_path:
+        raise AssetRegistrationInvalid("file_path must be a nonempty project-relative path")
+    path = store._root.resolve(file_path)
+    lexical_path = store._root.path / file_path
+    if lexical_path.is_symlink() or path.is_symlink() or not path.is_file():
+        raise AssetRegistrationInvalid("staged asset must be a regular non-symlink file")
+    if clean_type == "model" and path.suffix.lower() == ".glb":
+        try:
+            inspect_glb(path, require_mesh_texture=model_frame is not None)
+        except GltfError as exc:
+            raise AssetRegistrationInvalid(f"staged model GLB is invalid: {exc}") from exc
+    checksum = _sha256(store._root, file_path)
+    if expected_checksum is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_checksum):
+            raise AssetRegistrationInvalid("expected_checksum must be a lowercase SHA-256 digest")
+        if checksum != expected_checksum:
+            raise AssetRegistrationInvalid("staged asset does not match expected_checksum")
+    _require_new_asset(store, asset_id, expected_version)
+    record = Asset(
+        asset_id=asset_id,
+        type=clean_type,
+        generated=generated,
+        source_url=clean_source_url or None,
+        provider=clean_provider or None,
+        license=clean_license,
+        model_or_voice_license=clean_model_license or None,
+        file_path=file_path,
+        checksum=checksum,
+        attribution=clean_attribution or None,
+        attribution_surface_required=attribution_surface_required,
+        reuse_scope=clean_scope,
+        voice_consent=voice_consent,
+        voice_consent_basis=clean_basis,
+        model_frame=model_frame,
+    )
+    store.save(record, expected_version=expected_version)
+    return record
+
+
+def _require_new_asset(store: ProjectStore, asset_id: str, expected_version: int) -> None:
+    try:
+        current, token = store.load_with_version(Asset, asset_id)
+    except RecordNotFound:
+        return
+    raise VersionConflict(f"assets/registry/{asset_id}", expected_version, token, current)
 
 
 def _validate_voice_consent(
@@ -221,48 +314,19 @@ def _validate_format(
     upload = validate_upload(filename, head, size, limits)
     if upload.kind != "model":
         return upload.kind
-
+    if size > MAX_GLB_BYTES:
+        raise UploadRejected(
+            f"Asset {filename!r} exceeds the {MAX_GLB_BYTES}-byte GLB structural limit"
+        )
     try:
-        header = stream.read(12)
-        if len(header) != 12:
-            raise ValueError("GLB header is truncated")
-        magic, version, total_length = struct.unpack("<4sII", header)
-        if magic != _GLB_MAGIC:
-            raise ValueError("GLB magic bytes are missing")
-        if version != 2:
-            raise ValueError(f"GLB version {version} is unsupported; expected 2")
-        if total_length != size:
-            raise ValueError("GLB declared length does not match the file size")
-        chunk_header = stream.read(8)
-        if len(chunk_header) != 8:
-            raise ValueError("GLB JSON chunk header is truncated")
-        chunk_length, chunk_type = struct.unpack("<II", chunk_header)
-        if chunk_type != _GLB_JSON_CHUNK or chunk_length > size - 20:
-            raise ValueError("GLB JSON chunk is missing or malformed")
-        raw_json = stream.read(chunk_length)
-        if len(raw_json) != chunk_length:
-            raise ValueError("GLB JSON chunk is truncated")
-        document = json.loads(raw_json.decode("utf-8").rstrip("\x00 \t\r\n"))
-    except (UnicodeDecodeError, json.JSONDecodeError, OSError, struct.error, ValueError) as exc:
+        raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise GltfError("GLB stream length changed during validation")
+        inspect_glb(raw, max_bytes=MAX_GLB_BYTES, require_mesh_texture=False)
+    except (GltfError, OSError, ValueError) as exc:
         raise UploadRejected(f"Asset {filename!r} is not a valid glTF 2.0 file: {exc}") from exc
     finally:
         stream.seek(0)
-
-    if not isinstance(document, dict) or not isinstance(document.get("asset"), dict):
-        raise UploadRejected(f"Asset {filename!r} has no glTF asset declaration")
-    if document["asset"].get("version") != "2.0":
-        raise UploadRejected(f"Asset {filename!r} must declare glTF version 2.0")
-    for category in ("buffers", "images"):
-        resources = document.get(category, [])
-        if not isinstance(resources, list):
-            raise UploadRejected(f"Asset {filename!r} has malformed {category}")
-        for resource in resources:
-            uri = resource.get("uri") if isinstance(resource, dict) else None
-            if uri is not None and (not isinstance(uri, str) or not uri.lower().startswith("data:")):
-                raise UploadRejected(
-                    f"Asset {filename!r} references an external {category} URI; "
-                    "register a self-contained glTF or GLB"
-                )
     return upload.kind
 
 

@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import math
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from enum import StrEnum
+from dataclasses import dataclass, fields, is_dataclass
+from enum import Enum, StrEnum
 from fractions import Fraction
-from typing import Any, Protocol
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel
 
 from orchestrator.adapters.blender.runner import RenderRequest
 from orchestrator.adapters.comfyui.workflow import ImageRequest
@@ -35,13 +41,27 @@ from orchestrator.domain.state import (
     TransitionError,
     check_transition,
 )
-from orchestrator.jobs.journal import append_job, read_job
+from orchestrator.jobs.journal import (
+    JOB_DIRECTORY,
+    append_job,
+    job_record_lock,
+    read_job,
+    read_job_records,
+)
+from orchestrator.jobs.lease import (
+    current_process_identity,
+    process_identity_status,
+    reclaim_stale_gpu_lease,
+)
 from orchestrator.jobs.queue import JobQueue
+from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
 from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import camera_profile_for_render, compose_degrade_request
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class AdapterKind(StrEnum):
@@ -57,6 +77,10 @@ class AdapterKind(StrEnum):
     PERFORMANCE_EDIT = "performance_edit"
     ASSEMBLE = "cut_assembly"
     AUDIO_REVIEW = "qwen_audio_review"
+    PROP_REFERENCE = "prop_reference"
+    PROP_MESH = "prop_mesh"
+    PROP_TURNTABLE = "prop_turntable"
+    SURFACE_MAPS = "surface_maps"
 
 
 #: Kinds that never take the GPU lease: they pass CPU admission and run outside the GPU lock.
@@ -69,6 +93,8 @@ _GPU_KINDS = frozenset({
     AdapterKind.RENDER, AdapterKind.GENERATE, AdapterKind.H3_CANDIDATE,
     AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
     AdapterKind.GENERATE_AUDIO,
+    AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH, AdapterKind.PROP_TURNTABLE,
+    AdapterKind.SURFACE_MAPS,
 })
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
@@ -83,6 +109,11 @@ _TAKE_KINDS = frozenset({
     AdapterKind.PERFORMANCE_EDIT,
     AdapterKind.GENERATE_AUDIO,
 })
+_PROP_KINDS = frozenset({
+    AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH, AdapterKind.PROP_TURNTABLE,
+    AdapterKind.SURFACE_MAPS,
+})
+_PROP_ASSET_KINDS = frozenset({AdapterKind.PROP_REFERENCE, AdapterKind.SURFACE_MAPS})
 
 
 @dataclass(frozen=True)
@@ -95,6 +126,7 @@ class AdapterRequest:
     required_vram_gb: float = 0.0
     required_ram_gb: float = 0.0
     required_disk_gb: float = 0.0
+    binding: Literal["shot", "project"] = "shot"
 
     @property
     def is_analog_degrade(self) -> bool:
@@ -175,6 +207,30 @@ class _AdapterShim:
                 request, job, queue=queue,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
             )
+        if self.kind in _PROP_KINDS:
+            prop_request = _payload_body(payload)
+            cancel = self.cancel_check or _cancel_callback(request.payload)
+            if self.kind is AdapterKind.PROP_REFERENCE:
+                image_request = getattr(prop_request, "image_request", None)
+                if image_request is None:
+                    raise JobError(JobErrorKind.INVALID_MANIFEST,
+                                   "prop reference payload has no PropImageRequest")
+                result = self.adapter.generate_managed(image_request, job, queue=queue, cancel=cancel)
+                if not result.image_paths:
+                    raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                                   "ComfyUI returned no prop reference image")
+                return AdapterResult(artifact_path=result.image_paths[0], value=result)
+            if self.kind is AdapterKind.PROP_TURNTABLE:
+                result = self.adapter.render_turntable_managed(
+                    prop_request, job, queue=queue, cancel=cancel,
+                )
+                return AdapterResult(artifact_path=result.image_path, value=result)
+            result = self.adapter.invoke(prop_request, job, queue=queue, cancel=cancel)
+            artifact = (
+                result.mesh_path if self.kind is AdapterKind.PROP_MESH
+                else result.result_path
+            )
+            return AdapterResult(artifact_path=artifact, value=result)
         if isinstance(payload, dict):
             payload = payload.get("request", payload)
         if self.kind is AdapterKind.SCENE:
@@ -196,7 +252,7 @@ class _AdapterShim:
             else:
                 artifact = result.frame_paths[0] if result.frame_paths else result.blend_path
         elif self.kind is AdapterKind.GENERATE:
-            result = self.adapter.generate(
+            result = self.adapter.generate_managed(
                 ImageRequest.model_validate(payload), job, queue=queue,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
             )
@@ -234,6 +290,7 @@ class JobRunner:
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.store_for, self.settings = store_for, settings
         self.queue_for, self.adapters, self.clock = queue_for, adapters, clock
+        self.owner_pid, self.owner_create_time = current_process_identity()
         self._condition = threading.Condition()
         self._pending: deque[tuple[str, AdapterRequest, Job]] = deque()
         self._cancelled: set[tuple[str, str]] = set()
@@ -241,21 +298,154 @@ class JobRunner:
         self._finalizing: set[tuple[str, str]] = set()
         self._active: dict[tuple[str, str], AdapterRequest] = {}
         self._project_locks: dict[str, threading.Lock] = {}
+        self._reconcile_lock = threading.Lock()
+        self._reconciled_projects: set[str] = set()
         self._closed = False
+        self._closing = False
+        self._shutdown_lock = threading.Lock()
+        self._adapters_closed = False
         self._gpu_lock = threading.Lock()
         self._worker = threading.Thread(target=self._dispatch, name="adapter-job-runner", daemon=True)
         self._worker.start()
 
+    def ensure_project_reconciled(self, project_id: str, *, store: ProjectStore | None = None) -> None:
+        """Reconcile a project once when this service process first encounters it."""
+        # Lock-free fast path: once a project is reconciled, never wait behind another
+        # project's reconciliation (the HTTP event loop reaches this through `invoke`).
+        if project_id in self._reconciled_projects:
+            return
+        with self._reconcile_lock:
+            if project_id in self._reconciled_projects:
+                return
+            self.reconcile_project(project_id, store=store)
+            self._reconciled_projects.add(project_id)
+
+    def reconcile_project(
+        self,
+        project_id: str,
+        *,
+        store: ProjectStore | None = None,
+    ) -> dict[str, Any]:
+        """Fail jobs owned by a provably dead process and safely clean its runtimes."""
+        from orchestrator.domain.entities import Job
+
+        project_store = store or self.store_for(project_id)
+        root = project_store._root
+        report: dict[str, Any] = {
+            "project_id": project_id,
+            "failed_jobs": [],
+            "protected_jobs": [],
+            "runtime_removed": [],
+            "runtime_skipped": [],
+            "stale_gpu_lease_released": False,
+            "errors": [],
+        }
+        jobs_path = root.resolve(JOB_DIRECTORY)
+        if jobs_path.is_dir():
+            job_ids = {path.stem for path in jobs_path.glob("*.json")}
+            job_ids.update(path.stem for path in jobs_path.glob("*.jsonl"))
+            snapshots = read_job_records(root, sorted(job_ids))
+            for record in snapshots:
+                try:
+                    job = Job.model_validate(record)
+                except Exception as exc:  # noqa: BLE001 - malformed legacy rows are reported without mutation.
+                    report["errors"].append({
+                        "job_id": str(record.get("job_id", "unknown")),
+                        "message": f"job snapshot could not be validated: {type(exc).__name__}: {exc}",
+                    })
+                    continue
+                if job.state not in {"queued", "running"}:
+                    continue
+                with job_record_lock(root, job.job_id):
+                    latest = read_job(root, job.job_id)
+                    if latest is None:
+                        continue
+                    job = Job.model_validate(latest)
+                    if job.state not in {"queued", "running"}:
+                        continue
+                    owner_pid = latest.get("owner_pid")
+                    owner_create_time = latest.get("owner_create_time")
+                    owner_state = process_identity_status(owner_pid, owner_create_time)
+                    if owner_state != "dead":
+                        reason = (
+                            "owner process is alive" if owner_state == "alive"
+                            else "owner identity is missing or cannot be verified"
+                        )
+                        protected = {
+                            "job_id": job.job_id,
+                            "state": job.state,
+                            "owner_pid": owner_pid,
+                            "owner_create_time": owner_create_time,
+                            "reason": reason,
+                        }
+                        report["protected_jobs"].append(protected)
+                        _LOGGER.warning("leaving job %s %s during reconciliation: %s",
+                                        job.job_id, job.state, reason)
+                        continue
+
+                    error = JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"owning orchestrator process PID {owner_pid} created at "
+                        f"{owner_create_time} is dead; the in-flight job was reconciled as failed",
+                        job_id=job.job_id,
+                        shot_id=job.shot_id,
+                        run_id=job.run_id,
+                    )
+                    try:
+                        saved_request = _read_recovery_request(root, job.job_id)
+                        recovered_request = _restore_adapter_request(saved_request)
+                        self._persist_recovered_terminal(
+                            project_store, job, recovered_request, error,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - the failed job must retain the recovery defect.
+                        detail = f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
+                        error.message = f"{error.message}; {detail}"
+                        error.args = (error.message,)
+                        report["errors"].append({"job_id": job.job_id, "message": detail})
+                    for note in getattr(error, "__notes__", ()):
+                        report["errors"].append({"job_id": job.job_id, "message": note})
+
+                    _apply_job_failure(job, error, self.settings)
+                    append_job(root, job, lock_held=True)
+                    report["failed_jobs"].append({
+                        "job_id": job.job_id,
+                        "error_kind": error.kind.value,
+                        "owner_pid": owner_pid,
+                        "owner_create_time": owner_create_time,
+                    })
+
+        runtime_report = cleanup_orphan_runtimes(root)
+        report["runtime_removed"] = runtime_report["removed"]
+        report["runtime_skipped"] = runtime_report["skipped"]
+        try:
+            report["stale_gpu_lease_released"] = reclaim_stale_gpu_lease(root)
+        except Exception as exc:  # noqa: BLE001 - report the exact lease failure to the operator.
+            report["errors"].append({
+                "resource": "gpu_lease",
+                "message": f"stale lease check failed: {type(exc).__name__}: {exc}",
+            })
+        return report
+
     def submit(self, project_id: str, request: AdapterRequest) -> Job:
-        if self._closed:
+        with self._condition:
+            closing = self._closed or self._closing
+        if closing:
             raise RuntimeError("job runner is closed")
         request = AdapterRequest(
             kind=AdapterKind(request.kind), payload=request.payload,
             record_id=request.record_id, record_version=request.record_version,
             episode_id=request.episode_id, required_vram_gb=request.required_vram_gb,
             required_ram_gb=request.required_ram_gb, required_disk_gb=request.required_disk_gb,
+            binding=request.binding,
         )
+        if request.binding not in {"shot", "project"}:
+            raise ValueError("AdapterRequest.binding must be 'shot' or 'project'")
+        if request.binding == "project" and request.kind not in _PROP_KINDS:
+            raise ValueError("project binding is supported only for prop-generation jobs")
+        if request.binding == "shot" and request.kind in _PROP_KINDS:
+            raise ValueError("prop-generation jobs require binding='project'")
         store = self.store_for(project_id)
+        self.ensure_project_reconciled(project_id, store=store)
         if request.kind is AdapterKind.DEGRADE:
             from orchestrator.service.dependencies import _pending_error
 
@@ -271,6 +461,7 @@ class JobRunner:
                 record_id=episode_id,
                 record_version=request.record_version,
                 episode_id=episode_id,
+                binding=request.binding,
                 required_vram_gb=request.required_vram_gb,
                 required_ram_gb=request.required_ram_gb,
                 required_disk_gb=request.required_disk_gb,
@@ -318,6 +509,7 @@ class JobRunner:
                 record_id=request.record_id,
                 record_version=degradation.shot_version,
                 episode_id=episode_id,
+                binding=request.binding,
                 required_vram_gb=request.required_vram_gb,
                 required_ram_gb=request.required_ram_gb,
                 required_disk_gb=request.required_disk_gb,
@@ -327,7 +519,32 @@ class JobRunner:
                 from orchestrator.service.dependencies import _pending_error
 
                 _pending_error(store)
-            if request.kind is AdapterKind.AUDIO_REVIEW:
+            if request.binding == "project":
+                if request.record_version != 0 or request.episode_id is not None:
+                    raise ValueError("project-bound prop jobs use record_version=0 and no episode_id")
+                from orchestrator.domain.entities import Asset, GenerationRun
+
+                target_type = Asset if request.kind in _PROP_ASSET_KINDS else GenerationRun
+                try:
+                    existing_target = store.load(target_type, request.record_id)
+                except RecordNotFound:
+                    existing_target = None
+                if existing_target is not None:
+                    target_path = (
+                        "assets/registry" if target_type is Asset else "generations"
+                    )
+                    raise VersionConflict(
+                        f"{target_path}/{request.record_id}", 0, 1, existing_target,
+                    )
+                job = Job(
+                    job_id=uuid.uuid4().hex, type=request.kind.value,
+                    required_vram_gb=request.required_vram_gb,
+                    required_ram_gb=request.required_ram_gb,
+                    required_disk_gb=request.required_disk_gb,
+                    shot_id=None, episode_id=None, target_id=request.record_id,
+                    run_id=_job_run_id(request),
+                )
+            elif request.kind is AdapterKind.AUDIO_REVIEW:
                 payload = request.payload
                 audio_review_id = payload["audio_review_id"]
                 job = Job(
@@ -396,6 +613,8 @@ class JobRunner:
                     shot_id=request.record_id, episode_id=episode_id,
                     run_id=_job_run_id(request),
                 )
+            job.owner_pid = self.owner_pid
+            job.owner_create_time = self.owner_create_time
             # Admission refusal is part of submit's synchronous contract. The id is
             # not persisted or returned until preflight succeeds.
             queue = _kind_queue(self.queue_for, project_id, request.kind)
@@ -403,13 +622,26 @@ class JobRunner:
             preflight(job)
             root = store._root
             root.make_dir("state/jobs")
+            _write_recovery_request(root, job.job_id, request)
             append_job(root, job)
         with self._condition:
+            if self._closing or self._closed:
+                job.state = "cancelled"
+                job.error_kind = JobErrorKind.CANCELLED.value
+                append_job(root, job)
+                self._condition.notify_all()
+                raise RuntimeError("job runner is shutting down; submission was cancelled")
             self._pending.append((project_id, request, job))
             self._condition.notify_all()
         return job
 
-    def cancel(self, project_id: str, job_id: str) -> Job:
+    def cancel(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        wait_timeout: float | None = None,
+    ) -> Job:
         store = self.store_for(project_id)
         root = store._root
         key = (project_id, job_id)
@@ -429,6 +661,7 @@ class JobRunner:
                 active_request = self._active.get(key)
                 if active_request is not None and (
                     active_request.kind is AdapterKind.ASSEMBLE or active_request.is_analog_degrade
+                    or active_request.kind in _PROP_KINDS
                 ):
                     # These adapters stop and join their native processes before
                     # returning. Leave the journal nonterminal until they finish.
@@ -439,9 +672,13 @@ class JobRunner:
                     append_job(root, job)
                 self._condition.notify_all()
         if wait_for_adapter_stop:
+            deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
             with self._condition:
                 while key in self._active:
-                    self._condition.wait()
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        break
+                    self._condition.wait(remaining)
             record = read_job(root, job_id)
             if record is None:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
@@ -468,14 +705,106 @@ class JobRunner:
         return Job.model_validate(record)
 
     def close(self) -> None:
-        self.drain()
-        with self._condition:
-            if self._closed:
+        """Drain submitted work, then synchronously close every registered adapter."""
+        with self._shutdown_lock:
+            if self._adapters_closed:
                 return
+            with self._condition:
+                self._closing = True
+            self.drain()
+            self._stop_dispatcher()
+            try:
+                self.adapters.close()
+            finally:
+                self._adapters_closed = True
+
+    def shutdown(
+        self,
+        *,
+        timeout_seconds: float = 10.0,
+        adapter_close_timeout_seconds: float = 10.0,
+    ) -> None:
+        """Cancel outstanding work, wait only for a bounded period, then close adapters.
+
+        Adapter close runs in a daemon helper after the cancellation window. That gives
+        native workers a chance to stop cleanly without making server shutdown wait
+        forever; the Windows kill-on-close Job Object is the final child-process guard.
+        """
+        if (
+            not math.isfinite(timeout_seconds)
+            or not math.isfinite(adapter_close_timeout_seconds)
+            or timeout_seconds < 0
+            or adapter_close_timeout_seconds < 0
+        ):
+            raise ValueError("shutdown timeouts must be finite and nonnegative")
+        with self._shutdown_lock:
+            if self._adapters_closed:
+                return
+            with self._condition:
+                self._closing = True
+                jobs = {
+                    (project_id, job.job_id)
+                    for project_id, _, job in self._pending
+                } | set(self._active)
+
+            first_error: Exception | None = None
+            for project_id, job_id in sorted(jobs):
+                try:
+                    self.cancel(project_id, job_id, wait_timeout=0.0)
+                except Exception as exc:  # noqa: BLE001 - attempt every cancellation and still close adapters.
+                    first_error = first_error or exc
+                    _LOGGER.warning(
+                        "could not request cancellation of job %s during shutdown: %s",
+                        job_id,
+                        exc,
+                    )
+
+            deadline = time.monotonic() + timeout_seconds
+            with self._condition:
+                while self._pending or self._active:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _LOGGER.warning(
+                            "job runner shutdown wait expired with %d pending and %d active jobs",
+                            len(self._pending),
+                            len(self._active),
+                        )
+                        break
+                    self._condition.wait(remaining)
+
+            self._stop_dispatcher(join_timeout=1.0)
+            close_errors: list[Exception] = []
+
+            def close_adapters() -> None:
+                try:
+                    self.adapters.close()
+                except Exception as exc:  # noqa: BLE001 - retain close failure for the caller.
+                    close_errors.append(exc)
+
+            close_thread = threading.Thread(
+                target=close_adapters,
+                name="adapter-registry-close",
+                daemon=True,
+            )
+            close_thread.start()
+            close_thread.join(adapter_close_timeout_seconds)
+            self._adapters_closed = True
+            if close_thread.is_alive():
+                _LOGGER.warning(
+                    "adapter close did not finish within %.1f seconds; remaining child-process "
+                    "termination depends on the platform process lifetime guard",
+                    adapter_close_timeout_seconds,
+                )
+            elif close_errors:
+                first_error = first_error or close_errors[0]
+            if first_error is not None:
+                raise first_error
+
+    def _stop_dispatcher(self, *, join_timeout: float | None = None) -> None:
+        with self._condition:
             self._closed = True
             self._condition.notify_all()
-        self._worker.join()
-        self.adapters.close()
+        self._worker.join(timeout=join_timeout)
 
     def _dispatch(self) -> None:
         while True:
@@ -520,7 +849,7 @@ class JobRunner:
                         JobErrorKind.CANCELLED, "job cancelled before adapter start", active
                     )
                 try:
-                    if (request.kind not in _SIDECAR_KINDS
+                    if (request.binding == "shot" and request.kind not in _SIDECAR_KINDS
                             and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}):
                         _begin_shot_work(store, request, active)
                     if callable(set_cancel_check):
@@ -529,22 +858,19 @@ class JobRunner:
                         # concurrent job on the same adapter cannot replace or clear it.
                         set_cancel_check(lambda: self._is_cancelled(key))
                     value = adapter.invoke(request, active, queue=queue)
-                    is_analog_degrade = request.is_analog_degrade
-                    if request.kind in _TAKE_KINDS or is_analog_degrade:
-                        # Decided before the queue or the CPU path journals "completed": a
-                        # cancel already recorded wins and skips registration; otherwise
-                        # the job is finalizing and a later cancel leaves it to complete. Done
-                        # any later, a cancel could land between the "completed" entry and
-                        # the decision, and the job would read completed with no receipt.
-                        with self._condition:
-                            if key in self._cancelled:
-                                target = "the degraded output" if is_analog_degrade else "its take"
-                                raise _job_error(JobErrorKind.CANCELLED,
-                                                 f"job cancelled before {target} was registered", active)
-                            # Only while the job is still the runner's: a watchdog may have
-                            # retired it already, and its cleanup would never discard the key.
-                            if key in self._active:
-                                self._finalizing.add(key)
+                    # The result is now ready to publish. Linearize it against cancel,
+                    # persist every receipt/ledger entry, then let the queue journal
+                    # completed. A restart can therefore never mistake an unpersisted
+                    # success for a completed job.
+                    with self._condition:
+                        if key in self._cancelled:
+                            raise _job_error(
+                                JobErrorKind.CANCELLED,
+                                "job cancelled before its result was registered",
+                                active,
+                            )
+                        if key in self._active:
+                            self._finalizing.add(key)
                     return value
                 except Exception as exc:
                     raise JobError.from_exception(
@@ -557,12 +883,18 @@ class JobRunner:
             if request.kind in _GPU_KINDS:
                 with self._gpu_lock:
                     previous_attempt_limit = queue.attempt_limit
-                    if request.kind is AdapterKind.GENERATE_AUDIO:
+                    if request.kind is AdapterKind.GENERATE_AUDIO or request.kind in _PROP_KINDS:
                         queue.attempt_limit = 1
                     try:
                         value = queue.run(
                             job, invoke_if_not_cancelled,
-                            startup_allowance_seconds=self._startup_allowance(request.kind),
+                            startup_allowance_seconds=self._startup_allowance(request.kind, request),
+                            on_success=lambda returned: self._persist_job_success(
+                                store, root, request, job, returned,
+                            ),
+                            # The failure path below writes terminal receipts first, then
+                            # journals failed/cancelled.
+                            journal_terminal=False,
                         )
                     finally:
                         queue.attempt_limit = previous_attempt_limit
@@ -576,27 +908,8 @@ class JobRunner:
                 queue._persist(job)
                 queue._transition(job, "running")
                 value = invoke_if_not_cancelled(job)
+                self._persist_job_success(store, root, request, job, value)
                 queue._transition(job, "completed")
-            if self._is_cancelled(key):
-                raise _job_error(JobErrorKind.CANCELLED, "job cancelled while adapter work was active", job)
-            result = value if isinstance(value, AdapterResult) else AdapterResult(
-                artifact_path=_artifact_path(request.kind, value, request.payload), value=value
-            )
-            if request.kind is AdapterKind.H3_CANDIDATE:
-                from orchestrator.service.minimax_h3 import persist_h3_candidate
-                persist_h3_candidate(store, job, result.value, request.payload["request"])
-            elif request.kind in _TAKE_KINDS:
-                persist_success = _take_persistence(request.kind)[0]
-                # The keep-or-cancel decision was made when the adapter returned (see
-                # invoke_if_not_cancelled); the job is finalizing, so persistence runs without
-                # the runner lock and a cancel arriving now leaves it to complete.
-                try:
-                    persist_success(store, job, result.value, request.payload["request"])
-                finally:
-                    with self._condition:
-                        self._finalizing.discard(key)
-            elif request.kind is not AdapterKind.AUDIO_REVIEW:
-                self._record_result(store, root, request, job, result)
         except JobError as exc:
             if request.kind is AdapterKind.AUDIO_REVIEW:
                 self._persist_audio_review_terminal(store, request, job, exc)
@@ -611,6 +924,11 @@ class JobRunner:
                 store, job, request,
                 status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc,
             )
+            if request.kind in _PROP_KINDS:
+                self._persist_prop_terminal(
+                    store, job, request, exc,
+                    status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed",
+                )
             pending_cascade_refusal = (
                 exc.kind is JobErrorKind.INVALID_MANIFEST
                 and exc.message.startswith("pending cascade plan(s)")
@@ -618,7 +936,8 @@ class JobRunner:
             if (exc.kind is not JobErrorKind.CANCELLED
                     and not pending_cascade_refusal
                     and request.kind not in _SIDECAR_KINDS
-                    and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}):
+                    and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+                    and request.kind not in _PROP_KINDS):
                 lifecycle_error = _fail_shot_after_job_error(store, request)
                 if lifecycle_error is not None:
                     exc.message = (
@@ -649,8 +968,12 @@ class JobRunner:
                 except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
                     exc.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
             self._persist_take_terminal(store, job, request, status="failed", error=exc)
+            if request.kind in _PROP_KINDS:
+                self._persist_prop_terminal(store, job, request, error,
+                                            status="failed")
             lifecycle_error = (None if request.kind in _SIDECAR_KINDS
                                or request.kind in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+                               or request.kind in _PROP_KINDS
                                else _fail_shot_after_job_error(store, request))
             if lifecycle_error is not None:
                 error.message = (
@@ -668,14 +991,48 @@ class JobRunner:
                 self._finalizing.discard(key)
                 self._condition.notify_all()
 
-    def _startup_allowance(self, kind: AdapterKind) -> float:
+    def _startup_allowance(self, kind: AdapterKind,
+                           request: AdapterRequest | None = None) -> float:
+        if kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
+            from orchestrator.adapters.comfyui.runner import (
+                COMFYUI_STARTUP_ALLOWANCE_SECONDS,
+                COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS,
+            )
+
+            body = _payload_body(request.payload) if request is not None else None
+            image_request = (_payload_value(body, "image_request")
+                             if kind is AdapterKind.PROP_REFERENCE else body)
+            family = _payload_value(image_request, "family")
+            if family == "z_image":
+                return COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
+            if family == "flux2_klein":
+                return COMFYUI_STARTUP_ALLOWANCE_SECONDS
         if kind is AdapterKind.TTS_INDEXTTS2:
             return self.settings.indextts2.startup_allowance_seconds
         if kind is AdapterKind.AUDIO_REVIEW:
             return self.settings.qwen_review.startup_allowance_seconds
         if kind is AdapterKind.GENERATE_AUDIO:
             return self.settings.stable_audio.startup_allowance_seconds
+        if kind is AdapterKind.PROP_MESH:
+            return self.settings.trellis.startup_allowance_seconds
         return self.settings.resources.startup_allowance_seconds
+
+    @staticmethod
+    def _persist_prop_terminal(
+        store: ProjectStore, job: Job, request: AdapterRequest, error: BaseException, *, status: str,
+    ) -> None:
+        """Record a failed/cancelled prop run without replacing the primary job error."""
+        if job.attempts < 1:
+            return
+        try:
+            from orchestrator.service.props import persist_prop_terminal
+
+            persist_prop_terminal(store, job, request, error, status=status)
+        except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
+            error.add_note(
+                f"prop terminal GenerationRun persistence failed: "
+                f"{type(receipt_error).__name__}: {receipt_error}"
+            )
 
     @staticmethod
     def _persist_audio_review_terminal(
@@ -719,6 +1076,62 @@ class JobRunner:
         except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
             error.add_note(f"take terminal GenerationRun persistence failed: "
                            f"{type(receipt_error).__name__}: {receipt_error}")
+
+    def _persist_recovered_terminal(
+        self,
+        store: ProjectStore,
+        job: Job,
+        request: AdapterRequest,
+        error: JobError,
+    ) -> None:
+        """Apply the same per-kind terminal path as an in-process worker failure."""
+        _validate_recovery_binding(job, request)
+        if request.kind is AdapterKind.AUDIO_REVIEW:
+            self._persist_audio_review_terminal(store, request, job, error)
+        if request.kind is AdapterKind.H3_CANDIDATE:
+            from orchestrator.service.minimax_h3 import persist_h3_terminal
+
+            persist_h3_terminal(store, job, request.payload["request"], status="failed")
+        self._persist_take_terminal(store, job, request, status="failed", error=error)
+        if request.kind in _PROP_KINDS:
+            self._persist_prop_terminal(store, job, request, error, status="failed")
+        if (request.kind not in _SIDECAR_KINDS
+                and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+                and request.kind not in _PROP_KINDS):
+            lifecycle_error = _fail_shot_after_job_error(store, request)
+            if lifecycle_error is not None:
+                error.message = (
+                    f"{error.message}; also failed to move the Shot from building to failed: "
+                    f"{lifecycle_error}"
+                )
+                error.args = (error.message,)
+
+    def _persist_job_success(
+        self,
+        store: ProjectStore,
+        root: ProjectRoot,
+        request: AdapterRequest,
+        job: Job,
+        value: Any,
+    ) -> None:
+        """Persist a result before the queue appends its completed snapshot."""
+        result = value if isinstance(value, AdapterResult) else AdapterResult(
+            artifact_path=_artifact_path(request.kind, value, request.payload),
+            value=value,
+        )
+        if request.kind is AdapterKind.H3_CANDIDATE:
+            from orchestrator.service.minimax_h3 import persist_h3_candidate
+
+            persist_h3_candidate(store, job, result.value, request.payload["request"])
+        elif request.kind in _TAKE_KINDS:
+            persist_success = _take_persistence(request.kind)[0]
+            persist_success(store, job, result.value, request.payload["request"])
+        elif request.kind in _PROP_KINDS:
+            from orchestrator.service.props import persist_prop_success
+
+            persist_prop_success(store, job, request, result.value)
+        elif request.kind is not AdapterKind.AUDIO_REVIEW:
+            self._record_result(store, root, request, job, result)
 
     def _record_result(self, store: ProjectStore, root: ProjectRoot, request: AdapterRequest,
                        job: Job, result: AdapterResult) -> None:
@@ -879,6 +1292,17 @@ def _job_run_id(request: AdapterRequest) -> str:
     ImageRequest from a pinned profile or passed an explicit request dict through.
     """
     payload = request.payload
+    if request.kind in _PROP_KINDS:
+        prop_request = _payload_body(payload)
+        if request.kind is AdapterKind.PROP_REFERENCE:
+            image_request = getattr(prop_request, "image_request", None)
+            run_id = getattr(image_request, "run_id", None)
+        elif request.kind is AdapterKind.PROP_TURNTABLE:
+            run_id = getattr(prop_request, "turntable_run_id", None)
+        else:
+            run_id = getattr(prop_request, "run_id", None)
+        if isinstance(run_id, str) and run_id.strip():
+            return run_id
     if isinstance(payload, (RenderRequest, DegradeRequest, ImageRequest)):
         return payload.run_id
     if request.kind in _SIDECAR_KINDS and isinstance(payload, dict):
@@ -1451,6 +1875,11 @@ def _job_error(kind: JobErrorKind, message: str, job: Job,
 
 
 def _persist_job(root: ProjectRoot, job: Job, error: JobError, settings: Settings) -> None:
+    _apply_job_failure(job, error, settings)
+    append_job(root, job)
+
+
+def _apply_job_failure(job: Job, error: JobError, settings: Settings) -> None:
     # A cancellation is not a failure. This fallback path previously wrote "failed" for
     # every error kind, so a job cancelled before its adapter started reported "failed"
     # and overwrote the "cancelled" state cancel() had already persisted. FR-27 keeps the
@@ -1465,4 +1894,166 @@ def _persist_job(root: ProjectRoot, job: Job, error: JobError, settings: Setting
     )
     for name, value in details.items():
         setattr(job, name, value)
-    append_job(root, job)
+
+
+def _write_recovery_request(root: ProjectRoot, job_id: str, request: AdapterRequest) -> None:
+    """Persist the typed request needed by the job's ordinary terminal hooks."""
+    root.make_dir(f"{JOB_DIRECTORY}/requests")
+    relative = f"{JOB_DIRECTORY}/requests/{job_id}.json"
+    record = {
+        "schema_version": 1,
+        "kind": request.kind.value,
+        "payload": _recovery_json_value(request.payload),
+        "record_id": request.record_id,
+        "record_version": request.record_version,
+        "episode_id": request.episode_id,
+        "required_vram_gb": request.required_vram_gb,
+        "required_ram_gb": request.required_ram_gb,
+        "required_disk_gb": request.required_disk_gb,
+        "binding": request.binding,
+    }
+    root.write_text(relative, json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+
+
+def _read_recovery_request(root: ProjectRoot, job_id: str) -> dict[str, Any]:
+    relative = f"{JOB_DIRECTORY}/requests/{job_id}.json"
+    record = json.loads(root.read_text(relative, encoding="utf-8"))
+    if not isinstance(record, dict) or record.get("schema_version") != 1:
+        raise ValueError("recovery request has an unsupported schema")
+    return record
+
+
+def _recovery_json_value(value: Any) -> Any:
+    """Convert only known request values; never silently drop execution inputs."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, SimpleNamespace):
+        return {key: _recovery_json_value(item) for key, item in vars(value).items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            item.name: _recovery_json_value(getattr(value, item.name))
+            for item in fields(value)
+            if item.name != "cancel_check"
+        }
+    if isinstance(value, Mapping):
+        return {
+            str(key): _recovery_json_value(item)
+            for key, item in value.items()
+            if key != "cancel_check"
+        }
+    if isinstance(value, (list, tuple)):
+        return [_recovery_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"unsupported recovery request value {type(value).__name__}")
+
+
+def _restore_adapter_request(record: dict[str, Any]) -> AdapterRequest:
+    """Rehydrate request models required by the existing per-kind terminal hooks."""
+    kind = AdapterKind(record["kind"])
+    payload = record["payload"]
+    if kind is not AdapterKind.AUDIO_REVIEW:
+        body = payload.get("request", payload) if isinstance(payload, dict) else payload
+        if isinstance(body, dict):
+            restored_body = _restore_request_body(kind, body)
+            if isinstance(payload, dict) and "request" in payload:
+                payload = dict(payload)
+                payload["request"] = restored_body
+            else:
+                payload = restored_body
+    return AdapterRequest(
+        kind=kind,
+        payload=payload,
+        record_id=record["record_id"],
+        record_version=record["record_version"],
+        episode_id=record.get("episode_id"),
+        required_vram_gb=record["required_vram_gb"],
+        required_ram_gb=record["required_ram_gb"],
+        required_disk_gb=record["required_disk_gb"],
+        binding=record["binding"],
+    )
+
+
+def _restore_request_body(kind: AdapterKind, body: dict[str, Any]) -> Any:
+    if kind is AdapterKind.H3_CANDIDATE:
+        from orchestrator.adapters.minimax_h3 import H3Request
+
+        return H3Request.model_validate(body)
+    if kind is AdapterKind.TTS_PIPER:
+        from orchestrator.adapters.tts import PiperRequest
+
+        return PiperRequest.model_validate(body)
+    if kind is AdapterKind.TTS_INDEXTTS2:
+        from orchestrator.adapters.tts import IndexTts2Request
+
+        return IndexTts2Request.model_validate(body)
+    if kind is AdapterKind.GENERATE_AUDIO:
+        from orchestrator.adapters.comfyui.audio_workflow import StableAudioRequest
+
+        return StableAudioRequest.model_validate(body)
+    if kind is AdapterKind.AUDIO_POST:
+        from orchestrator.adapters.audiopost import AudioPostRequest
+
+        return AudioPostRequest.model_validate(body)
+    if kind is AdapterKind.PERFORMANCE_EDIT:
+        from orchestrator.adapters.perfedit import PerformanceEditRequest
+
+        return PerformanceEditRequest.model_validate(body)
+    if kind is AdapterKind.PROP_REFERENCE:
+        from orchestrator.adapters.comfyui.workflow import PropImageRequest
+        from orchestrator.service.props import PropReferenceRequest
+
+        return PropReferenceRequest(
+            image_request=PropImageRequest.model_validate(body["image_request"]),
+            subject=body["subject"],
+            profile=body["profile"],
+            expected_version=body.get("expected_version", 0),
+        )
+    if kind is AdapterKind.PROP_MESH:
+        from orchestrator.adapters.comfyui.trellis_runner import TrellisMeshRequest
+
+        return TrellisMeshRequest(**body)
+    if kind is AdapterKind.PROP_TURNTABLE:
+        from orchestrator.adapters.blender.turntable import TurntableRequest
+
+        return TurntableRequest.model_validate(body)
+    if kind is AdapterKind.SURFACE_MAPS:
+        from orchestrator.adapters.matfuse.runner import MatFuseRequest
+
+        return MatFuseRequest(**body)
+    return body
+
+
+def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
+    """Keep the persisted terminal hook fenced to the original job identity."""
+    if job.type != request.kind.value:
+        raise ValueError(
+            f"recovery request kind {request.kind.value!r} does not match job type {job.type!r}"
+        )
+    if request.kind in _PROP_KINDS:
+        if (request.binding != "project" or request.record_id != job.target_id
+                or request.record_version != 0 or request.episode_id is not None):
+            raise ValueError("prop recovery request does not match the job's project binding")
+        expected_run_id = _job_run_id(request)
+    elif request.kind is AdapterKind.AUDIO_REVIEW:
+        review_id = request.payload.get("audio_review_id") if isinstance(request.payload, dict) else None
+        if (review_id != request.record_id or review_id != job.run_id
+                or request.episode_id != job.episode_id):
+            raise ValueError("audio-review recovery request does not match the job binding")
+        expected_run_id = review_id
+    elif request.kind is AdapterKind.ASSEMBLE:
+        if (request.record_id != job.episode_id or request.episode_id != job.episode_id
+                or request.binding != "shot"):
+            raise ValueError("assembly recovery request does not match the job's Episode binding")
+        expected_run_id = None
+    else:
+        if (request.binding != "shot" or request.record_id != job.shot_id
+                or request.episode_id != job.episode_id):
+            raise ValueError("shot recovery request does not match the job's Shot binding")
+        expected_run_id = _payload_value(_payload_body(request.payload), "run_id")
+    if expected_run_id is not None and expected_run_id != job.run_id:
+        raise ValueError("recovery request run_id does not match the job run_id")

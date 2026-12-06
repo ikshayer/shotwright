@@ -619,7 +619,15 @@ def revise_script(store: ProjectStore, revised: Script, *, expected_version: int
 
 
 def revise_location(store: ProjectStore, revised: Location, *, expected_version: int) -> tuple[str, ...]:
+    from orchestrator.service.props import validate_surface_detail
+
     with store.command():
+        _pending_error(store)
+        store.validate_revision(revised, expected_version=expected_version)
+        revised = store.validate_entity_payload(revised)
+        for placement in revised.placements:
+            if placement.surface_detail is not None:
+                validate_surface_detail(store, placement.surface_detail)
         return _revise(store, revised, expected_version, store.episode_directories())
 
 
@@ -1001,9 +1009,14 @@ def create_camera_profile(
 
 def create_location(store: ProjectStore, location: Location) -> Location:
     """Create a project-local Location record with placements at content version 1."""
+    from orchestrator.service.props import validate_surface_detail
+
     with store.command():
         location = store.validate_entity_payload(location)
         store.load(Project)
+        for placement in location.placements:
+            if placement.surface_detail is not None:
+                validate_surface_detail(store, placement.surface_detail)
         store.create(location)
         return location
 

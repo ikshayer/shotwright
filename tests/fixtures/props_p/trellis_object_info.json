@@ -1,0 +1,93 @@
+{
+  "Trellis2LoadImageWithTransparency_GGUF": {
+    "input": {
+      "required": {
+        "image": [["prop-reference.png"], {"image_upload": true}]
+      }
+    },
+    "output": ["IMAGE", "MASK", "IMAGE"]
+  },
+  "Trellis2PreProcessImage_GGUF": {
+    "input": {
+      "required": {
+        "image": ["IMAGE"],
+        "padding": ["INT", {"default": 0, "min": 0, "max": 1024}],
+        "remove_background": ["BOOLEAN", {"default": false}]
+      }
+    },
+    "output": ["IMAGE"]
+  },
+  "Trellis2LoadModel_GGUF": {
+    "input": {
+      "required": {
+        "modelname": [["TRELLIS.2-4B", "Pixal3D-GGUF"]],
+        "model_format": [["GGUF BF16", "GGUF Q8_0", "GGUF Q6_K", "GGUF Q5_K_M", "GGUF Q4_K_M"], {"default": "GGUF Q8_0"}],
+        "backend": [["flash_attn", "xformers", "sdpa", "flash_attn_3"], {"default": "xformers"}],
+        "device": [["cpu", "cuda"], {"default": "cuda"}],
+        "low_vram": ["BOOLEAN", {"default": true}],
+        "keep_models_loaded": ["BOOLEAN", {"default": true}]
+      }
+    },
+    "output": ["TRELLIS2PIPELINE"]
+  },
+  "Trellis2MeshWithVoxelGenerator_GGUF": {
+    "input": {
+      "required": {
+        "pipeline": ["TRELLIS2PIPELINE"],
+        "image": ["IMAGE"],
+        "seed": ["INT", {"default": 0, "min": 0, "max": 2147483647}],
+        "pipeline_type": [["512", "1024", "1024_cascade", "1536_cascade"], {"default": "1024_cascade"}],
+        "sparse_structure_steps": ["INT", {"default": 12, "min": 1, "max": 100}],
+        "shape_steps": ["INT", {"default": 12, "min": 1, "max": 100}],
+        "texture_steps": ["INT", {"default": 12, "min": 1, "max": 100}],
+        "max_num_tokens": ["INT", {"default": 49152, "min": 0, "max": 999999}],
+        "sparse_structure_resolution": ["INT", {"default": 32, "min": 8, "max": 128, "step": 8}],
+        "max_views": ["INT", {"default": 4, "min": 1, "max": 16}],
+        "generate_texture_slat": ["BOOLEAN", {"default": true}],
+        "use_tiled_decoder": ["BOOLEAN", {"default": true}]
+      },
+      "optional": {
+        "sampler": [["euler", "heun", "rk4", "rk5"], {"default": "euler"}]
+      }
+    },
+    "output": ["MESHWITHVOXEL", "BVH"]
+  },
+  "Trellis2PostProcessAndUnWrapAndRasterizer_GGUF": {
+    "input": {
+      "required": {
+        "mesh": ["MESHWITHVOXEL"],
+        "mesh_cluster_threshold_cone_half_angle_rad": ["FLOAT", {"default": 60.0, "min": 0.0, "max": 359.9}],
+        "mesh_cluster_refine_iterations": ["INT", {"default": 0}],
+        "mesh_cluster_global_iterations": ["INT", {"default": 1}],
+        "mesh_cluster_smooth_strength": ["INT", {"default": 1}],
+        "texture_size": ["INT", {"default": 4096, "min": 512, "max": 16384}],
+        "remesh": ["BOOLEAN", {"default": true}],
+        "remesh_band": ["FLOAT", {"default": 1.0}],
+        "remesh_project": ["FLOAT", {"default": 0.0}],
+        "target_face_num": ["INT", {"default": 2000000, "min": 1, "max": 16000000}],
+        "simplify_method": [["Cumesh", "Meshlib"], {"default": "Cumesh"}],
+        "fill_holes": ["BOOLEAN", {"default": true}],
+        "texture_alpha_mode": [["OPAQUE", "MASK", "BLEND"], {"default": "OPAQUE"}],
+        "dual_contouring_resolution": [["Auto", "128", "256", "512", "1024", "2048"], {"default": "1024"}],
+        "double_side_material": ["BOOLEAN", {"default": false}],
+        "remove_floaters": ["BOOLEAN", {"default": true}],
+        "bake_on_vertices": ["BOOLEAN", {"default": false}],
+        "use_custom_normals": ["BOOLEAN", {"default": false}],
+        "uv_unwrap_method": [["Xatlas", "Blender", "Smart"], {"default": "Xatlas"}],
+        "bvh": ["BVH"],
+        "remove_inner_faces": ["BOOLEAN", {"default": true}]
+      }
+    },
+    "output": ["TRIMESH", "IMAGE", "IMAGE"]
+  },
+  "Trellis2ExportMesh_GGUF": {
+    "input": {
+      "required": {
+        "trimesh": ["TRIMESH"],
+        "filename_prefix": ["STRING", {"default": "3D/entity"}],
+        "file_format": [["glb", "obj", "ply"]]
+      }
+    },
+    "output": ["STRING"]
+  }
+}

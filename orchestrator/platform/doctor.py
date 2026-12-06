@@ -16,7 +16,16 @@ from typing import Any
 
 import psutil
 
-from orchestrator.adapters.comfyui.profiles import PROFILES
+from orchestrator.adapters.comfyui.profiles import (
+    MATFUSE_CLIP_PINS,
+    MATFUSE_PINS,
+    PROFILES,
+    TRELLIS_BRIA_PIN,
+    TRELLIS_CUSTOM_NODE_LOCK_PATH,
+    TRELLIS_CUSTOM_NODE_NAMES,
+    TRELLIS_DINO_PIN,
+    TRELLIS_GGUF_PINS,
+)
 from orchestrator.adapters.comfyui.runtime import COMFYUI_VERSION
 from orchestrator.jobs.lease import PynvmlProbe
 from orchestrator.platform.settings import Settings
@@ -53,6 +62,8 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     _safe_probe(checks, "model_roots", lambda: _check_model_roots(checks, settings))
     _safe_probe(checks, "freesound", lambda: checks.append(_check_freesound(settings)))
     _safe_probe(checks, "stable_audio", lambda: checks.append(_check_stable_audio(settings)))
+    _safe_probe(checks, "trellis", lambda: checks.append(_check_trellis(settings)))
+    _safe_probe(checks, "matfuse", lambda: checks.append(_check_matfuse(settings)))
 
     if deep:
         blender = _resolve_executable(settings.binaries.blender_exe)
@@ -396,6 +407,222 @@ def _check_stable_audio(settings: Settings) -> dict[str, Any]:
         if matches else "Stable Audio pins are missing or have unexpected sizes.",
         **status,
     )
+
+
+def _check_trellis(settings: Settings) -> dict[str, Any]:
+    policy = settings.trellis
+    if not policy.enabled:
+        return _check("trellis", "skipped", "TRELLIS is disabled.", enabled=False)
+
+    missing: list[str] = []
+    pins: dict[str, dict[str, Any]] = {}
+    node_directories: dict[str, bool] = {}
+    python_version: str | None = None
+    torch_version: str | None = None
+
+    root = policy.comfyui_root
+    if root is None:
+        missing.append("trellis.comfyui_root is not configured")
+    else:
+        comfyui = root / "ComfyUI"
+        _record_directory(comfyui, "TRELLIS ComfyUI source", missing)
+        _record_file(comfyui / "main.py", "TRELLIS ComfyUI main.py", missing)
+        models = comfyui / "models" / "Trellis2"
+        for relative, pin in TRELLIS_GGUF_PINS.items():
+            _record_pinned_file(models / relative, pin.bytes, f"TRELLIS GGUF {relative}", pins, missing)
+        _record_pinned_file(models / TRELLIS_DINO_PIN.path, TRELLIS_DINO_PIN.bytes,
+                            "TRELLIS DINOv3", pins, missing)
+        nodes_root = comfyui / "custom_nodes"
+        for name in TRELLIS_CUSTOM_NODE_NAMES:
+            node_path = nodes_root / name
+            node_directories[name] = node_path.is_dir()
+            _record_directory(node_path, f"TRELLIS custom node {name}", missing)
+
+    if not TRELLIS_CUSTOM_NODE_LOCK_PATH.is_file():
+        missing.append(f"TRELLIS node lock file is missing: {TRELLIS_CUSTOM_NODE_LOCK_PATH}")
+        node_copy_bytes = None
+    else:
+        try:
+            node_copy_bytes = _trellis_node_copy_bytes()
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            node_copy_bytes = None
+            missing.append(f"TRELLIS node lock file is invalid: {type(exc).__name__}")
+        if node_copy_bytes is not None and node_copy_bytes > 200 * 1024 * 1024:
+            missing.append(
+                f"TRELLIS custom-node copy is {node_copy_bytes} bytes, above the 200 MiB staging limit"
+            )
+
+    rembg_path = policy.rembg_model_path
+    if rembg_path is None:
+        missing.append("trellis.rembg_model_path is not configured")
+    else:
+        _record_pinned_file(rembg_path, TRELLIS_BRIA_PIN.bytes, "TRELLIS BRIA ONNX", pins, missing)
+
+    runtime_versions: dict[str, str | None] = {}
+    if policy.python_exe is None:
+        missing.append("trellis.python_exe is not configured")
+    elif not policy.python_exe.is_file():
+        missing.append(f"TRELLIS Python executable is missing: {policy.python_exe}")
+    else:
+        try:
+            runtime_versions = _python_runtime_versions(policy.python_exe)
+            python_version = runtime_versions["python"]
+            torch_version = runtime_versions["torch"]
+            if torch_version is None:
+                missing.append("TRELLIS Python environment has no installed torch distribution")
+        except (OSError, subprocess.TimeoutExpired, ValueError, RuntimeError) as exc:
+            missing.append(f"TRELLIS Python/torch version probe failed: {type(exc).__name__}")
+
+    ready = not missing
+    return _check(
+        "trellis", "ready" if ready else "blocked",
+        "TRELLIS paths, pinned model sizes, and worker runtime are ready; hashes are checked at job time."
+        if ready else "TRELLIS is blocked; inspect the missing or mismatched runtime pieces.",
+        enabled=True,
+        missing=missing,
+        pins=pins,
+        node_directories=node_directories,
+        node_copy_bytes=node_copy_bytes,
+        python_version=python_version,
+        torch_version=torch_version,
+        required_vram_gb=policy.required_vram_gb,
+        required_ram_gb=policy.required_ram_gb,
+        required_disk_gb=policy.required_disk_gb,
+    )
+
+
+def _check_matfuse(settings: Settings) -> dict[str, Any]:
+    policy = settings.matfuse
+    if not policy.enabled:
+        return _check("matfuse", "skipped", "MatFuse is disabled.", enabled=False)
+
+    missing: list[str] = []
+    pins: dict[str, dict[str, Any]] = {}
+    if policy.model_dir is None:
+        missing.append("matfuse.model_dir is not configured")
+    else:
+        _record_directory(policy.model_dir, "MatFuse model directory", missing)
+        for relative, pin in MATFUSE_PINS.items():
+            _record_pinned_file(policy.model_dir / relative, pin.bytes,
+                                f"MatFuse file {relative}", pins, missing)
+
+    if policy.clip_dir is None:
+        missing.append("matfuse.clip_dir is not configured")
+    else:
+        _record_directory(policy.clip_dir, "CLIP model directory", missing)
+        for relative, pin in MATFUSE_CLIP_PINS.items():
+            _record_pinned_file(policy.clip_dir / relative, pin.bytes,
+                                f"CLIP file {relative}", pins, missing)
+
+    python_version: str | None = None
+    torch_version: str | None = None
+    if policy.python_exe is None:
+        missing.append("matfuse.python_exe is not configured")
+    elif not policy.python_exe.is_file():
+        missing.append(f"MatFuse Python executable is missing: {policy.python_exe}")
+    else:
+        try:
+            runtime_versions = _python_runtime_versions(policy.python_exe)
+            python_version = runtime_versions["python"]
+            torch_version = runtime_versions["torch"]
+            if torch_version is None:
+                missing.append("MatFuse Python environment has no installed torch distribution")
+        except (OSError, subprocess.TimeoutExpired, ValueError, RuntimeError) as exc:
+            missing.append(f"MatFuse Python/torch version probe failed: {type(exc).__name__}")
+
+    ready = not missing
+    return _check(
+        "matfuse", "ready" if ready else "blocked",
+        "MatFuse and CLIP pinned model sizes and worker runtime are ready; hashes are checked at job time."
+        if ready else "MatFuse is blocked; inspect the missing or mismatched runtime pieces.",
+        enabled=True,
+        missing=missing,
+        pins=pins,
+        python_version=python_version,
+        torch_version=torch_version,
+        required_vram_gb=policy.required_vram_gb,
+        required_ram_gb=policy.required_ram_gb,
+        required_disk_gb=policy.required_disk_gb,
+    )
+
+
+def _record_directory(path: Path, label: str, missing: list[str]) -> None:
+    if not path.is_dir():
+        missing.append(f"{label} is missing: {path}")
+
+
+def _record_file(path: Path, label: str, missing: list[str]) -> None:
+    if not path.is_file():
+        missing.append(f"{label} is missing: {path}")
+
+
+def _record_pinned_file(
+    path: Path,
+    expected_bytes: int,
+    label: str,
+    pins: dict[str, dict[str, Any]],
+    missing: list[str],
+) -> None:
+    try:
+        present = path.is_file()
+        actual_bytes = path.stat().st_size if present else None
+    except OSError:
+        present, actual_bytes = False, None
+    size_matches = present and actual_bytes == expected_bytes
+    pins[label] = {
+        "path": str(path),
+        "present": present,
+        "bytes": actual_bytes,
+        "expected_bytes": expected_bytes,
+        "size_matches": size_matches,
+    }
+    if not present:
+        missing.append(f"{label} is missing: {path}")
+    elif not size_matches:
+        missing.append(f"{label} has {actual_bytes} bytes; expected {expected_bytes}")
+
+
+def _trellis_node_copy_bytes() -> int:
+    manifest = json.loads(TRELLIS_CUSTOM_NODE_LOCK_PATH.read_text(encoding="utf-8"))
+    nodes = manifest.get("nodes") if isinstance(manifest, dict) else None
+    if not isinstance(nodes, dict):
+        raise ValueError("node lock has no nodes object")
+    total = 0
+    for name in TRELLIS_CUSTOM_NODE_NAMES:
+        entry = nodes.get(name)
+        files = entry.get("files") if isinstance(entry, dict) else None
+        if not isinstance(files, list):
+            raise ValueError(f"node lock has no file list for {name}")
+        for item in files:
+            size = item.get("bytes") if isinstance(item, dict) else None
+            if type(size) is not int or size < 0:
+                raise ValueError(f"node lock has an invalid size for {name}")
+            total += size
+    return total
+
+
+def _python_runtime_versions(python_exe: Path) -> dict[str, str | None]:
+    code = (
+        "import importlib.metadata, json, sys\n"
+        "try:\n"
+        " torch = importlib.metadata.version('torch')\n"
+        "except importlib.metadata.PackageNotFoundError:\n"
+        " torch = None\n"
+        "print(json.dumps({'python': '.'.join(map(str, sys.version_info[:3])), 'torch': torch}))\n"
+    )
+    return_code, output = _run_bounded(
+        [str(python_exe), "-I", "-c", code], _BINARY_TIMEOUT_SECONDS
+    )
+    if return_code != 0:
+        raise RuntimeError("configured Python version probe exited unsuccessfully")
+    try:
+        versions = json.loads(output.decode("utf-8").strip())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("configured Python version probe returned invalid JSON") from exc
+    if (not isinstance(versions, dict) or not isinstance(versions.get("python"), str)
+            or versions.get("torch") is not None and not isinstance(versions["torch"], str)):
+        raise ValueError("configured Python version probe returned an invalid result")
+    return versions
 
 
 def _check_blender_engine(executable: Path, settings: Settings) -> dict[str, Any]:

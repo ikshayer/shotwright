@@ -29,6 +29,7 @@ from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
 from orchestrator.service.dependencies import ShotProposalWriteFailure
 from orchestrator.service.references import ReferenceRequestError
+from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
 from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
 from orchestrator.store.json_store import RecordNotFound, VersionConflict
@@ -98,6 +99,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
     AssetRegistrationInvalid,
     ReferenceRequestError,
+    PropRequestError, PropSetupError,
     ProviderConfigurationError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
@@ -128,6 +130,10 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
     """
     if isinstance(exc, ReferenceRequestError):
         return 422, error_body("validation_error", str(exc), field="reference")
+    if isinstance(exc, PropRequestError):
+        return 422, error_body("validation_error", str(exc), field="prop_request")
+    if isinstance(exc, PropSetupError):
+        return 503, error_body("prop_setup_unavailable", str(exc), field="prop_generation")
     if isinstance(exc, TtsRequestError):
         return 422, error_body("validation_error", str(exc), field="speech_request")
     if isinstance(exc, AudioPostRequestError):
