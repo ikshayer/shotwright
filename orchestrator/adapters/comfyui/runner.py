@@ -76,6 +76,8 @@ class ComfyAdapter:
         self._blocked_tokens: set[str] = set()
         self._attempt_stop: threading.Event | None = None
         self._output_dirs: set[Path] = set()
+        self._managed_partials: dict[tuple[str, str, str], list[Path]] = {}
+        self._managed_partials_lock = threading.Lock()
         self._runtime_rel = f"runtime/comfyui-{uuid.uuid4().hex}"
         # Supervisor creates no files and launches only after a persisted queue lease exists.
         self.profile = main_comfyui_profile(settings)
@@ -96,15 +98,127 @@ class ComfyAdapter:
 
     def generate(self, request: ImageRequest, job: Job, *, queue: JobQueue,
                  cancel: Callable[[], bool] | None = None) -> ImageResult:
-        return self._generate(request, job, queue=queue, cancel=cancel)
+        return self._generate_standalone(request, job, queue=queue, cancel=cancel)
 
     def generate_prop(self, request: PropImageRequest, job: Job, *, queue: JobQueue,
                       cancel: Callable[[], bool] | None = None) -> ImageResult:
-        return self._generate(request, job, queue=queue, cancel=cancel)
+        return self._generate_standalone(request, job, queue=queue, cancel=cancel)
+
+    def _generate_standalone(self, request: ImageRequest | PropImageRequest, job: Job, *,
+                             queue: JobQueue, cancel: Callable[[], bool] | None) -> ImageResult:
+        """Keep direct callers on the normal queue path around the managed body."""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("ComfyAdapter already has an active generation")
+        lock_safe = [True]
+        try:
+            run_rel = self._run_relative_path(request)
+            if self.root.resolve(run_rel).exists():
+                raise FileExistsError(f"generation run already exists: {run_rel}")
+            partial_paths: list[Path] = []
+            deadlines = (
+                time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds,
+                queue.clock,
+                queue.clock() + self.settings.budget.per_shot_wall_clock_seconds,
+            )
+            startup_allowance = (COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
+                                 if request.family == "z_image"
+                                 else COMFYUI_STARTUP_ALLOWANCE_SECONDS)
+            return queue.run(
+                job,
+                lambda active: self.generate_managed(
+                    request, active, queue=queue, cancel=cancel,
+                    _partial_artifacts=partial_paths,
+                    _deadlines=deadlines,
+                    _lock_reserved=True,
+                    _lock_safe=lock_safe,
+                ),
+                partial_artifacts=partial_paths,
+                startup_allowance_seconds=startup_allowance,
+            )
+        finally:
+            if lock_safe[0] and self._lock.locked():
+                self._lock.release()
+
+    def generate_managed(self, request: ImageRequest | PropImageRequest, job: Job, *,
+                         queue: JobQueue, cancel: Callable[[], bool] | None = None,
+                         _partial_artifacts: list[Path] | None = None,
+                         _deadlines: tuple[float, Callable[[], float], float] | None = None,
+                         _lock_reserved: bool = False,
+                         _lock_safe: list[bool] | None = None) -> ImageResult:
+        """Run ComfyUI beneath a runner-owned queue lease, budget and retry loop."""
+        if not queue.lease._owned:
+            raise ValueError("generate_managed requires an owned GPU lease")
+
+        managed_key: tuple[str, str, str] | None = None
+        if _partial_artifacts is None:
+            managed_key = self._managed_run_key(request, job)
+            with self._managed_partials_lock:
+                partial_paths = self._managed_partials.setdefault(managed_key, [])
+        else:
+            partial_paths = _partial_artifacts
+
+        try:
+            result = self._generate(
+                request, job, queue=queue, cancel=cancel,
+                partial_paths=partial_paths, deadlines=_deadlines,
+                lock_reserved=_lock_reserved, lock_safe=_lock_safe,
+            )
+        except Exception as exc:
+            if managed_key is not None:
+                error = exc if isinstance(exc, JobError) else JobError.from_exception(
+                    exc, job_id=job.job_id, shot_id=job.shot_id,
+                    run_id=job.run_id, origin="adapter",
+                )
+                if error.kind is JobErrorKind.CANCELLED:
+                    try:
+                        queue.quarantine.quarantine(partial_paths)
+                    finally:
+                        self._forget_managed_partials(managed_key)
+                elif not self._queue_will_retry(queue, job, error):
+                    self._forget_managed_partials(managed_key)
+            raise
+        else:
+            if managed_key is not None:
+                self._forget_managed_partials(managed_key)
+            return result
+
+    @staticmethod
+    def _run_relative_path(request: ImageRequest | PropImageRequest) -> str:
+        if isinstance(request, PropImageRequest):
+            return f"props/references/{request.asset_id}/{request.run_id}"
+        return f"generated/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
+
+    @staticmethod
+    def _managed_run_key(request: ImageRequest | PropImageRequest,
+                         job: Job) -> tuple[str, str, str]:
+        target_id = request.asset_id if isinstance(request, PropImageRequest) else request.shot_id
+        return (job.job_id, target_id, request.run_id)
+
+    def _forget_managed_partials(self, key: tuple[str, str, str]) -> None:
+        with self._managed_partials_lock:
+            self._managed_partials.pop(key, None)
+
+    def _queue_will_retry(self, queue: JobQueue, job: Job, error: JobError) -> bool:
+        policy = error.kind.policy.retry
+        if not error.retryable or policy is None:
+            return False
+        budget_attempt_limit = self.settings.budget.retries_per_shot + 1
+        effective_limit = min(
+            queue.attempt_limit or budget_attempt_limit,
+            policy.max_attempts,
+        )
+        return job.attempts < effective_limit
 
     def _generate(self, request: ImageRequest | PropImageRequest, job: Job, *, queue: JobQueue,
-                  cancel: Callable[[], bool] | None = None) -> ImageResult:
-        if not self._lock.acquire(blocking=False): raise RuntimeError("ComfyAdapter already has an active generation")
+                  cancel: Callable[[], bool] | None,
+                  partial_paths: list[Path],
+                  deadlines: tuple[float, Callable[[], float], float] | None = None,
+                  lock_reserved: bool = False,
+                  lock_safe: list[bool] | None = None) -> ImageResult:
+        if lock_reserved and not self._lock.locked():
+            raise RuntimeError("standalone generation lock reservation was lost")
+        if not lock_reserved and not self._lock.acquire(blocking=False):
+            raise RuntimeError("ComfyAdapter already has an active generation")
         self._epoch += 1; epoch = self._epoch
         try:
             if isinstance(request, PropImageRequest):
@@ -117,19 +231,29 @@ class ComfyAdapter:
             if isinstance(request, PropImageRequest):
                 if (job.target_id, job.run_id) != (request.asset_id, request.run_id):
                     raise ValueError("project job target and run id must match the prop image request")
-                run_rel = f"props/references/{request.asset_id}/{request.run_id}"
             else:
                 if (job.shot_id, job.run_id) != (request.shot_id, request.run_id):
                     raise ValueError("job IDs must match request")
-                run_rel = f"generated/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
+            run_rel = self._run_relative_path(request)
+            if deadlines is None:
+                self._deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
+                self._queue_clock = queue.clock
+                self._queue_deadline = queue.clock() + self.settings.budget.per_shot_wall_clock_seconds
+            else:
+                self._deadline, self._queue_clock, self._queue_deadline = deadlines
+            if (time.monotonic() >= self._deadline
+                    or self._queue_clock() >= self._queue_deadline):
+                raise JobError(JobErrorKind.BUDGET_EXCEEDED,
+                               "ComfyUI generation deadline exceeded before worker activation")
             self._control.activate(epoch, lambda: queue.lease, self._interrupt)
-            self._deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
-            self._queue_clock = queue.clock
-            self._queue_deadline = queue.clock() + self.settings.budget.per_shot_wall_clock_seconds
-            try: self.root.write_with(run_rel, lambda p: p.mkdir(parents=True, exist_ok=False))
-            except FileExistsError as exc: raise FileExistsError(f"generation run already exists: {run_rel}") from exc
+            run_path = self.root.resolve(run_rel)
+            if run_path not in partial_paths:
+                try: self.root.write_with(run_rel, lambda p: p.mkdir(parents=True, exist_ok=False))
+                except FileExistsError as exc: raise FileExistsError(f"generation run already exists: {run_rel}") from exc
+                partial_paths.append(run_path)
+            elif not run_path.is_dir():
+                raise FileNotFoundError(f"generation run directory disappeared before retry: {run_rel}")
             self._cancel = cancel
-            partial_paths: list[Path] = [self.root.resolve(run_rel)]
             def invoke(_: Job) -> ImageResult:
                 record = queue.lease._record
                 token = record.get("token") if isinstance(record, dict) else None
@@ -199,12 +323,7 @@ class ComfyAdapter:
                 if errors: raise errors[0]
                 if not box: raise JobError(JobErrorKind.INTERNAL, "ComfyUI attempt ended without a result")
                 return box[0]
-            startup_allowance = (COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
-                                 if request.family == "z_image"
-                                 else COMFYUI_STARTUP_ALLOWANCE_SECONDS)
-            result = queue.run(job, invoke, partial_artifacts=partial_paths,
-                               startup_allowance_seconds=startup_allowance)
-            return result
+            return invoke(job)
         finally:
             self._epoch += 1
             quiescent = self._control.deactivate(epoch)
@@ -213,8 +332,11 @@ class ComfyAdapter:
                 # A successful lease release deliberately leaves the unloaded worker resident.
                 pass
             if quiescent:
-                self._lock.release()
+                if not lock_reserved:
+                    self._lock.release()
             else:
+                if lock_safe is not None:
+                    lock_safe[0] = False
                 raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                                "ComfyUI attempt supervisor did not quiesce; lease must remain held")
 

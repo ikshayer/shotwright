@@ -195,7 +195,7 @@ class _AdapterShim:
                 if image_request is None:
                     raise JobError(JobErrorKind.INVALID_MANIFEST,
                                    "prop reference payload has no PropImageRequest")
-                result = self.adapter.generate_prop(image_request, job, queue=queue, cancel=cancel)
+                result = self.adapter.generate_managed(image_request, job, queue=queue, cancel=cancel)
                 if not result.image_paths:
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                                    "ComfyUI returned no prop reference image")
@@ -232,7 +232,7 @@ class _AdapterShim:
             else:
                 artifact = result.frame_paths[0] if result.frame_paths else result.blend_path
         elif self.kind is AdapterKind.GENERATE:
-            result = self.adapter.generate(
+            result = self.adapter.generate_managed(
                 ImageRequest.model_validate(payload), job, queue=queue,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
             )
@@ -633,7 +633,7 @@ class JobRunner:
                     try:
                         value = queue.run(
                             job, invoke_if_not_cancelled,
-                            startup_allowance_seconds=self._startup_allowance(request.kind),
+                            startup_allowance_seconds=self._startup_allowance(request.kind, request),
                         )
                     finally:
                         queue.attempt_limit = previous_attempt_limit
@@ -757,7 +757,22 @@ class JobRunner:
                 self._finalizing.discard(key)
                 self._condition.notify_all()
 
-    def _startup_allowance(self, kind: AdapterKind) -> float:
+    def _startup_allowance(self, kind: AdapterKind,
+                           request: AdapterRequest | None = None) -> float:
+        if kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
+            from orchestrator.adapters.comfyui.runner import (
+                COMFYUI_STARTUP_ALLOWANCE_SECONDS,
+                COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS,
+            )
+
+            body = _payload_body(request.payload) if request is not None else None
+            image_request = (_payload_value(body, "image_request")
+                             if kind is AdapterKind.PROP_REFERENCE else body)
+            family = _payload_value(image_request, "family")
+            if family == "z_image":
+                return COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
+            if family == "flux2_klein":
+                return COMFYUI_STARTUP_ALLOWANCE_SECONDS
         if kind is AdapterKind.TTS_INDEXTTS2:
             return self.settings.indextts2.startup_allowance_seconds
         if kind is AdapterKind.AUDIO_REVIEW:

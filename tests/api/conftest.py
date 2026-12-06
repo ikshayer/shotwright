@@ -102,8 +102,12 @@ def project_root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def settings(project_root: Path) -> Settings:
-    return Settings(project_root=project_root)
+def settings(project_root: Path, tmp_path: Path) -> Settings:
+    # Routes that queue an image job now reach the real ComfyAdapter. Point it at a missing
+    # install so no API test can start this machine's ComfyUI on the GPU.
+    settings = Settings(project_root=project_root)
+    settings.binaries.comfyui_root = tmp_path / "no-comfyui-in-tests"
+    return settings
 
 
 @pytest.fixture
