@@ -136,6 +136,8 @@ def run(request_path: Path) -> None:
     device = torch.device("cuda:0")
     dtype = torch.float16
     started = time.monotonic()
+    # The allocator statistics need an initialised CUDA context; torch starts it lazily.
+    torch.cuda.init()
     torch.cuda.reset_peak_memory_stats(device)
     load_started = time.monotonic()
     pipeline = _build_pipeline(model_dir, clip_dir, device, dtype)
