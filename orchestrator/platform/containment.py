@@ -155,6 +155,27 @@ def _is_within(root: Path, candidate: Path) -> bool:
         return False
 
 
+_EXTENDED_PREFIX = "\\\\?\\"
+_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def _without_extended_prefix(path: Path) -> Path:
+    r"""Drop a Windows extended-length prefix that ``Path.resolve`` can leave behind.
+
+    When another process creates a directory on the path at the same moment, CPython's
+    ``ntpath.realpath`` can fail its own check and return ``\\?\C:\...`` instead of
+    ``C:\...``. Both name the same file, but the prefixed form never compares as inside the
+    root, so a contained path was refused at random. ``\\?\UNC\server\share`` maps back to
+    ``\\server\share``. Containment is still decided on the result.
+    """
+    text = str(path)
+    if os.name != "nt" or not text.startswith(_EXTENDED_PREFIX):
+        return path
+    if text[:len(_EXTENDED_UNC_PREFIX)].upper() == _EXTENDED_UNC_PREFIX.upper():
+        return Path("\\\\" + text[len(_EXTENDED_UNC_PREFIX):])
+    return Path(text[len(_EXTENDED_PREFIX):])
+
+
 class ProjectRoot:
     """The only object allowed to turn a relative name into a writable location."""
 
@@ -172,7 +193,7 @@ class ProjectRoot:
     def resolve(self, relative: str) -> Path:
         """Return the absolute, symlink-resolved location of ``relative``; raise if it leaves the root."""
         components = _split_relative(relative)
-        resolved = self._root.joinpath(*components).resolve(strict=False)
+        resolved = _without_extended_prefix(self._root.joinpath(*components).resolve(strict=False))
         if not _is_within(self._root, resolved) or resolved == self._root:
             raise ContainmentError(
                 relative,
