@@ -105,7 +105,10 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
   which scans every episode itself.
 - `cancel_job` calls `JobRunner.cancel(project_id, job_id)` for any job kind. An unknown
   job is 404. A job already completed, failed or cancelled is returned unchanged with
-  `cancellation_requested: false`. `cancel_h3_candidate` stays as it is.
+  `cancellation_requested: false`. For an active job, cancellation is requested and the
+  response may carry its current nonterminal state with `cancellation_requested: true`
+  until the worker has stopped and persisted its terminal receipts. `cancel_h3_candidate`
+  stays as it is.
 
 ## R6 — Reading outputs back
 

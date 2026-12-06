@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
+import pytest
 
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import GenerationRun, Job, Project, Shot
@@ -274,6 +275,189 @@ def test_dead_shot_job_uses_the_existing_shot_failure_transition(tmp_path: Path)
     try:
         env.runner.reconcile_project("p1", store=env.store)
         assert env.store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.FAILED
+    finally:
+        env.runner.close()
+
+
+def test_dead_shot_job_does_not_fail_a_shot_with_another_live_job(
+    tmp_path: Path,
+) -> None:
+    env = _environment(tmp_path)
+    dead_pid, dead_created = _dead_process_identity()
+    live_owner, live_created = _live_process()
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    env.store.create(shot)
+    for next_status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING):
+        check_transition(
+            shot.status,
+            next_status,
+            TransitionContext(framing_status=shot.framing_status),
+        )
+        _current, token = env.store.load_with_version(Shot, "s1", episode_id="ep1")
+        env.store.update(shot.model_copy(update={"status": next_status}), expected_version=token)
+        shot = env.store.load(Shot, "s1", episode_id="ep1")
+
+    dead_request = AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={"request": {"shot_id": "s1", "run_id": "dead-run"}},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    live_request = AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={"request": {"shot_id": "s1", "run_id": "live-run"}},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    dead_job = Job(
+        job_id="a-dead-scene-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=dead_pid,
+        owner_create_time=dead_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="dead-run",
+        state="running",
+        attempts=1,
+    )
+    live_job = Job(
+        job_id="z-live-scene-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=live_owner.pid,
+        owner_create_time=live_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="live-run",
+        state="running",
+        attempts=1,
+    )
+    _journal_job(env.root, dead_job, dead_request)
+    _journal_job(env.root, live_job, live_request)
+
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+
+        assert env.store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.BUILDING
+        assert read_job(env.root, dead_job.job_id)["state"] == "failed"
+        assert read_job(env.root, live_job.job_id)["state"] == "running"
+        assert report["failed_jobs"][0]["job_id"] == dead_job.job_id
+        assert report["failed_jobs"][0]["shot_failure_skipped"]["protected_by"] == [
+            live_job.job_id,
+        ]
+    finally:
+        live_owner.terminate()
+        live_owner.wait(timeout=10)
+        env.runner.close()
+
+
+@pytest.mark.parametrize("failure_mode", ["raise", "note"])
+def test_reconciliation_does_not_finalize_after_terminal_hook_failure(
+    tmp_path: Path,
+    monkeypatch,
+    failure_mode: str,
+) -> None:
+    env = _environment(tmp_path)
+    owner_pid, owner_created = _dead_process_identity()
+    job = Job(
+        job_id=f"dead-retry-{failure_mode}",
+        type=AdapterKind.SCENE.value,
+        owner_pid=owner_pid,
+        owner_create_time=owner_created,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="running",
+        attempts=1,
+    )
+    _journal_job(env.root, job, _scene_request())
+    original = env.runner._persist_recovered_terminal
+    calls = 0
+
+    def fail_once(store, recovered_job, request, error, **kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1 and failure_mode == "raise":
+            raise OSError("temporary terminal receipt write failure")
+        if calls == 1:
+            error.add_note("temporary terminal receipt write failure")
+            return
+        original(store, recovered_job, request, error, **kwargs)
+
+    monkeypatch.setattr(env.runner, "_persist_recovered_terminal", fail_once)
+    try:
+        first_report = env.runner.reconcile_project("p1", store=env.store)
+        current = read_job(env.root, job.job_id)
+        assert current is not None and current["state"] == "running"
+        assert first_report["failed_jobs"] == []
+        expected_message = (
+            "terminal recovery hook failed: OSError: temporary terminal receipt write failure"
+            if failure_mode == "raise"
+            else "temporary terminal receipt write failure"
+        )
+        assert first_report["recovery_failed"] == [{
+            "job_id": job.job_id,
+            "message": expected_message,
+        }]
+
+        second_report = env.runner.reconcile_project("p1", store=env.store)
+        recovered = read_job(env.root, job.job_id)
+        assert recovered is not None and recovered["state"] == "failed"
+        assert second_report["failed_jobs"][0]["job_id"] == job.job_id
+        assert calls == 2
+    finally:
+        env.runner.close()
+
+
+def test_cancel_pending_audio_review_writes_report_before_terminal_snapshot(
+    tmp_path: Path,
+) -> None:
+    env = _environment(tmp_path)
+
+    class Queue:
+        def preflight(self, _job: Job) -> None:
+            pass
+
+    env.runner.queue_for = lambda _project_id: Queue()
+    audio_review_id = "pending-audio-review"
+    snapshot = {
+        "target": {
+            "kind": "asset",
+            "asset_id": "asset-1",
+            "path": "audio/source.wav",
+            "sha256": "a" * 64,
+        },
+        "brief": "A steady room tone.",
+        "brief_sha256": "b" * 64,
+        "brief_actor": "creator",
+        "mode": "audio",
+        "source_path": "audio/source.wav",
+        "start_sec": 0.0,
+        "duration_sec": 1.0,
+    }
+    request = AdapterRequest(
+        kind=AdapterKind.AUDIO_REVIEW,
+        payload={"audio_review_id": audio_review_id, "snapshot": snapshot},
+        record_id=audio_review_id,
+        record_version=0,
+    )
+
+    try:
+        with env.runner._condition:
+            submitted = env.runner.submit("p1", request)
+            returned = env.runner.cancel("p1", submitted.job_id)
+            assert returned.state == "queued"
+            current = read_job(env.root, submitted.job_id)
+            assert current is not None and current["state"] == "queued"
+            assert not env.root.resolve(f"audio_reviews/{audio_review_id}.json").exists()
+
+        final = env.runner.wait("p1", submitted.job_id)
+        report = json.loads(env.root.read_text(
+            f"audio_reviews/{audio_review_id}.json", encoding="utf-8",
+        ))
+        assert final.state == "cancelled"
+        assert report["status"] == "cancelled"
     finally:
         env.runner.close()
 

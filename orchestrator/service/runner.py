@@ -335,6 +335,8 @@ class JobRunner:
             "project_id": project_id,
             "failed_jobs": [],
             "protected_jobs": [],
+            "shot_failure_skipped": [],
+            "recovery_failed": [],
             "runtime_removed": [],
             "runtime_skipped": [],
             "stale_gpu_lease_released": False,
@@ -391,28 +393,74 @@ class JobRunner:
                         shot_id=job.shot_id,
                         run_id=job.run_id,
                     )
+                    recovery_failure: str | None = None
+                    shot_protectors: list[dict[str, Any]] = []
                     try:
                         saved_request = _read_recovery_request(root, job.job_id)
                         recovered_request = _restore_adapter_request(saved_request)
+                        if _recovery_applies_shot_failure(recovered_request):
+                            shot_protectors = _other_jobs_protecting_shot(
+                                root, job, recovered_request,
+                            )
                         self._persist_recovered_terminal(
-                            project_store, job, recovered_request, error,
+                            project_store,
+                            job,
+                            recovered_request,
+                            error,
+                            apply_shot_failure=not shot_protectors,
                         )
                     except Exception as exc:  # noqa: BLE001 - the failed job must retain the recovery defect.
-                        detail = f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
-                        error.message = f"{error.message}; {detail}"
-                        error.args = (error.message,)
-                        report["errors"].append({"job_id": job.job_id, "message": detail})
-                    for note in getattr(error, "__notes__", ()):
-                        report["errors"].append({"job_id": job.job_id, "message": note})
+                        recovery_failure = (
+                            f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
+                        )
+                    notes = list(getattr(error, "__notes__", ()))
+                    if notes:
+                        note_message = "; ".join(notes)
+                        recovery_failure = (
+                            f"{recovery_failure}; {note_message}"
+                            if recovery_failure else note_message
+                        )
+                    if recovery_failure is not None:
+                        if job.state != "running":
+                            job.state = "running"
+                            try:
+                                append_job(root, job, lock_held=True)
+                            except Exception as exc:  # noqa: BLE001 - the previous nonterminal snapshot remains retryable.
+                                recovery_failure += (
+                                    f"; could not retain running state: {type(exc).__name__}: {exc}"
+                                )
+                        item = {"job_id": job.job_id, "message": recovery_failure}
+                        report["recovery_failed"].append(item)
+                        report["errors"].append(item)
+                        _LOGGER.warning(
+                            "leaving job %s nonterminal after recovery failure: %s",
+                            job.job_id,
+                            recovery_failure,
+                        )
+                        continue
 
                     _apply_job_failure(job, error, self.settings)
                     append_job(root, job, lock_held=True)
-                    report["failed_jobs"].append({
+                    failed_report: dict[str, Any] = {
                         "job_id": job.job_id,
                         "error_kind": error.kind.value,
                         "owner_pid": owner_pid,
                         "owner_create_time": owner_create_time,
-                    })
+                    }
+                    if shot_protectors:
+                        blocker_ids = [item["job_id"] for item in shot_protectors]
+                        reason = (
+                            "another nonterminal job with a live or ambiguous owner is "
+                            "bound to this Shot (record_version matched when available)"
+                        )
+                        skipped = {
+                            "job_id": job.job_id,
+                            "reason": reason,
+                            "protected_by": blocker_ids,
+                        }
+                        failed_report["shot_failure_skipped"] = skipped
+                        report["shot_failure_skipped"].append(skipped)
+                    report["failed_jobs"].append(failed_report)
 
         runtime_report = cleanup_orphan_runtimes(root)
         report["runtime_removed"] = runtime_report["removed"]
@@ -659,17 +707,29 @@ class JobRunner:
             if job.state not in {"completed", "failed", "cancelled"}:
                 self._cancelled.add(key)
                 active_request = self._active.get(key)
-                if active_request is not None and (
-                    active_request.kind is AdapterKind.ASSEMBLE or active_request.is_analog_degrade
-                    or active_request.kind in _PROP_KINDS
-                ):
-                    # These adapters stop and join their native processes before
-                    # returning. Leave the journal nonterminal until they finish.
-                    wait_for_adapter_stop = True
+                if active_request is not None:
+                    # Every active kind persists its terminal receipts and lifecycle
+                    # hooks in the worker's failure path. Keep the journal nonterminal
+                    # until that path has completed.
+                    wait_for_adapter_stop = (
+                        active_request.kind is AdapterKind.ASSEMBLE
+                        or active_request.is_analog_degrade
+                        or active_request.kind in _PROP_KINDS
+                    )
                 else:
-                    job.state = "cancelled"
-                    job.error_kind = JobErrorKind.CANCELLED.value
-                    append_job(root, job)
+                    pending_request = next(
+                        (request for pending_project, request, pending_job in self._pending
+                         if (pending_project, pending_job.job_id) == key),
+                        None,
+                    )
+                    if (pending_request is None
+                            or pending_request.kind is not AdapterKind.AUDIO_REVIEW):
+                        # Other queued jobs have not started work and owe no receipt.
+                        job.state = "cancelled"
+                        job.error_kind = JobErrorKind.CANCELLED.value
+                        append_job(root, job)
+                    # A pending audio review still writes its project report. Its
+                    # dispatcher path journals cancelled only after that hook runs.
                 self._condition.notify_all()
         if wait_for_adapter_stop:
             deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
@@ -817,10 +877,21 @@ class JobRunner:
                 key = (project_id, job.job_id)
                 if key in self._cancelled:
                     if request.kind is AdapterKind.AUDIO_REVIEW:
+                        error = JobError(
+                            JobErrorKind.CANCELLED,
+                            "audio review cancelled before adapter start",
+                            job_id=job.job_id,
+                            shot_id=job.shot_id,
+                            run_id=job.run_id,
+                        )
                         self._persist_audio_review_terminal(
                             self.store_for(project_id), request, job,
-                            JobError(JobErrorKind.CANCELLED, "audio review cancelled before adapter start"),
+                            error,
                         )
+                        job.state = "cancelled"
+                        job.error_kind = JobErrorKind.CANCELLED.value
+                        append_job(self.store_for(project_id)._root, job)
+                    self._cancelled.discard(key)
                     self._condition.notify_all()
                     continue
                 self._active[key] = request
@@ -1058,6 +1129,7 @@ class JobRunner:
                 f"audio review terminal report persistence failed: "
                 f"{type(report_error).__name__}: {report_error}"
             )
+            error.add_note(message)
             error.message = f"{error.message}; {message}"
             error.args = (error.message,)
             if job.state in {"failed", "cancelled"}:
@@ -1083,6 +1155,8 @@ class JobRunner:
         job: Job,
         request: AdapterRequest,
         error: JobError,
+        *,
+        apply_shot_failure: bool = True,
     ) -> None:
         """Apply the same per-kind terminal path as an in-process worker failure."""
         _validate_recovery_binding(job, request)
@@ -1095,16 +1169,12 @@ class JobRunner:
         self._persist_take_terminal(store, job, request, status="failed", error=error)
         if request.kind in _PROP_KINDS:
             self._persist_prop_terminal(store, job, request, error, status="failed")
-        if (request.kind not in _SIDECAR_KINDS
-                and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
-                and request.kind not in _PROP_KINDS):
+        if apply_shot_failure and _recovery_applies_shot_failure(request):
             lifecycle_error = _fail_shot_after_job_error(store, request)
             if lifecycle_error is not None:
-                error.message = (
-                    f"{error.message}; also failed to move the Shot from building to failed: "
-                    f"{lifecycle_error}"
+                error.add_note(
+                    f"also failed to move the Shot from building to failed: {lifecycle_error}"
                 )
-                error.args = (error.message,)
 
     def _persist_job_success(
         self,
@@ -2057,3 +2127,100 @@ def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
         expected_run_id = _payload_value(_payload_body(request.payload), "run_id")
     if expected_run_id is not None and expected_run_id != job.run_id:
         raise ValueError("recovery request run_id does not match the job run_id")
+
+
+def _recovery_applies_shot_failure(request: AdapterRequest) -> bool:
+    return (
+        request.kind not in _SIDECAR_KINDS
+        and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+        and request.kind not in _PROP_KINDS
+    )
+
+
+def _other_jobs_protecting_shot(
+    root: ProjectRoot,
+    recovering_job: Job,
+    request: AdapterRequest,
+) -> list[dict[str, Any]]:
+    """Find live or ambiguous work still bound to the same Shot version.
+
+    The recovering job's per-job lock remains held by the caller. Other journals are
+    read without taking their locks so two reconcilers cannot deadlock on crossed job
+    locks; this scan is best-effort against a concurrent submission.
+    """
+    if request.binding != "shot" or request.episode_id is None:
+        return []
+    jobs_path = root.resolve(JOB_DIRECTORY)
+    if not jobs_path.is_dir():
+        return []
+    job_ids = {path.stem for path in jobs_path.glob("*.json")}
+    job_ids.update(path.stem for path in jobs_path.glob("*.jsonl"))
+    protected: list[dict[str, Any]] = []
+    for record in read_job_records(root, sorted(job_ids)):
+        if record.get("job_id") == recovering_job.job_id:
+            continue
+        try:
+            candidate = Job.model_validate(record)
+        except Exception:  # noqa: BLE001 - malformed records cannot be active known bindings.
+            continue
+        if candidate.state not in {"queued", "running"}:
+            continue
+        owner_state = process_identity_status(candidate.owner_pid, candidate.owner_create_time)
+        if owner_state == "dead":
+            continue
+
+        candidate_episode = candidate.episode_id
+        candidate_shot = candidate.shot_id
+        candidate_version: int | None = None
+        try:
+            candidate_request = _restore_adapter_request(
+                _read_recovery_request(root, candidate.job_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - legacy or malformed request means version is unknown.
+            if (candidate_episode, candidate_shot) != (request.episode_id, request.record_id):
+                continue
+            _LOGGER.warning(
+                "protecting Shot %s/%s from recovery of %s because job %s's request "
+                "could not be read: %s: %s",
+                request.episode_id,
+                request.record_id,
+                recovering_job.job_id,
+                candidate.job_id,
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            if candidate_request.binding != "shot":
+                continue
+            if candidate_episode is None:
+                candidate_episode = candidate_request.episode_id
+            if candidate_shot is None:
+                candidate_shot = candidate_request.record_id
+            if (candidate_request.episode_id, candidate_request.record_id) == (
+                candidate_episode,
+                candidate_shot,
+            ):
+                candidate_version = candidate_request.record_version
+            else:
+                _LOGGER.warning(
+                    "protecting Shot %s/%s from recovery of %s because job %s's saved "
+                    "request conflicts with its journal binding; record_version is unknown",
+                    request.episode_id,
+                    request.record_id,
+                    recovering_job.job_id,
+                    candidate.job_id,
+                )
+
+        if (candidate_episode, candidate_shot) != (request.episode_id, request.record_id):
+            continue
+        if candidate_version is not None and candidate_version != request.record_version:
+            continue
+        protected.append({
+            "job_id": candidate.job_id,
+            "state": candidate.state,
+            "owner_status": owner_state,
+            "owner_pid": candidate.owner_pid,
+            "owner_create_time": candidate.owner_create_time,
+            "record_version": candidate_version,
+        })
+    return protected

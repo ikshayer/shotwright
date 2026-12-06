@@ -50,14 +50,26 @@ def test_assign_failure_warns_and_does_not_fail_startup(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects are platform-specific")
-def test_killing_parent_terminates_sleeping_child(tmp_path: Path) -> None:
+@pytest.mark.parametrize("install_through_import", [False, True])
+def test_killing_parent_terminates_sleeping_child(
+    tmp_path: Path,
+    install_through_import: bool,
+) -> None:
     parent_script = tmp_path / "parent.py"
-    parent_script.write_text(
-        "import subprocess, sys, time\n"
+    setup = (
+        "import orchestrator\n"
+        "from orchestrator.jobs.process_lifetime import process_in_kill_on_close_job\n"
+        "if not process_in_kill_on_close_job():\n"
+        "    raise SystemExit('package import did not install process Job Object')\n"
+        if install_through_import else
         "from orchestrator.jobs.process_lifetime import ensure_process_job_object\n"
         "if not ensure_process_job_object():\n"
         "    raise SystemExit('could not install process Job Object')\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+    )
+    parent_script.write_text(
+        "import subprocess, sys, time\n"
+        + setup
+        + "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
         "print(child.pid, flush=True)\n"
         "time.sleep(120)\n",
         encoding="utf-8",

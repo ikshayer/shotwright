@@ -1079,6 +1079,24 @@ def test_r5_cancel_job_cancels_a_queued_job(client: TestClient, world: World) ->
                      "cancellation_requested": False}
 
 
+def test_r5_cancel_job_reports_an_active_cancellation_request(
+    client: TestClient, world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _job(world, "active1", "running")
+    runner = client.app.state.context.job_runner
+    monkeypatch.setattr(
+        runner,
+        "cancel",
+        lambda *_args: Job(job_id="active1", type="generate_media", state="running"),
+    )
+
+    response = _cancel(client, "active1")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"job_id": "active1", "state": "running",
+                               "cancellation_requested": True}
+
+
 def test_r5_cancel_job_unknown_job_is_404(client: TestClient, world: World) -> None:
     assert _cancel(client, "no-such-job").status_code == 404
 

@@ -958,7 +958,7 @@ def test_cancel_during_tts_persistence_is_nonblocking_and_too_late_to_cancel(
 
         assert not cancel_errors
         assert cancel_results["p1"].state != "cancelled"
-        assert cancel_results["p2"].state == "cancelled"
+        assert cancel_results["p2"].state == "running"
         assert adapter.cancelled_b.wait(2), "project p2 did not observe its cancellation"
     finally:
         release_persistence.set()

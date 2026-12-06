@@ -661,13 +661,17 @@ def test_cancel_after_adapter_starts_is_not_an_error_free_completion(env) -> Non
     cancel_thread.start()
     cancel_thread.join(1)
     cancel_completed_while_adapter_blocked = not cancel_thread.is_alive()
+    assert cancel_result
+    assert cancel_result[0].state == "running"
+    assert env.persisted_job(job.job_id).state == "running", (
+        "an active job was journalled terminal before its cancellation hooks completed"
+    )
     env.adapter.release.set()
     drain_thread.join(3)
     cancel_thread.join(3)
 
     assert not drain_thread.is_alive()
     assert cancel_completed_while_adapter_blocked, "cancellation blocked behind the running adapter"
-    assert cancel_result
     persisted = env.persisted_job(job.job_id)
     assert persisted.state == "cancelled"
     assert persisted.error_kind == JobErrorKind.CANCELLED.value

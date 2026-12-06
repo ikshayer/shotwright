@@ -587,7 +587,6 @@ class OperationContext:
             requested = (
                 previous is not None
                 and previous.get("state") not in TERMINAL_STATES
-                and job.state == "cancelled"
             )
             return {
                 "job_id": job.job_id,

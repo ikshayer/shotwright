@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
+from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.jobs.lease import ComfyWorkerControl
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -518,13 +519,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
     def _stop_child(self) -> bool:
         with self._lock:
             child = self._child
-        if child is not None and child.poll() is None:
-            try:
-                child.terminate(); child.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                try: child.kill(); child.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired): return False
-        stopped = child is None or child.poll() is not None
+        stopped = child is None or kill_process_tree(child)
         if stopped and self._log_stream is not None:
             self._log_stream.close()
             self._log_stream = None

@@ -346,3 +346,32 @@ and only then journals `failed` or `cancelled`. Reconciliation replays only `que
 receipt permanently unrepaired. A crash after the receipt and before the journal entry
 leaves the job `running`; reconciliation replays the hook, which returns the existing
 receipt.
+
+Active cancellation follows the same ordering. `JobRunner.cancel` records the in-memory
+cancellation request but does not append a terminal snapshot for any active job. The
+worker's failure path writes its terminal receipts and Shot lifecycle hook before it
+journals `cancelled`. A pending job with no terminal receipt owed because it never started
+may be journalled `cancelled` immediately. A pending audio-review job still owes its
+project report, so its dispatcher writes that report before journalling cancellation. The
+cancel API may return an active job's current nonterminal state with
+`cancellation_requested: true` while the worker is stopping.
+
+During reconciliation, a dead Shot job's lifecycle failure is skipped when another
+nonterminal job with a live or ambiguous owner is bound to the same Episode and Shot. If
+both saved requests carry a `record_version`, it must match; when the other request is
+missing or malformed, the version is unknown and the matching job fields are protected
+conservatively. Its receipts are still recovered and the dead job is still journalled
+failed; the response records the skipped Shot transition and the protecting job ids. This
+check runs while the dead job's per-job lock is held, but it does not lock every other job
+record, so a submission racing the scan can still be missed. The check is best-effort
+against that race.
+
+If reading or restoring a recovery request, a terminal hook, or a hook's secondary
+persistence note reports failure, reconciliation does not append a terminal job snapshot.
+It keeps the job nonterminal (`running` when that state can be appended), logs and returns
+the recovery failure, and tries again on the next reconciliation. A permanently malformed
+recovery request is therefore reported on every run until it is repaired. Recovery hooks
+must be replay-safe: H3 and existing audio-review reports are returned without replacement;
+take and Stable Audio receipts return an existing terminal receipt or repair a partial
+registration; prop hooks return existing receipts; and the Shot transition changes only a
+matching `building` version, so an already-failed Shot is left alone.

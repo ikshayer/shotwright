@@ -32,11 +32,9 @@ class WorkerAttempt:
 
 
 def kill_process_tree(process: Any, *, grace_seconds: float = TERMINATE_GRACE_SECONDS) -> bool:
-    """Terminate, then kill, ``process`` and its descendants; return once it exits."""
-    if process.poll() is not None:
-        return True
+    """Terminate, then kill, ``process`` and its descendants; confirm the whole tree stopped."""
     descendants: list[psutil.Process] = []
-    if isinstance(process, subprocess.Popen):
+    if isinstance(process, subprocess.Popen) and process.poll() is None:
         # Only a real child is swept: an injected test double's pid names nothing of ours.
         try:
             descendants = psutil.Process(process.pid).children(recursive=True)
@@ -44,37 +42,64 @@ def kill_process_tree(process: Any, *, grace_seconds: float = TERMINATE_GRACE_SE
             descendants = []
         except psutil.AccessDenied:
             return False
-    try:
-        process.terminate()
-    except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
-        if process.poll() is None:
-            return False
-    try:
-        process.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
+
+    process_stopped = process.poll() is not None
+    if not process_stopped:
         try:
-            process.kill()
+            process.terminate()
         except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
-            if process.poll() is None:
-                return False
-        try:
-            process.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            return False
+            process_stopped = process.poll() is not None
+        if not process_stopped:
+            try:
+                process.wait(timeout=grace_seconds)
+                process_stopped = process.poll() is not None
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
+                    process_stopped = process.poll() is not None
+                if not process_stopped:
+                    try:
+                        process.wait(timeout=grace_seconds)
+                        process_stopped = process.poll() is not None
+                    except subprocess.TimeoutExpired:
+                        process_stopped = False
+
     for child in descendants:
+        try:
+            if child.is_running():
+                child.terminate()
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            return False
+    try:
+        _gone, alive = psutil.wait_procs(descendants, timeout=grace_seconds)
+    except psutil.Error:
+        return False
+    for child in alive:
         try:
             child.kill()
         except psutil.NoSuchProcess:
             continue
         except psutil.AccessDenied:
             return False
+    try:
+        _gone, alive = psutil.wait_procs(alive, timeout=grace_seconds)
+    except psutil.Error:
+        return False
+    descendants_stopped = True
+    for child in descendants:
         try:
-            child.wait(timeout=grace_seconds)
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                descendants_stopped = False
+                break
         except psutil.NoSuchProcess:
             continue
-        except (psutil.TimeoutExpired, psutil.AccessDenied):
-            return False
-    return process.poll() is not None
+        except psutil.Error:
+            descendants_stopped = False
+            break
+    return process_stopped and not alive and descendants_stopped
 
 
 class PerJobWorkerControl:
