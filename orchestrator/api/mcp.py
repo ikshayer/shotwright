@@ -335,6 +335,16 @@ class McpServer:
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
         self._manifest: dict[str, Any] | None = None
+        self._closed = False
+
+    def close(self) -> None:
+        """Close locally owned transport resources; the HTTP backend is a separate process."""
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._transport, "close", None)
+        if callable(close):
+            close()
 
     def handle(self, message: Any) -> dict[str, Any] | None:
         """One decoded JSON-RPC message in; the response, or None for a notification.
@@ -623,21 +633,24 @@ def serve_stdio(server: McpServer, stdin: BinaryIO, stdout: BinaryIO) -> None:
         stdout.write(text.encode("utf-8", errors="backslashreplace") + b"\n")
         stdout.flush()
 
-    for raw in stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            message = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
-        except (ValueError, RecursionError) as error:  # UnicodeDecodeError is a ValueError
-            send(_error_response(None, _PARSE_ERROR, f"parse error: {error}"))
-            continue
-        if isinstance(message, list):
-            send(_error_response(None, _INVALID_REQUEST, "batch requests are not supported"))
-            continue
-        response = server.handle(message)
-        if response is not None:
-            send(response)
+    try:
+        for raw in stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+            except (ValueError, RecursionError) as error:  # UnicodeDecodeError is a ValueError
+                send(_error_response(None, _PARSE_ERROR, f"parse error: {error}"))
+                continue
+            if isinstance(message, list):
+                send(_error_response(None, _INVALID_REQUEST, "batch requests are not supported"))
+                continue
+            response = server.handle(message)
+            if response is not None:
+                send(response)
+    finally:
+        server.close()
 
 
 def _base_url(settings: Settings) -> str:

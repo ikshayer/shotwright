@@ -417,6 +417,36 @@ def test_orphan_runtime_cleanup_preserves_live_owner_and_never_follows_link(tmp_
         env.runner.close()
 
 
+def test_starting_runtime_cleanup_requires_dead_owners_kill_on_close_job(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from orchestrator.jobs import runtime_ownership
+    from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes, record_runtime_owner
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot(project)
+    protected = "runtime/comfyui-starting-unprotected"
+    killable = "runtime/comfyui-starting-killable"
+
+    monkeypatch.setattr(runtime_ownership, "process_identity_status", lambda *_args: "dead")
+    monkeypatch.setattr(runtime_ownership, "process_in_kill_on_close_job", lambda: False)
+    root.make_dir(protected)
+    record_runtime_owner(root, protected, worker_state="starting")
+
+    monkeypatch.setattr(runtime_ownership, "process_in_kill_on_close_job", lambda: True)
+    root.make_dir(killable)
+    record_runtime_owner(root, killable, worker_state="starting")
+
+    report = cleanup_orphan_runtimes(root)
+
+    assert not root.resolve(killable).exists()
+    assert root.resolve(protected).is_dir()
+    assert [item["path"] for item in report["removed"]] == [killable]
+    assert [item["path"] for item in report["skipped"]] == [protected]
+    assert "unknown" in report["skipped"][0]["reason"]
+
+
 def test_runtime_root_link_cannot_redirect_cleanup_elsewhere_in_project(tmp_path: Path) -> None:
     from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
 
@@ -448,3 +478,36 @@ def test_runtime_root_link_cannot_redirect_cleanup_elsewhere_in_project(tmp_path
 
     assert candidate.is_dir()
     assert [item["path"] for item in report["skipped"]] == ["runtime"]
+
+
+def test_kill_on_close_inference_never_removes_a_runtime_whose_worker_is_alive(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from orchestrator.jobs.runtime_ownership import RUNTIME_OWNER_FILE, cleanup_orphan_runtimes
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot(project)
+    owner_pid, owner_created = _dead_process_identity()
+    worker, worker_created = _live_process()
+    relative = "runtime/comfyui-live-worker"
+    root.make_dir(relative)
+    root.write_text(f"{relative}/{RUNTIME_OWNER_FILE}", json.dumps({
+        "schema_version": 1,
+        "owner_pid": owner_pid,
+        "owner_create_time": owner_created,
+        "owner_kill_on_close": True,
+        "worker_state": "running",
+        "worker_pid": worker.pid,
+        "worker_create_time": worker_created,
+    }))
+    try:
+        report = cleanup_orphan_runtimes(root)
+        assert root.resolve(relative).is_dir()
+        assert report["removed"] == []
+        assert report["skipped"] == [{"path": relative, "reason": "adapter worker process is alive"}]
+    finally:
+        worker.terminate()
+        worker.wait(timeout=10)

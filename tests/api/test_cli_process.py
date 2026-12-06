@@ -114,6 +114,28 @@ def test_successful_read_emits_json_only_on_stdout(project_root: Path) -> None:
     assert result.stderr == ""
 
 
+def test_local_async_cli_refuses_no_wait_before_submission(project_root: Path) -> None:
+    result = _run_cli(
+        project_root,
+        "build-scene",
+        "--project-id",
+        "p1",
+        "--episode-id",
+        "ep1",
+        "--shot-id",
+        "s1",
+        "--data",
+        "{}",
+        "--no-wait",
+        "--json",
+    )
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "no-wait" in result.stderr
+    assert not (project_root / "p1").exists()
+
+
 def test_upload_with_contradictory_magic_bytes_fails_and_names_problem(project_root: Path, tmp_path: Path) -> None:
     upload = tmp_path / "frame.png"
     upload.write_bytes(JPEG_BYTES)

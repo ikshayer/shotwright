@@ -15,6 +15,7 @@ from orchestrator.jobs.lease import (
     process_creation_time,
     process_identity_status,
 )
+from orchestrator.jobs.process_lifetime import process_in_kill_on_close_job
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 
 RUNTIME_OWNER_FILE = ".shotwright-runtime-owner.json"
@@ -65,6 +66,7 @@ def record_runtime_owner(
         "schema_version": 1,
         "owner_pid": owner_pid,
         "owner_create_time": owner_create_time,
+        "owner_kill_on_close": process_in_kill_on_close_job(),
         "worker_state": worker_state,
         "worker_pid": worker_pid,
         "worker_create_time": worker_create_time or (
@@ -149,6 +151,16 @@ def _runtime_owner_status(root: ProjectRoot, relative: str) -> tuple[str, str]:
         return "ambiguous", "owning orchestrator identity is unknown"
 
     worker_state = marker.get("worker_state")
+    # This fact is written before the worker's Popen. All current worker launches use
+    # ordinary process creation flags, so a descendant in this job cannot break away.
+    # Closing the dead owner's last Job Object handle therefore proves even a
+    # pre-Popen "starting" marker has no live worker behind it.
+    # A recorded worker that is still verifiably alive outranks that inference.
+    if (worker_state == "running"
+            and process_identity_status(marker.get("worker_pid"), marker.get("worker_create_time")) == "alive"):
+        return "live", "adapter worker process is alive"
+    if marker.get("owner_kill_on_close") is True and worker_state in {"starting", "running"}:
+        return "dead", "dead orchestrator's kill-on-close Job Object terminated its worker"
     if worker_state in {"not_started", "stopped"}:
         return "dead", "orchestrator and adapter worker are stopped"
     if worker_state == "running":

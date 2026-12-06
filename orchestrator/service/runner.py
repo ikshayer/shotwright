@@ -301,6 +301,9 @@ class JobRunner:
         self._reconcile_lock = threading.Lock()
         self._reconciled_projects: set[str] = set()
         self._closed = False
+        self._closing = False
+        self._shutdown_lock = threading.Lock()
+        self._adapters_closed = False
         self._gpu_lock = threading.Lock()
         self._worker = threading.Thread(target=self._dispatch, name="adapter-job-runner", daemon=True)
         self._worker.start()
@@ -420,7 +423,9 @@ class JobRunner:
         return report
 
     def submit(self, project_id: str, request: AdapterRequest) -> Job:
-        if self._closed:
+        with self._condition:
+            closing = self._closed or self._closing
+        if closing:
             raise RuntimeError("job runner is closed")
         request = AdapterRequest(
             kind=AdapterKind(request.kind), payload=request.payload,
@@ -616,11 +621,23 @@ class JobRunner:
             _write_recovery_request(root, job.job_id, request)
             append_job(root, job)
         with self._condition:
+            if self._closing or self._closed:
+                job.state = "cancelled"
+                job.error_kind = JobErrorKind.CANCELLED.value
+                append_job(root, job)
+                self._condition.notify_all()
+                raise RuntimeError("job runner is shutting down; submission was cancelled")
             self._pending.append((project_id, request, job))
             self._condition.notify_all()
         return job
 
-    def cancel(self, project_id: str, job_id: str) -> Job:
+    def cancel(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        wait_timeout: float | None = None,
+    ) -> Job:
         store = self.store_for(project_id)
         root = store._root
         key = (project_id, job_id)
@@ -651,9 +668,13 @@ class JobRunner:
                     append_job(root, job)
                 self._condition.notify_all()
         if wait_for_adapter_stop:
+            deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
             with self._condition:
                 while key in self._active:
-                    self._condition.wait()
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        break
+                    self._condition.wait(remaining)
             record = read_job(root, job_id)
             if record is None:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
@@ -680,14 +701,106 @@ class JobRunner:
         return Job.model_validate(record)
 
     def close(self) -> None:
-        self.drain()
-        with self._condition:
-            if self._closed:
+        """Drain submitted work, then synchronously close every registered adapter."""
+        with self._shutdown_lock:
+            if self._adapters_closed:
                 return
+            with self._condition:
+                self._closing = True
+            self.drain()
+            self._stop_dispatcher()
+            try:
+                self.adapters.close()
+            finally:
+                self._adapters_closed = True
+
+    def shutdown(
+        self,
+        *,
+        timeout_seconds: float = 10.0,
+        adapter_close_timeout_seconds: float = 10.0,
+    ) -> None:
+        """Cancel outstanding work, wait only for a bounded period, then close adapters.
+
+        Adapter close runs in a daemon helper after the cancellation window. That gives
+        native workers a chance to stop cleanly without making server shutdown wait
+        forever; the Windows kill-on-close Job Object is the final child-process guard.
+        """
+        if (
+            not math.isfinite(timeout_seconds)
+            or not math.isfinite(adapter_close_timeout_seconds)
+            or timeout_seconds < 0
+            or adapter_close_timeout_seconds < 0
+        ):
+            raise ValueError("shutdown timeouts must be finite and nonnegative")
+        with self._shutdown_lock:
+            if self._adapters_closed:
+                return
+            with self._condition:
+                self._closing = True
+                jobs = {
+                    (project_id, job.job_id)
+                    for project_id, _, job in self._pending
+                } | set(self._active)
+
+            first_error: Exception | None = None
+            for project_id, job_id in sorted(jobs):
+                try:
+                    self.cancel(project_id, job_id, wait_timeout=0.0)
+                except Exception as exc:  # noqa: BLE001 - attempt every cancellation and still close adapters.
+                    first_error = first_error or exc
+                    _LOGGER.warning(
+                        "could not request cancellation of job %s during shutdown: %s",
+                        job_id,
+                        exc,
+                    )
+
+            deadline = time.monotonic() + timeout_seconds
+            with self._condition:
+                while self._pending or self._active:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _LOGGER.warning(
+                            "job runner shutdown wait expired with %d pending and %d active jobs",
+                            len(self._pending),
+                            len(self._active),
+                        )
+                        break
+                    self._condition.wait(remaining)
+
+            self._stop_dispatcher(join_timeout=1.0)
+            close_errors: list[Exception] = []
+
+            def close_adapters() -> None:
+                try:
+                    self.adapters.close()
+                except Exception as exc:  # noqa: BLE001 - retain close failure for the caller.
+                    close_errors.append(exc)
+
+            close_thread = threading.Thread(
+                target=close_adapters,
+                name="adapter-registry-close",
+                daemon=True,
+            )
+            close_thread.start()
+            close_thread.join(adapter_close_timeout_seconds)
+            self._adapters_closed = True
+            if close_thread.is_alive():
+                _LOGGER.warning(
+                    "adapter close did not finish within %.1f seconds; remaining child-process "
+                    "termination depends on the platform process lifetime guard",
+                    adapter_close_timeout_seconds,
+                )
+            elif close_errors:
+                first_error = first_error or close_errors[0]
+            if first_error is not None:
+                raise first_error
+
+    def _stop_dispatcher(self, *, join_timeout: float | None = None) -> None:
+        with self._condition:
             self._closed = True
             self._condition.notify_all()
-        self._worker.join()
-        self.adapters.close()
+        self._worker.join(timeout=join_timeout)
 
     def _dispatch(self) -> None:
         while True:

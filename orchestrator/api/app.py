@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hmac
 import html
 import math
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -1527,7 +1529,24 @@ def create_app(
     context = OperationContext(
         configured, root, job_queues=job_queues, job_runner=runner, actor="agent"
     )
-    app = FastAPI(title="CCTV Production Pipeline API", version="0.1.0")
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            shutdown = getattr(runner, "shutdown", None)
+            if callable(shutdown):
+                await run_in_threadpool(shutdown)
+            else:
+                close = getattr(runner, "close", None)
+                if callable(close):
+                    await run_in_threadpool(close)
+
+    app = FastAPI(
+        title="CCTV Production Pipeline API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
     app.state.settings = configured
     app.state.loopback_token = token
     app.state.context = context

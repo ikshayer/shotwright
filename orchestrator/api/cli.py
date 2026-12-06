@@ -67,8 +67,7 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
     return error_body(type(exc).__name__, str(exc))
 
 
-#: Jobs whose GPU/CPU process is owned by this CLI process: they cannot outlive it, so
-#: `--no-wait` is refused and Ctrl+C requests cancellation and waits for cleanup.
+#: User-facing labels for locally owned asynchronous jobs, especially on interruption.
 _SPEECH_OPERATIONS = frozenset({
     "generate_piper_speech", "generate_indextts2_speech", "apply_audio_post_profile",
     "apply_performance_edit", "generate_stable_audio",
@@ -108,10 +107,11 @@ def _command_callback(operation_name: str):
             if model is not None:
                 payload = model.model_validate(payload).model_dump(mode="python")
             wait_for_job = values.pop("wait", True)
-            if operation_name in _LOCALLY_OWNED_JOBS and not wait_for_job:
+            if operation_name in ASYNC_ADAPTER_OPERATIONS and not wait_for_job:
                 raise ValueError(
-                    f"{_LOCALLY_OWNED_JOBS[operation_name]} CLI jobs cannot use --no-wait because "
-                    "the local process owns cleanup"
+                    f"{_LOCALLY_OWNED_JOBS.get(operation_name, operation_name)} CLI jobs cannot use "
+                    "--no-wait because the CLI process owns their runner; use the HTTP API for "
+                    "asynchronous submission"
                 )
             payload.update({key: value for key, value in values.items() if value is not None})
             if files:
@@ -136,7 +136,7 @@ def _command_callback(operation_name: str):
             if operation_name in ASYNC_ADAPTER_OPERATIONS and wait_for_job:
                 submitted = result
                 job = operation_context.job_runner.wait(payload["project_id"], result["job_id"])
-                operation_context.job_runner.close()
+                operation_context.job_runner.shutdown()
                 if job.state != "completed":
                     kind = JobErrorKind(job.error_kind or JobErrorKind.INTERNAL.value)
                     raise JobError(kind, f"job {job.job_id} ended in state {job.state}",
@@ -172,11 +172,10 @@ def _command_callback(operation_name: str):
                     result["audio_review_id"] = job.run_id
         except KeyboardInterrupt:
             cleanup_error = None
-            if operation_name in _LOCALLY_OWNED_JOBS and submitted and operation_context is not None and operation_context.job_runner is not None:
+            if (operation_name in ASYNC_ADAPTER_OPERATIONS and submitted and operation_context is not None
+                    and operation_context.job_runner is not None):
                 try:
-                    operation_context.job_runner.cancel(payload["project_id"], submitted["job_id"])
-                    operation_context.job_runner.wait(payload["project_id"], submitted["job_id"])
-                    operation_context.job_runner.close()
+                    operation_context.job_runner.shutdown()
                 except Exception as exc:  # noqa: BLE001 - report a cleanup failure alongside the interrupt, never instead of it.
                     cleanup_error = f"{type(exc).__name__}: {exc}"
             click.echo(json.dumps(error_body(
@@ -214,7 +213,7 @@ def _build_command(operation: Any, name: str) -> click.Command:
     if operation.name in ASYNC_ADAPTER_OPERATIONS:
         params.append(click.Option(
             ["--wait/--no-wait"], default=True, show_default=True,
-            help="Wait for this job to finish (default), or return after submission.",
+            help="Wait for this job to finish (default); --no-wait is refused for local jobs.",
         ))
     if operation.upload:
         params.append(click.Option(
