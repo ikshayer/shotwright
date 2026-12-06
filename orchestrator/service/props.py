@@ -1604,12 +1604,27 @@ def _asset_output_paths(root: Any, kind: Any, request: Any) -> list[str]:
 
 
 def _asset_directory_files(root: Any, kind: Any, request: Any) -> list[str]:
+    """Staged registration files this run wrote before its Asset was saved.
+
+    A surface-maps run writes exactly one file into the asset folder: the material
+    manifest, which records the run id. Only that file, and only when it names this run,
+    belongs to the job; anything else in the folder is left alone.
+    """
     from orchestrator.service.runner import AdapterKind
 
-    if kind is AdapterKind.SURFACE_MAPS:
-        directory = f"assets/materials/{request.material_id}"
-        return _existing_run_files(root, directory)
-    return []
+    if kind is not AdapterKind.SURFACE_MAPS:
+        return []
+    manifest_path = f"assets/materials/{request.material_id}/material.json"
+    target = root.resolve(manifest_path)
+    if not target.is_file() or target.is_symlink():
+        return []
+    try:
+        manifest = json.loads(root.read_text(manifest_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(manifest, dict) or manifest.get("run_id") != request.run_id:
+        return []
+    return [manifest_path]
 
 
 def _discard_files(root: Any, paths: list[str]) -> None:

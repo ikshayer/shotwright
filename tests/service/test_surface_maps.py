@@ -651,6 +651,42 @@ def test_matfuse_success_persists_one_material_asset_and_completed_receipt_atomi
     )
 
 
+def test_failed_surface_maps_leave_files_they_did_not_write_in_the_asset_folder(
+    tmp_path: Path,
+) -> None:
+    root, store = _project(tmp_path)
+    service = importlib.import_module("orchestrator.service.props")
+    material_id = "shared-folder"
+    request = MatFuseRequest(
+        material_id=material_id, run_id="failing-run", prompt="aged painted metal", seed=5,
+    )
+    job = Job(job_id="job-failing-run", type="surface_maps", target_id=material_id,
+              run_id=request.run_id, attempts=1)
+    adapter_request = AdapterRequest(
+        kind=AdapterKind.SURFACE_MAPS,
+        payload={"request": request, "expected_version": 0},
+        record_id=material_id,
+        record_version=0,
+        required_vram_gb=3.0,
+        required_ram_gb=4.0,
+        required_disk_gb=0.1,
+        binding="project",
+    )
+    folder = f"assets/materials/{material_id}"
+    root.make_dir(folder)
+    root.write_text(f"{folder}/notes.txt", "creator's own file\n")
+    foreign_manifest = json.dumps({"schema_version": 1, "run_id": "some-other-run"}) + "\n"
+    root.write_text(f"{folder}/material.json", foreign_manifest)
+
+    terminal = service.persist_prop_terminal(
+        store, job, adapter_request, RuntimeError("worker failed"), status="failed",
+    )
+
+    assert terminal is not None and terminal.status == "failed"
+    assert root.read_text(f"{folder}/notes.txt", encoding="utf-8") == "creator's own file\n"
+    assert root.read_text(f"{folder}/material.json", encoding="utf-8") == foreign_manifest
+
+
 @pytest.mark.parametrize("failure_point", ["before_asset", "between_asset_and_receipt"])
 def test_matfuse_persistence_failure_recovery_survives_reopening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str,
@@ -702,6 +738,9 @@ def test_matfuse_persistence_failure_recovery_survives_reopening(
         assert reopened.load(GenerationRun, run_id).status == "failed"
         assert all(not root.resolve(path).exists() for path in result.map_paths.values()), (
             "failed material generation retained staged maps without an Asset"
+        )
+        assert not root.resolve(f"assets/materials/{material_id}/material.json").exists(), (
+            "failed material generation retained its staged manifest without an Asset"
         )
     else:
         saved_asset = reopened.load(Asset, material_id)
