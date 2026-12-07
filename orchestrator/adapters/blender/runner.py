@@ -26,6 +26,16 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
 from .scene import RenderRequest, build_scene_plan
 from .shared_base import SharedBase, static_scene
+from .turntable import (
+    TURN_TABLE_ENGINE,
+    TURN_TABLE_SHEET_SIZE,
+    TURN_TABLE_VIEW_SIZE,
+    TURN_TABLE_YAW_ORDER,
+    TurntableRequest,
+    TurntableResult,
+    build_turntable_plan,
+    turntable_camera_settings,
+)
 
 
 @dataclass(frozen=True)
@@ -311,6 +321,472 @@ class BlenderAdapter:
                        cancel: Callable[[], bool] | None = None) -> RenderResult:
         """Run beneath JobRunner's queue/lease while keeping Blender process supervision."""
         return self.render(request, job, queue=queue, cancel=cancel, queue_managed=True)
+
+    def render_turntable(
+        self,
+        request: TurntableRequest,
+        job: Job,
+        *,
+        queue: JobQueue,
+        cancel: Callable[[], bool] | None = None,
+        queue_managed: bool = False,
+    ) -> TurntableResult:
+        """Render one immutable prop turntable beneath Blender's normal supervision."""
+        if not self._render_lock.acquire(blocking=False):
+            raise RuntimeError("this BlenderAdapter already has an active render")
+        epoch = None
+        try:
+            epoch = self._control.activate()
+            return self._render_turntable_locked(
+                request, job, queue=queue, cancel=cancel, epoch=epoch,
+                queue_managed=queue_managed,
+            )
+        finally:
+            if epoch is None or self._control.deactivate(epoch):
+                self._render_lock.release()
+            else:
+                raise JobError(
+                    JobErrorKind.WORKER_UNREACHABLE,
+                    "Blender turntable supervisor did not quiesce; lease must remain held",
+                )
+
+    def render_turntable_managed(
+        self,
+        request: TurntableRequest,
+        job: Job,
+        *,
+        queue: JobQueue,
+        cancel: Callable[[], bool] | None = None,
+    ) -> TurntableResult:
+        """Run beneath JobRunner's queue/lease while keeping turntable supervision."""
+        return self.render_turntable(
+            request, job, queue=queue, cancel=cancel, queue_managed=True,
+        )
+
+    def _render_turntable_locked(
+        self,
+        request: TurntableRequest,
+        job: Job,
+        *,
+        queue: JobQueue,
+        cancel: Callable[[], bool] | None,
+        epoch: object,
+        queue_managed: bool,
+    ) -> TurntableResult:
+        request = TurntableRequest.model_validate(request.model_dump(mode="python"))
+        Job.model_validate(job.model_dump(mode="python"))
+        if (
+            queue.root.path != self.root.path
+            or queue.lease.worker is not self.worker
+            or queue.settings is not self.settings
+        ):
+            raise ValueError("queue must share adapter ProjectRoot, settings, and worker lease")
+        if job.run_id != request.turntable_run_id:
+            raise ValueError("job run_id must match turntable_run_id")
+        expected_mesh_path = f"props/meshes/{request.mesh_run_id}/mesh.glb"
+        if request.mesh_path != expected_mesh_path:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "turntable mesh path must be the mesh.glb of its declared mesh run",
+                job_id=job.job_id, run_id=job.run_id,
+            )
+
+        mesh_path = self.root.resolve(request.mesh_path)
+        try:
+            if _file_sha256(mesh_path) != request.mesh_sha256:
+                raise ValueError("mesh.glb checksum differs from the completed mesh run")
+            from orchestrator.adapters.assets.gltf import inspect_glb
+
+            glb = inspect_glb(mesh_path)
+            if glb.mesh_count < 1 or glb.image_count < 1 or glb.face_count < 1:
+                raise ValueError("mesh.glb must contain a mesh, texture image and faces")
+        except Exception as exc:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"turntable input GLB is invalid or changed: {exc}",
+                job_id=job.job_id, run_id=job.run_id, cause=exc,
+            ) from exc
+
+        turntable_dir = (
+            f"props/meshes/{request.mesh_run_id}/turntables/{request.turntable_run_id}"
+        )
+        log_rel = f"{turntable_dir}/blender.log"
+        result_box: list[TurntableResult] = []
+        error_box: list[BaseException] = []
+        done = threading.Event()
+        start_time = time.monotonic()
+        max_elapsed = self.settings.budget.per_shot_wall_clock_seconds
+
+        def attempt_supervisor() -> None:
+            run_created = False
+            attempt_created = False
+            attempt_rel = f"{turntable_dir}/attempt-0001"
+            try:
+                if self._control.stopped():
+                    raise _CancelledBeforeLaunch("turntable stopped before attempt setup")
+                # Turntable IDs are immutable run IDs. Refuse to reuse an existing run
+                # directory, including a previous failed or partial attempt.
+                try:
+                    self.root.write_with(
+                        turntable_dir, lambda path: path.mkdir(exist_ok=False),
+                    )
+                    run_created = True
+                    self.root.write_with(attempt_rel, lambda path: path.mkdir(exist_ok=False))
+                    attempt_created = True
+                except FileExistsError as exc:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"turntable run already exists: {request.turntable_run_id}; use a new run id",
+                        job_id=job.job_id, run_id=job.run_id, cause=exc,
+                    ) from exc
+                source = Path(__file__).with_name("worker.py").read_bytes()
+                script_rel = f"{attempt_rel}/worker.py"
+                self.root.write_bytes(script_rel, source)
+                script_sha = hashlib.sha256(source).hexdigest()
+                view_rels = tuple(
+                    f"{attempt_rel}/views/view_{yaw:03d}.png"
+                    for yaw in TURN_TABLE_YAW_ORDER
+                )
+                views_dir = f"{attempt_rel}/views"
+                temp_rel = f"{attempt_rel}/temp"
+                config_rel = f"{attempt_rel}/config"
+                config_paths = (
+                    f"{config_rel}/scripts", f"{config_rel}/datafiles",
+                    f"{config_rel}/extensions",
+                )
+                for directory in (views_dir, temp_rel, config_rel, *config_paths):
+                    self.root.make_dir(directory)
+                sheet_rel = f"{turntable_dir}/turntable.png"
+                sidecar_rel = f"{turntable_dir}/turntable.json"
+                metadata_rel = f"{attempt_rel}/worker-metadata.json"
+                for relative in (*view_rels, sheet_rel, sidecar_rel, metadata_rel, log_rel):
+                    self.root.write_with(relative, lambda path: None)
+                plan = build_turntable_plan(
+                    request,
+                    mesh_path=mesh_path,
+                    view_paths=tuple(self.root.resolve(path) for path in view_rels),
+                    sheet_path=self.root.resolve(sheet_rel),
+                    sidecar_path=self.root.resolve(sidecar_rel),
+                    metadata_path=self.root.resolve(metadata_rel),
+                    temp_dir=self.root.resolve(temp_rel),
+                )
+                plan_rel = f"{attempt_rel}/plan.json"
+                plan_bytes = json.dumps(
+                    plan, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")
+                plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+                self.root.write_bytes(plan_rel, plan_bytes)
+                blender_exe = self.settings.binaries.blender_exe
+                try:
+                    executable_sha = _file_sha256(blender_exe)
+                except OSError as exc:
+                    raise JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"Blender executable unavailable: {exc}",
+                        job_id=job.job_id, run_id=job.run_id, cause=exc,
+                    ) from exc
+                cache_material = (
+                    f"{executable_sha}|{script_sha}|{request.gpu_device}|{TURN_TABLE_ENGINE}"
+                )
+                cache_identity = hashlib.sha256(cache_material.encode()).hexdigest()
+                cache_rel = f"runtime/blender/{cache_identity}"
+                self.root.make_dir(cache_rel)
+                vulkan_device = self.settings.binaries.blender_vulkan_device
+                argv = build_command(
+                    blender_exe, self.root.resolve(script_rel), self.root.resolve(plan_rel),
+                    vulkan_device=vulkan_device,
+                )
+                temp_abs = _forward(self.root.resolve(temp_rel))
+                config_abs = _forward(self.root.resolve(config_rel))
+                cache_abs = _forward(self.root.resolve(cache_rel))
+                env = os.environ.copy()
+                env.update({
+                    "TEMP": temp_abs, "TMP": temp_abs, "TMPDIR": temp_abs,
+                    "XDG_CACHE_HOME": cache_abs,
+                    "BLENDER_USER_CONFIG": config_abs,
+                    "BLENDER_USER_SCRIPTS": _forward(self.root.resolve(config_paths[0])),
+                    "BLENDER_USER_DATAFILES": _forward(self.root.resolve(config_paths[1])),
+                    "BLENDER_USER_EXTENSIONS": _forward(self.root.resolve(config_paths[2])),
+                    "CUDA_CACHE_PATH": cache_abs, "CUDA_CACHE_DISABLE": "0",
+                    "OPTIX_CACHE_PATH": cache_abs, "PYTHONDONTWRITEBYTECODE": "1",
+                })
+                if self._control.stopped():
+                    raise _CancelledBeforeLaunch("turntable stopped before Blender launch")
+                baseline = queue.lease.baseline_mb
+                job.log_path = log_rel
+                child_pid = None
+                peak = None
+                started = time.monotonic()
+                hard_deadline = started + max_elapsed
+                with open(self.root.resolve(log_rel), "ab", buffering=0) as log_stream:
+                    try:
+                        process = self._control.launch(
+                            argv,
+                            cwd=str(self.root.path),
+                            stdin=subprocess.DEVNULL,
+                            stdout=log_stream,
+                            stderr=subprocess.STDOUT,
+                            env=env,
+                            shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                        )
+                    except OSError as exc:
+                        raise JobError(
+                            JobErrorKind.WORKER_UNREACHABLE,
+                            f"could not launch Blender turntable: {exc}",
+                            job_id=job.job_id, run_id=job.run_id, cause=exc,
+                        ) from exc
+                    child_pid = process.pid
+                    while process.poll() is None:
+                        now = time.monotonic()
+                        if cancel is not None and cancel():
+                            self._control.stop_for(JobErrorKind.CANCELLED)
+                            raise JobError(
+                                JobErrorKind.CANCELLED, "turntable cancelled by caller",
+                                job_id=job.job_id, run_id=job.run_id,
+                            )
+                        if self._control.stopped():
+                            kind = self._control._stop_reason or JobErrorKind.CANCELLED
+                            raise JobError(kind, "turntable supervisor stopped",
+                                           job_id=job.job_id, run_id=job.run_id)
+                        if now >= hard_deadline:
+                            raise JobError(
+                                JobErrorKind.BUDGET_EXCEEDED,
+                                "Blender turntable deadline exceeded",
+                                job_id=job.job_id, run_id=job.run_id,
+                            )
+                        memory = queue.nvml.device_memory()
+                        peak = max(peak or memory.used_mb, memory.used_mb)
+                        produced = sum(self.root.resolve(path).is_file() for path in view_rels)
+                        job.progress = max(job.progress, min(0.8, produced * 0.2))
+                        time.sleep(0.05)
+                    code = process.wait()
+                    self._control.clear_process(process)
+                if code != 0:
+                    if self._control._stop_reason is not None:
+                        raise _stopped_error(self._control, job)
+                    raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), code, job)
+                if self._control.stopped():
+                    raise _stopped_error(self._control, job)
+                try:
+                    worker_metadata = json.loads(self.root.read_text(metadata_rel))
+                except (OSError, ValueError) as exc:
+                    raise JobError(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        f"turntable worker metadata missing or malformed: {exc}",
+                        job_id=job.job_id, run_id=job.run_id, cause=exc,
+                    ) from exc
+                if (
+                    not isinstance(worker_metadata, dict)
+                    or worker_metadata.get("status") != "completed"
+                    or worker_metadata.get("engine") != "BLENDER_EEVEE"
+                ):
+                    raise JobError(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        "turntable worker metadata did not confirm completed EEVEE output",
+                        job_id=job.job_id, run_id=job.run_id,
+                    )
+                if _file_sha256(mesh_path) != request.mesh_sha256:
+                    raise JobError(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        "mesh.glb changed while Blender rendered the turntable",
+                        job_id=job.job_id, run_id=job.run_id,
+                    )
+                self._compose_turntable_sheet(view_rels, sheet_rel, job=job)
+                sheet_sha = _file_sha256(self.root.resolve(sheet_rel))
+                sidecar = {
+                    "mesh_run_id": request.mesh_run_id,
+                    "mesh_sha256": request.mesh_sha256,
+                    "sheet_sha256": sheet_sha,
+                    "yaw_order": list(TURN_TABLE_YAW_ORDER),
+                    "camera": turntable_camera_settings(),
+                    "engine": worker_metadata["engine"],
+                    "resolution": list(TURN_TABLE_SHEET_SIZE),
+                }
+                sidecar_text = json.dumps(sidecar, sort_keys=True, indent=2, allow_nan=False) + "\n"
+                self.root.write_text(sidecar_rel, sidecar_text)
+                sheet_hash = _file_sha256(self.root.resolve(sheet_rel))
+                sidecar_hash = _file_sha256(self.root.resolve(sidecar_rel))
+                if sheet_hash != sheet_sha:
+                    raise JobError(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        "turntable sheet changed while publishing its sidecar",
+                        job_id=job.job_id, run_id=job.run_id,
+                    )
+                elapsed = time.monotonic() - start_time
+                job.resource_metrics["elapsed_seconds"] = elapsed
+                job.resource_metrics["vram_baseline_mb"] = baseline
+                if peak is not None:
+                    job.resource_metrics["vram_peak_mb"] = peak
+                settings: dict[str, str | int | float] = {
+                    "engine": worker_metadata["engine"],
+                    "view_width": TURN_TABLE_VIEW_SIZE[0],
+                    "view_height": TURN_TABLE_VIEW_SIZE[1],
+                    "sheet_width": TURN_TABLE_SHEET_SIZE[0],
+                    "sheet_height": TURN_TABLE_SHEET_SIZE[1],
+                    "yaw_order": ",".join(str(yaw) for yaw in TURN_TABLE_YAW_ORDER),
+                    "camera_convention": "fixed_minus_y_looking_plus_y_slightly_above_center",
+                    "mesh_run_id": request.mesh_run_id,
+                    "mesh_sha256": request.mesh_sha256,
+                    "plan_sha256": plan_sha,
+                    "script_sha256": script_sha,
+                    "child_pid": child_pid or 0,
+                    "elapsed_seconds": elapsed,
+                    "vram_baseline_mb": baseline,
+                }
+                if peak is not None:
+                    settings["vram_peak_mb"] = peak
+                output_paths = [sheet_rel, sidecar_rel]
+                generation = GenerationRun(
+                    run_id=request.turntable_run_id,
+                    tool="blender",
+                    tool_version=(
+                        f"{worker_metadata.get('tool_version', 'unknown')}+"
+                        f"{worker_metadata.get('build_hash', 'unknown')}"
+                    ),
+                    invocation=json.dumps(argv),
+                    settings=settings,
+                    input_paths=[request.mesh_path],
+                    output_paths=output_paths,
+                    log_path=log_rel,
+                    status="completed",
+                    resource_metrics={
+                        "elapsed_seconds": elapsed,
+                        "vram_baseline_mb": baseline,
+                        **({"vram_peak_mb": peak} if peak is not None else {}),
+                    },
+                    output_hashes={sheet_rel: sheet_hash, sidecar_rel: sidecar_hash},
+                )
+                if self._control.stopped():
+                    raise _stopped_error(self._control, job)
+                job.progress = 1.0
+                result_box.append(TurntableResult(
+                    image_path=sheet_rel,
+                    image_sha256=sheet_hash,
+                    sidecar_path=sidecar_rel,
+                    sidecar_sha256=sidecar_hash,
+                    log_path=log_rel,
+                    generation_run=generation,
+                ))
+            except Exception as exc:  # noqa: BLE001 - preserve failure across supervisor boundary.
+                error_box.append(exc)
+                try:
+                    if not run_created or not attempt_created:
+                        return
+                    record = _failure_record(exc, job)
+                    failure_rel = f"{attempt_rel}/failure.json"
+                    self.root.write_text(failure_rel, json.dumps(record, sort_keys=True, indent=2))
+                    self.root.write_text(failure_rel + "l", json.dumps(record, sort_keys=True) + "\n")
+                except Exception as log_error:  # noqa: BLE001
+                    log_error.__cause__ = exc
+                    classified = JobError.from_exception(
+                        log_error, job_id=job.job_id, run_id=job.run_id,
+                    )
+                    error_box[-1] = JobError(
+                        classified.kind,
+                        f"{classified.message}; recording original failure {type(exc).__name__}: {exc}",
+                        job_id=job.job_id, run_id=job.run_id, cause=log_error,
+                    )
+            finally:
+                done.set()
+
+        def queued_worker(_: Job) -> TurntableResult:
+            done.clear()
+            result_box.clear()
+            error_box.clear()
+            try:
+                thread = self._control.begin(epoch, attempt_supervisor, queue.lease)
+            except JobError as error:
+                raise JobError.from_exception(
+                    error, job_id=job.job_id, run_id=job.run_id,
+                ) from error
+            while not done.wait(0.05):
+                if cancel is not None and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
+                if time.monotonic() - start_time >= max_elapsed and not self._control.stopped():
+                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
+            thread.join()
+            if error_box:
+                error = error_box[0]
+                if isinstance(error, _CancelledBeforeLaunch):
+                    stopped = _stopped_error(self._control, job)
+                    stopped.__cause__ = error
+                    raise stopped from error
+                if isinstance(error, JobError):
+                    raise error
+                raise JobError.from_exception(error, job_id=job.job_id, run_id=job.run_id)
+            if not result_box:
+                raise JobError(
+                    JobErrorKind.INTERNAL,
+                    "Blender turntable supervisor ended without result",
+                    job_id=job.job_id, run_id=job.run_id,
+                )
+            return result_box[0]
+
+        self._control.bind_lease(epoch, lambda: queue.lease)
+        if queue_managed:
+            return queued_worker(job)
+        try:
+            return queue.run(
+                job, queued_worker, partial_artifacts=(),
+                startup_allowance_seconds=self.settings.resources.startup_allowance_seconds,
+            )
+        except JobError as error:
+            if error.kind is JobErrorKind.CANCELLED:
+                partial = self.root.resolve(turntable_dir)
+                if partial.is_dir():
+                    queue.quarantine.quarantine((partial,))
+            raise
+
+    def _compose_turntable_sheet(
+        self, view_rels: tuple[str, ...], sheet_rel: str, *, job: Job,
+    ) -> None:
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+
+            sheet = Image.new("RGB", TURN_TABLE_SHEET_SIZE, (238, 238, 238))
+            draw = ImageDraw.Draw(sheet)
+            font = ImageFont.load_default()
+            for index, (relative, yaw) in enumerate(
+                zip(view_rels, TURN_TABLE_YAW_ORDER, strict=True)
+            ):
+                path = self.root.resolve(relative)
+                with Image.open(path) as source:
+                    source.load()
+                    if source.format != "PNG" or source.size != TURN_TABLE_VIEW_SIZE:
+                        raise ValueError(
+                            f"yaw {yaw} render is {source.format} {source.size}, expected PNG {TURN_TABLE_VIEW_SIZE}"
+                        )
+                    cell = source.convert("RGB")
+                x = (index % 2) * TURN_TABLE_VIEW_SIZE[0]
+                y = (index // 2) * TURN_TABLE_VIEW_SIZE[1]
+                sheet.paste(cell, (x, y))
+                label = f"yaw {yaw} deg"
+                text_bounds = draw.textbbox((x + 10, y + 10), label, font=font)
+                draw.rectangle(
+                    (text_bounds[0] - 5, text_bounds[1] - 3,
+                     text_bounds[2] + 5, text_bounds[3] + 3),
+                    fill=(20, 20, 20),
+                )
+                draw.text((x + 10, y + 10), label, font=font, fill=(255, 255, 255))
+            if sheet.size != TURN_TABLE_SHEET_SIZE:
+                raise ValueError("turntable sheet dimensions are not 1024x1024")
+            self.root.write_with(
+                sheet_rel,
+                lambda path: sheet.save(path, format="PNG", optimize=False),
+            )
+            with Image.open(self.root.resolve(sheet_rel)) as check:
+                check.verify()
+                if check.format != "PNG" or check.size != TURN_TABLE_SHEET_SIZE:
+                    raise ValueError("turntable sheet did not decode as a 1024x1024 PNG")
+        except JobError:
+            raise
+        except Exception as exc:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"turntable sheet composition failed: {exc}",
+                job_id=job.job_id, run_id=job.run_id, cause=exc,
+            ) from exc
 
     def _render_locked(self, request: RenderRequest, job: Job, *, queue: JobQueue,
                        cancel: Callable[[], bool] | None = None, epoch: object,
@@ -733,6 +1209,27 @@ class BlenderAdapter:
                     f"{context} Asset {asset_id!r} registry path or checksum no longer matches the scene plan",
                     job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                 )
+            if resolved_usage == "geometry" and bind_paths:
+                from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
+
+                try:
+                    # Validate geometry only when binding the resolved paths that the
+                    # Blender worker will import. Scene assembly and render preflight
+                    # do not import the mesh; validating there rejects legacy records
+                    # before they reach the actual import boundary.
+                    inspect_glb(
+                        self.root.resolve(asset.file_path),
+                        require_mesh_texture=False,
+                        # Registered generic models may embed data: URIs.
+                        allow_data_uris=True,
+                    )
+                except (GltfError, OSError, ValueError) as exc:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"{context} Asset {asset_id!r} is not a structurally valid GLB: {exc}",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                        cause=exc,
+                    ) from exc
             if texture:
                 extension = asset.file_path.rsplit(".", 1)[-1].lower() if asset.file_path and "." in asset.file_path else ""
                 if asset.type != "texture" or extension not in {"png", "jpg", "jpeg", "webp"}:
@@ -761,6 +1258,64 @@ class BlenderAdapter:
             )
             if bind_paths:
                 item["asset_path"] = path
+            surface_detail = item.get("surface_detail")
+            if surface_detail is not None:
+                if not isinstance(surface_detail, dict):
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"geometry object {item.get('name')!r} has malformed surface-detail binding",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                strength = surface_detail.get("strength")
+                if (
+                    isinstance(strength, bool)
+                    or not isinstance(strength, (int, float))
+                    or not math.isfinite(strength)
+                    or not 0 <= strength <= 1
+                ):
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"geometry object {item.get('name')!r} has invalid surface-detail strength",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                for role in ("normal", "roughness"):
+                    path_key = f"{role}_path"
+                    hash_key = f"{role}_sha256"
+                    relative_path = surface_detail.get(path_key)
+                    expected_hash = surface_detail.get(hash_key)
+                    context = f"geometry object {item.get('name')!r} {role} detail map"
+                    if (
+                        not isinstance(relative_path, str)
+                        or not isinstance(expected_hash, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+                    ):
+                        raise JobError(
+                            JobErrorKind.INVALID_MANIFEST,
+                            f"{context} has an incomplete path/checksum binding",
+                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                        )
+                    try:
+                        map_path = self.root.resolve(relative_path)
+                        extension = Path(relative_path).suffix.lower()
+                        if extension not in {".png", ".jpg", ".jpeg", ".webp"}:
+                            raise ValueError("map must use PNG, JPEG or WebP")
+                        self._verify_texture_file(
+                            f"{item.get('asset_id')}:{role}", relative_path,
+                            context=context, job=job,
+                        )
+                        if _file_sha256(map_path) != expected_hash:
+                            raise ValueError("map SHA-256 does not match its material manifest")
+                    except JobError:
+                        raise
+                    except Exception as exc:
+                        raise JobError(
+                            JobErrorKind.INVALID_MANIFEST,
+                            f"{context} could not be verified before Blender use: {exc}",
+                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                            cause=exc,
+                        ) from exc
+                    if bind_paths:
+                        surface_detail[path_key] = _forward(map_path)
 
         for material in materials:
             if not isinstance(material, dict):
@@ -1114,7 +1669,9 @@ def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: Ren
 
 
 def _device_matches(actual: str, requested: str) -> bool:
-    normalize = lambda value: re.sub(r"[^a-z0-9]", "", value.lower().replace("nvidia", "").replace("geforce", ""))
+    def normalize(value: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", value.lower().replace("nvidia", "").replace("geforce", ""))
+
     return normalize(requested) in normalize(actual) or normalize(actual) in normalize(requested)
 
 

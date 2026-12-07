@@ -661,6 +661,29 @@ class EnvironmentBinding(BaseModel):
         return value
 
 
+class SurfaceDetail(BaseModel):
+    """Generated normal and roughness maps overlaid on a model's own UVs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    material_asset_id: str
+    normal_strength: float = Field(default=0.35, ge=0, le=1)
+
+    @field_validator("material_asset_id")
+    @classmethod
+    def safe_material_id(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("material_asset_id must be a safe registered asset id")
+        return value
+
+    @field_validator("normal_strength", mode="before")
+    @classmethod
+    def finite_strength(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("normal_strength must be a finite number")
+        return value
+
+
 class AssetPlacement(BaseModel):
     """A registered geometry asset's declared metre envelope and Location transform."""
 
@@ -671,6 +694,7 @@ class AssetPlacement(BaseModel):
     dimensions: tuple[float, float, float]
     rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
     fit_mode: Literal["exact", "contain"] = "exact"
+    surface_detail: SurfaceDetail | None = None
 
     @field_validator("asset_id")
     @classmethod
@@ -1324,6 +1348,43 @@ VoiceConsent = Literal["synthetic", "creator_own_voice", "licensed_for_cloning",
 CLONABLE_VOICE_CONSENT: frozenset[str] = frozenset({"synthetic", "creator_own_voice", "licensed_for_cloning"})
 
 
+class ModelFrame(BaseModel):
+    """Version-bound facing decision and real-world envelope for a generated prop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    front_yaw_deg: Literal[0, 90, 180, 270]
+    nominal_dimensions_m: tuple[float, float, float]
+    turntable_run_id: str
+    sheet_sha256: str
+    source_run_id: str
+    source_reference_asset_id: str
+
+    @field_validator("nominal_dimensions_m", mode="before")
+    @classmethod
+    def finite_dimensions(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ValueError("nominal_dimensions_m must contain width, depth, and height")
+        if any(isinstance(item, bool) or not isinstance(item, (int, float)
+               ) or not math.isfinite(item) or item <= 0 or item > 20 for item in value):
+            raise ValueError("nominal_dimensions_m values must be finite and in (0, 20]")
+        return tuple(float(item) for item in value)
+
+    @field_validator("sheet_sha256")
+    @classmethod
+    def valid_sheet_hash(cls, value: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("sheet_sha256 must be a lowercase SHA-256 digest")
+        return value
+
+    @field_validator("turntable_run_id", "source_run_id", "source_reference_asset_id")
+    @classmethod
+    def safe_source_ids(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("model frame source ids must be safe ids")
+        return value
+
+
 class Asset(Entity):
     asset_id: str
     type: str
@@ -1345,6 +1406,7 @@ class Asset(Entity):
     #: Who consented, how and when, or which licence permits cloning. Required for every
     #: consent value except `synthetic`, where no person's voice is involved.
     voice_consent_basis: str | None = None
+    model_frame: ModelFrame | None = None
 
     @model_validator(mode="after")
     def _human_voice_consent_needs_a_basis(self) -> Asset:
@@ -1439,6 +1501,11 @@ class StyleBible(VersionedEntity):
 class Job(Entity):
     job_id: str
     type: str
+    #: The orchestrator process that submitted this job.  The creation time prevents a
+    #: recycled PID from being mistaken for the original owner during restart recovery.
+    #: Optional for schema compatibility with project-local journals written by older builds.
+    owner_pid: int | None = None
+    owner_create_time: float | None = None
     required_vram_gb: float = Field(0.0, ge=0)
     required_ram_gb: float = Field(0.0, ge=0)
     required_disk_gb: float = Field(0.0, ge=0)
@@ -1459,6 +1526,7 @@ class Job(Entity):
     #: which episode it belongs to or the episode ceiling cannot be enforced.
     episode_id: str | None = None
     run_id: str | None = None
+    target_id: str | None = None
 
 
 class GenerationRun(Entity):

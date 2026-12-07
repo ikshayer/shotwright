@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import subprocess
 import threading
@@ -186,35 +188,68 @@ class ComfyWorkerControl:
         return process.pid
 
 
+#: msvcrt.locking reports a byte range held by another handle as EACCES or EDEADLOCK.
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLOCK})
+_LOCK_NONBLOCKING_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
+_LOCK_OPEN_RETRY_SECONDS = 5.0
+
+
+class ProcessLockBusy(RuntimeError):
+    """The process lock is held and the caller requested a nonblocking attempt."""
+
+
 class _ProcessLock:
     """Cross-process lock using the OS byte-range lock APIs."""
 
-    def __init__(self, path: Path) -> None:
-        self._path = path
+    def __init__(self, path: Path, *, blocking: bool = True) -> None:
+        self._path, self._blocking = path, blocking
         self._handle = None
 
     def __enter__(self) -> Self:
+        # Only contention is waited out. A lock file that cannot be opened or seeded (no
+        # space, a permanent permission error) raises, so a journal write reports the
+        # failure instead of retrying forever. A PermissionError while opening is retried
+        # briefly: on Windows a scanner or a deleting process can hold the file a moment.
+        open_deadline = time.monotonic() + _LOCK_OPEN_RETRY_SECONDS
         while True:
             try:
-                self._handle = open(self._path, "a+b")
+                handle = open(self._path, "a+b")
+            except PermissionError:
+                if not self._blocking:
+                    raise ProcessLockBusy(f"process lock is unavailable: {self._path}")
+                if time.monotonic() >= open_deadline:
+                    raise
+                time.sleep(0.005)
+                continue
+            try:
                 if os.name == "nt":
                     import msvcrt
-                    self._handle.seek(0)
-                    if self._handle.read(1) == b"":
-                        self._handle.seek(0)
-                        self._handle.write(b"0")
-                        self._handle.flush()
-                    self._handle.seek(0)
-                    msvcrt.locking(self._handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    # While another handle holds the byte, reading or writing it fails
+                    # with EACCES too, so contention can surface before `locking`.
+                    handle.seek(0)
+                    if handle.read(1) == b"":
+                        handle.seek(0)
+                        handle.write(b"0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX)
-                return self
-            except OSError:
-                if self._handle is not None:
-                    self._handle.close()
-                    self._handle = None
+                    operation = fcntl.LOCK_EX if self._blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                    fcntl.flock(handle.fileno(), operation)
+            except OSError as exc:
+                handle.close()
+                if not self._blocking and exc.errno in _LOCK_NONBLOCKING_ERRNOS:
+                    raise ProcessLockBusy(f"process lock is held: {self._path}") from exc
+                if os.name != "nt" or exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
                 time.sleep(0.005)
+                continue
+            except BaseException:
+                handle.close()
+                raise
+            self._handle = handle
+            return self
 
     def __exit__(self, *_: object) -> None:
         if self._handle is not None:
@@ -258,6 +293,53 @@ def pid_is_alive(pid: int) -> bool:
         return True
 
 
+def current_process_identity() -> tuple[int, float]:
+    """Return this process's PID and psutil creation time as a stable identity."""
+    try:
+        return os.getpid(), process_creation_time(os.getpid())
+    except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+        raise RuntimeError("could not read the current process creation time") from exc
+
+
+def process_creation_time(pid: int) -> float:
+    """Return one process's creation time or raise when it cannot be identified."""
+    return psutil.Process(pid).create_time()
+
+
+def process_identity_status(pid: int | None, create_time: float | None) -> str:
+    """Classify a recorded process identity without treating uncertainty as death.
+
+    `dead` includes a reused PID whose current creation time differs. Missing identity
+    metadata is deliberately ambiguous, even if its old PID happens to be absent.
+    """
+    if type(pid) is not int or pid <= 0 or isinstance(create_time, bool):
+        return "ambiguous"
+    if not isinstance(create_time, (int, float)):
+        return "ambiguous"
+    try:
+        recorded_create_time = float(create_time)
+    except (OverflowError, ValueError):
+        return "ambiguous"
+    if not math.isfinite(recorded_create_time) or recorded_create_time <= 0:
+        return "ambiguous"
+    try:
+        process = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return "dead"
+    except (psutil.AccessDenied, OverflowError, ValueError):
+        return "ambiguous"
+    try:
+        current_create_time = process.create_time()
+        status = process.status()
+    except psutil.NoSuchProcess:
+        return "dead"
+    except psutil.AccessDenied:
+        return "ambiguous"
+    if current_create_time != recorded_create_time or status == psutil.STATUS_ZOMBIE:
+        return "dead"
+    return "alive"
+
+
 class GpuLease:
     def __init__(self, root: ProjectRoot, settings: Settings, *, nvml: NvmlProbe,
                  worker: WorkerControl, pid_alive: Callable[[int], bool] = pid_is_alive,
@@ -294,8 +376,8 @@ class GpuLease:
                     now = self._clock()
                     if record is not None:
                         pid = record.get("pid")
-                        expired = now - float(record.get("heartbeat", now)) > float(record.get("ttl", self.ttl_seconds))
-                        dead = isinstance(pid, int) and not self._safe_alive(pid)
+                        expired = _heartbeat_expired(now, record.get("heartbeat", now), record.get("ttl", self.ttl_seconds))
+                        dead = _lease_owner_is_dead(record, pid, self._pid_alive)
                         if expired and dead:
                             self._delete_if_same(record)
                             record = None
@@ -304,7 +386,17 @@ class GpuLease:
                         if pid is None:
                             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "GPU worker has no live PID")
                         self.baseline_mb = self.nvml.device_memory().used_mb
-                        new = {"pid": pid, "heartbeat": now, "ttl": self.ttl_seconds, "token": os.urandom(16).hex()}
+                        try:
+                            created = psutil.Process(pid).create_time()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            created = None
+                        new = {
+                            "pid": pid,
+                            "pid_create_time": created,
+                            "heartbeat": now,
+                            "ttl": self.ttl_seconds,
+                            "token": os.urandom(16).hex(),
+                        }
                         self.root.write_text(self._path, json.dumps(new, sort_keys=True))
                         self._record, self._owned = new, True
                         return
@@ -405,3 +497,76 @@ class GpuLease:
                                "GPU lease record removal was not verified; shared slot remains held")
         self._record, self._owned = None, False
 
+
+def _heartbeat_expired(now: float, heartbeat: object, ttl: object) -> bool:
+    """Whether a lease heartbeat is older than its TTL on this boot's monotonic clock.
+
+    The heartbeat is a ``time.monotonic`` reading, which restarts at boot. A heartbeat
+    ahead of the current reading was therefore written before a reboot, by a process that
+    cannot still be running, so it counts as expired. The owner must still be proven dead.
+    """
+    elapsed = now - float(heartbeat)
+    return elapsed > float(ttl) or elapsed < 0
+
+
+def _lease_owner_is_dead(
+    record: dict[str, object],
+    pid: object,
+    pid_alive: Callable[[int], bool],
+) -> bool:
+    """Use recorded creation time when present; keep reused/unknown PIDs held."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    create_time = record.get("pid_create_time")
+    if isinstance(create_time, (int, float)) and not isinstance(create_time, bool):
+        try:
+            recorded_create_time = float(create_time)
+        except (OverflowError, ValueError):
+            return False
+        return process_identity_status(pid, recorded_create_time) == "dead"
+    # Legacy lease records have no creation time. They are reclaimable only when the PID
+    # is currently absent; a live PID may have been reused, so it remains protected.
+    try:
+        return not pid_alive(pid)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 87:
+            return True
+        raise
+
+
+def reclaim_stale_gpu_lease(
+    root: ProjectRoot,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    pid_alive: Callable[[int], bool] = pid_is_alive,
+) -> bool:
+    """Remove an expired lease record only when its recorded owner is provably dead.
+
+    The stable `gpu_lease.lock` inode is intentionally retained; the OS releases its
+    byte-range/file lock when a process exits, and replacing that inode would create a
+    split-brain lock.
+    """
+    lock_relative = "jobs/gpu_lease.lock"
+    lock_path = root.resolve(lock_relative)
+    if not lock_path.exists():
+        return False
+    lease_relative = "jobs/gpu_lease.json"
+    with _ProcessLock(lock_path):
+        try:
+            record = json.loads(root.read_text(lease_relative, encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        if not isinstance(record, dict) or type(record.get("pid")) is not int:
+            raise JobError(JobErrorKind.INTERNAL, "GPU lease file is corrupt")
+        now = clock()
+        try:
+            expired = _heartbeat_expired(now, record.get("heartbeat", now), record.get("ttl", 30.0))
+        except (TypeError, ValueError, OverflowError):
+            raise JobError(JobErrorKind.INTERNAL, "GPU lease heartbeat or TTL is corrupt") from None
+        if not expired or not _lease_owner_is_dead(record, record.get("pid"), pid_alive):
+            return False
+        current = json.loads(root.read_text(lease_relative, encoding="utf-8"))
+        if current == record:
+            root.resolve(lease_relative).unlink(missing_ok=True)
+            return True
+        return False

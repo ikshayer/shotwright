@@ -801,3 +801,41 @@ def test_create_asset_is_exposed_as_a_mutating_api_operation() -> None:
         "create_asset API operation was not marked mutating; "
         f"observed mutating={operation.mutating!r}"
     )
+
+
+def test_generic_model_registration_accepts_a_glb_with_an_embedded_data_uri_buffer(
+    tmp_path: Path,
+) -> None:
+    # main accepted embedded data: URIs at registration; the shared validator must keep
+    # that for generic models (only generated props are BIN-chunk only).
+    import base64
+
+    from orchestrator.service.assets import register_asset
+
+    positions = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    document = {
+        "asset": {"version": "2.0"},
+        "buffers": [{
+            "byteLength": len(positions),
+            "uri": "data:application/octet-stream;base64," + base64.b64encode(positions).decode(),
+        }],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(positions)}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                       "min": [0, 0, 0], "max": [1, 1, 0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+    }
+    json_chunk = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    json_chunk += b" " * ((-len(json_chunk)) % 4)
+    source = tmp_path / "embedded.glb"
+    source.write_bytes(b"".join((
+        struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(json_chunk)),
+        struct.pack("<I4s", len(json_chunk), b"JSON"), json_chunk,
+    )))
+    _root, store = _project_store(tmp_path / "project")
+
+    asset = register_asset(store, source, filename="embedded.glb", asset_id="embedded-model",
+                           asset_type="model", license="CC0-1.0",
+                           source_url="https://example.org/embedded.glb", provider="fixture")
+
+    assert asset.type == "model"
+    assert store.load(Asset, "embedded-model").checksum == asset.checksum

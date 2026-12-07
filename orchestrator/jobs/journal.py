@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import contextmanager
+from collections.abc import Iterator
 from typing import Any
 
 from orchestrator.domain.entities import Job
+from orchestrator.jobs.lease import _ProcessLock
 from orchestrator.platform.containment import ProjectRoot
 
 JOB_STATES = frozenset({"queued", "running", "completed", "failed", "cancelled"})
@@ -20,8 +23,35 @@ class JobJournalError(ValueError):
     """A job journal contains invalid complete records."""
 
 
-def append_job(root: ProjectRoot, job: Job) -> None:
-    """Append a complete JSON snapshot through the project's contained writer."""
+@contextmanager
+def job_record_lock(
+    root: ProjectRoot,
+    job_id: str,
+    *,
+    blocking: bool = True,
+) -> Iterator[None]:
+    """Serialize writers and recovery decisions for one job across processes.
+
+    Lock order with the runner condition is per-job OS lock first. Never acquire
+    this lock while holding the runner condition.
+    """
+    root.make_dir(JOB_DIRECTORY)
+    lock_path = root.resolve(f"{JOB_DIRECTORY}/{job_id}.lock")
+    with _ProcessLock(lock_path, blocking=blocking):
+        yield
+
+
+def append_job(root: ProjectRoot, job: Job, *, lock_held: bool = False) -> None:
+    """Append a complete snapshot, using the per-job OS lock unless already held."""
+    if lock_held:
+        _append_job(root, job)
+        return
+    with job_record_lock(root, job.job_id):
+        _append_job(root, job)
+
+
+def _append_job(root: ProjectRoot, job: Job) -> None:
+    """Append one snapshot; caller holds the cross-process job-record lock."""
     job.log_path = f"{JOB_DIRECTORY}/{job.job_id}.jsonl"
     record = job.model_dump(mode="json")
     _validate_record(record)

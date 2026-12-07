@@ -97,13 +97,15 @@ OPERATIONS = {
     "revise_camera_profile": (
         "post", "/projects/{project_id}/camera-profiles/{camera_id}/revise"),
     "cancel_job": ("post", "/projects/{project_id}/jobs/{job_id}/cancel"),
+    "force_recover_job": (
+        "post", "/projects/{project_id}/jobs/{job_id}/force-recover"),
     "list_shot_outputs": (
         "get", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs"),
     "list_cuts": ("get", "/projects/{project_id}/episodes/{episode_id}/cuts"),
     "inspect_output": (
         "get", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/frame"),
 }
-CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut"]
+CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut", "force_recover_job"]
 
 
 # --------------------------------------------------------------------------
@@ -1067,16 +1069,46 @@ def _cancel(client: TestClient, job_id: str):
     return post(client, f"/projects/{PID}/jobs/{job_id}/cancel", {})
 
 
-def test_r5_cancel_job_cancels_a_queued_job(client: TestClient, world: World) -> None:
-    _job(world, "queued1", "queued")
+def test_r5_cancel_job_refuses_a_queued_job_owned_by_another_process(
+    client: TestClient,
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_pid = 81234
+    written = _job(
+        world,
+        "queued1",
+        "queued",
+        owner_pid=owner_pid,
+        owner_create_time=123.5,
+    )
+    monkeypatch.setattr(
+        "orchestrator.service.runner.process_identity_status",
+        lambda _pid, _created: "alive",
+    )
     response = _cancel(client, "queued1")
+    assert response.status_code == 409, response.text
+    assert str(owner_pid) in response.json()["message"]
+    assert "cancel through the process that owns the job" in response.json()["message"]
+    assert world.store._root.resolve("state/jobs/queued1.jsonl").read_bytes() == written
+
+
+def test_r5_cancel_job_reports_an_active_cancellation_request(
+    client: TestClient, world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _job(world, "active1", "running")
+    runner = client.app.state.context.job_runner
+    monkeypatch.setattr(
+        runner,
+        "cancel",
+        lambda *_args: Job(job_id="active1", type="generate_media", state="running"),
+    )
+
+    response = _cancel(client, "active1")
+
     assert response.status_code == 200, response.text
-    assert response.json() == {"job_id": "queued1", "state": "cancelled",
+    assert response.json() == {"job_id": "active1", "state": "running",
                                "cancellation_requested": True}
-    # A second cancel finds a cancelled job: unchanged, nothing requested.
-    again = _cancel(client, "queued1").json()
-    assert again == {"job_id": "queued1", "state": "cancelled",
-                     "cancellation_requested": False}
 
 
 def test_r5_cancel_job_unknown_job_is_404(client: TestClient, world: World) -> None:
@@ -1105,7 +1137,30 @@ def test_r5_cancel_job_rejects_extra_fields(client: TestClient, world: World) ->
 
 def test_r5_cancel_job_is_not_creator_only(client: TestClient, world: World) -> None:
     _job(world, "queued3", "queued")
+    runner = client.app.state.context.job_runner
+    runner.cancel = lambda *_args: Job(
+        job_id="queued3", type="generate_media", state="cancelled",
+    )
     assert _cancel(client, "queued3").status_code == 200
+
+
+def test_r5_force_recovery_route_requires_token_and_is_creator_only(
+    client: TestClient, world: World,
+) -> None:
+    _job(world, "legacy-force-token", "queued")
+    journal = world.store._root.resolve("state/jobs/legacy-force-token.jsonl")
+    before = journal.read_bytes()
+    url = f"/projects/{PID}/jobs/legacy-force-token/force-recover"
+    body = {"confirm_owner_stopped": True}
+
+    unauthenticated = client.post(url, json=body)
+    assert unauthenticated.status_code == 401, unauthenticated.text
+    assert journal.read_bytes() == before
+
+    authenticated = client.post(url, json=body, headers=AUTH)
+    assert authenticated.status_code == 403, authenticated.text
+    assert authenticated.json()["error"] == "creator_only"
+    assert journal.read_bytes() == before
 
 
 # --------------------------------------------------------------------------

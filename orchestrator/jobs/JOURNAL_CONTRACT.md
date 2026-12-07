@@ -156,13 +156,12 @@ a weakening of Option 1; it is Option 1 plus the coordination Option 2 would hav
 anyway, and it keeps the property that mattered — no overwrite, so nothing to tear and
 nothing for Windows to refuse.
 
-**Recorded limit:** that lock coordinates threads **in one process only**. It rests
-entirely on the single-orchestrator-process contract in
-`orchestrator/service/CONCURRENCY_CONTRACT.md`. A second writing process would lose
-appends exactly as measured above, and `HANDOFF.md` already lists cross-process writers as
-unverified. Anything that introduces one must revisit this.
+**Recorded limit at that time:** that lock coordinated threads **in one process only**.
+Amendment 3 below replaces this limit with a per-job process-shared lock for job journal
+writers and restart reconciliation. Other project stores retain their own concurrency
+contract.
 
-### Crash-then-resume is unresolved, and the contract caused it
+### Crash-then-resume was unresolved; requirement is now implemented
 
 The contract said a partial final line is tolerable and must be ignored on read. That is
 true but incomplete, and the implementer found what it leaves out: a later append **joins
@@ -185,7 +184,10 @@ deal with it.
   one is present; with neither, the record is damaged and that is a loud failure. The
   literal "fall back only when `.jsonl` is absent" rule was too narrow.
 
-This was not implemented in that pass and **must not be reported as done.**
+This requirement is implemented: `ProjectRoot.append_line` seals an unterminated tail,
+`read_job` logs and skips malformed lines, and it falls back to the legacy `.json` record
+when a journal contains no complete snapshot. The torn-tail tests in `tests/jobs` cover
+these cases.
 
 ### Two concurrent terminal appends: the race is real and that is correct
 
@@ -206,7 +208,7 @@ test author pinned by forcing both orders explicitly.
 - `append_line` must **reject text containing a newline**, as the test author asked: a
   literal newline would silently break the one-line-per-record invariant.
 
-### The contract named a file that does not exist on this branch — my error
+### Historical integration note: runner.py was absent from main
 
 Both agents were told to migrate `JobRunner.cancel` and `_persist_job` in
 `orchestrator/service/runner.py`. **That file is not on `main`;** it exists only on the
@@ -214,10 +216,9 @@ parked integration branch `e73438c`. So neither agent could migrate the cancel-s
 and the test author could not exercise the original cancel-versus-worker regression at all —
 it substituted a `JobQueue._transition` call and said so plainly.
 
-The journal work therefore covers `JobQueue` and `report_jobs` but **not** the cancel path
-that produced the defect. Completing it means applying this journal on top of `e73438c`,
-where `runner.py` lives, so the fix and the code it fixes land together. The integration
-branch is parked solely on this defect, so they belong in one merge.
+That was a historical branch-integration note: at the time, `runner.py` was absent from
+`main`. The current `feature/prop-generation` branch includes it, and Amendment 3 below
+supersedes the earlier coverage limitation.
 
 ## Amendment 2 — a recorded failure is reported over a completion or a cancel
 
@@ -283,3 +284,156 @@ different contract — a merge rather than a selection — and is not attempted 
 
 **Consequence to be aware of when reading records: on a cancelled job, trust `state`, and
 treat `lease_holder_pid` as of the moment of cancellation rather than as current.**
+
+## Amendment 3 - process ownership and restart reconciliation
+
+Every new `Job` snapshot records `owner_pid` and `owner_create_time` for the orchestrator
+process that submitted it. `lease_holder_pid` remains the GPU worker identity and is not
+used as the job owner. The two optional owner fields preserve compatibility with older
+snapshots; a missing or invalid identity is ambiguous and must never be treated as dead.
+
+Liveness checks compare the recorded PID and process creation time with the current process
+identity. Missing or malformed job-owner identity, access denied, and any other uncertainty
+are ambiguous. A PID reused by a new process has a different creation time and is classified
+dead for the recorded owner. A live matching identity is protected. This lets independent
+CLI service processes share a project without one process failing another process's queued
+or running work. Legacy GPU lease records without creation time use the stricter lease rule
+below: reclaim only when the process API proves the recorded PID is absent.
+
+`append_job` and reconciliation use a stable, project-local per-job OS lock at
+`state/jobs/<job_id>.lock`. Reconciliation reads the latest snapshot again while holding
+that lock. It changes only `queued` or `running` jobs with a provably dead recorded owner
+to terminal `failed`, with `WORKER_UNREACHABLE` and a diagnostic naming the owner. It then
+replays the same terminal persistence hook used by the runner: Shot lifecycle failure,
+audio-review report, H3 receipt, take receipt, or prop discard/receipt as applicable.
+The structured `reconcile_jobs` response lists failed jobs and separately lists live or
+ambiguous jobs it protected.
+
+Reconciliation runs only when a caller may change the project: on the explicit
+`reconcile_jobs` operation, and once per process before the first mutating operation on a
+project. Reads, including `report_jobs`, never reconcile. Over HTTP a read needs no
+loopback token, so a read that reconciled would let any local page fail jobs, move Shots
+and delete runtimes. The HTTP surface runs reconciliation in a worker thread, off the
+event loop.
+
+Before a new job's first journal snapshot, its typed adapter request is saved under
+`state/jobs/requests/<job_id>.json` through `ProjectRoot`. This supplies the original
+version-bound request to the per-kind terminal hook after process death. It is not a
+second source of truth for job state and is not enumerated as a job record.
+
+Adapters that create per-process runtimes mark each `runtime/trellis-*` or
+`runtime/comfyui-*` directory with the orchestrator and child process identities. Cleanup
+removes a marked runtime only after every recorded process is proven dead. Missing or
+uncertain owner data, a live owner, and an unconfirmed worker startup preserve the
+directory. Recursive removal uses contained project paths and treats symlinks and
+junctions as leaf entries; it never follows them. The stable `jobs/gpu_lease.lock` remains
+in place. A stale GPU lease record is removed only when its heartbeat is expired and its
+recorded PID plus creation time prove its owner dead; legacy records without creation time
+are reclaimed only when the PID is absent.
+
+### Finding 3 - persist success before journalling `completed`
+
+GPU job success persistence now runs after the GPU lease is released and before the queue
+appends `completed`. CPU success persistence also precedes its completion snapshot. If
+success persistence fails, the job is terminally failed and the existing per-kind terminal
+hook runs. This keeps the journal's meaning of `completed` intact and closes the crash
+window without adding a completed-job repair state or changing terminal precedence.
+
+The same rule holds for failure. The runner calls `JobQueue.run` with
+`journal_terminal=False`, writes the per-kind terminal receipts and Shot lifecycle change,
+and only then journals `failed` or `cancelled`. Reconciliation replays only `queued` and
+`running` jobs, so a terminal entry journalled first would leave a crash before the
+receipt permanently unrepaired. A crash after the receipt and before the journal entry
+leaves the job `running`; reconciliation replays the hook, which returns the existing
+receipt.
+
+`JobRunner.cancel` changes the journal only for a job pending or active in that runner.
+For a nonterminal job absent from both sets, it checks the recorded `owner_pid` and
+`owner_create_time` and writes nothing. An alive or ambiguous owner with both identity
+fields recorded produces HTTP 409 with the owning PID and an instruction to cancel through
+that process or wait. A job without a complete owner identity may be force-recovered only
+after the creator confirms that the owner stopped; that confirmation is the only evidence.
+A dead recorded owner produces HTTP 409 and an instruction to run `reconcile_jobs`, which
+persists recovery receipts before marking the job failed. If recovery for an untracked
+self-owned job fails, cancel returns HTTP 409 with the failure message and leaves the job
+nonterminal.
+
+Active cancellation follows the same ordering. `JobRunner.cancel` records the in-memory
+cancellation request but does not append a terminal snapshot for any active job. The
+worker's failure path writes its terminal receipts and Shot lifecycle hook before it
+journals `cancelled`. A pending job with no terminal receipt owed because it never started
+may be journalled `cancelled` immediately. A pending audio-review job still owes its
+project report, so its dispatcher writes that report before journalling cancellation. If
+the report write fails, the failure is logged and included in the cancelled snapshot's
+`error_kind` and `error_message`. If the terminal journal append fails, the failure is
+logged and the job remains nonterminal for later reconciliation. The cancel API may return
+a job's current nonterminal state with `cancellation_requested: true` while an active
+worker is stopping or a pending audio-review report is being written.
+
+During reconciliation, a dead Shot job's lifecycle failure is skipped when another
+nonterminal job with a live or ambiguous owner is bound to the same Episode and Shot. If
+both saved requests carry a `record_version`, it must match; when the other request is
+missing or malformed, the version is unknown and the matching job fields are protected
+conservatively. Its receipts are still recovered and the dead job is still journalled
+failed; the response records the skipped Shot transition and the protecting job ids. This
+check runs while the dead job's per-job lock is held, but it does not lock every other job
+record, so a submission racing the scan can still be missed. The check is best-effort
+against that race.
+
+If reading or restoring a recovery request, a terminal hook, or a hook's secondary
+persistence note reports failure, reconciliation does not append a terminal job snapshot.
+It keeps the job nonterminal (`running` when that state can be appended), logs and returns
+the recovery failure, and tries again on the next reconciliation. A permanently malformed
+recovery request is therefore reported on every run until it is repaired. Recovery hooks
+must be replay-safe: H3 and existing audio-review reports are returned without replacement;
+take and Stable Audio receipts return an existing terminal receipt or repair a partial
+registration; prop hooks return existing receipts; and the Shot transition changes only a
+matching `building` version, so an already-failed Shot is left alone.
+
+### Amendment 3 follow-up — untracked self-owned and legacy jobs
+
+A nonterminal job is recoverable by reconciliation when its recorded `(owner_pid,
+owner_create_time)` exactly matches this `JobRunner`'s process identity and the runner is
+not tracking the job in `_pending`, `_active`, `_finalizing` or `_submitting`. Such a job
+cannot still be executing in this runner; it is reported in `failed_jobs` with
+`owner_status: "untracked_self"` and uses the same per-job lock, saved-request restoration,
+receipt/hook replay and `recovery_failed` behavior as a dead-owner job. `cancel` performs
+that same single-job recovery for an untracked self-owned job and returns the resulting
+`failed` snapshot. A terminal hook or journal failure still follows the recovery-failure
+rules above.
+
+Submission reserves its job key in `_submitting` under the runner condition before writing
+the recovery request or first journal entry. The reservation remains until the job is
+enqueued (or synchronously cancelled during shutdown), closing the journal-to-enqueue gap
+from both reconciliation and cancellation. Dispatch also changes pending to active under
+that same condition. Completion waits include `_submitting`: `wait` waits for its key, and
+`drain`, `close`, and the ordinary part of `shutdown` wait for every reservation. Every
+reservation is removed and notifies waiters in a `finally`, including failed journal
+writes.
+
+Shutdown establishes its deadline before requesting cancellation. Waiting for a submission
+reservation and appending a queued cancellation are both bounded by that deadline. A
+shutdown cancellation retries the per-job OS lock nonblockingly; it never appends without
+holding that lock. If the deadline expires, the journal remains nonterminal and the job id
+is returned as unconfirmed. For a queued job, the runner removes the timed-out job from its
+in-memory tracking so it cannot start after shutdown. The next reconciliation can recover
+it as `untracked_self` while the creating process is still alive, or as a dead-owner job
+after that process exits; in both cases recovery takes the same per-job lock, replays its
+saved request and terminal hook, and then appends the failed snapshot. A normal, non-shutdown
+`cancel` still waits for the per-job lock as before.
+
+Jobs with missing or otherwise ambiguous owner identity remain protected automatically.
+The creator-only, one-job `force_recover_job` operation accepts only legacy jobs where
+`owner_pid` or `owner_create_time` is missing, and requires
+`confirm_owner_stopped: true`. For these legacy jobs, the creator's confirmation is the
+only evidence that the owner stopped. The per-job OS lock only prevents recovery from
+overlapping a journal write; a free lock does not prove that a worker stopped. Jobs with
+both owner fields recorded are refused even when the process API cannot verify liveness. A
+dead recorded owner must be handled by `reconcile_jobs`; a live or ambiguous recorded
+owner must be cancelled through its process or left alone. Force recovery also refuses
+terminal jobs and jobs pending/active/finalizing/submitting in this runner. It takes the
+per-job lock without waiting, re-reads the job and owner identity, then uses the same
+recovery path. If the legacy job has no saved recovery request, it records that no receipts
+could be replayed and still journals the job failed; it never invents receipts. Malformed
+or unreadable saved requests and hook failures keep the job nonterminal and are reported for
+retry. Reconciliation's automatic protection for ambiguous owners is unchanged.

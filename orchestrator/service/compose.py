@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from orchestrator.adapters.blender.scene import (
     AssetBinding,
@@ -22,7 +22,9 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     SharedLocation,
+    SurfaceDetailBinding,
     american_living_room,
+    placement_binding_key,
     validate_camera_placement,
 )
 from orchestrator.adapters.postprofile.profile import (
@@ -75,7 +77,7 @@ def compose_render_request(
         )
     location = None
     location_scene = None
-    if shot.location_id is not None and (mode == "master" or not require_built_scene):
+    if shot.location_id is not None:
         location = _load_location_for_shot(store, shot)
         location_scene = compose_scene_for_location(location)
     if require_built_scene:
@@ -92,16 +94,17 @@ def compose_render_request(
         store,
         scene,
         figure_asset_id=getattr(shot.anomaly, "figure_asset_id", None),
+        location=location,
     )
     if require_built_scene:
         current_asset_bindings = {
-            asset_id: (binding.checksum, binding.file_path)
+            asset_id: _asset_binding_identity(binding)
             for asset_id, binding in asset_bindings.items()
         }
         if current_asset_bindings != saved_asset_bindings:
             raise JobError(
                 JobErrorKind.INVALID_MANIFEST,
-                f"built scene for Shot {shot.shot_id!r} has asset checksums or paths "
+                f"built scene for Shot {shot.shot_id!r} has asset identities, facing, or surface maps "
                 "that no longer match the project registry; rebuild the scene",
             )
     shared_location = None
@@ -339,7 +342,7 @@ def current_degraded_output(store: ProjectStore, shot: Shot) -> ShotOutput:
 
 def _load_scene_spec(
     store: ProjectStore, shot: Shot
-) -> tuple[SceneSpec, bool, dict[str, tuple[str, str]]]:
+) -> tuple[SceneSpec, bool, dict[str, tuple[object, ...]]]:
     outputs = store.list_shot_outputs(
         shot.shot_id, episode_id=shot.episode_id,
         record_version=shot.version, kind=ShotOutputKind.SCENE,
@@ -372,22 +375,34 @@ def _load_scene_spec(
         # Dropping it here also means a changed `motion_seed` actually takes effect on a
         # re-render instead of being pinned by the stored scene.
         scene_payload = plan.get("scene")
-        saved_asset_bindings: dict[str, tuple[str, str]] = {}
+        saved_asset_bindings: dict[str, tuple[object, ...]] = {}
         if isinstance(scene_payload, dict):
             object_payloads = scene_payload.get("objects", [])
             if not isinstance(object_payloads, list):
                 raise TypeError("scene plan objects must be a list")
-            def remember_binding(asset_id, checksum, file_path):
+            def remember_binding(
+                asset_id, checksum, file_path, front_yaw_deg=None, surface_detail=None,
+                binding_key=None,
+            ):
                 if not isinstance(asset_id, str) or not isinstance(checksum, str) or not isinstance(file_path, str):
                     raise TypeError("scene plan asset reference is missing its checksum or file path")
-                identity = (checksum, file_path)
-                if asset_id in saved_asset_bindings and saved_asset_bindings[asset_id] != identity:
+                identity = _asset_binding_identity_values(
+                    checksum, file_path, front_yaw_deg, surface_detail,
+                )
+                binding_key = binding_key or asset_id
+                if binding_key in saved_asset_bindings and saved_asset_bindings[binding_key] != identity:
                     raise ValueError(f"scene plan has inconsistent bindings for Asset {asset_id!r}")
-                saved_asset_bindings[asset_id] = identity
+                saved_asset_bindings[binding_key] = identity
 
             for item in object_payloads:
                 if isinstance(item, dict) and item.get("asset_id") is not None:
-                    remember_binding(item["asset_id"], item.get("asset_checksum"), item.get("asset_file_path"))
+                    remember_binding(
+                        item["asset_id"], item.get("asset_checksum"),
+                        item.get("asset_file_path"), item.get("front_yaw_deg"),
+                        item.get("surface_detail"),
+                        placement_binding_key(item["asset_id"], item.get("name", ""))
+                        if item.get("surface_detail") is not None else item["asset_id"],
+                    )
             material_payloads = scene_payload.get("materials", [])
             if not isinstance(material_payloads, list):
                 raise TypeError("scene plan materials must be a list")
@@ -429,7 +444,10 @@ def _load_scene_spec(
             scene_payload["objects"] = [
                 {
                     key: value for key, value in item.items()
-                    if key not in {"asset_checksum", "asset_file_path", "asset_path"}
+                    if key not in {
+                        "asset_checksum", "asset_file_path", "asset_path",
+                        "front_yaw_deg", "surface_detail",
+                    }
                 }
                 if isinstance(item, dict) else item
                 for item in object_payloads
@@ -458,6 +476,7 @@ def _asset_bindings_for_scene(
     scene: SceneSpec,
     *,
     figure_asset_id: str | None = None,
+    location: Location | None = None,
 ) -> dict[str, AssetBinding]:
     """Resolve referenced IDs to verified, immutable project asset identities."""
     bindings: dict[str, AssetBinding] = {}
@@ -485,6 +504,26 @@ def _asset_bindings_for_scene(
         if environment_id in asset_ids:
             raise JobError(JobErrorKind.INVALID_MANIFEST, "environment asset id overlaps geometry or material maps")
         asset_ids.add(environment_id)
+    placements_by_object: dict[str, Any] = {}
+    if location is not None:
+        placement_objects = [
+            item for item in scene.objects
+            if item.asset_id is not None and item.name.startswith("LocationPlacement")
+        ]
+        if len(placement_objects) != len(location.placements):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"scene object placements do not match Location {location.location_id!r}",
+            )
+        for item, placement in zip(placement_objects, location.placements):
+            if item.asset_id != placement.asset_id:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"scene placement {item.name!r} does not match Location asset "
+                    f"{placement.asset_id!r}",
+                )
+            placements_by_object[item.name] = placement
+
     for asset_id in sorted(asset_ids):
         assert asset_id is not None
         try:
@@ -510,12 +549,74 @@ def _asset_bindings_for_scene(
                     JobErrorKind.INVALID_MANIFEST,
                     f"PBR map Asset {asset_id!r} must have type='texture' and a .png/.jpg/.jpeg/.webp file",
                 )
-        bindings[asset_id] = AssetBinding(
+        front_yaw_deg = (
+            asset.model_frame.front_yaw_deg if asset.model_frame is not None else None
+        ) if asset_id in geometry_ids else None
+        base_binding = AssetBinding(
             asset_id=asset.asset_id,
             file_path=asset.file_path,
             checksum=asset.checksum,
+            front_yaw_deg=front_yaw_deg,
         )
+        asset_placements = [
+            (object_name, placement)
+            for object_name, placement in placements_by_object.items()
+            if placement.asset_id == asset_id
+        ]
+        needs_base = (
+            asset_id == figure_asset_id
+            or not asset_placements
+            or any(placement.surface_detail is None for _, placement in asset_placements)
+        )
+        if needs_base:
+            bindings[asset_id] = base_binding
+        for object_name, placement in asset_placements:
+            if placement.surface_detail is None:
+                continue
+            from orchestrator.service.props import load_verified_material_manifest
+
+            manifest = load_verified_material_manifest(
+                store, placement.surface_detail.material_asset_id,
+            )
+            normal = manifest.maps["normal"]
+            roughness = manifest.maps["roughness"]
+            surface_detail = SurfaceDetailBinding(
+                normal_path=normal.path,
+                normal_sha256=normal.sha256,
+                roughness_path=roughness.path,
+                roughness_sha256=roughness.sha256,
+                strength=placement.surface_detail.normal_strength,
+                material_asset_id=placement.surface_detail.material_asset_id,
+            )
+            bindings[placement_binding_key(asset_id, object_name)] = base_binding.model_copy(
+                update={"surface_detail": surface_detail}
+            )
     return bindings
+
+
+def _asset_binding_identity(binding: AssetBinding) -> tuple[object, ...]:
+    surface_detail = (
+        binding.surface_detail.model_dump(mode="json")
+        if binding.surface_detail is not None else None
+    )
+    return _asset_binding_identity_values(
+        binding.checksum, binding.file_path, binding.front_yaw_deg, surface_detail,
+    )
+
+
+def _asset_binding_identity_values(
+    checksum: str, file_path: str, front_yaw_deg: object = None,
+    surface_detail: object = None,
+) -> tuple[object, ...]:
+    # Keep the historical two-item identity for scenes without generated props so old
+    # scene receipts compare byte-for-byte. New facing/map data joins the fingerprint.
+    if front_yaw_deg is None and surface_detail is None:
+        return checksum, file_path
+    detail_json = (
+        json.dumps(surface_detail, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if surface_detail is not None else None
+    )
+    return checksum, file_path, front_yaw_deg, detail_json
 
 
 def validate_authored_postprofile(identity: PostProfile) -> None:

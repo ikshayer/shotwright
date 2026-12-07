@@ -126,6 +126,41 @@ def test_case_variant_of_root_is_still_inside_on_windows(tmp_path):
     assert root.resolve("a.txt").name == "a.txt"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
+def test_extended_length_prefix_from_a_racing_resolve_is_still_contained(root, monkeypatch):
+    # CPython's realpath can return the \\?\ form while another process creates a
+    # directory on the path. It names the same file and must not be refused.
+    real_resolve = type(root.path).resolve
+
+    def racing_resolve(self, strict=False):
+        return type(self)("\\\\?\\" + str(real_resolve(self, strict=strict)))
+
+    monkeypatch.setattr(type(root.path), "resolve", racing_resolve)
+    resolved = root.resolve("state/jobs")
+    assert str(resolved) == str(root.path / "state" / "jobs")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
+def test_root_given_in_extended_length_form_still_contains_its_children(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    root = ProjectRoot("\\\\?\\" + str(project))
+    assert str(root.path) == str(project.resolve())
+    assert root.resolve("state/jobs") == project.resolve() / "state" / "jobs"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows extended-length paths")
+def test_extended_length_prefix_does_not_admit_an_outside_path(root, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+
+    def escaping_resolve(self, strict=False):
+        return type(self)("\\\\?\\" + str(outside))
+
+    monkeypatch.setattr(type(root.path), "resolve", escaping_resolve)
+    with pytest.raises(ContainmentError, match="outside the project root"):
+        root.resolve("state/jobs")
+
+
 def test_root_must_exist(tmp_path):
     with pytest.raises(ContainmentError, match="create it first"):
         ProjectRoot(tmp_path / "missing")

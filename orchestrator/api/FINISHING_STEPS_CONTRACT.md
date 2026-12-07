@@ -32,17 +32,18 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 ## R2 — Creator-only operations
 
 `Operation` gains `creator_only: bool = False`, beside `upload`. It is set on
-`approve_framing`, `approve_shot` and `approve_cut` (R4).
+`approve_framing`, `approve_shot`, `approve_cut` (R4), and the one-job
+`force_recover_job` operation (R5).
 
 - **Enforcement.** When a creator-only operation is invoked with `actor == "agent"` and
   `settings.approvals.agent_may_approve` is false, it raises a new `CreatorOnly`
   exception (define it in `api/errors.py` beside the existing API-boundary exceptions)
-  before reading or writing any project data. *(Clarified after review: FastAPI
+  before invoking the operation. *(Clarified after review: FastAPI
   validates the request body first, so a malformed body is a 422 before the 403; that
   reads no project data and is accepted.)* It maps to **HTTP 403**, error code
-  `creator_only`, with a message that says approvals are made by the creator through the
-  CLI and names the setting `approvals.agent_may_approve`. It is an API-boundary error,
-  not a `JobError` (AGENTS.md invariant 7).
+  `creator_only`, with operation-appropriate text that names the CLI and setting
+  `approvals.agent_may_approve`. It is an API-boundary error, not a `JobError` (AGENTS.md
+  invariant 7).
 - **Discovery.** `build_manifest` omits creator-only operations from `/tool-manifest`
   when `agent_may_approve` is false, so MCP clients do not see tools that would always
   refuse them. When the setting is true they are listed. The HTTP routes, OpenAPI and
@@ -99,13 +100,45 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 | `resume_invalidations` | `POST /projects/{project_id}/invalidations/resume` | `{}` (extra forbidden) | `{"resumed": [cascade_id, ...]}` |
 | `revise_camera_profile` | `POST /projects/{project_id}/camera-profiles/{camera_id}/revise` | `{camera_profile, expected_version}` (extra forbidden) | `{"camera_profile": ..., "invalidated": [shot_id, ...]}` |
 | `cancel_job` | `POST /projects/{project_id}/jobs/{job_id}/cancel` | `{}` (extra forbidden) | `{"job_id", "state", "cancellation_requested": true}` |
+| `force_recover_job` | `POST /projects/{project_id}/jobs/{job_id}/force-recover` | `{confirm_owner_stopped: true}` (extra forbidden) | `{"job_id", "state", "recovery_status", "receipts_replayed", "error_message"}` on recovery; `{"job_id", "state", "recovery_status": "recovery_failed", "receipts_replayed", "message"}` on recovery failure |
 
 - `revise_camera_profile` requires `camera_profile.camera_id` to equal the path (the
   existing path-mismatch 400), and calls `service.dependencies.revise_camera_profile`,
   which scans every episode itself.
 - `cancel_job` calls `JobRunner.cancel(project_id, job_id)` for any job kind. An unknown
   job is 404. A job already completed, failed or cancelled is returned unchanged with
-  `cancellation_requested: false`. `cancel_h3_candidate` stays as it is.
+  `cancellation_requested: false`. For a job pending or active in this runner, cancellation
+  follows the existing receipt ordering. For a nonterminal job absent from this runner's
+  `_pending`, `_active`, `_finalizing` and `_submitting` sets, an exact self-owner identity
+  is recovered through the saved request and returned as `failed`. A live owner belonging
+  to another process returns HTTP 409 and instructs the caller to cancel through that
+  process; a dead recorded owner returns HTTP 409 and instructs the caller to run
+  `reconcile_jobs`. An ambiguous recorded owner returns HTTP 409 and instructs the caller
+  to cancel through its process or wait; it cannot be force-recovered. A job without a
+  complete owner identity may use `force_recover_job` only with the creator's confirmation
+  that the owner stopped, and that confirmation is the only evidence. If self-owner
+  recovery fails, cancel returns HTTP 409 with the recovery failure message and leaves the
+  job nonterminal for retry. Submission holds a condition-protected reservation from before
+  its first journal write until enqueue, so cancellation and reconciliation cannot mistake
+  the submit/enqueue window for lost work.
+- `force_recover_job` is creator-only and is never part of automatic reconciliation. It
+  recovers only a named nonterminal legacy job whose `owner_pid` or `owner_create_time`
+  is missing. The creator's `confirm_owner_stopped: true` confirmation is the only
+  evidence that the owner stopped; a free per-job OS lock proves nothing about the owner and
+  is retained only to guard against a journal write in progress. Jobs with both owner fields
+  recorded are refused with HTTP 409 even when liveness is ambiguous; a dead recorded owner
+  must go through `reconcile_jobs`, while a live or ambiguous recorded owner must be
+  cancelled through that process or left alone. It also returns 409 without writing when
+  the job is terminal or pending/active/finalizing/submitting in this runner. Otherwise it
+  acquires the lock without waiting, re-reads the job, and uses reconciliation's single-job
+  recovery path. Saved receipts and hooks are replayed from the saved recovery request. A
+  legacy job without one is journalled failed with a message that no receipts could be
+  replayed; no receipt is fabricated. Recovery-hook failures keep it nonterminal and return
+  `recovery_status: "recovery_failed"` with the failure under `message`, separate from
+  the successful recovery's `error_message`. The operation uses the existing
+  `creator_only` route flag, so the HTTP request needs the loopback token, the CLI is
+  available to the creator, and MCP omits it unless
+  `approvals.agent_may_approve=true`. `cancel_h3_candidate` stays as it is.
 
 ## R6 — Reading outputs back
 

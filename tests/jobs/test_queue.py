@@ -159,6 +159,50 @@ def test_run_returns_worker_result_and_persists_each_transition(tmp_path: Path) 
     assert lease_is_free(env)
 
 
+def test_success_hook_persists_receipt_before_completed_snapshot(tmp_path: Path) -> None:
+    env = build(tmp_path)
+    job = make_job()
+    observed_states: list[str] = []
+
+    def persist_receipt(_result: str) -> None:
+        record = persisted(env.root, job.job_id)
+        observed_states.append(str(record["state"]))
+        env.root.write_text("receipts/job-1.json", '{"status":"persisted"}\n')
+
+    assert env.queue.run(job, lambda _job: "artifact", on_success=persist_receipt) == "artifact"
+    assert observed_states == ["running"]
+    assert json.loads(env.root.read_text("receipts/job-1.json")) == {"status": "persisted"}
+    assert persisted(env.root, job.job_id)["state"] == "completed"
+
+
+@pytest.mark.parametrize("journal_terminal, expected_state", [(True, "failed"), (False, "running")])
+def test_terminal_journalling_can_be_left_to_the_caller_until_receipts_exist(
+    tmp_path: Path, journal_terminal: bool, expected_state: str,
+) -> None:
+    env = build(tmp_path)
+    job = make_job()
+    env.queue.attempt_limit = 1
+
+    def fail(_job: Job) -> str:
+        raise JobError(JobErrorKind.INTERNAL, "adapter failed")
+
+    with pytest.raises(JobError):
+        env.queue.run(job, fail, journal_terminal=journal_terminal)
+    # With journal_terminal=False the caller writes its terminal receipts first and only
+    # then journals the terminal state, so a crash in between stays reconcilable.
+    assert persisted(env.root, job.job_id)["state"] == expected_state
+
+
+def test_admission_refusal_also_leaves_terminal_journalling_to_the_caller(tmp_path: Path) -> None:
+    env = build(tmp_path)
+    job = make_job(required_ram_gb=8.0)
+    env.host.ram_gb = 0.5  # refused at admission, before any lease
+    with pytest.raises(JobError):
+        env.queue.run(job, lambda _j: None, journal_terminal=False)
+    record = persisted(env.root, job.job_id)
+    assert record is None or record["state"] != "failed"
+
+
 def test_refused_job_is_persisted_as_failed_with_its_error_kind(tmp_path: Path) -> None:
     env = build(tmp_path)
     job = make_job(required_ram_gb=8.0)

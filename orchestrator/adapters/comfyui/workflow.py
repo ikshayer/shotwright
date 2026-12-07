@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from orchestrator.domain.seeds import derive_seed
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -143,6 +143,108 @@ class ImageRequest(_Frozen):
         return self
 
 
+class PropImageRequest(_Frozen):
+    """Project-level Z-Image request for a generated prop reference.
+
+    Unlike :class:`ImageRequest`, this request is not tied to a Shot version and its
+    caller-provided seed is passed directly to the sampler.
+    """
+
+    asset_id: str
+    run_id: str
+    prompt: str
+    seed: StrictInt = Field(ge=0, le=2**31 - 1)
+    models: tuple[ModelPin, ...]
+    family: Literal["flux2_klein", "z_image"] = "z_image"
+    width: int = 768
+    height: int = 768
+    steps: int | None = Field(None, ge=1, le=100)
+    lora_strength: float | None = None
+    precision: Literal["default", "fp8_e4m3fn", "fp8_e5m2"] = "default"
+    memory_mode: Literal["normal", "lowvram", "novram"] = "normal"
+    gpu_device: int = Field(0, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_steps(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        resolved = dict(value)
+        if resolved.get("steps") is None:
+            resolved["steps"] = 25 if resolved.get("family", "z_image") == "z_image" else 4
+        return resolved
+
+    @field_validator("asset_id")
+    @classmethod
+    def _asset_identifier(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", value):
+            raise ValueError("asset_id must match [a-z0-9][a-z0-9_-]{0,63}")
+        return value
+
+    @field_validator("run_id")
+    @classmethod
+    def _run_identifier(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("run_id must be a safe id of at most 64 characters")
+        return value
+
+    @field_validator("prompt")
+    @classmethod
+    def _prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("prompt must be nonblank")
+        return value
+
+    @field_validator("lora_strength", mode="before")
+    @classmethod
+    def _finite_lora_strength(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("lora_strength must be a finite number")
+        if not math.isfinite(value):
+            raise ValueError("lora_strength must be a finite number")
+        return value
+
+    @field_validator("width", "height")
+    @classmethod
+    def _dimension(cls, value: int) -> int:
+        if value < 64 or value > 2048 or value % 16:
+            raise ValueError("dimensions must be multiples of 16 in [64, 2048]")
+        return value
+
+    @model_validator(mode="after")
+    def _pins(self) -> PropImageRequest:
+        roles = [pin.role for pin in self.models]
+        expected = {"diffusion", "text_encoder", "vae"}
+        if self.family == "z_image" and "lora" in roles:
+            expected.add("lora")
+        if set(roles) != expected or len(roles) != len(expected):
+            raise ValueError(f"exactly one model pin for each {self.family} role is required")
+        names = {pin.role: pin.path.name for pin in self.models}
+        if self.family == "flux2_klein":
+            allowed = {"diffusion": {"flux-2-klein-4b.safetensors"},
+                       "text_encoder": {"qwen_3_4b_fp4_flux2.safetensors", "qwen_3_4b.safetensors"},
+                       "vae": {"flux2-vae.safetensors"}}
+        else:
+            allowed = {"diffusion": {"z_image_int8_convrot.safetensors"},
+                       "text_encoder": {"qwen_3_4b.safetensors"},
+                       "vae": {"ae.safetensors"},
+                       "lora": {"realgen_v2.safetensors"}}
+        for role, name in names.items():
+            if name not in allowed[role]:
+                raise ValueError(f"unsupported measured {role} model name: {name}")
+        has_lora = "lora" in roles
+        if self.family == "z_image" and self.precision != "default":
+            raise ValueError("z_image requires default precision")
+        if has_lora:
+            if self.lora_strength is None or not 0 < self.lora_strength <= 2:
+                raise ValueError("a lora pin requires lora_strength in (0, 2]")
+        elif self.lora_strength is not None:
+            raise ValueError("lora_strength requires a lora pin")
+        return self
+
+
 NODE_TYPES = ("UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode", "ConditioningZeroOut",
               "CFGGuider", "Flux2Scheduler", "KSamplerSelect", "RandomNoise",
               "EmptyFlux2LatentImage", "SamplerCustomAdvanced", "VAEDecodeTiled", "SaveImage",
@@ -151,6 +253,25 @@ NODE_TYPES = ("UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode", "Condit
 
 def build_workflow(request: ImageRequest, object_info: dict, *, output_prefix: str) -> dict[str, dict]:
     request = ImageRequest.model_validate(request.model_dump(mode="python"))
+    seed = derive_seed(request.shot_id, request.degrade_seed, "comfyui", 2**64-1)
+    return _build_workflow(request, object_info, output_prefix=output_prefix, seed=seed)
+
+
+def build_prop_workflow(
+    request: PropImageRequest, object_info: dict, *, output_prefix: str
+) -> dict[str, dict]:
+    """Build a prop-reference graph using the caller's seed unchanged."""
+    request = PropImageRequest.model_validate(request.model_dump(mode="python"))
+    return _build_workflow(request, object_info, output_prefix=output_prefix, seed=request.seed)
+
+
+def _build_workflow(
+    request: ImageRequest | PropImageRequest,
+    object_info: dict,
+    *,
+    output_prefix: str,
+    seed: int,
+) -> dict[str, dict]:
     if not isinstance(object_info, dict):
         raise _invalid("/object_info must be an object")
     parts = output_prefix.split("/") if isinstance(output_prefix, str) else []
@@ -170,7 +291,7 @@ def build_workflow(request: ImageRequest, object_info: dict, *, output_prefix: s
             "6": {"class_type": "CFGGuider", "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "cfg": 1.0}},
             "7": {"class_type": "Flux2Scheduler", "inputs": {"steps": request.steps, "width": request.width, "height": request.height}},
             "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-            "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": derive_seed(request.shot_id, request.degrade_seed, "comfyui", 2**64-1)}},
+            "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
             "10": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": request.width, "height": request.height, "batch_size": 1}},
             "11": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["9", 0], "guider": ["6", 0], "sampler": ["8", 0], "sigmas": ["7", 0], "latent_image": ["10", 0]}},
             "12": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["11", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64}},
@@ -190,7 +311,7 @@ def build_workflow(request: ImageRequest, object_info: dict, *, output_prefix: s
             "9": {"class_type": "KSampler", "inputs": {
                 "model": ["7", 0], "positive": ["4", 0], "negative": ["5", 0],
                 "latent_image": ["8", 0],
-                "seed": derive_seed(request.shot_id, request.degrade_seed, "comfyui", 2**64-1),
+                "seed": seed,
                 "steps": request.steps, "cfg": 4.0, "sampler_name": "res_multistep",
                 "scheduler": "simple", "denoise": 1.0}},
             "12": {"class_type": "VAEDecodeTiled", "inputs": {

@@ -29,6 +29,11 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         for operation in getattr(app.state, "operations", ())
         if getattr(operation, "creator_only", False)
     }
+    returns_images = {
+        operation.name
+        for operation in getattr(app.state, "operations", ())
+        if getattr(operation, "returns_images", False)
+    }
     # Walked as routes rather than as schema entries so a tool is named after its route
     # function. An operationId is only reliable for a route that was given one
     # explicitly; FastAPI derives the rest from name, path and method together, which
@@ -84,7 +89,7 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                 properties["payload"] = body_schema
                 if request_body.get("required"):
                     required.append("payload")
-            tools.append({
+            tool = {
                 "name": route.name,
                 "description": operation.get("summary", ""),
                 "input_schema": {
@@ -105,7 +110,10 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                     "body": body_kind if body_schema is not None else None,
                 },
                 "asynchronous": route.status_code == 202,
-            })
+            }
+            if route.name in returns_images:
+                tool["returns_images"] = True
+            tools.append(tool)
     # A body schema is a "$ref" into the generated components, so the components travel
     # with the manifest. Without them the references dangle and a tool definition cannot
     # be resolved into a callable shape by whoever reads it.

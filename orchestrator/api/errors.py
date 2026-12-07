@@ -29,6 +29,7 @@ from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
 from orchestrator.service.dependencies import ShotProposalWriteFailure
 from orchestrator.service.references import ReferenceRequestError
+from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
 from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
 from orchestrator.store.json_store import RecordNotFound, VersionConflict
@@ -69,13 +70,21 @@ class AdapterRequestInvalid(Exception):
 
 
 class CreatorOnly(Exception):
-    """An agent attempted a creator-only approval while the override is disabled."""
+    """An agent attempted a creator-only operation while the override is disabled."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            "Approvals are made by the creator through the CLI. To allow agent approvals, "
-            "set approvals.agent_may_approve=true."
-        )
+    def __init__(self, *, operation: str | None = None) -> None:
+        if operation == "force_recover_job":
+            message = (
+                "Force-recovering a job is restricted to the creator through the CLI. "
+                "To allow agent access to creator-only operations, set "
+                "approvals.agent_may_approve=true."
+            )
+        else:
+            message = (
+                "Approvals are made by the creator through the CLI. To allow agent approvals, "
+                "set approvals.agent_may_approve=true."
+            )
+        super().__init__(message)
 
 
 class OutputInspectionInvalid(Exception):
@@ -98,6 +107,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
     AssetRegistrationInvalid,
     ReferenceRequestError,
+    PropRequestError, PropSetupError,
     ProviderConfigurationError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
@@ -128,6 +138,10 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
     """
     if isinstance(exc, ReferenceRequestError):
         return 422, error_body("validation_error", str(exc), field="reference")
+    if isinstance(exc, PropRequestError):
+        return 422, error_body("validation_error", str(exc), field="prop_request")
+    if isinstance(exc, PropSetupError):
+        return 503, error_body("prop_setup_unavailable", str(exc), field="prop_generation")
     if isinstance(exc, TtsRequestError):
         return 422, error_body("validation_error", str(exc), field="speech_request")
     if isinstance(exc, AudioPostRequestError):

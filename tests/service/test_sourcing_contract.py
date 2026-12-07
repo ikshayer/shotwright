@@ -142,16 +142,20 @@ def test_sketchfab_identifier_is_exactly_32_hex_characters() -> None:
 
 def test_polyhaven_multifile_model_is_registered_standalone_and_bindable(project_store) -> None:
     store, settings = project_store
+    # One triangle: glTF requires a triangle primitive to carry geometry (POSITION).
+    bin_bytes = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
     gltf = json.dumps({
         "asset": {"version": "2.0"},
-        "buffers": [{"uri": "wooden_table_02.bin", "byteLength": 3}],
-        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 3}],
+        "buffers": [{"uri": "wooden_table_02.bin", "byteLength": len(bin_bytes)}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(bin_bytes)}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                       "min": [0, 0, 0], "max": [1, 1, 0]}],
         "images": [{"uri": "textures/albedo.png", "mimeType": "image/png"}],
         "materials": [{"name": "Oak"}],
-        "meshes": [{"primitives": [{"attributes": {}, "material": 0}]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
     }).encode()
     model_files = gltf
-    bin_bytes, tex_bytes = b"abc", _png_fixture()
+    tex_bytes = _png_fixture()
     main_url, bin_url, tex_url = "https://dl.polyhaven.org/model.gltf", "https://dl.polyhaven.org/mesh.bin", "https://dl.polyhaven.org/albedo.png"
     def desc(url: str, value: bytes) -> dict:
         return {"url": url, "size": len(value), "md5": hashlib.md5(value).hexdigest()}
