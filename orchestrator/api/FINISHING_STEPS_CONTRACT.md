@@ -105,9 +105,14 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
   which scans every episode itself.
 - `cancel_job` calls `JobRunner.cancel(project_id, job_id)` for any job kind. An unknown
   job is 404. A job already completed, failed or cancelled is returned unchanged with
-  `cancellation_requested: false`. For an active job, cancellation is requested and the
-  response may carry its current nonterminal state with `cancellation_requested: true`
-  until the worker has stopped and persisted its terminal receipts. `cancel_h3_candidate`
+  `cancellation_requested: false`. Cancellation changes the journal only when this
+  `JobRunner` owns the job in its pending queue or active set. For an owned active job,
+  cancellation is requested and the response may carry its current nonterminal state with
+  `cancellation_requested: true` until the worker has stopped and persisted its terminal
+  receipts. A nonterminal job absent from both sets is not changed: a live or ambiguous
+  recorded owner returns HTTP 409 with its PID and instructs the caller to cancel through
+  the owning process; a dead owner returns HTTP 409 and instructs the caller to run
+  `reconcile_jobs`, which persists recovery receipts before failing it. `cancel_h3_candidate`
   stays as it is.
 
 ## R6 — Reading outputs back

@@ -705,8 +705,38 @@ class JobRunner:
                 # Its result is being registered; the cancel arrived too late to stop it.
                 return job
             if job.state not in {"completed", "failed", "cancelled"}:
-                self._cancelled.add(key)
                 active_request = self._active.get(key)
+                pending_request = next(
+                    (request for pending_project, request, pending_job in self._pending
+                     if (pending_project, pending_job.job_id) == key),
+                    None,
+                )
+                if active_request is None and pending_request is None:
+                    owner_status = process_identity_status(
+                        job.owner_pid, job.owner_create_time,
+                    )
+                    if owner_status == "dead":
+                        message = (
+                            f"Job {job_id!r} is owned by dead process PID {job.owner_pid!r}; "
+                            "run reconcile_jobs so its receipts are persisted and the job is "
+                            "marked failed."
+                        )
+                    else:
+                        message = (
+                            f"Job {job_id!r} is owned by process PID {job.owner_pid!r} "
+                            f"({owner_status} owner identity); cancel through the process "
+                            "that owns the job."
+                        )
+                    conflict = VersionConflict(
+                        f"job {job_id!r} owner",
+                        job.owner_pid if type(job.owner_pid) is int else -1,
+                        self.owner_pid,
+                        job,
+                    )
+                    conflict.args = (message,)
+                    raise conflict
+
+                self._cancelled.add(key)
                 if active_request is not None:
                     # Every active kind persists its terminal receipts and lifecycle
                     # hooks in the worker's failure path. Keep the journal nonterminal
@@ -717,11 +747,6 @@ class JobRunner:
                         or active_request.kind in _PROP_KINDS
                     )
                 else:
-                    pending_request = next(
-                        (request for pending_project, request, pending_job in self._pending
-                         if (pending_project, pending_job.job_id) == key),
-                        None,
-                    )
                     if (pending_request is None
                             or pending_request.kind is not AdapterKind.AUDIO_REVIEW):
                         # Other queued jobs have not started work and owe no receipt.
@@ -875,8 +900,15 @@ class JobRunner:
                     return
                 project_id, request, job = self._pending.popleft()
                 key = (project_id, job.job_id)
-                if key in self._cancelled:
+                cancelled_pending = key in self._cancelled
+                if not cancelled_pending or request.kind is AdapterKind.AUDIO_REVIEW:
+                    # A pending audio review still owns work while its report and terminal
+                    # snapshot are written, even though no adapter has started.
+                    self._active[key] = request
+            if cancelled_pending:
+                try:
                     if request.kind is AdapterKind.AUDIO_REVIEW:
+                        store = self.store_for(project_id)
                         error = JobError(
                             JobErrorKind.CANCELLED,
                             "audio review cancelled before adapter start",
@@ -884,17 +916,23 @@ class JobRunner:
                             shot_id=job.shot_id,
                             run_id=job.run_id,
                         )
-                        self._persist_audio_review_terminal(
-                            self.store_for(project_id), request, job,
-                            error,
-                        )
-                        job.state = "cancelled"
-                        job.error_kind = JobErrorKind.CANCELLED.value
-                        append_job(self.store_for(project_id)._root, job)
-                    self._cancelled.discard(key)
-                    self._condition.notify_all()
-                    continue
-                self._active[key] = request
+                        self._persist_audio_review_terminal(store, request, job, error)
+                        terminal_job = job.model_copy(deep=True)
+                        terminal_job.state = "cancelled"
+                        terminal_job.error_kind = error.kind.value
+                        terminal_job.error_message = error.message
+                        append_job(store._root, terminal_job)
+                except Exception:  # noqa: BLE001 - a failed terminal write stays recoverable and must not kill dispatch.
+                    _LOGGER.exception(
+                        "could not persist cancelled pending job %s; it remains nonterminal",
+                        job.job_id,
+                    )
+                finally:
+                    with self._condition:
+                        self._active.pop(key, None)
+                        self._cancelled.discard(key)
+                        self._condition.notify_all()
+                continue
             threading.Thread(target=self._execute, args=(project_id, request, job, key),
                              name=f"adapter-{job.job_id}", daemon=True).start()
 
@@ -920,8 +958,7 @@ class JobRunner:
                         JobErrorKind.CANCELLED, "job cancelled before adapter start", active
                     )
                 try:
-                    if (request.binding == "shot" and request.kind not in _SIDECAR_KINDS
-                            and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}):
+                    if _request_moves_shot_lifecycle(request):
                         _begin_shot_work(store, request, active)
                     if callable(set_cancel_check):
                         # Installed here, on the thread that is about to call the adapter
@@ -1006,9 +1043,7 @@ class JobRunner:
             )
             if (exc.kind is not JobErrorKind.CANCELLED
                     and not pending_cascade_refusal
-                    and request.kind not in _SIDECAR_KINDS
-                    and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
-                    and request.kind not in _PROP_KINDS):
+                    and _request_moves_shot_lifecycle(request)):
                 lifecycle_error = _fail_shot_after_job_error(store, request)
                 if lifecycle_error is not None:
                     exc.message = (
@@ -1042,10 +1077,11 @@ class JobRunner:
             if request.kind in _PROP_KINDS:
                 self._persist_prop_terminal(store, job, request, error,
                                             status="failed")
-            lifecycle_error = (None if request.kind in _SIDECAR_KINDS
-                               or request.kind in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
-                               or request.kind in _PROP_KINDS
-                               else _fail_shot_after_job_error(store, request))
+            lifecycle_error = (
+                _fail_shot_after_job_error(store, request)
+                if _request_moves_shot_lifecycle(request)
+                else None
+            )
             if lifecycle_error is not None:
                 error.message = (
                     f"{error.message}; also failed to move the Shot from building to "
@@ -1128,6 +1164,10 @@ class JobRunner:
             message = (
                 f"audio review terminal report persistence failed: "
                 f"{type(report_error).__name__}: {report_error}"
+            )
+            _LOGGER.exception(
+                "audio review terminal report persistence failed for job %s",
+                job.job_id,
             )
             error.add_note(message)
             error.message = f"{error.message}; {message}"
@@ -2130,10 +2170,28 @@ def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
 
 
 def _recovery_applies_shot_failure(request: AdapterRequest) -> bool:
+    return _request_moves_shot_lifecycle(request)
+
+
+def _request_moves_shot_lifecycle(request: AdapterRequest) -> bool:
+    """Whether this request starts or fails work in its bound Shot lifecycle."""
+    return request.binding == "shot" and _job_type_moves_shot_lifecycle(request.kind)
+
+
+def _job_type_moves_shot_lifecycle(job_type: AdapterKind | str) -> bool:
+    """Whether a known job kind can drive Shot lifecycle transitions.
+
+    Unknown historical types remain conservative so unreadable recovery requests retain
+    their existing protection behavior.
+    """
+    try:
+        kind = AdapterKind(job_type)
+    except ValueError:
+        return True
     return (
-        request.kind not in _SIDECAR_KINDS
-        and request.kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
-        and request.kind not in _PROP_KINDS
+        kind not in _SIDECAR_KINDS
+        and kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+        and kind not in _PROP_KINDS
     )
 
 
@@ -2165,6 +2223,8 @@ def _other_jobs_protecting_shot(
             continue
         if candidate.state not in {"queued", "running"}:
             continue
+        if not _job_type_moves_shot_lifecycle(candidate.type):
+            continue
         owner_state = process_identity_status(candidate.owner_pid, candidate.owner_create_time)
         if owner_state == "dead":
             continue
@@ -2190,7 +2250,7 @@ def _other_jobs_protecting_shot(
                 exc,
             )
         else:
-            if candidate_request.binding != "shot":
+            if not _request_moves_shot_lifecycle(candidate_request):
                 continue
             if candidate_episode is None:
                 candidate_episode = candidate_request.episode_id

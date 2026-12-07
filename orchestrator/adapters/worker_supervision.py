@@ -25,21 +25,28 @@ class WorkerAttempt:
     """One invocation's process and the thread supervising it."""
 
     process: Any = None
+    known_descendants: list[psutil.Process] = field(default_factory=list)
     stopped: bool = False
     stops_seen: int = 0
     thread: threading.Thread = field(default_factory=threading.current_thread)
     finished: threading.Event = field(default_factory=threading.Event)
 
 
-def kill_process_tree(process: Any, *, grace_seconds: float = TERMINATE_GRACE_SECONDS) -> bool:
-    """Terminate, then kill, ``process`` and its descendants; confirm the whole tree stopped."""
-    descendants: list[psutil.Process] = []
+def kill_process_tree(
+    process: Any,
+    *,
+    grace_seconds: float = TERMINATE_GRACE_SECONDS,
+    known_descendants: list[psutil.Process] | None = None,
+) -> bool:
+    """Terminate and confirm a process tree, retaining captured descendants across retries."""
+    descendants = known_descendants if known_descendants is not None else []
     if isinstance(process, subprocess.Popen) and process.poll() is None:
         # Only a real child is swept: an injected test double's pid names nothing of ours.
         try:
-            descendants = psutil.Process(process.pid).children(recursive=True)
+            discovered = psutil.Process(process.pid).children(recursive=True)
+            descendants.extend(child for child in discovered if child not in descendants)
         except psutil.NoSuchProcess:
-            descendants = []
+            pass
         except psutil.AccessDenied:
             return False
 
@@ -167,7 +174,9 @@ class PerJobWorkerControl:
                 return not self._unsafe
             attempt.stopped = True
             process = attempt.process
-        stopped = True if process is None else kill_process_tree(process)
+        stopped = True if process is None else kill_process_tree(
+            process, known_descendants=attempt.known_descendants,
+        )
         if (stopped and attempt.thread is not threading.current_thread()
                 and not attempt.finished.wait(ATTEMPT_DRAIN_SECONDS)):
             # The process is gone, but bookkeeping has not finished. The GPU is free.
@@ -239,13 +248,13 @@ def wait_for_worker(
 
         now = clock()
         if attempt.stopped or (cancel is not None and cancel()):
-            kill_process_tree(process)
+            kill_process_tree(process, known_descendants=attempt.known_descendants)
             raise _job_error(JobErrorKind.CANCELLED, cancellation_message, job)
         if on_poll is not None:
             on_poll(now)
         deadline_at, message = deadline()
         if now > deadline_at:
-            kill_process_tree(process)
+            kill_process_tree(process, known_descendants=attempt.known_descendants)
             raise _job_error(JobErrorKind.BUDGET_EXCEEDED, message, job)
     return process.returncode
 

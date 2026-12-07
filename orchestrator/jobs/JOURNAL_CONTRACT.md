@@ -347,14 +347,24 @@ receipt permanently unrepaired. A crash after the receipt and before the journal
 leaves the job `running`; reconciliation replays the hook, which returns the existing
 receipt.
 
+`JobRunner.cancel` changes the journal only for a job pending or active in that runner.
+For a nonterminal job absent from both sets, it checks the recorded `owner_pid` and
+`owner_create_time` and writes nothing. An alive or ambiguous owner produces HTTP 409 with
+the owning PID and an instruction to cancel through that process. A dead owner produces
+HTTP 409 and an instruction to run `reconcile_jobs`, which persists recovery receipts
+before marking the job failed.
+
 Active cancellation follows the same ordering. `JobRunner.cancel` records the in-memory
 cancellation request but does not append a terminal snapshot for any active job. The
 worker's failure path writes its terminal receipts and Shot lifecycle hook before it
 journals `cancelled`. A pending job with no terminal receipt owed because it never started
 may be journalled `cancelled` immediately. A pending audio-review job still owes its
-project report, so its dispatcher writes that report before journalling cancellation. The
-cancel API may return an active job's current nonterminal state with
-`cancellation_requested: true` while the worker is stopping.
+project report, so its dispatcher writes that report before journalling cancellation. If
+the report write fails, the failure is logged and included in the cancelled snapshot's
+`error_kind` and `error_message`. If the terminal journal append fails, the failure is
+logged and the job remains nonterminal for later reconciliation. The cancel API may return
+a job's current nonterminal state with `cancellation_requested: true` while an active
+worker is stopping or a pending audio-review report is being written.
 
 During reconciliation, a dead Shot job's lifecycle failure is skipped when another
 nonterminal job with a live or ambiguous owner is bound to the same Episode and Shot. If

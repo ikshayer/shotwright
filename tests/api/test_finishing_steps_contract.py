@@ -1067,16 +1067,28 @@ def _cancel(client: TestClient, job_id: str):
     return post(client, f"/projects/{PID}/jobs/{job_id}/cancel", {})
 
 
-def test_r5_cancel_job_cancels_a_queued_job(client: TestClient, world: World) -> None:
-    _job(world, "queued1", "queued")
+def test_r5_cancel_job_refuses_a_queued_job_owned_by_another_process(
+    client: TestClient,
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_pid = 81234
+    written = _job(
+        world,
+        "queued1",
+        "queued",
+        owner_pid=owner_pid,
+        owner_create_time=123.5,
+    )
+    monkeypatch.setattr(
+        "orchestrator.service.runner.process_identity_status",
+        lambda _pid, _created: "alive",
+    )
     response = _cancel(client, "queued1")
-    assert response.status_code == 200, response.text
-    assert response.json() == {"job_id": "queued1", "state": "cancelled",
-                               "cancellation_requested": True}
-    # A second cancel finds a cancelled job: unchanged, nothing requested.
-    again = _cancel(client, "queued1").json()
-    assert again == {"job_id": "queued1", "state": "cancelled",
-                     "cancellation_requested": False}
+    assert response.status_code == 409, response.text
+    assert str(owner_pid) in response.json()["message"]
+    assert "cancel through the process that owns the job" in response.json()["message"]
+    assert world.store._root.resolve("state/jobs/queued1.jsonl").read_bytes() == written
 
 
 def test_r5_cancel_job_reports_an_active_cancellation_request(
@@ -1123,6 +1135,10 @@ def test_r5_cancel_job_rejects_extra_fields(client: TestClient, world: World) ->
 
 def test_r5_cancel_job_is_not_creator_only(client: TestClient, world: World) -> None:
     _job(world, "queued3", "queued")
+    runner = client.app.state.context.job_runner
+    runner.cancel = lambda *_args: Job(
+        job_id="queued3", type="generate_media", state="cancelled",
+    )
     assert _cancel(client, "queued3").status_code == 200
 
 

@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
+import psutil
+
 from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.jobs.lease import ComfyWorkerControl
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -171,6 +173,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
         self.runtime_dir, self.port, self.server_log = runtime_dir, port, server_log
         self.runtime_process_state = runtime_process_state
         self._child: subprocess.Popen[bytes] | None = None
+        self._known_descendants: list[psutil.Process] = []
         self._identity: object | None = None
         self._lock = threading.RLock()
         self._closed = False
@@ -248,6 +251,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                     self._child = self._popen(command, cwd=str(self._cwd), stdin=subprocess.DEVNULL,
                                               stdout=self._log_stream, stderr=subprocess.STDOUT, shell=False,
                                               env=_offline_env(self.runtime_dir, self.profile.extra_env))
+                    self._known_descendants = []
                 except OSError as exc:
                     if self._log_stream is not None:
                         self._log_stream.close(); self._log_stream = None
@@ -519,7 +523,9 @@ class OwnedComfyWorker(ComfyWorkerControl):
     def _stop_child(self) -> bool:
         with self._lock:
             child = self._child
-        stopped = child is None or kill_process_tree(child)
+        stopped = child is None or kill_process_tree(
+            child, known_descendants=self._known_descendants,
+        )
         if stopped and self._log_stream is not None:
             self._log_stream.close()
             self._log_stream = None
@@ -532,6 +538,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                 with self._lock:
                     if self._child is child:
                         self._child = None
+                        self._known_descendants.clear()
                         transitioned = True
             if transitioned and self.runtime_process_state is not None:
                 self.runtime_process_state("stopped", None)

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from orchestrator.service.runner import (
     JobRunner,
     _write_recovery_request,
 )
-from orchestrator.store.json_store import ProjectStore
+from orchestrator.store.json_store import ProjectStore, VersionConflict
 
 
 def _environment(tmp_path: Path) -> SimpleNamespace:
@@ -352,6 +353,110 @@ def test_dead_shot_job_does_not_fail_a_shot_with_another_live_job(
         env.runner.close()
 
 
+def test_dead_shot_job_does_not_protect_shot_for_live_tts_sidecar(
+    tmp_path: Path,
+) -> None:
+    env = _environment(tmp_path)
+    dead_pid, dead_created = _dead_process_identity()
+    live_owner, live_created = _live_process()
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    env.store.create(shot)
+    for next_status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING):
+        check_transition(
+            shot.status,
+            next_status,
+            TransitionContext(framing_status=shot.framing_status),
+        )
+        _current, token = env.store.load_with_version(Shot, "s1", episode_id="ep1")
+        env.store.update(shot.model_copy(update={"status": next_status}), expected_version=token)
+        shot = env.store.load(Shot, "s1", episode_id="ep1")
+
+    dead_job = Job(
+        job_id="dead-scene-with-live-tts",
+        type=AdapterKind.SCENE.value,
+        owner_pid=dead_pid,
+        owner_create_time=dead_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="scene-run",
+        state="running",
+        attempts=1,
+    )
+    dead_request = AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={"request": {"shot_id": "s1", "run_id": "scene-run"}},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    live_tts = Job(
+        job_id="live-tts-sidecar",
+        type=AdapterKind.TTS_PIPER.value,
+        owner_pid=live_owner.pid,
+        owner_create_time=live_created,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="tts-run",
+        state="running",
+        attempts=1,
+    )
+    _journal_job(env.root, dead_job, dead_request)
+    _journal_job(env.root, live_tts)
+
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+
+        assert env.store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.FAILED
+        assert read_job(env.root, dead_job.job_id)["state"] == "failed"
+        assert read_job(env.root, live_tts.job_id)["state"] == "running"
+        assert report["failed_jobs"][0]["job_id"] == dead_job.job_id
+        assert "shot_failure_skipped" not in report["failed_jobs"][0]
+    finally:
+        live_owner.terminate()
+        live_owner.wait(timeout=10)
+        env.runner.close()
+
+
+@pytest.mark.parametrize("owner_status", ["alive", "dead"])
+def test_cancel_refuses_nonterminal_job_owned_by_another_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_status: str,
+) -> None:
+    env = _environment(tmp_path)
+    owner_pid = 81234
+    job = Job(
+        job_id=f"foreign-{owner_status}-job",
+        type=AdapterKind.SCENE.value,
+        owner_pid=owner_pid,
+        owner_create_time=123.5,
+        shot_id="s1",
+        episode_id="ep1",
+        run_id="scene-run",
+        state="running",
+    )
+    _journal_job(env.root, job)
+    before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
+    monkeypatch.setattr(
+        "orchestrator.service.runner.process_identity_status",
+        lambda _pid, _created: owner_status,
+    )
+
+    try:
+        with pytest.raises(VersionConflict) as raised:
+            env.runner.cancel("p1", job.job_id)
+
+        message = str(raised.value)
+        assert str(owner_pid) in message
+        if owner_status == "dead":
+            assert "reconcile_jobs" in message
+        else:
+            assert "cancel through the process that owns the job" in message
+        assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
+    finally:
+        env.runner.close()
+
+
 @pytest.mark.parametrize("failure_mode", ["raise", "note"])
 def test_reconciliation_does_not_finalize_after_terminal_hook_failure(
     tmp_path: Path,
@@ -458,6 +563,188 @@ def test_cancel_pending_audio_review_writes_report_before_terminal_snapshot(
         ))
         assert final.state == "cancelled"
         assert report["status"] == "cancelled"
+    finally:
+        env.runner.close()
+
+
+def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from orchestrator.service import runner as runner_module
+
+    env = _environment(tmp_path)
+
+    class Queue:
+        attempt_limit = None
+
+        def preflight(self, _job: Job) -> None:
+            pass
+
+        def preflight_cpu(self, _job: Job) -> None:
+            pass
+
+        def _persist(self, job: Job) -> None:
+            append_job(env.root, job)
+
+        def _transition(self, job: Job, state: str, *, error=None) -> None:
+            job.state = state
+            if error is not None:
+                job.error_kind = error.kind.value
+                job.error_message = error.message
+            append_job(env.root, job)
+
+    class FailingAdapter:
+        def __init__(self) -> None:
+            self.ran = threading.Event()
+
+        def invoke(self, _request, _job, *, queue):
+            self.ran.set()
+            raise RuntimeError("second job reached the adapter")
+
+        def close(self) -> None:
+            pass
+
+    queue = Queue()
+    env.runner.queue_for = lambda _project_id: queue
+    adapter = FailingAdapter()
+    env.runner.adapters.register(AdapterKind.SCENE, adapter)
+    request = AdapterRequest(
+        kind=AdapterKind.AUDIO_REVIEW,
+        payload={"audio_review_id": "failed-journal-review", "snapshot": {
+            "target": {
+                "kind": "asset",
+                "asset_id": "asset-1",
+                "path": "audio/source.wav",
+                "sha256": "a" * 64,
+            },
+            "brief": "A steady room tone.",
+            "brief_sha256": "b" * 64,
+            "brief_actor": "creator",
+            "mode": "audio",
+            "source_path": "audio/source.wav",
+            "start_sec": 0.0,
+            "duration_sec": 1.0,
+        }},
+        record_id="failed-journal-review",
+        record_version=0,
+    )
+    original_append = runner_module.append_job
+    failed_job_id: str | None = None
+
+    def fail_cancelled_audio_snapshot(root, job, **kwargs):
+        if job.job_id == failed_job_id and job.state == "cancelled":
+            raise OSError("audio review journal write failed")
+        return original_append(root, job, **kwargs)
+
+    monkeypatch.setattr(runner_module, "append_job", fail_cancelled_audio_snapshot)
+
+    try:
+        with env.runner._condition:
+            submitted = env.runner.submit("p1", request)
+            failed_job_id = submitted.job_id
+            env.runner.cancel("p1", submitted.job_id)
+            shot = Shot(
+                shot_id="second-job-shot",
+                episode_id="ep1",
+                duration_sec=5,
+            )
+            env.store.create(shot)
+            for next_status in (
+                ShotStatus.PLANNED,
+                ShotStatus.BLOCKING,
+                ShotStatus.BUILDING,
+            ):
+                current_shot = env.store.load(Shot, shot.shot_id, episode_id=shot.episode_id)
+                check_transition(
+                    current_shot.status,
+                    next_status,
+                    TransitionContext(framing_status=current_shot.framing_status),
+                )
+                _current, token = env.store.load_with_version(
+                    Shot, shot.shot_id, episode_id=shot.episode_id,
+                )
+                env.store.update(
+                    current_shot.model_copy(update={"status": next_status}),
+                    expected_version=token,
+                )
+            shot = env.store.load(Shot, shot.shot_id, episode_id=shot.episode_id)
+            next_request = AdapterRequest(
+                kind=AdapterKind.SCENE,
+                payload={"request": {"shot_id": shot.shot_id, "run_id": "second-scene-run"}},
+                record_id=shot.shot_id,
+                record_version=shot.version,
+                episode_id=shot.episode_id,
+            )
+            second = env.runner.submit("p1", next_request)
+
+        assert adapter.ran.wait(3), "dispatcher stopped after the cancelled review journal failed"
+        env.runner.drain()
+        second_record = read_job(env.root, second.job_id)
+        assert second_record is not None and second_record["state"] == "failed"
+        failed_record = read_job(env.root, failed_job_id)
+        assert failed_record is not None and failed_record["state"] == "queued"
+        assert failed_job_id in caplog.text
+        assert "could not persist cancelled pending job" in caplog.text
+    finally:
+        with env.runner._condition:
+            env.runner._pending.clear()
+            env.runner._condition.notify_all()
+        env.runner.close()
+
+
+def test_pending_audio_review_report_failure_is_journalled_and_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from orchestrator.service import audio_review
+
+    env = _environment(tmp_path)
+
+    class Queue:
+        def preflight(self, _job: Job) -> None:
+            pass
+
+    def fail_report(*_args, **_kwargs) -> None:
+        raise OSError("audio report disk failure")
+
+    monkeypatch.setattr("orchestrator.service.runner._kind_queue", lambda *_args: Queue())
+    monkeypatch.setattr(audio_review, "persist_minimal_audio_review_if_missing", fail_report)
+    request = AdapterRequest(
+        kind=AdapterKind.AUDIO_REVIEW,
+        payload={"audio_review_id": "report-failure-review", "snapshot": {
+            "target": {
+                "kind": "asset",
+                "asset_id": "asset-1",
+                "path": "audio/source.wav",
+                "sha256": "a" * 64,
+            },
+            "brief": "A steady room tone.",
+            "brief_sha256": "b" * 64,
+            "brief_actor": "creator",
+            "mode": "audio",
+            "source_path": "audio/source.wav",
+            "start_sec": 0.0,
+            "duration_sec": 1.0,
+        }},
+        record_id="report-failure-review",
+        record_version=0,
+    )
+
+    try:
+        with env.runner._condition:
+            submitted = env.runner.submit("p1", request)
+            env.runner.cancel("p1", submitted.job_id)
+
+        final = env.runner.wait("p1", submitted.job_id)
+        record = read_job(env.root, submitted.job_id)
+        assert final.state == "cancelled"
+        assert record is not None and record["state"] == "cancelled"
+        assert "audio report disk failure" in record["error_message"]
+        assert submitted.job_id in caplog.text
+        assert "audio review terminal report persistence failed" in caplog.text
     finally:
         env.runner.close()
 
