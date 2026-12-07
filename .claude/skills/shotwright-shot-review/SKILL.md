@@ -26,8 +26,8 @@ where to look in the next.
 
 Name the highest-impact observable fault and propose the smallest targeted change, with a way
 to check it. Accept when the planned build, event, cue and response survive playback, and the
-chosen ambiguity stays coherent. Creator approval still binds the exact version or final
-FilmCraft edit ([authority](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-01)).
+chosen ambiguity stays coherent. Creator approval still binds the exact shot version or cut
+([authority](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-01)).
 
 Example: "The door moves before the click, so the turn feels predictive. Shift the cue and
 compare the same range."
