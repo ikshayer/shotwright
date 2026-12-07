@@ -368,7 +368,7 @@ def test_both_freesound_operations_are_mcp_tools_and_login_is_not(
 
 def test_freesound_login_is_the_one_cli_only_command(app: FastAPI) -> None:
     cli_module = importlib.import_module("orchestrator.api.cli")
-    assert set(cli_module.CLI_ONLY_COMMANDS) == {"freesound-login"}
+    assert set(cli_module.CLI_ONLY_COMMANDS) == {"freesound-login", "setup"}
     names = {name.replace(" ", "-") for name in _command_names(_cli())}
     assert "freesound-login" in names
     route_names = {op.name.replace("_", "-") for op in operations(app)}

@@ -108,3 +108,55 @@ def test_killing_parent_terminates_sleeping_child(
                 pass
         if parent.stdout is not None:
             parent.stdout.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects are platform-specific")
+def test_child_process_job_terminates_two_process_tree(tmp_path: Path) -> None:
+    """ChildProcessJob.terminate() kills both a launcher and its spawned child."""
+    inner_ready = tmp_path / "inner.pid"
+    launcher_script = tmp_path / "launcher.py"
+    launcher_script.write_text(
+        "import os, subprocess, sys, time\n"
+        f"marker = {str(inner_ready)!r}\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "f'import os, pathlib, time; pathlib.Path({marker!r}).write_text(str(os.getpid())); time.sleep(120)'])\n"
+        "child.wait()\n",
+        encoding="utf-8",
+    )
+    job = process_lifetime.create_child_kill_on_close_job()
+    assert job is not None
+    proc = subprocess.Popen(
+        [sys.executable, str(launcher_script)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    inner_pid: int | None = None
+    try:
+        assert job.assign(int(proc._handle))
+        deadline = time.monotonic() + 10.0
+        while not (inner_ready.is_file() and inner_ready.read_text(encoding="utf-8").strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert inner_ready.is_file()
+        inner_pid = int(inner_ready.read_text(encoding="utf-8").strip())
+        assert psutil.pid_exists(proc.pid)
+        assert psutil.pid_exists(inner_pid)
+
+        job.terminate(1)
+        proc.wait(timeout=5)
+        wait_deadline = time.monotonic() + 5.0
+        while psutil.pid_exists(inner_pid) and time.monotonic() < wait_deadline:
+            time.sleep(0.02)
+        assert not psutil.pid_exists(proc.pid)
+        assert not psutil.pid_exists(inner_pid)
+    finally:
+        job.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if inner_pid is not None and psutil.pid_exists(inner_pid):
+            try:
+                psutil.Process(inner_pid).kill()
+            except psutil.NoSuchProcess:
+                pass

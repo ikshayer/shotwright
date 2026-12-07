@@ -8,15 +8,21 @@ logs.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
-from orchestrator.platform.settings import Settings, SettingsError, check_paths_exist, load_settings
+from orchestrator.platform.loopback_token import TOKEN_ENV, TokenError, read_token, redact
+from orchestrator.platform.settings import (
+    INSTANCE_ID_ENV,
+    SettingsError,
+    check_paths_exist,
+    resolve_settings,
+)
 
 from .app import serve
-from .loopback_token import TOKEN_ENV, TokenError, read_token, redact
 
 _TOKEN_HINT = (
     f'make one once with: python -c "import secrets; print(secrets.token_hex(32))" '
@@ -31,6 +37,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--settings", type=Path, help="settings.toml")
     parser.add_argument("--project-root", type=Path, help="Existing project root; overrides settings.")
+    parser.add_argument(
+        "--exit-on-stdin-eof",
+        action="store_true",
+        help="Gracefully shut down when stdin reaches EOF (used by MCP auto-start).",
+    )
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         token = read_token(arguments)
@@ -42,13 +53,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Paths are checked after the override, not inside load_settings: otherwise a
         # file whose own project_root does not exist fails even when --project-root
         # replaces it.
-        settings = load_settings(args.settings, verify_paths=False) if args.settings else Settings()
+        resolved = resolve_settings(args.settings, verify_paths=False)
+        settings = resolved.settings
         if args.project_root is not None:
             settings = settings.model_copy(update={"project_root": args.project_root})
-        if args.settings:
+        if resolved.path is not None:
             issues = check_paths_exist(settings)
             if issues:
-                raise SettingsError(str(args.settings), issues)
+                raise SettingsError(str(resolved.path), issues)
         # Through the one containment helper, so a missing root is reported here, before
         # uvicorn starts, rather than surfacing from deep inside create_app.
         ProjectRoot(settings.project_root)
@@ -56,7 +68,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(redact(str(error), token), file=sys.stderr)
         return 2
     # Outside the try: a failure while serving is a real failure and must propagate.
-    serve(settings, token)
+    instance_id = os.environ.get(INSTANCE_ID_ENV) or None
+    serve_kwargs: dict[str, object] = {}
+    if instance_id is not None:
+        serve_kwargs["instance_id"] = instance_id
+    if args.exit_on_stdin_eof:
+        serve_kwargs["exit_on_stdin_eof"] = True
+    serve(settings, token, **serve_kwargs)  # type: ignore[arg-type]
     return 0
 
 

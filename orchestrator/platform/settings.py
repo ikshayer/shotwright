@@ -31,6 +31,8 @@ from pydantic import (
 from orchestrator.platform.containment import UploadLimits
 
 _ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SETTINGS_ENV = "SHOTWRIGHT_SETTINGS"
+INSTANCE_ID_ENV = "SHOTWRIGHT_INSTANCE_ID"
 
 
 class _Section(BaseModel):
@@ -519,6 +521,27 @@ class ApprovalSettings(_Section):
     agent_may_approve: bool = False
 
 
+class SetupSettings(_Section):
+    """Persisted stage choices from ``shotwright setup`` for stages without an ``enabled`` flag."""
+
+    skipped_stages: list[str] = Field(
+        default_factory=list,
+        description="Stage identifiers explicitly skipped or left unconfigured during setup.",
+    )
+
+    @field_validator("skipped_stages")
+    @classmethod
+    def _clean_skipped_stages(cls, value: list[str]) -> list[str]:
+        seen: list[str] = []
+        for item in value:
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError("setup.skipped_stages entries must be non-empty strings")
+            if cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+
 class Settings(_Section):
     _runtime_secrets: set[str] = PrivateAttr(default_factory=set)
     project_root: Path = Field(Path("projects"), description="Active project root; all writes are contained here.")
@@ -549,6 +572,7 @@ class Settings(_Section):
     trellis: TrellisSettings = TrellisSettings()
     matfuse: MatfuseSettings = MatfuseSettings()
     qwen_review: QwenReviewSettings = QwenReviewSettings()
+    setup: SetupSettings = SetupSettings()
     credentials: dict[str, str] = Field(
         default_factory=dict,
         description="provider name -> NAME of the environment variable holding its secret. Never the secret.",
@@ -652,12 +676,13 @@ def parse_settings(raw: dict[str, object], *, source: str = "settings") -> Setti
 def check_paths_exist(settings: Settings) -> list[SettingIssue]:
     """Verify that configured executables and directories exist (startup, not mid-render)."""
     issues: list[SettingIssue] = []
+    skipped = set(settings.setup.skipped_stages)
     b = settings.binaries
-    if not b.blender_exe.is_file():
+    if "blender" not in skipped and not b.blender_exe.is_file():
         issues.append(SettingIssue("binaries.blender_exe", f"{b.blender_exe} does not exist; set the Blender path"))
-    if not (b.ffmpeg_exe.is_file() or shutil.which(str(b.ffmpeg_exe))):
+    if "ffmpeg" not in skipped and not (b.ffmpeg_exe.is_file() or shutil.which(str(b.ffmpeg_exe))):
         issues.append(SettingIssue("binaries.ffmpeg_exe", f"{b.ffmpeg_exe} not found on disk or PATH; install FFmpeg or set the path"))
-    if not b.comfyui_root.is_dir():
+    if "comfyui" not in skipped and not b.comfyui_root.is_dir():
         issues.append(SettingIssue("binaries.comfyui_root", f"{b.comfyui_root} is not a directory; set the ComfyUI install path"))
     if settings.trellis.enabled:
         trellis = settings.trellis
@@ -687,7 +712,7 @@ def check_paths_exist(settings: Settings) -> list[SettingIssue]:
             issues.append(SettingIssue(
                 "matfuse.clip_dir", f"{matfuse.clip_dir} is not a directory; set the pinned CLIP model directory"
             ))
-    if not settings.image_models.weights_dir.is_dir():
+    if "comfyui" not in skipped and not settings.image_models.weights_dir.is_dir():
         issues.append(SettingIssue("image_models.weights_dir", f"{settings.image_models.weights_dir} is not a directory; set the pinned image weights path"))
     if not settings.project_root.is_dir():
         issues.append(SettingIssue("project_root", f"{settings.project_root} is not a directory; create it or change the setting"))
@@ -721,3 +746,69 @@ def load_settings(path: Path | str, *, verify_paths: bool = True) -> Settings:
         if issues:
             raise SettingsError(source, issues)
     return settings
+
+
+SettingsSource = Literal["flag", "env", "user_default", "builtin_default"]
+
+
+@dataclass(frozen=True)
+class ResolvedSettings:
+    """Resolved settings together with the file path and precedence tier used."""
+
+    settings: Settings
+    path: Path | None
+    source: SettingsSource
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def default_settings_dir() -> Path:
+    """Return the per-user configuration directory for Shotwright."""
+    if _is_windows():
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata).expanduser() if appdata else Path.home() / "AppData" / "Roaming"
+        return base / "Shotwright"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "shotwright"
+
+
+def default_settings_path() -> Path:
+    """Return the per-user ``settings.toml`` path."""
+    return default_settings_dir() / "settings.toml"
+
+
+def resolve_settings_path(explicit: Path | str | None = None) -> tuple[Path | None, SettingsSource]:
+    """Resolve settings path: ``--settings`` > ``SHOTWRIGHT_SETTINGS`` > user default > none."""
+    if explicit is not None:
+        return Path(explicit).expanduser(), "flag"
+    env_value = os.environ.get(SETTINGS_ENV, "").strip()
+    if env_value:
+        return Path(env_value).expanduser(), "env"
+    user_default = default_settings_path()
+    if user_default.is_file():
+        return user_default, "user_default"
+    return None, "builtin_default"
+
+
+def resolve_settings(
+    explicit: Path | str | None = None,
+    *,
+    verify_paths: bool = True,
+) -> ResolvedSettings:
+    """Load settings using shared CLI/server/MCP resolution order.
+
+    If no settings file is specified or present at the per-user default location,
+    built-in ``Settings()`` defaults are returned without path checks so existing
+    workflows and tests remain unchanged.
+    """
+    path, source = resolve_settings_path(explicit)
+    if path is None:
+        return ResolvedSettings(settings=Settings(), path=None, source=source)
+    return ResolvedSettings(
+        settings=load_settings(path, verify_paths=verify_paths),
+        path=path,
+        source=source,
+    )

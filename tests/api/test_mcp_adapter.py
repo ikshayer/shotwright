@@ -1075,7 +1075,7 @@ def test_main_uses_settings_loopback_address_timeout_and_does_not_contact_server
         "serve_stdio",
         lambda server, stdin, stdout: captured.update(stdin=stdin, stdout=stdout),
     )
-    assert mcp.main([]) == 0
+    assert mcp.main(["--no-auto-start"]) == 0
 
     settings = Settings()
     host = settings.server.host
@@ -1105,7 +1105,7 @@ def test_main_brackets_ipv6_settings_host_and_honours_timeout(
 
     monkeypatch.setattr(mcp, "LoopbackTransport", CaptureTransport)
     monkeypatch.setattr(mcp, "serve_stdio", lambda server, stdin, stdout: None)
-    assert mcp.main(["--settings", str(settings_path), "--timeout", "3.5"]) == 0
+    assert mcp.main(["--settings", str(settings_path), "--timeout", "3.5", "--no-auto-start"]) == 0
     assert captured == {"base_url": "http://[::1]:8765", "token": TOKEN, "timeout": 3.5}
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,7 +14,9 @@ import click
 
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.settings import Settings, load_settings
+from orchestrator.platform.loopback_token import TOKEN_ENV, redact
+from orchestrator.platform.settings import Settings, SettingsError, check_paths_exist, resolve_settings
+from orchestrator.platform.setup import SETUP_EXIT_FAILED, run_setup
 from orchestrator.adapters.freesound.oauth import begin_login, complete_login
 from orchestrator.store.json_store import ProjectStore
 
@@ -35,7 +38,8 @@ _OPERATION_MODELS = {
     if operation.request_model is not None
 }
 
-CLI_ONLY_COMMANDS = {"freesound-login"}
+CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
+_DIAGNOSTIC_OPERATIONS = frozenset({"health", "doctor", "setup_status"})
 
 
 def command_names() -> tuple[str, ...]:
@@ -112,14 +116,17 @@ def _command_callback(operation_name: str):
             payload.update({key: value for key, value in values.items() if value is not None})
             if files:
                 payload["uploads"] = [_describe_file(path) for path in files]
-            root = (
-                ProjectRoot(
-                    configured.project_root,
-                    use_windows_share_delete_reads=configured.use_windows_share_delete_reads,
+            if operation_name in _DIAGNOSTIC_OPERATIONS:
+                root = None
+            else:
+                root = (
+                    ProjectRoot(
+                        configured.project_root,
+                        use_windows_share_delete_reads=configured.use_windows_share_delete_reads,
+                    )
+                    if configured.project_root.is_dir()
+                    else None
                 )
-                if configured.project_root.is_dir()
-                else None
-            )
             operation_context = OperationContext(configured, root, actor="creator")
             result = operation_context.invoke(operation_name, payload)
             if operation_name in {"inspect_output", "contact_sheet"}:
@@ -247,19 +254,67 @@ def _freesound_login() -> None:
     click.echo(f"logged in; token saved to {configured.freesound.token_file}")
 
 
+def _setup_command(
+    non_interactive: bool,
+    answers: Path | None,
+    project_root: Path | None,
+    settings_path: Path | None,
+    stage: tuple[str, ...],
+    skip: tuple[str, ...],
+    accept_found: bool,
+    accept_reference_reservations: tuple[str, ...],
+    json_output: bool,
+) -> None:
+    """Configure Shotwright's loopback token, project root, and local pipeline stages."""
+    context = click.get_current_context()
+    obj = context.obj if isinstance(context.obj, dict) else {}
+    effective_project_root = project_root or obj.get("cli_project_root")
+    effective_settings = settings_path or obj.get("cli_settings_file")
+    try:
+        exit_code, summary = run_setup(
+            settings_path=effective_settings,
+            project_root=effective_project_root,
+            non_interactive=non_interactive,
+            answers_path=answers,
+            stage_flags=stage,
+            skip_flags=skip,
+            accept_found=accept_found,
+            accept_reference_reservations=accept_reference_reservations,
+            json_output=json_output,
+        )
+    except Exception as exc:  # noqa: BLE001 - report setup errors cleanly to stderr.
+        safe_message = redact(str(exc), os.environ.get(TOKEN_ENV, ""))
+        if json_output:
+            click.echo(json.dumps(error_body("setup_failed", safe_message), ensure_ascii=False), err=True)
+        else:
+            click.echo(f"Setup failed: {safe_message}", err=True)
+        raise click.exceptions.Exit(SETUP_EXIT_FAILED) from exc
+    if json_output:
+        click.echo(json.dumps(summary, ensure_ascii=False, indent=None))
+    if exit_code != 0:
+        raise click.exceptions.Exit(exit_code)
+
+
 @click.pass_context
 def _configure_cli(context: click.Context, project_root: Path | None, settings_file: Path | None) -> None:
     existing = context.obj if isinstance(context.obj, dict) else {}
+    existing["cli_project_root"] = project_root
+    existing["cli_settings_file"] = settings_file
     if existing.get("settings") is None:
-        configured = (
-            load_settings(
-                settings_file,
-                verify_paths=context.invoked_subcommand not in {"doctor", "freesound-login"},
-            )
-            if settings_file is not None else Settings()
-        )
+        if context.invoked_subcommand == "setup":
+            context.obj = existing
+            return
+        resolved = resolve_settings(settings_file, verify_paths=False)
+        configured = resolved.settings
         if project_root is not None:
             configured = configured.model_copy(update={"project_root": project_root})
+        verify_paths = context.invoked_subcommand not in {
+            "doctor", "freesound-login", "setup", "setup-status", "setup_status",
+        }
+        if resolved.path is not None and verify_paths:
+            issues = check_paths_exist(configured)
+            if issues:
+                raise SettingsError(str(resolved.path), issues)
         existing["settings"] = configured
     context.obj = existing
 
@@ -282,6 +337,29 @@ app.add_command(click.Command(
     name="freesound-login",
     callback=_freesound_login,
     help="Authorize this local installation with Freesound and save its OAuth token file.",
+))
+app.add_command(click.Command(
+    name="setup",
+    callback=_setup_command,
+    params=[
+        click.Option(["--non-interactive"], is_flag=True, help="Never prompt; skip unresolved stages."),
+        click.Option(["--answers"], type=click.Path(exists=True, dir_okay=False, path_type=Path),
+                     help="TOML or JSON file with non-interactive setup answers."),
+        click.Option(["--project-root"], type=click.Path(path_type=Path),
+                     help="Project root directory to create and configure."),
+        click.Option(["--settings", "settings_path"], type=click.Path(dir_okay=False, path_type=Path),
+                     help="Target settings.toml path to write."),
+        click.Option(["--stage"], multiple=True, help="Configure a stage path as STAGE=PATH (repeatable)."),
+        click.Option(["--skip"], multiple=True, help="Skip a stage by name (repeatable)."),
+        click.Option(["--accept-found"], is_flag=True, help="Accept auto-detected stages without prompting."),
+        click.Option(
+            ["--accept-reference-reservations"],
+            multiple=True,
+            help="Accept suggested reference-machine admission reservations for STAGE (repeatable).",
+        ),
+        click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON summary."),
+    ],
+    help="One-step setup for loopback token, project root, and local pipeline stages.",
 ))
 
 

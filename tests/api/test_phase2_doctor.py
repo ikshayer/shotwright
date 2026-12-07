@@ -93,7 +93,7 @@ def test_health_liveness_does_not_start_diagnostics(
     calls = _patch_doctor(monkeypatch, _report(blocked=True))
     response = client.get("/health", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "instance_id": None}
     assert calls == []
 
 
@@ -122,7 +122,17 @@ def test_process_spawning_reads_require_the_loopback_token(
 def test_plain_liveness_stays_open_without_a_token(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "instance_id": None}
+
+
+def test_health_reports_configured_instance_id_without_token(settings: Settings) -> None:
+    from orchestrator.api.app import create_app
+
+    instance_app = create_app(settings=settings, token=TOKEN, instance_id="inst-nonce-42")
+    with TestClient(instance_app, base_url="http://127.0.0.1:8765") as instance_client:
+        response = instance_client.get("/health")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "ok", "instance_id": "inst-nonce-42"}
 
 
 @pytest.mark.parametrize("blocked,exit_code", [(False, 0), (True, 1)])

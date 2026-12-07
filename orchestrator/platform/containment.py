@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -285,15 +286,41 @@ class ProjectRoot:
         self._write_atomically(relative, target, write_temporary)
         return target
 
-    def write_text(self, relative: str, text: str, *, encoding: str = "utf-8") -> Path:
+    def write_text(
+        self,
+        relative: str,
+        text: str,
+        *,
+        encoding: str = "utf-8",
+        mode: int | None = None,
+    ) -> Path:
         target = self._prepare_file(relative)
 
         def write_temporary(temporary: Path) -> None:
-            with temporary.open("x", encoding=encoding, newline="\n") as stream:
-                stream.write(text)
+            if mode is not None:
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+                try:
+                    os.chmod(temporary, mode)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding=encoding, newline="\n") as stream:
+                    stream.write(text)
+            else:
+                with temporary.open("x", encoding=encoding, newline="\n") as stream:
+                    stream.write(text)
 
         self._write_atomically(relative, target, write_temporary)
+        if mode is not None:
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass
         return target
+
+    def open_append_binary(self, relative: str) -> BinaryIO:
+        """Open a contained file in binary append mode for log redirection."""
+        target = self._prepare_file(relative)
+        return target.open("ab")
 
     def append_line(self, relative: str, text: str) -> Path:
         """Append one UTF-8 line to a contained file and close it before returning."""
@@ -401,6 +428,46 @@ class ProjectRoot:
         target = self.resolve(relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` itself is a symlink or a Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+        if reparse_tag in (mount_tag, symlink_tag):
+            return True
+    return False
+
+
+def ensure_root_directory(
+    root: Path | str, *, use_windows_share_delete_reads: bool = False
+) -> ProjectRoot:
+    """Create a directory (rejecting symlinks/junctions and files) and return a ``ProjectRoot``.
+
+    Used for configuration roots (settings, POSIX loopback token, MCP serve log) and
+    new project roots so every filesystem creation and write goes through containment.
+    """
+    raw_text = str(root)
+    if not raw_text.strip():
+        raise ContainmentError(raw_text, "directory path is empty")
+    if "\x00" in raw_text:
+        raise ContainmentError(raw_text, "directory path contains a NUL byte")
+    candidate = Path(root).expanduser()
+    if is_symlink_or_junction(candidate):
+        raise ContainmentError(raw_text, "root directory must not be a symlink or junction")
+    resolved = _without_extended_prefix(candidate.resolve(strict=False))
+    if resolved.exists() and not resolved.is_dir():
+        raise ContainmentError(raw_text, f"path {str(resolved)!r} exists and is not a directory")
+    resolved.mkdir(parents=True, exist_ok=True)
+    return ProjectRoot(resolved, use_windows_share_delete_reads=use_windows_share_delete_reads)
 
 
 def _open_shared_read(path: Path):

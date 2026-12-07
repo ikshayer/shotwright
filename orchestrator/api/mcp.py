@@ -15,18 +15,33 @@ import http.client
 import importlib.metadata
 import importlib.resources
 import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, BinaryIO, NoReturn, Protocol
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
-from orchestrator.platform.settings import Settings, SettingsError, load_settings
-
-from .loopback_token import (
+from orchestrator.jobs.process_lifetime import ChildProcessJob, create_child_kill_on_close_job
+from orchestrator.platform.containment import ContainmentError, ensure_root_directory
+from orchestrator.platform.loopback_token import (
     INVALID_TOKEN_MESSAGE, TOKEN_ENV, TokenError, is_valid_token, read_token, redact,
+)
+from orchestrator.platform.settings import (
+    INSTANCE_ID_ENV,
+    Settings,
+    SettingsError,
+    default_settings_dir,
+    resolve_settings,
 )
 
 TOOL_PREFIX = "pipeline_"
@@ -36,6 +51,13 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 )
 
 _DEFAULT_TIMEOUT_SECONDS = 120.0
+_STARTUP_TIMEOUT_SECONDS = 30.0
+_HEALTH_PROBE_TIMEOUT_SECONDS = 2.0
+_STARTUP_POLL_INTERVAL_SECONDS = 0.05
+_CHILD_STOP_TIMEOUT_SECONDS = 5.0
+_PROBE_MAX_BYTES = 2 * 1024 * 1024
+_PROBE_CHUNK_BYTES = 16 * 1024
+_LOG_TAIL_MAX_BYTES = 64 * 1024
 _ASYNC_SUFFIX = " Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state."
 _COMPONENT_PREFIX = "#/components/schemas/"
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
@@ -677,6 +699,516 @@ class _UsageError(Exception):
     """The command line was invalid; deliberately carries none of its values."""
 
 
+class _AutoStartError(Exception):
+    """An existing service or auto-started server failed startup verification."""
+
+
+class _ProbeTooLargeError(Exception):
+    """A startup probe response exceeded the bounded byte limit."""
+
+
+def _shutdown_and_close_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection whose socket is hard-closed when an overall wall-clock deadline expires."""
+
+    def __init__(self, host: str, port: int, *, deadline: float) -> None:
+        super().__init__(host, port, timeout=max(0.001, deadline - time.monotonic()))
+        self._deadline = deadline
+        self._abort_lock = threading.Lock()
+        self._tracked_sock: socket.socket | None = None
+        self.aborted = False
+
+    def connect(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            with self._abort_lock:
+                self.aborted = True
+            raise TimeoutError("probe deadline exceeded")
+        self.timeout = remaining
+        super().connect()
+        with self._abort_lock:
+            self._tracked_sock = self.sock
+            if self.aborted and self.sock is not None:
+                sock = self.sock
+                self.sock = None
+                self._tracked_sock = None
+                _shutdown_and_close_socket(sock)
+                raise TimeoutError("probe deadline exceeded")
+
+    def abort(self) -> None:
+        with self._abort_lock:
+            self.aborted = True
+            sock = self._tracked_sock or self.sock
+            self._tracked_sock = None
+        if sock is not None:
+            _shutdown_and_close_socket(sock)
+
+    def release_tracked_socket(self) -> None:
+        with self._abort_lock:
+            self._tracked_sock = None
+
+
+def _read_bounded_body(
+    response: Any,
+    *,
+    deadline: float,
+    max_bytes: int,
+    url: str,
+    conn: Any = None,
+) -> bytes:
+    sock = (
+        getattr(conn, "_tracked_sock", None)
+        or getattr(conn, "sock", None)
+        or getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    )
+    reader = getattr(response, "read1", None) or response.read
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if getattr(conn, "aborted", False):
+            raise TransportError(f"cannot reach {url} (TimeoutError: probe deadline exceeded)")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TransportError(f"cannot reach {url} (TimeoutError: probe deadline exceeded)")
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                pass
+        chunk = reader(min(_PROBE_CHUNK_BYTES, max_bytes + 1 - total))
+        if getattr(conn, "aborted", False):
+            raise TransportError(f"cannot reach {url} (TimeoutError: probe deadline exceeded)")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _ProbeTooLargeError(
+                f"service at {url} exceeded {max_bytes}-byte probe response limit; it is not Shotwright"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _probe_http(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+    deadline: float | None = None,
+    max_bytes: int = _PROBE_MAX_BYTES,
+    connection_factory: Callable[[str, int, float], Any] | None = None,
+) -> HttpResponse:
+    effective_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TransportError(f"cannot reach {url} (TimeoutError: probe deadline exceeded)")
+
+    parsed = urlsplit(url)
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise TransportError(f"cannot reach {url} (ValueError: invalid HTTP probe URL)")
+    host = parsed.hostname
+    port = parsed.port or 80
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    conn = (
+        connection_factory(host, port, effective_deadline)
+        if connection_factory is not None
+        else _DeadlineHTTPConnection(host, port, deadline=effective_deadline)
+    )
+    abort_timer = threading.Timer(max(0.0, remaining), conn.abort)
+    abort_timer.daemon = True
+    abort_timer.start()
+    response: Any = None
+    try:
+        conn.request(method, target, headers=headers or {})
+        remaining = effective_deadline - time.monotonic()
+        if remaining <= 0 or getattr(conn, "aborted", False):
+            raise TransportError(f"cannot reach {url} (TimeoutError: probe deadline exceeded)")
+        sock = getattr(conn, "_tracked_sock", None) or getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                pass
+        response = conn.getresponse()
+        body = _read_bounded_body(
+            response, deadline=effective_deadline, max_bytes=max_bytes, url=url, conn=conn
+        )
+        content_type = ""
+        if hasattr(response, "getheader"):
+            content_type = response.getheader("Content-Type", "") or ""
+        elif hasattr(response, "headers") and response.headers is not None:
+            content_type = response.headers.get("Content-Type", "")
+        return HttpResponse(response.status, content_type, body)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        if getattr(conn, "aborted", False) or time.monotonic() >= effective_deadline:
+            raise TransportError(
+                f"cannot reach {url} (TimeoutError: probe deadline exceeded)"
+            ) from error
+        raise TransportError(f"cannot reach {url} ({type(error).__name__}: {error})") from error
+    finally:
+        abort_timer.cancel()
+        release = getattr(conn, "release_tracked_socket", None)
+        if callable(release):
+            release()
+        if response is not None:
+            close_resp = getattr(response, "close", None)
+            if callable(close_resp):
+                try:
+                    close_resp()
+                except OSError:
+                    pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+class _ProbeState(str):
+    """Startup probe result carrying the answering server's ``instance_id`` when ready."""
+
+    instance_id: str | None
+
+    def __new__(cls, state: str, *, instance_id: str | None = None) -> _ProbeState:
+        obj = super().__new__(cls, state)
+        obj.instance_id = instance_id
+        return obj
+
+
+def _probe_server_state(base_url: str, token: str, *, timeout: float = _HEALTH_PROBE_TIMEOUT_SECONDS) -> _ProbeState:
+    """Return ``'absent'``, ``'ready'`` (with optional ``instance_id``), or raise ``_AutoStartError``."""
+    probe_deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        health = _probe_http(
+            "GET", f"{base_url}/health", timeout=timeout, deadline=probe_deadline
+        )
+    except _ProbeTooLargeError as exc:
+        raise _AutoStartError(str(exc)) from exc
+    except TransportError:
+        return _ProbeState("absent")
+    if health.status != 200:
+        raise _AutoStartError(
+            f"port at {base_url} answered /health with HTTP {health.status}; service is not Shotwright"
+        )
+    try:
+        health_json = json.loads(health.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _AutoStartError(
+            f"service at {base_url} returned non-JSON /health; it is not Shotwright ({exc})"
+        ) from exc
+    if not isinstance(health_json, dict) or not isinstance(health_json.get("status"), str):
+        raise _AutoStartError(f"service at {base_url} /health response is not Shotwright")
+    raw_instance_id = health_json.get("instance_id")
+    if raw_instance_id is not None and not isinstance(raw_instance_id, str):
+        raise _AutoStartError(f"service at {base_url} /health response is not Shotwright")
+    instance_id = raw_instance_id or None
+
+    try:
+        manifest = _probe_http(
+            "GET", f"{base_url}/tool-manifest", timeout=timeout, deadline=probe_deadline
+        )
+    except _ProbeTooLargeError as exc:
+        raise _AutoStartError(str(exc)) from exc
+    except TransportError as exc:
+        raise _AutoStartError(f"service at {base_url} did not answer /tool-manifest: {exc}") from exc
+    if manifest.status != 200:
+        raise _AutoStartError(
+            f"service at {base_url} answered /tool-manifest with HTTP {manifest.status}; it is not Shotwright"
+        )
+    try:
+        manifest_json = json.loads(manifest.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _AutoStartError(
+            f"service at {base_url} returned invalid /tool-manifest JSON; it is not Shotwright ({exc})"
+        ) from exc
+    if not isinstance(manifest_json, dict) or not isinstance(manifest_json.get("tools"), list):
+        raise _AutoStartError(f"service at {base_url} /tool-manifest is not Shotwright")
+
+    try:
+        auth_probe = _probe_http(
+            "POST",
+            f"{base_url}/health",
+            headers={"X-Loopback-Token": token, "Accept": "application/json"},
+            timeout=timeout,
+            deadline=probe_deadline,
+        )
+    except _ProbeTooLargeError as exc:
+        raise _AutoStartError(str(exc)) from exc
+    except TransportError as exc:
+        raise _AutoStartError(f"service at {base_url} closed during token verification: {exc}") from exc
+    if auth_probe.status == 401:
+        raise _AutoStartError(
+            f"existing Shotwright server at {base_url} rejected ${TOKEN_ENV}; "
+            "ensure the server and MCP client share the same token"
+        )
+    if auth_probe.status != 405:
+        raise _AutoStartError(
+            f"service at {base_url} rejected auth probe or is not Shotwright (HTTP {auth_probe.status})"
+        )
+    try:
+        auth_json = json.loads(auth_probe.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _AutoStartError(
+            f"service at {base_url} returned non-JSON auth probe response; it is not Shotwright ({exc})"
+        ) from exc
+    if not isinstance(auth_json, dict) or auth_json.get("error") != "http_error":
+        raise _AutoStartError(
+            f"service at {base_url} returned unexpected auth probe response; it is not Shotwright"
+        )
+    return _ProbeState("ready", instance_id=instance_id)
+
+
+_CHILD_JOBS_LOCK = threading.Lock()
+_CHILD_JOBS: dict[int, ChildProcessJob] = {}
+
+
+def _register_child_job(process: subprocess.Popen[bytes], job: ChildProcessJob) -> None:
+    with _CHILD_JOBS_LOCK:
+        _CHILD_JOBS[id(process)] = job
+
+
+def _pop_child_job(process: subprocess.Popen[bytes]) -> ChildProcessJob | None:
+    with _CHILD_JOBS_LOCK:
+        return _CHILD_JOBS.pop(id(process), None)
+
+
+def _launch_server_command(settings_path: Path | None) -> list[str]:
+    command = [sys.executable, "-m", "orchestrator.api.launch", "--exit-on-stdin-eof"]
+    if settings_path is not None:
+        command.extend(["--settings", str(settings_path)])
+    return command
+
+
+def _read_log_tail(
+    log_path: Path,
+    start_offset: int,
+    token: str,
+    *,
+    max_lines: int = 20,
+    max_bytes: int = _LOG_TAIL_MAX_BYTES,
+) -> str:
+    try:
+        with log_path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            file_size = handle.tell()
+            floor = max(0, start_offset)
+            if file_size <= floor:
+                return "(no server output recorded)"
+            read_from = max(floor, file_size - max_bytes)
+            handle.seek(read_from)
+            raw = handle.read(file_size - read_from)
+    except OSError:
+        return "(log file unreadable)"
+    text = redact(raw.decode("utf-8", errors="replace"), token).strip()
+    if not text:
+        return "(no server output recorded)"
+    return "\n".join(text.splitlines()[-max_lines:])
+
+
+def _release_process(process: subprocess.Popen[bytes]) -> None:
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    job = _pop_child_job(process)
+    if job is not None:
+        try:
+            job.close()
+        except OSError:
+            pass
+
+
+def _force_kill_process_tree(process: subprocess.Popen[bytes]) -> None:
+    job = _pop_child_job(process)
+    if job is not None:
+        try:
+            job.terminate(1)
+        except OSError:
+            pass
+    elif os.name != "nt":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _stop_owned_server(process: subprocess.Popen[bytes] | None) -> None:
+    if process is None:
+        return
+    if process.poll() is not None:
+        _release_process(process)
+        return
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+            _release_process(process)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    if process.poll() is None:
+        _force_kill_process_tree(process)
+    _release_process(process)
+
+
+def _resolve_autostart_log_dir(settings_path: Path | None, log_dir: Path | None) -> Path:
+    if log_dir is not None:
+        return log_dir
+    if settings_path is not None:
+        return Path(os.path.abspath(settings_path.expanduser())).parent
+    return default_settings_dir()
+
+
+def _ensure_server_running(
+    base_url: str,
+    token: str,
+    *,
+    settings_path: Path | None,
+    startup_timeout: float = _STARTUP_TIMEOUT_SECONDS,
+    log_dir: Path | None = None,
+) -> subprocess.Popen[bytes] | None:
+    """Connect to a healthy server or launch and own ``shotwright-serve``."""
+    state = _probe_server_state(base_url, token)
+    if state == "ready":
+        return None
+
+    try:
+        config_root = ensure_root_directory(_resolve_autostart_log_dir(settings_path, log_dir))
+        log_path = config_root.resolve("shotwright-serve.log")
+    except ContainmentError as exc:
+        raise _AutoStartError(f"Cannot prepare contained MCP log directory: {exc}") from exc
+    start_offset = log_path.stat().st_size if log_path.exists() else 0
+
+    instance_id = secrets.token_hex(16)
+    command = _launch_server_command(settings_path)
+    env = os.environ.copy()
+    env[TOKEN_ENV] = token
+    env[INSTANCE_ID_ENV] = instance_id
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["startupinfo"] = startupinfo
+    else:
+        popen_kwargs["start_new_session"] = True
+    child_job = create_child_kill_on_close_job()
+    try:
+        with config_root.open_append_binary("shotwright-serve.log") as log_handle:
+            process = subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                **popen_kwargs,
+            )
+    except Exception:
+        if child_job is not None:
+            child_job.close()
+        raise
+    if child_job is not None:
+        proc_handle = getattr(process, "_handle", None)
+        if proc_handle is not None and process.poll() is None:
+            try:
+                child_job.assign(int(proc_handle))
+                _register_child_job(process, child_job)
+            except OSError:
+                child_job.close()
+        else:
+            child_job.close()
+
+    deadline = time.monotonic() + startup_timeout
+    while True:
+        exit_code = process.poll()
+        if exit_code is not None:
+            # Another session may have won the bind race and be serving right now.
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    race_probe = _probe_server_state(
+                        base_url, token, timeout=min(_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
+                    )
+                except _AutoStartError as error:
+                    _release_process(process)
+                    tail = _read_log_tail(log_path, start_offset, token)
+                    raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
+                if race_probe == "ready":
+                    _release_process(process)
+                    return None
+            _release_process(process)
+            tail = _read_log_tail(log_path, start_offset, token)
+            raise _AutoStartError(
+                f"shotwright-serve exited with code {exit_code} before becoming healthy.\n"
+                f"Log: {log_path}\nLast output:\n{tail}"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _stop_owned_server(process)
+            tail = _read_log_tail(log_path, start_offset, token)
+            raise _AutoStartError(
+                f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
+                f"Log: {log_path}\nLast output:\n{tail}"
+            )
+        try:
+            probe = _probe_server_state(
+                base_url, token, timeout=min(_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
+            )
+        except _AutoStartError as error:
+            _stop_owned_server(process)
+            tail = _read_log_tail(log_path, start_offset, token)
+            raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
+        if probe == "ready":
+            reported_id = getattr(probe, "instance_id", None)
+            if reported_id == instance_id and process.poll() is None:
+                return process
+            # A healthy Shotwright answered with a different (or no) instance id, or our
+            # child has already exited: connect as non-owner and stop our own child.
+            _stop_owned_server(process)
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _stop_owned_server(process)
+            tail = _read_log_tail(log_path, start_offset, token)
+            raise _AutoStartError(
+                f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
+                f"Log: {log_path}\nLast output:\n{tail}"
+            )
+        time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, remaining))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _NonEchoingParser(
         prog="shotwright-mcp",
@@ -686,6 +1218,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--timeout", type=float, default=_DEFAULT_TIMEOUT_SECONDS,
         help="seconds to wait for the orchestrator per request (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-auto-start", action="store_true",
+        help="do not check health or auto-start shotwright-serve on startup",
     )
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -706,15 +1242,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         # Only the address is needed, so the binary and directory checks that guard
         # starting the server itself are skipped.
-        settings = load_settings(args.settings, verify_paths=False) if args.settings else Settings()
+        resolved = resolve_settings(args.settings, verify_paths=False)
+        settings = resolved.settings
     except SettingsError as error:
         print(redact(str(error), token), file=sys.stderr)
         return 2
-    transport = LoopbackTransport(_base_url(settings), token, timeout=args.timeout)
+    base_url = _base_url(settings)
+    owned_server: subprocess.Popen[bytes] | None = None
+    if not args.no_auto_start:
+        try:
+            log_dir = (
+                Path(os.path.abspath(resolved.path.expanduser())).parent
+                if resolved.path is not None
+                else default_settings_dir()
+            )
+            owned_server = _ensure_server_running(
+                base_url,
+                token,
+                settings_path=resolved.path,
+                log_dir=log_dir,
+            )
+        except _AutoStartError as error:
+            print(redact(str(error), token), file=sys.stderr)
+            return 2
+    transport = LoopbackTransport(base_url, token, timeout=args.timeout)
     try:
         serve_stdio(McpServer(transport), sys.stdin.buffer, sys.stdout.buffer)
     except BrokenPipeError:
         pass  # the client closed its end; there is nobody left to answer
+    finally:
+        _stop_owned_server(owned_server)
     return 0
 
 
