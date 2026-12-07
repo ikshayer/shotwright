@@ -330,8 +330,9 @@ would replace the attribute.)
 
 - The token comes from `read_token(argv)`; a `TokenError` prints its message to stderr and
   returns `2`. **No token is ever generated or printed**: a printed token lands in
-  terminal scrollback and logs. The error tells the user how to make one:
-  `python -c "import secrets; print(secrets.token_hex(32))"`.
+  terminal scrollback and logs. The error points to `shotwright setup` (to create and
+  store `SHOTWRIGHT_TOKEN` without displaying it) and, as a manual alternative, the
+  non-displaying PowerShell `SetEnvironmentVariable` snippet from `README.md`.
 - Settings: `load_settings(path, verify_paths=False)` when `--settings` is given, else
   `Settings()`; then `--project-root` overrides `project_root`; **then**, when `--settings`
   was given, `check_paths_exist` runs on the final settings and any issue is a

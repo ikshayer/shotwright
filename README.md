@@ -137,6 +137,7 @@ then start `shotwright-serve --settings settings.toml --project-root <dir>` befo
 
 ```powershell
 $token = python -c "import secrets; print(secrets.token_hex(32))"
+if ([string]::IsNullOrWhiteSpace($token)) { throw "Failed to generate SHOTWRIGHT_TOKEN" }
 [Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
 Remove-Variable token
 ```

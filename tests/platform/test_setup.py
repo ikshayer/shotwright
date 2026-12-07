@@ -962,28 +962,40 @@ def test_optional_stages_without_reservations_not_reported_ready_in_wizard(
     h3_base = repo / "spikes" / "22_minimax_h3_workflows"
     (h3_base / "_work" / "local_runtime").mkdir(parents=True)
     (h3_base / "LOCAL_MODEL_CATALOG.json").write_text("{}", encoding="utf-8")
-    # Populate IndexTTS-2 runtime + config with tiny fake pin
+    # Populate IndexTTS-2 runtime + config + tiny fake weight pin + commit
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
-    from orchestrator.adapters.tts.core import INDEXTTS2_CONFIG, INDEXTTS2_PYTHON
+    from orchestrator.adapters.tts.core import (
+        INDEXTTS2_CHECKPOINTS,
+        INDEXTTS2_COMMIT,
+        INDEXTTS2_CONFIG,
+        INDEXTTS2_PYTHON,
+        INDEXTTS2_REPOSITORY,
+    )
 
     (repo / INDEXTTS2_PYTHON).parent.mkdir(parents=True)
     (repo / INDEXTTS2_PYTHON).write_bytes(b"")
     (repo / INDEXTTS2_CONFIG).parent.mkdir(parents=True, exist_ok=True)
     it2_cfg_data = b"{}"
     (repo / INDEXTTS2_CONFIG).write_bytes(it2_cfg_data)
+    it2_gpt_data = b"gpt-weights"
+    (repo / INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(it2_gpt_data)
+    git_dir = repo / INDEXTTS2_REPOSITORY / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text(f"{INDEXTTS2_COMMIT}\n", encoding="utf-8")
     monkeypatch.setattr(
         indextts2_mod,
         "INDEXTTS2_WEIGHT_PINS",
         (
             tts_core.IndexTTS2WeightPin(
-                path="config.yaml",
-                size=len(it2_cfg_data),
-                sha256=hashlib.sha256(it2_cfg_data).hexdigest(),
-                source="test:config.yaml",
+                path="gpt.pth",
+                size=len(it2_gpt_data),
+                sha256=hashlib.sha256(it2_gpt_data).hexdigest(),
+                source="test:gpt.pth",
             ),
         ),
     )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(it2_cfg_data).hexdigest())
     monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
 
     # Populate Stable Audio weights with tiny fake pins
@@ -1626,7 +1638,7 @@ def test_run_setup_creates_new_env_settings_file_with_containment_checks(
 def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """IndexTTS-2 readiness and detection check all pinned & auxiliary files and sizes without hashing in status."""
+    """IndexTTS-2 status checks presence/size (no weight hashing), config.yaml hash, and commit."""
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
 
@@ -1637,31 +1649,22 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     aux_bytes = b"aux-weights-5678"
     pins = (
         tts_core.IndexTTS2WeightPin(
-            path="config.yaml",
-            size=len(cfg_bytes),
-            sha256=hashlib.sha256(cfg_bytes).hexdigest(),
-            source="test:config.yaml",
-        ),
-        tts_core.IndexTTS2WeightPin(
             path="gpt.pth",
             size=len(gpt_bytes),
             sha256=hashlib.sha256(gpt_bytes).hexdigest(),
             source="test:gpt.pth",
         ),
-        tts_core.IndexTTS2WeightPin(
-            path="hf_cache/extra.bin",
-            size=len(aux_bytes),
-            sha256=hashlib.sha256(aux_bytes).hexdigest(),
-            source="test:extra.bin",
-        ),
     )
     monkeypatch.setattr(indextts2_mod, "INDEXTTS2_WEIGHT_PINS", pins)
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(cfg_bytes).hexdigest())
     monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ("hf_cache/extra.bin",))
 
-    def fail_hash(_path: Path) -> str:
-        raise AssertionError("setup_status must not hash weights")
+    def fail_weight_hash(path: Path) -> str:
+        if path.name != "config.yaml":
+            raise AssertionError("setup_status must not hash weights")
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    monkeypatch.setattr(indextts2_mod, "sha256_file", fail_hash)
+    monkeypatch.setattr(indextts2_mod, "sha256_file", fail_weight_hash)
 
     settings = _isolated_settings(
         tmp_path,
@@ -1693,8 +1696,11 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
     (ckpt_dir / "gpt.pth").write_bytes(gpt_bytes)
     (ckpt_dir / "hf_cache/extra.bin").write_bytes(aux_bytes)
+    git_dir = repo / tts_core.INDEXTTS2_REPOSITORY / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
 
-    # 1. Complete install -> ready in setup_status (no hashing), found & valid in setup.
+    # 1. Complete install -> ready in setup_status (no weight hashing), found & valid in setup.
     ready_row = next(
         row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
         if row["stage"] == "indextts2"
@@ -1711,7 +1717,8 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     )
     assert setup_mod._detect_indextts2(ctx) is not None
     assert setup_mod._validate_indextts2(ctx, {"present": True}).ok
-    assert len(hashed) == 6
+    assert (ckpt_dir / "gpt.pth") in hashed
+    assert len(hashed) == 4
 
     # 2. One pinned file missing -> misconfigured naming the absent file, not detected.
     (ckpt_dir / "gpt.pth").unlink()
@@ -1738,6 +1745,53 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     assert "gpt.pth" in wrong_size_row["next_step"]
     assert setup_mod._detect_indextts2(ctx) is None
     assert (ckpt_dir / "gpt.pth") not in hashed
+    (ckpt_dir / "gpt.pth").write_bytes(gpt_bytes)
+
+    # 4. Missing auxiliary -> misconfigured naming the absent auxiliary.
+    (ckpt_dir / "hf_cache/extra.bin").unlink()
+    missing_aux_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert missing_aux_row["status"] == "misconfigured"
+    assert "hf_cache/extra.bin" in missing_aux_row["next_step"]
+    assert setup_mod._detect_indextts2(ctx) is None
+    (ckpt_dir / "hf_cache/extra.bin").write_bytes(aux_bytes)
+
+    # 5. Wrong config.yaml -> misconfigured in setup_status and not ready in setup, naming config.yaml.
+    (ckpt_dir / "config.yaml").write_bytes(b"cfg: tampered\n")
+    bad_cfg_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert bad_cfg_row["status"] == "misconfigured"
+    assert "config.yaml" in bad_cfg_row["reason"]
+    assert "SHA-256" in bad_cfg_row["reason"]
+    assert setup_mod._detect_indextts2(ctx) is None
+    val_bad_cfg = setup_mod._validate_indextts2(ctx, {"present": True})
+    assert not val_bad_cfg.ok
+    assert "config.yaml" in val_bad_cfg.message
+    (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
+
+    # 6. Wrong or missing commit -> misconfigured in setup_status and not ready in setup.
+    (git_dir / "HEAD").write_text("0" * 40 + "\n", encoding="utf-8")
+    bad_commit_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert bad_commit_row["status"] == "misconfigured"
+    assert "0" * 40 in bad_commit_row["reason"]
+    assert setup_mod._detect_indextts2(ctx) is None
+    assert not setup_mod._validate_indextts2(ctx, {"present": True}).ok
+
+    (git_dir / "HEAD").unlink()
+    missing_commit_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert missing_commit_row["status"] == "misconfigured"
+    assert "commit" in missing_commit_row["reason"].lower()
+    assert setup_mod._detect_indextts2(ctx) is None
 
 
 def test_piper_completeness_checks_sizes_and_hashes(
@@ -1967,16 +2021,10 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
 
     _isolate_env(monkeypatch, tmp_path)
 
-    # 1. Seed a complete fake IndexTTS-2 runtime with real typed pin entries.
+    # 1. Seed a complete fake IndexTTS-2 runtime with real typed weight pin + config sha + commit.
     cfg_bytes = b"cfg: 1\n"
     gpt_bytes = b"gpt-weights"
     pins = (
-        tts_core.IndexTTS2WeightPin(
-            path="config.yaml",
-            size=len(cfg_bytes),
-            sha256=hashlib.sha256(cfg_bytes).hexdigest(),
-            source="test:config.yaml",
-        ),
         tts_core.IndexTTS2WeightPin(
             path="gpt.pth",
             size=len(gpt_bytes),
@@ -1985,6 +2033,7 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
         ),
     )
     monkeypatch.setattr(indextts2_mod, "INDEXTTS2_WEIGHT_PINS", pins)
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(cfg_bytes).hexdigest())
     monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
     monkeypatch.setattr(indextts2_mod, "sha256_file", lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
 
@@ -1996,6 +2045,9 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
     ckpt_dir.mkdir(parents=True)
     (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
     (ckpt_dir / "gpt.pth").write_bytes(gpt_bytes)
+    it2_git = it2_repo / tts_core.INDEXTTS2_REPOSITORY / ".git"
+    it2_git.mkdir(parents=True)
+    (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
 
     # 2. Seed a complete fake Piper runtime.
     onnx_bytes = b"piper-onnx"
@@ -2055,6 +2107,9 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
     assert not piper_env_dir.is_symlink()
     piper_status = piper_mod.inspect_piper_runtime(piper_repo)
     assert piper_status.complete is False
+    assert len(piper_status.issues) == 1
+    assert "junction" in piper_status.issues[0].lower()
+    assert not any(item.startswith("missing ") for item in piper_status.issues)
     piper_row = next(
         row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
         if row["stage"] == "piper"
@@ -2177,3 +2232,253 @@ def test_piper_ready_with_one_complete_voice_and_partial_second_voice_warns(
     assert not_ready_row["status"] == "misconfigured"
     assert setup_mod._detect_piper(ctx) is None
     assert setup_mod._validate_piper(ctx, {"present": True}).ok is False
+
+
+def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Interpreter non-regular/link issues are never duplicated as missing, and OSError keeps strerror."""
+    import errno
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
+    import orchestrator.adapters.tts.piper as piper_mod
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    cfg_bytes = b"cfg: 1\n"
+    gpt_bytes = b"gpt"
+    monkeypatch.setattr(
+        indextts2_mod,
+        "INDEXTTS2_WEIGHT_PINS",
+        (
+            tts_core.IndexTTS2WeightPin(
+                path="gpt.pth",
+                size=len(gpt_bytes),
+                sha256=hashlib.sha256(gpt_bytes).hexdigest(),
+                source="test:gpt.pth",
+            ),
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(cfg_bytes).hexdigest())
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
+
+    it2_repo = tmp_path / "it2_issues"
+    it2_py = it2_repo / tts_core.INDEXTTS2_PYTHON
+    it2_py.mkdir(parents=True)  # directory instead of regular file
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS).mkdir(parents=True)
+    (it2_repo / tts_core.INDEXTTS2_CONFIG).write_bytes(cfg_bytes)
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(gpt_bytes)
+    it2_git = it2_repo / tts_core.INDEXTTS2_REPOSITORY / ".git"
+    it2_git.mkdir(parents=True)
+    (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
+
+    it2_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+    assert it2_status.complete is False
+    assert it2_status.issues == (f"not a regular file {tts_core.INDEXTTS2_PYTHON}",)
+
+    onnx_bytes = b"onnx"
+    piper_cfg_bytes = b"{}"
+    voice = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
+        onnx_bytes=len(onnx_bytes),
+        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
+
+    piper_repo = tmp_path / "piper_issues"
+    piper_py = piper_repo / tts_core.PIPER_PYTHON
+    piper_py.mkdir(parents=True)  # directory instead of regular file
+    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
+    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
+
+    piper_status = piper_mod.inspect_piper_runtime(piper_repo)
+    assert piper_status.complete is False
+    assert piper_status.issues == (f"not a regular file {tts_core.PIPER_PYTHON}",)
+
+    # Mock PermissionError from stat() on interpreter and weight/voice files -> unreadable with strerror, not missing.
+    real_stat = Path.stat
+    denied_targets = {
+        os.path.normcase(str(it2_py)),
+        os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_CHECKPOINTS / "gpt.pth")),
+        os.path.normcase(str(piper_py)),
+        os.path.normcase(str(piper_repo / voice.onnx_relative)),
+    }
+
+    def failing_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if os.path.normcase(str(self)) in denied_targets:
+            raise PermissionError(errno.EACCES, "Mocked access denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    it2_perm = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+    assert it2_perm.complete is False
+    assert it2_perm.missing_files == ()
+    assert len(it2_perm.issues) == 2
+    assert all("unreadable" in item and "Mocked access denied" in item for item in it2_perm.issues)
+    assert not any(item.startswith("missing ") for item in it2_perm.issues)
+
+    piper_perm = piper_mod.inspect_piper_runtime(piper_repo)
+    assert piper_perm.complete is False
+    assert piper_perm.missing_files == ()
+    assert len(piper_perm.issues) == 2
+    assert all("unreadable" in item and "Mocked access denied" in item for item in piper_perm.issues)
+    assert not any(item.startswith("missing ") for item in piper_perm.issues)
+
+    # Restore Path.stat and mock PermissionError from os.lstat / Path.is_symlink during link checks:
+    # inspectors, setup_status, and check_runtime_link report "unreadable ...: <strerror>" without crashing.
+    monkeypatch.setattr(Path, "stat", real_stat)
+    real_lstat = os.lstat
+    real_is_symlink = Path.is_symlink
+
+    def failing_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.path.normcase(os.fspath(path)) in denied_targets:
+            raise PermissionError(errno.EACCES, "Mocked link stat denied", os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def failing_is_symlink(self: Path) -> bool:
+        if os.path.normcase(str(self)) in denied_targets:
+            raise PermissionError(errno.EACCES, "Mocked link stat denied", str(self))
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    monkeypatch.setattr(Path, "is_symlink", failing_is_symlink)
+
+    it2_link_err = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+    assert it2_link_err.complete is False
+    assert it2_link_err.missing_files == ()
+    assert len(it2_link_err.issues) == 2
+    assert all("unreadable" in item and "Mocked link stat denied" in item for item in it2_link_err.issues)
+
+    piper_link_err = piper_mod.inspect_piper_runtime(piper_repo)
+    assert piper_link_err.complete is False
+    assert piper_link_err.missing_files == ()
+    assert len(piper_link_err.issues) == 2
+    assert all("unreadable" in item and "Mocked link stat denied" in item for item in piper_link_err.issues)
+
+    assert tts_core.check_runtime_link(it2_repo, tts_core.INDEXTTS2_PYTHON, tts_core.INDEXTTS2_PYTHON) == (
+        f"unreadable {tts_core.INDEXTTS2_PYTHON}: Mocked link stat denied"
+    )
+
+    it2_settings = _isolated_settings(
+        tmp_path,
+        indextts2={
+            "enabled": True,
+            "required_vram_gb": 8.0,
+            "required_ram_gb": 12.0,
+            "required_disk_gb": 1.0,
+        },
+        piper={"enabled": True},
+    )
+    it2_row = next(
+        row for row in setup_mod.get_setup_status(it2_settings, repo_root=it2_repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert it2_row["status"] == "misconfigured"
+    assert "unreadable" in it2_row["reason"]
+    assert "Mocked link stat denied" in it2_row["reason"]
+
+    piper_row = next(
+        row for row in setup_mod.get_setup_status(it2_settings, repo_root=piper_repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert piper_row["status"] == "misconfigured"
+    assert "unreadable" in piper_row["reason"]
+    assert "Mocked link stat denied" in piper_row["reason"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction reparse tags")
+def test_tts_generation_verification_rejects_mocked_junction_on_non_pin_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """IndexTTS2Adapter._verify_runtime and PiperAdapter._verified_voice reject junctions on non-pin runtime files."""
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
+    import orchestrator.adapters.tts.piper as piper_mod
+    from orchestrator.domain.entities import Job
+    from orchestrator.platform.containment import ProjectRoot
+    from orchestrator.platform.errors import JobError, JobErrorKind
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    cfg_bytes = b"cfg: 1\n"
+    gpt_bytes = b"gpt"
+    monkeypatch.setattr(
+        indextts2_mod,
+        "INDEXTTS2_WEIGHT_PINS",
+        (
+            tts_core.IndexTTS2WeightPin(
+                path="gpt.pth",
+                size=len(gpt_bytes),
+                sha256=hashlib.sha256(gpt_bytes).hexdigest(),
+                source="test:gpt.pth",
+            ),
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(cfg_bytes).hexdigest())
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
+
+    it2_repo = tmp_path / "it2_gen_junc"
+    it2_py = it2_repo / tts_core.INDEXTTS2_PYTHON
+    it2_py.parent.mkdir(parents=True)
+    it2_py.write_bytes(b"py")
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS).mkdir(parents=True)
+    (it2_repo / tts_core.INDEXTTS2_CONFIG).write_bytes(cfg_bytes)
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(gpt_bytes)
+    it2_git = it2_repo / tts_core.INDEXTTS2_REPOSITORY / ".git"
+    it2_git.mkdir(parents=True)
+    (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
+
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    settings = _isolated_settings(tmp_path)
+    job = Job(job_id="j1", type="tts")
+
+    it2_adapter = indextts2_mod.IndexTTS2Adapter(
+        ProjectRoot(project_dir), settings, repository=ProjectRoot(it2_repo)
+    )
+    _mock_windows_junction(monkeypatch, it2_py.parent)
+    with pytest.raises(JobError) as it2_exc:
+        it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]
+    assert it2_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+    assert "junction" in str(it2_exc.value).lower()
+    assert tts_core.INDEXTTS2_PYTHON in str(it2_exc.value).replace("\\", "/")
+
+    # Piper: _verified_voice rejects junction on voice files.
+    onnx_bytes = b"piper-onnx"
+    piper_cfg_bytes = b'{"sample_rate": 22050}'
+    voice = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
+        onnx_bytes=len(onnx_bytes),
+        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
+
+    piper_repo = tmp_path / "piper_gen_junc"
+    piper_py = piper_repo / tts_core.PIPER_PYTHON
+    piper_py.parent.mkdir(parents=True)
+    piper_py.write_bytes(b"py")
+    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
+    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
+
+    piper_adapter = piper_mod.PiperAdapter(
+        ProjectRoot(project_dir), settings, repository=ProjectRoot(piper_repo)
+    )
+    _mock_windows_junction(monkeypatch, piper_repo / voice.onnx_relative)
+    with pytest.raises(JobError) as piper_exc:
+        piper_adapter._verified_voice("voice_a", job)
+    assert piper_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+    assert "junction" in str(piper_exc.value).lower()
+    assert voice.onnx_relative in str(piper_exc.value).replace("\\", "/")

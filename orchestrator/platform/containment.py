@@ -432,12 +432,15 @@ class ProjectRoot:
 
 def is_symlink_or_junction(path: Path) -> bool:
     """Return True if ``path`` itself is a symlink or a Windows NTFS junction."""
-    if path.is_symlink():
-        return True
+    try:
+        if path.is_symlink():
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     if os.name == "nt":
         try:
             st = os.lstat(path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return False
         reparse_tag = getattr(st, "st_reparse_tag", 0)
         mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)

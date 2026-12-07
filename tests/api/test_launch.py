@@ -192,7 +192,9 @@ def test_launch_token_errors_return_two_without_outputting_token(
         assert token not in captured.err
     if case == "missing":
         assert loopback_token.TOKEN_ENV in captured.err
-        assert "secrets.token_hex(32)" in captured.err
+        assert "shotwright setup" in captured.err
+        assert "SetEnvironmentVariable" in captured.err
+        assert "Remove-Variable token" in captured.err
 
 
 def test_launch_missing_project_root_returns_two_without_serving(

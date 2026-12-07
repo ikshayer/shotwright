@@ -7,11 +7,10 @@ under `spikes/05_voice/_work`, and nothing here installs, downloads or modifies 
 from __future__ import annotations
 
 import re
-import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,10 +27,11 @@ from .core import (
     PiperRequest,
     PiperVoice,
     RunFiles,
+    RuntimeFileCheck,
     TtsRequestError,
     TtsResult,
     TtsSetupError,
-    check_runtime_link,
+    inspect_runtime_file,
     inspect_wav,
     job_error,
     last_lines,
@@ -55,6 +55,7 @@ class PiperRuntimeStatus:
     size_mismatches: tuple[str, ...]
     hash_mismatches: tuple[str, ...]
     invalid_paths: tuple[str, ...]
+    python_issue: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -73,16 +74,146 @@ class PiperRuntimeStatus:
     @property
     def issues(self) -> tuple[str, ...]:
         items: list[str] = []
-        if not self.python_present:
+        if self.python_issue is not None:
+            items.append(self.python_issue)
+        elif not self.python_present:
             items.append(f"missing {PIPER_PYTHON}")
         items.extend(self.voice_issues)
         return tuple(items)
 
 
+def _piper_file_error_message(relative: str, check: RuntimeFileCheck) -> str:
+    if check.kind == "invalid_path":
+        return f"Piper runtime path is not contained: {relative}"
+    if check.kind == "link":
+        return (
+            f"Piper runtime path contains a symlink or junction ({check.link_path}); "
+            f"expected a regular file: {relative}"
+        )
+    return f"Piper runtime file is missing: {check.path or relative}"
+
+
+def _check_piper_python(
+    repo_root: Path,
+    *,
+    project_root: ProjectRoot | None = None,
+    job: Job | None = None,
+    fail_fast: bool = False,
+) -> tuple[bool, bool, str | None]:
+    check = inspect_runtime_file(repo_root, PIPER_PYTHON, PIPER_PYTHON, project_root=project_root)
+    if check.kind == "ok":
+        return True, True, None
+    if fail_fast:
+        raise job_error(
+            JobErrorKind.MISSING_MODEL_ARTIFACT,
+            _piper_file_error_message(PIPER_PYTHON, check),
+            job,
+            check.cause,
+        )
+    return False, check.kind != "missing", check.issue
+
+
+def _verify_piper_voice_files(
+    repo_root: Path,
+    voice: PiperVoice,
+    *,
+    project_root: ProjectRoot | None = None,
+    verify_hashes: bool = False,
+    hash_fn: Callable[[Path], str] = sha256_file,
+    job: Job | None = None,
+    fail_fast: bool = False,
+) -> tuple[bool, bool, list[str], list[str], list[str], list[str]]:
+    """Verify one catalog voice's ``.onnx`` and ``.onnx.json`` files.
+
+    Returns ``(absent, ok, missing_files, size_mismatches, hash_mismatches, invalid_paths)``.
+    """
+    onnx_rel = voice.onnx_relative
+    cfg_rel = voice.config_relative
+    onnx_name = Path(onnx_rel).name
+    cfg_name = Path(cfg_rel).name
+
+    onnx_check = inspect_runtime_file(
+        repo_root,
+        onnx_rel,
+        onnx_name,
+        project_root=project_root,
+        expected_size=voice.onnx_bytes,
+    )
+    cfg_check = inspect_runtime_file(
+        repo_root,
+        cfg_rel,
+        cfg_name,
+        project_root=project_root,
+    )
+    if not fail_fast and onnx_check.kind == "missing" and cfg_check.kind == "missing":
+        return True, False, [], [], [], []
+
+    missing_files: list[str] = []
+    size_mismatches: list[str] = []
+    hash_mismatches: list[str] = []
+    invalid_paths: list[str] = []
+    voice_ok = True
+
+    for relative, label, check, expected_sha256 in (
+        (onnx_rel, onnx_name, onnx_check, voice.onnx_sha256),
+        (cfg_rel, cfg_name, cfg_check, voice.config_sha256),
+    ):
+        if check.kind != "ok":
+            voice_ok = False
+            if fail_fast:
+                if check.kind == "size_mismatch" and check.file_stat is not None:
+                    raise job_error(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        f"{check.path} is {check.file_stat.st_size} bytes; the catalog says {voice.onnx_bytes}",
+                        job,
+                    )
+                raise job_error(
+                    JobErrorKind.MISSING_MODEL_ARTIFACT,
+                    _piper_file_error_message(relative, check),
+                    job,
+                    check.cause,
+                )
+            assert check.issue is not None
+            if check.kind == "missing":
+                missing_files.append(label)
+            elif check.kind == "size_mismatch":
+                size_mismatches.append(check.issue)
+            else:
+                invalid_paths.append(check.issue)
+            continue
+
+        if verify_hashes:
+            assert check.path is not None
+            try:
+                digest = hash_fn(check.path).lower()
+            except OSError as exc:
+                voice_ok = False
+                if fail_fast:
+                    raise job_error(
+                        JobErrorKind.MISSING_MODEL_ARTIFACT,
+                        f"Piper runtime file could not be hashed: {check.path}",
+                        job,
+                        exc,
+                    ) from exc
+                detail = exc.strerror or str(exc)
+                invalid_paths.append(f"unreadable {label}: {detail}")
+                continue
+            if digest != expected_sha256.lower():
+                voice_ok = False
+                if fail_fast:
+                    raise job_error(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        f"{check.path} does not match the catalog SHA-256 for {voice.voice_id}",
+                        job,
+                    )
+                hash_mismatches.append(f"{label} (SHA-256 mismatch)")
+
+    return False, voice_ok, missing_files, size_mismatches, hash_mismatches, invalid_paths
+
+
 def inspect_piper_runtime(
     repo_root: Path,
     *,
-    catalog: Mapping[str, PiperVoice] | None = None,
     verify_hashes: bool = False,
     hasher: Callable[[Path], str] | None = None,
 ) -> PiperRuntimeStatus:
@@ -93,122 +224,35 @@ def inspect_piper_runtime(
     issue fields as warnings rather than failing stage readiness. When ``verify_hashes``
     is false, only regular file presence and pinned ``onnx_bytes`` size are checked.
     """
-    voices = tuple(load_piper_catalog().values()) if catalog is None else tuple(catalog.values())
-
-    python_rel = PIPER_PYTHON
-    if not repo_root.is_dir():
-        absent_files = [
-            name
-            for voice in voices
-            for name in (Path(voice.onnx_relative).name, Path(voice.config_relative).name)
-        ]
-        return PiperRuntimeStatus(
-            python_present=False,
-            partial_present=False,
-            valid_voices=(),
-            missing_files=tuple(absent_files),
-            size_mismatches=(),
-            hash_mismatches=(),
-            invalid_paths=(),
-        )
-
+    voices = tuple(load_piper_catalog().values())
     partial_present = (repo_root / WORK_DIRECTORY / "piper_env").exists()
+    python_present, py_partial, python_issue = _check_piper_python(repo_root, fail_fast=False)
+    partial_present = partial_present or py_partial
+
     missing_files: list[str] = []
     size_mismatches: list[str] = []
     hash_mismatches: list[str] = []
     invalid_paths: list[str] = []
-
-    python_present = False
-    python_link_issue = check_runtime_link(repo_root, python_rel, python_rel)
-    if python_link_issue is not None:
-        partial_present = True
-        invalid_paths.append(python_link_issue)
-    else:
-        try:
-            py_stat = (repo_root / python_rel).stat()
-        except OSError:
-            python_present = False
-        else:
-            partial_present = True
-            if stat.S_ISREG(py_stat.st_mode):
-                python_present = True
-            else:
-                invalid_paths.append(f"not a regular file {python_rel}")
-
     valid_voices: list[str] = []
     absent_voice_files: list[str] = []
     hash_fn = hasher or sha256_file
 
     for voice in voices:
-        onnx_rel = voice.onnx_relative
-        cfg_rel = voice.config_relative
-        onnx_name = Path(onnx_rel).name
-        cfg_name = Path(cfg_rel).name
-
-        onnx_path = repo_root / onnx_rel
-        cfg_path = repo_root / cfg_rel
-
-        onnx_link_issue = check_runtime_link(repo_root, onnx_rel, onnx_name)
-        cfg_link_issue = check_runtime_link(repo_root, cfg_rel, cfg_name)
-        onnx_exists = onnx_link_issue is not None or onnx_path.exists()
-        cfg_exists = cfg_link_issue is not None or cfg_path.exists()
-
-        if not onnx_exists and not cfg_exists:
-            absent_voice_files.extend((onnx_name, cfg_name))
+        absent, voice_ok, v_missing, v_sizes, v_hashes, v_invalid = _verify_piper_voice_files(
+            repo_root,
+            voice,
+            verify_hashes=verify_hashes,
+            hash_fn=hash_fn,
+            fail_fast=False,
+        )
+        if absent:
+            absent_voice_files.extend((Path(voice.onnx_relative).name, Path(voice.config_relative).name))
             continue
-
         partial_present = True
-        voice_ok = True
-
-        if onnx_link_issue is not None:
-            invalid_paths.append(onnx_link_issue)
-            voice_ok = False
-        else:
-            try:
-                onnx_stat = onnx_path.stat()
-            except OSError:
-                missing_files.append(onnx_name)
-                voice_ok = False
-            else:
-                if not stat.S_ISREG(onnx_stat.st_mode):
-                    invalid_paths.append(f"not a regular file {onnx_name}")
-                    voice_ok = False
-                elif onnx_stat.st_size != voice.onnx_bytes:
-                    size_mismatches.append(
-                        f"{onnx_name} ({onnx_stat.st_size} != {voice.onnx_bytes} bytes)"
-                    )
-                    voice_ok = False
-                elif verify_hashes:
-                    try:
-                        if hash_fn(onnx_path).lower() != voice.onnx_sha256.lower():
-                            hash_mismatches.append(f"{onnx_name} (SHA-256 mismatch)")
-                            voice_ok = False
-                    except OSError:
-                        invalid_paths.append(f"unreadable {onnx_name}")
-                        voice_ok = False
-
-        if cfg_link_issue is not None:
-            invalid_paths.append(cfg_link_issue)
-            voice_ok = False
-        else:
-            try:
-                cfg_stat = cfg_path.stat()
-            except OSError:
-                missing_files.append(cfg_name)
-                voice_ok = False
-            else:
-                if not stat.S_ISREG(cfg_stat.st_mode):
-                    invalid_paths.append(f"not a regular file {cfg_name}")
-                    voice_ok = False
-                elif verify_hashes:
-                    try:
-                        if hash_fn(cfg_path).lower() != voice.config_sha256.lower():
-                            hash_mismatches.append(f"{cfg_name} (SHA-256 mismatch)")
-                            voice_ok = False
-                    except OSError:
-                        invalid_paths.append(f"unreadable {cfg_name}")
-                        voice_ok = False
-
+        missing_files.extend(v_missing)
+        size_mismatches.extend(v_sizes)
+        hash_mismatches.extend(v_hashes)
+        invalid_paths.extend(v_invalid)
         if voice_ok:
             valid_voices.append(voice.voice_id)
 
@@ -223,6 +267,7 @@ def inspect_piper_runtime(
         size_mismatches=tuple(size_mismatches),
         hash_mismatches=tuple(hash_mismatches),
         invalid_paths=tuple(invalid_paths),
+        python_issue=python_issue,
     )
 
 
@@ -308,22 +353,16 @@ class PiperAdapter:
     def _verified_voice(self, voice_id: str, job: Job) -> PiperVoice:
         """Refuse any voice whose bytes differ from the catalog (model weights are code)."""
         voice = self.voice(voice_id)
-        onnx = self.repository.resolve(voice.onnx_relative)
-        config = self.repository.resolve(voice.config_relative)
-        python = self.repository.resolve(PIPER_PYTHON)
-        for path in (python, onnx, config):
-            if not path.is_file():
-                raise job_error(JobErrorKind.MISSING_MODEL_ARTIFACT,
-                                f"Piper runtime file is missing: {path}", job)
-        if onnx.stat().st_size != voice.onnx_bytes:
-            raise job_error(JobErrorKind.CORRUPT_ARTIFACT,
-                            f"{onnx} is {onnx.stat().st_size} bytes; the catalog says {voice.onnx_bytes}", job)
-        if sha256_file(onnx) != voice.onnx_sha256:
-            raise job_error(JobErrorKind.CORRUPT_ARTIFACT,
-                            f"{onnx} does not match the catalog SHA-256 for {voice.voice_id}", job)
-        if sha256_file(config) != voice.config_sha256:
-            raise job_error(JobErrorKind.CORRUPT_ARTIFACT,
-                            f"{config} does not match the catalog SHA-256 for {voice.voice_id}", job)
+        _check_piper_python(self.repository.path, project_root=self.repository, job=job, fail_fast=True)
+        _verify_piper_voice_files(
+            self.repository.path,
+            voice,
+            project_root=self.repository,
+            verify_hashes=True,
+            hash_fn=sha256_file,
+            job=job,
+            fail_fast=True,
+        )
         return voice
 
     def _piper_version(self) -> str:

@@ -25,8 +25,12 @@ from orchestrator.platform.settings import (
 from .app import serve
 
 _TOKEN_HINT = (
-    f'make one once with: python -c "import secrets; print(secrets.token_hex(32))" '
-    f"and keep it in ${TOKEN_ENV}"
+    f"run `shotwright setup` to create and store {TOKEN_ENV} without displaying it, "
+    "or set it manually in PowerShell without echoing: "
+    '$token = python -c "import secrets; print(secrets.token_hex(32))"; '
+    'if (-not $token) { throw "Failed to generate token" }; '
+    f'[Environment]::SetEnvironmentVariable("{TOKEN_ENV}", $token, "User"); '
+    "Remove-Variable token"
 )
 
 
