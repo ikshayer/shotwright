@@ -143,8 +143,8 @@ The following come from sources but are **not supported** (E-133, E-134):
 
 ## 10. Workflow and review
 
-- In captured narrative, keep the selected H3 picture and its aligned generated WAV linked in
-  FilmCraft. Keep authored sound separately editable. An audio-only revision reuses the
+- In captured narrative, keep the selected H3 picture and its aligned generated WAV bound
+  together: `assemble_cut` binds each by SHA-256. Keep authored sound separately editable. An audio-only revision reuses the
   selected picture with zero additional H3 calls.
 - Review at normal playback, on the intended devices and in mono. Check that:
   - the required cue is audible through the bed;
