@@ -2332,7 +2332,7 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert not any(item.startswith("missing ") for item in piper_perm.issues)
 
     # Restore Path.stat and mock PermissionError from os.lstat / Path.is_symlink during link checks:
-    # inspectors, setup_status, and check_runtime_link report "unreadable ...: <strerror>" without crashing.
+    # inspectors, setup_status, and inspect_runtime_file report "unreadable ...: <strerror>" without crashing.
     monkeypatch.setattr(Path, "stat", real_stat)
     real_lstat = os.lstat
     real_is_symlink = Path.is_symlink
@@ -2362,9 +2362,9 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert len(piper_link_err.issues) == 2
     assert all("unreadable" in item and "Mocked link stat denied" in item for item in piper_link_err.issues)
 
-    assert tts_core.check_runtime_link(it2_repo, tts_core.INDEXTTS2_PYTHON, tts_core.INDEXTTS2_PYTHON) == (
-        f"unreadable {tts_core.INDEXTTS2_PYTHON}: Mocked link stat denied"
-    )
+    py_link_check = tts_core.inspect_runtime_file(it2_repo, tts_core.INDEXTTS2_PYTHON, tts_core.INDEXTTS2_PYTHON)
+    assert py_link_check.kind == "unreadable"
+    assert py_link_check.issue == f"unreadable {tts_core.INDEXTTS2_PYTHON}: Mocked link stat denied"
 
     it2_settings = _isolated_settings(
         tmp_path,
@@ -2482,3 +2482,194 @@ def test_tts_generation_verification_rejects_mocked_junction_on_non_pin_files(
     assert piper_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
     assert "junction" in str(piper_exc.value).lower()
     assert voice.onnx_relative in str(piper_exc.value).replace("\\", "/")
+
+
+def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PermissionError on index-tts, checkpoints, or piper_env directories reports unreadable instead of escaping."""
+    import errno
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
+    import orchestrator.adapters.tts.piper as piper_mod
+    from orchestrator.domain.entities import Job
+    from orchestrator.platform.containment import ProjectRoot
+    from orchestrator.platform.errors import JobError, JobErrorKind
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    cfg_bytes = b"cfg: 1\n"
+    gpt_bytes = b"gpt"
+    monkeypatch.setattr(
+        indextts2_mod,
+        "INDEXTTS2_WEIGHT_PINS",
+        (
+            tts_core.IndexTTS2WeightPin(
+                path="gpt.pth",
+                size=len(gpt_bytes),
+                sha256=hashlib.sha256(gpt_bytes).hexdigest(),
+                source="test:gpt.pth",
+            ),
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_CONFIG_SHA256", hashlib.sha256(cfg_bytes).hexdigest())
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
+
+    it2_repo = tmp_path / "it2_dir_perm"
+    it2_py = it2_repo / tts_core.INDEXTTS2_PYTHON
+    it2_py.parent.mkdir(parents=True)
+    it2_py.write_bytes(b"py")
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS).mkdir(parents=True)
+    (it2_repo / tts_core.INDEXTTS2_CONFIG).write_bytes(cfg_bytes)
+    (it2_repo / tts_core.INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(gpt_bytes)
+    it2_git = it2_repo / tts_core.INDEXTTS2_REPOSITORY / ".git"
+    it2_git.mkdir(parents=True)
+    (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
+
+    onnx_bytes = b"piper-onnx"
+    piper_cfg_bytes = b'{"sample_rate": 22050}'
+    voice = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
+        onnx_bytes=len(onnx_bytes),
+        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
+
+    piper_repo = tmp_path / "piper_dir_perm"
+    piper_py = piper_repo / tts_core.PIPER_PYTHON
+    piper_py.parent.mkdir(parents=True)
+    piper_py.write_bytes(b"py")
+    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
+    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
+
+    project_dir = tmp_path / "proj_dir_perm"
+    project_dir.mkdir()
+    settings = _isolated_settings(
+        tmp_path,
+        indextts2={
+            "enabled": True,
+            "required_vram_gb": 8.0,
+            "required_ram_gb": 12.0,
+            "required_disk_gb": 1.0,
+        },
+        piper={"enabled": True},
+    )
+    job = Job(job_id="j_perm", type="tts")
+    it2_adapter = indextts2_mod.IndexTTS2Adapter(
+        ProjectRoot(project_dir), settings, repository=ProjectRoot(it2_repo)
+    )
+
+    real_stat = Path.stat
+    real_lstat = os.lstat
+    real_is_symlink = Path.is_symlink
+
+    # 1. Mock PermissionError from Path.stat() (which Path.exists() calls) on the directories themselves.
+    denied_dirs = {
+        os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_REPOSITORY)),
+        os.path.normcase(str(piper_repo / tts_core.WORK_DIRECTORY / "piper_env")),
+    }
+
+    def failing_dir_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if os.path.normcase(str(self)) in denied_dirs:
+            raise PermissionError(errno.EACCES, "Mocked dir stat denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", failing_dir_stat)
+
+        it2_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+        assert it2_status.complete is False
+        assert it2_status.partial_present is True
+        assert any("unreadable" in item and "Mocked dir stat denied" in item for item in it2_status.issues)
+
+        piper_status = piper_mod.inspect_piper_runtime(piper_repo)
+        assert piper_status.complete is False
+        assert piper_status.partial_present is True
+        assert any("unreadable" in item and "Mocked dir stat denied" in item for item in piper_status.issues)
+
+        it2_row = next(
+            row for row in setup_mod.get_setup_status(settings, repo_root=it2_repo)["stages"]
+            if row["stage"] == "indextts2"
+        )
+        assert it2_row["status"] == "misconfigured"
+        assert "unreadable" in it2_row["reason"]
+        assert "Mocked dir stat denied" in it2_row["reason"]
+
+        piper_row = next(
+            row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
+            if row["stage"] == "piper"
+        )
+        assert piper_row["status"] == "misconfigured"
+        assert "unreadable" in piper_row["reason"]
+        assert "Mocked dir stat denied" in piper_row["reason"]
+
+        with pytest.raises(JobError) as it2_gen_exc:
+            it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]
+        assert it2_gen_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+
+        # Also cover checkpoints directory itself raising PermissionError on stat().
+        denied_dirs.clear()
+        denied_dirs.add(os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_CHECKPOINTS)))
+        ckpt_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+        assert ckpt_status.complete is False
+        assert ckpt_status.partial_present is True
+        assert any("unreadable" in item and "Mocked dir stat denied" in item for item in ckpt_status.issues)
+        with pytest.raises(JobError) as ckpt_gen_exc:
+            it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]
+        assert ckpt_gen_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+
+    # 2. Mock PermissionError from os.lstat / Path.is_symlink on the directories themselves.
+    denied_link_dirs = {
+        os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_REPOSITORY)),
+        os.path.normcase(str(piper_repo / tts_core.WORK_DIRECTORY / "piper_env")),
+    }
+
+    def failing_dir_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.path.normcase(os.fspath(path)) in denied_link_dirs:
+            raise PermissionError(errno.EACCES, "Mocked dir link denied", os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def failing_dir_is_symlink(self: Path) -> bool:
+        if os.path.normcase(str(self)) in denied_link_dirs:
+            raise PermissionError(errno.EACCES, "Mocked dir link denied", str(self))
+        return real_is_symlink(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", failing_dir_lstat)
+        mp.setattr(Path, "is_symlink", failing_dir_is_symlink)
+
+        it2_link_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+        assert it2_link_status.complete is False
+        assert it2_link_status.partial_present is True
+        assert any("unreadable" in item and "Mocked dir link denied" in item for item in it2_link_status.issues)
+
+        piper_link_status = piper_mod.inspect_piper_runtime(piper_repo)
+        assert piper_link_status.complete is False
+        assert piper_link_status.partial_present is True
+        assert any("unreadable" in item and "Mocked dir link denied" in item for item in piper_link_status.issues)
+
+        it2_row = next(
+            row for row in setup_mod.get_setup_status(settings, repo_root=it2_repo)["stages"]
+            if row["stage"] == "indextts2"
+        )
+        assert it2_row["status"] == "misconfigured"
+        assert "unreadable" in it2_row["reason"]
+        assert "Mocked dir link denied" in it2_row["reason"]
+
+        piper_row = next(
+            row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
+            if row["stage"] == "piper"
+        )
+        assert piper_row["status"] == "misconfigured"
+        assert "unreadable" in piper_row["reason"]
+        assert "Mocked dir link denied" in piper_row["reason"]
+
+        with pytest.raises(JobError) as it2_link_gen_exc:
+            it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]
+        assert it2_link_gen_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT

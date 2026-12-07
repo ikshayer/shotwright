@@ -51,6 +51,7 @@ from .core import (
     RuntimeFileCheck,
     TtsResult,
     TtsSetupError,
+    inspect_runtime_directory,
     inspect_runtime_file,
     inspect_wav,
     job_error,
@@ -182,14 +183,25 @@ def _evaluate_indextts2_runtime(
     repo_rel = INDEXTTS2_REPOSITORY
     expected_config_sha256 = INDEXTTS2_CONFIG_SHA256
     expected_commit = INDEXTTS2_COMMIT
-    hash_fn = hasher or sha256_file
+    base_root = project_root.path if project_root is not None else repo_root
 
-    partial_present = (repo_root / repo_rel).exists() or (repo_root / checkpoints_rel).exists()
+    def hash_file(path: Path, cancel_message: str) -> str:
+        if hasher is not None:
+            return hasher(path).lower()
+        if cancel is None:
+            return sha256_file(path).lower()
+        return sha256_file(
+            path,
+            on_chunk=lambda: require_cancel_clear(cancel, job, cancel_message),
+        ).lower()
+
+    partial_present = False
     missing_files: list[str] = []
     size_mismatches: list[str] = []
     hash_mismatches: list[str] = []
     invalid_paths: list[str] = []
     failed_paths: set[str] = set()
+    saw_unreadable_under_checkpoints = False
 
     def raise_if_fail_fast(
         kind: JobErrorKind, message: str, cause: BaseException | None = None
@@ -213,6 +225,21 @@ def _evaluate_indextts2_runtime(
             py_check.cause,
         )
 
+    repo_dir_present, repo_dir_issue, repo_dir_err = inspect_runtime_directory(
+        base_root / repo_rel, repo_rel
+    )
+    if repo_dir_present:
+        partial_present = True
+    if repo_dir_issue is not None:
+        raise_if_fail_fast(
+            JobErrorKind.MISSING_MODEL_ARTIFACT,
+            f"IndexTTS-2 file is missing and will not be downloaded: {repo_rel}",
+            repo_dir_err,
+        )
+        if python_issue is None:
+            python_present = False
+            python_issue = repo_dir_issue
+
     config_path: Path | None = None
     runtime_entries: list[tuple[str, str]] = [(config_rel, config_label)]
     runtime_entries.extend((f"{checkpoints_rel}/{aux}", aux) for aux in auxiliaries)
@@ -226,12 +253,15 @@ def _evaluate_indextts2_runtime(
         failed_paths.add(relative)
         if check.kind != "missing":
             partial_present = True
+        if check.kind == "unreadable":
+            saw_unreadable_under_checkpoints = True
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
             _runtime_file_error_message(relative, check),
             check.cause,
         )
-        assert check.issue is not None
+        if check.issue is None:
+            raise RuntimeError(f"RuntimeFileCheck({check.kind!r}) for {relative} missing issue text")
         if check.kind == "missing":
             missing_files.append(label)
         else:
@@ -251,18 +281,22 @@ def _evaluate_indextts2_runtime(
         )
         if check.kind == "ok":
             partial_present = True
-            assert check.path is not None and check.file_stat is not None
+            if check.path is None or check.file_stat is None:
+                raise RuntimeError(f"RuntimeFileCheck('ok') for {relative} missing path or stat")
             pinned_files.append((pin, relative, check.path, check.file_stat))
             continue
         failed_paths.add(relative)
         if check.kind != "missing":
             partial_present = True
+        if check.kind == "unreadable":
+            saw_unreadable_under_checkpoints = True
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
             _pinned_file_error_message(relative, pin, check),
             check.cause,
         )
-        assert check.issue is not None
+        if check.issue is None:
+            raise RuntimeError(f"RuntimeFileCheck({check.kind!r}) for {relative} missing issue text")
         if check.kind == "missing":
             missing_files.append(pin.path)
         elif check.kind == "size_mismatch":
@@ -270,12 +304,26 @@ def _evaluate_indextts2_runtime(
         else:
             invalid_paths.append(check.issue)
 
+    ckpt_dir_present, ckpt_dir_issue, ckpt_dir_err = inspect_runtime_directory(
+        base_root / checkpoints_rel, checkpoints_rel
+    )
+    if ckpt_dir_present:
+        partial_present = True
+    if ckpt_dir_issue is not None:
+        raise_if_fail_fast(
+            JobErrorKind.MISSING_MODEL_ARTIFACT,
+            f"IndexTTS-2 file is missing and will not be downloaded: {checkpoints_rel}",
+            ckpt_dir_err,
+        )
+        if not saw_unreadable_under_checkpoints:
+            invalid_paths.append(ckpt_dir_issue)
+
     config_sha256: str | None = None
     if config_rel not in failed_paths and config_path is not None:
         if fail_fast:
             require_cancel_clear(cancel, job, "IndexTTS-2 weight verification cancelled")
         try:
-            config_sha256 = hash_fn(config_path)
+            config_sha256 = hash_file(config_path, "IndexTTS-2 weight verification cancelled")
         except OSError as exc:
             failed_paths.add(config_rel)
             raise_if_fail_fast(
@@ -286,7 +334,7 @@ def _evaluate_indextts2_runtime(
             detail = exc.strerror or str(exc)
             invalid_paths.append(f"unreadable {config_label}: {detail}")
         else:
-            if config_sha256.lower() != expected_config_sha256.lower():
+            if config_sha256 != expected_config_sha256.lower():
                 failed_paths.add(config_rel)
                 raise_if_fail_fast(
                     JobErrorKind.CORRUPT_ARTIFACT,
@@ -309,17 +357,9 @@ def _evaluate_indextts2_runtime(
                     cancel, job, f"IndexTTS-2 weight verification cancelled: {relative}"
                 )
             try:
-                if hasher is None and cancel is not None:
-                    digest = hashlib.sha256()
-                    with path.open("rb") as stream:
-                        while chunk := stream.read(1024 * 1024):
-                            digest.update(chunk)
-                            require_cancel_clear(
-                                cancel, job, f"IndexTTS-2 weight verification cancelled: {relative}"
-                            )
-                    observed_sha256 = digest.hexdigest()
-                else:
-                    observed_sha256 = hash_fn(path).lower()
+                observed_sha256 = hash_file(
+                    path, f"IndexTTS-2 weight verification cancelled: {relative}"
+                )
             except OSError as exc:
                 raise_if_fail_fast(
                     JobErrorKind.MISSING_MODEL_ARTIFACT,
@@ -344,7 +384,7 @@ def _evaluate_indextts2_runtime(
     commit_issue: str | None = None
     try:
         repo_dir = project_root.resolve(repo_rel) if project_root is not None else (repo_root / repo_rel)
-    except ContainmentError:
+    except (ContainmentError, OSError):
         commit = None
     else:
         commit = _git_head(repo_dir)
@@ -545,9 +585,12 @@ class IndexTTS2Adapter:
             use_cache=True,
             fail_fast=True,
         )
-        assert result.commit is not None
-        assert result.config_sha256 is not None
-        assert result.weights_digest is not None
+        if result.commit is None or result.config_sha256 is None or result.weights_digest is None:
+            raise job_error(
+                JobErrorKind.INTERNAL,
+                "IndexTTS-2 runtime verification completed without commit, config, or weights identity",
+                job,
+            )
         return result.commit, result.config_sha256, result.weights_digest
 
     def _stage_speaker(self, request: IndexTts2Request, files: RunFiles, job: Job) -> str:

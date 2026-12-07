@@ -355,3 +355,75 @@ def test_real_piper_synthesizes_when_pinned_runtime_and_voice_exist(tmp_path: Pa
     finally:
         app.state.context.job_runner.close()
 
+
+def test_piper_double_fault_missing_json_raises_before_hashing_onnx(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When .onnx.json is missing alongside an onnx hash or size fault, missing json wins without hashing."""
+    import hashlib
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.piper as piper_mod
+    from orchestrator.domain.entities import Job
+    from orchestrator.platform.errors import JobError, JobErrorKind
+
+    onnx_expected = b"expected-onnx"
+    cfg_expected = b'{"sample_rate": 22050}'
+    voice = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_expected).hexdigest(),
+        onnx_bytes=len(onnx_expected),
+        config_sha256=hashlib.sha256(cfg_expected).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
+
+    piper_repo = tmp_path / "piper_repo"
+    piper_py = piper_repo / tts_core.PIPER_PYTHON
+    piper_py.parent.mkdir(parents=True)
+    piper_py.write_bytes(b"py")
+    # Same byte length as onnx_expected, wrong contents (hash mismatch), and config .onnx.json missing.
+    onnx_wrong_hash = b"tampered-onnx"
+    assert len(onnx_wrong_hash) == len(onnx_expected)
+    (piper_repo / voice.onnx_relative).write_bytes(onnx_wrong_hash)
+
+    hash_calls: list[Path] = []
+
+    def fail_hash(path: Path) -> str:
+        hash_calls.append(path)
+        raise AssertionError(f"must not hash {path} while {voice.config_relative} is missing")
+
+    monkeypatch.setattr(piper_mod, "sha256_file", fail_hash)
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    adapter = piper_mod.PiperAdapter(
+        ProjectRoot(project_dir), Settings(), repository=ProjectRoot(piper_repo)
+    )
+    job = Job(job_id="j_double_fault", type="tts")
+
+    # 1. Wrong onnx hash + missing json -> MISSING_MODEL_ARTIFACT on missing json, no hashing.
+    with pytest.raises(JobError) as exc_info:
+        adapter._verified_voice("voice_a", job)
+    assert exc_info.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+    assert "voice_a.onnx.json" in str(exc_info.value)
+    assert hash_calls == []
+
+    # Inspector with verify_hashes=True also skips hashing onnx when json is missing.
+    status = piper_mod.inspect_piper_runtime(piper_repo, verify_hashes=True, hasher=fail_hash)
+    assert status.complete is False
+    assert status.missing_files == ("voice_a.onnx.json",)
+    assert status.hash_mismatches == ()
+    assert hash_calls == []
+
+    # 2. Wrong onnx size + missing json -> MISSING_MODEL_ARTIFACT on missing json before size check.
+    (piper_repo / voice.onnx_relative).write_bytes(b"short")
+    with pytest.raises(JobError) as size_exc:
+        adapter._verified_voice("voice_a", job)
+    assert size_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
+    assert "voice_a.onnx.json" in str(size_exc.value)
+    assert hash_calls == []
+

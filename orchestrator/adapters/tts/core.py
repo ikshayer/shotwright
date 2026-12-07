@@ -490,11 +490,13 @@ class RunFiles:
         os.replace(self.root.resolve(self.temporary_take), self.root.resolve(self.take))
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, on_chunk: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
+            if on_chunk is not None:
+                on_chunk()
     return digest.hexdigest()
 
 
@@ -554,18 +556,19 @@ def _format_link_issue(base_root: Path, link_path: Path, relative: str, label: s
     return f"symlink or junction {label} (via {link_rel})"
 
 
-def check_runtime_link(repo_root: Path, relative: str, label: str) -> str | None:
-    """Return an issue string if ``relative`` below ``repo_root`` crosses a link/junction or is invalid."""
+def inspect_runtime_directory(path: Path, label: str) -> tuple[bool, str | None, OSError | None]:
+    """Check directory existence via ``stat()`` without letting non-missing OSError escape.
+
+    Returns ``(present, unreadable_issue, cause)``.
+    """
     try:
-        link_path = find_symlink_or_junction_component(repo_root, relative)
-    except ContainmentError as exc:
-        return f"invalid path {label}: {exc.problem}"
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None, None
     except OSError as exc:
         detail = exc.strerror or str(exc)
-        return f"unreadable {label}: {detail}"
-    if link_path is None:
-        return None
-    return _format_link_issue(repo_root, link_path, relative, label)
+        return True, f"unreadable {label}: {detail}", exc
+    return True, None, None
 
 
 @dataclass(frozen=True)

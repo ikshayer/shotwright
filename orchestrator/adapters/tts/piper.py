@@ -31,6 +31,7 @@ from .core import (
     TtsRequestError,
     TtsResult,
     TtsSetupError,
+    inspect_runtime_directory,
     inspect_runtime_file,
     inspect_wav,
     job_error,
@@ -153,37 +154,49 @@ def _verify_piper_voice_files(
     hash_mismatches: list[str] = []
     invalid_paths: list[str] = []
     voice_ok = True
-
-    for relative, label, check, expected_sha256 in (
+    entries = (
         (onnx_rel, onnx_name, onnx_check, voice.onnx_sha256),
         (cfg_rel, cfg_name, cfg_check, voice.config_sha256),
-    ):
-        if check.kind != "ok":
-            voice_ok = False
-            if fail_fast:
-                if check.kind == "size_mismatch" and check.file_stat is not None:
-                    raise job_error(
-                        JobErrorKind.CORRUPT_ARTIFACT,
-                        f"{check.path} is {check.file_stat.st_size} bytes; the catalog says {voice.onnx_bytes}",
-                        job,
-                    )
-                raise job_error(
-                    JobErrorKind.MISSING_MODEL_ARTIFACT,
-                    _piper_file_error_message(relative, check),
-                    job,
-                    check.cause,
-                )
-            assert check.issue is not None
-            if check.kind == "missing":
-                missing_files.append(label)
-            elif check.kind == "size_mismatch":
-                size_mismatches.append(check.issue)
-            else:
-                invalid_paths.append(check.issue)
-            continue
+    )
 
-        if verify_hashes:
-            assert check.path is not None
+    for relative, label, check, _expected_sha256 in entries:
+        if check.kind in ("ok", "size_mismatch"):
+            continue
+        voice_ok = False
+        if fail_fast:
+            raise job_error(
+                JobErrorKind.MISSING_MODEL_ARTIFACT,
+                _piper_file_error_message(relative, check),
+                job,
+                check.cause,
+            )
+        if check.issue is None:
+            raise RuntimeError(f"RuntimeFileCheck({check.kind!r}) for {relative} missing issue text")
+        if check.kind == "missing":
+            missing_files.append(label)
+        else:
+            invalid_paths.append(check.issue)
+
+    for relative, _label, check, _expected_sha256 in entries:
+        if check.kind != "size_mismatch":
+            continue
+        voice_ok = False
+        if fail_fast:
+            if check.file_stat is None:
+                raise RuntimeError(f"RuntimeFileCheck('size_mismatch') for {relative} missing stat")
+            raise job_error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"{check.path} is {check.file_stat.st_size} bytes; the catalog says {voice.onnx_bytes}",
+                job,
+            )
+        if check.issue is None:
+            raise RuntimeError(f"RuntimeFileCheck('size_mismatch') for {relative} missing issue text")
+        size_mismatches.append(check.issue)
+
+    if verify_hashes and voice_ok:
+        for relative, label, check, expected_sha256 in entries:
+            if check.path is None:
+                raise RuntimeError(f"RuntimeFileCheck('ok') for {relative} missing path")
             try:
                 digest = hash_fn(check.path).lower()
             except OSError as exc:
@@ -225,9 +238,13 @@ def inspect_piper_runtime(
     is false, only regular file presence and pinned ``onnx_bytes`` size are checked.
     """
     voices = tuple(load_piper_catalog().values())
-    partial_present = (repo_root / WORK_DIRECTORY / "piper_env").exists()
     python_present, py_partial, python_issue = _check_piper_python(repo_root, fail_fast=False)
-    partial_present = partial_present or py_partial
+    piper_env_rel = f"{WORK_DIRECTORY}/piper_env"
+    env_present, env_issue, _ = inspect_runtime_directory(repo_root / piper_env_rel, piper_env_rel)
+    partial_present = py_partial or env_present
+    if env_issue is not None and python_issue is None:
+        python_present = False
+        python_issue = env_issue
 
     missing_files: list[str] = []
     size_mismatches: list[str] = []
