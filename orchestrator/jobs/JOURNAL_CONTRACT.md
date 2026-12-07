@@ -406,7 +406,21 @@ Submission reserves its job key in `_submitting` under the runner condition befo
 the recovery request or first journal entry. The reservation remains until the job is
 enqueued (or synchronously cancelled during shutdown), closing the journal-to-enqueue gap
 from both reconciliation and cancellation. Dispatch also changes pending to active under
-that same condition.
+that same condition. Completion waits include `_submitting`: `wait` waits for its key, and
+`drain`, `close`, and the ordinary part of `shutdown` wait for every reservation. Every
+reservation is removed and notifies waiters in a `finally`, including failed journal
+writes.
+
+Shutdown establishes its deadline before requesting cancellation. Waiting for a submission
+reservation and appending a queued cancellation are both bounded by that deadline. A
+shutdown cancellation retries the per-job OS lock nonblockingly; it never appends without
+holding that lock. If the deadline expires, the journal remains nonterminal and the job id
+is returned as unconfirmed. For a queued job, the runner removes the timed-out job from its
+in-memory tracking so it cannot start after shutdown. The next reconciliation can recover
+it as `untracked_self` while the creating process is still alive, or as a dead-owner job
+after that process exits; in both cases recovery takes the same per-job lock, replays its
+saved request and terminal hook, and then appends the failed snapshot. A normal, non-shutdown
+`cancel` still waits for the per-job lock as before.
 
 Jobs with missing or otherwise ambiguous owner identity remain protected automatically.
 The creator-only, one-job `force_recover_job` operation accepts only legacy jobs where

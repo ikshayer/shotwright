@@ -155,10 +155,16 @@ accept a positive floor; that depends on their separately owned integration.
   the process lifetime and never close it explicitly. Worker children inherit job
   membership; process setup failure logs one warning and startup continues.
 - The HTTP app lifespan requests cancellation, waits for a bounded shutdown window, and
-  closes the `JobRunner` and adapter registry. The Windows Job Object is the backstop
-  when a native worker does not stop in that window. MCP stdio is a proxy client and
-  closes only its locally owned transport resources; the separate HTTP process owns
-  and closes the actual runner and adapters.
+  closes the `JobRunner` and adapter registry. The deadline covers cancellation requests,
+  waits on in-progress submissions, and runner work. A queued cancellation retries its
+  per-job OS lock without blocking; if the deadline expires, the journal remains
+  nonterminal, the queued job is removed from this runner's tracking, and shutdown returns
+  its id as unconfirmed. Reconciliation can then recover it as untracked self-owned work
+  (or as dead-owner work after process exit) once the journal lock is available. The lock
+  is never bypassed. The Windows Job Object is the backstop when a native worker does not
+  stop in that window. MCP stdio is a proxy client and closes only its locally owned
+  transport resources; the separate HTTP process owns and closes the actual runner and
+  adapters.
 - No orchestrator child is intended to outlive its parent. Do not launch one with
   `CREATE_BREAKAWAY_FROM_JOB` or detached-process flags. Linux process-tree cleanup needs
   `PR_SET_PDEATHSIG` or a process group and remains a separate roadmap item.

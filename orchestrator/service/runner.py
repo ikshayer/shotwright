@@ -299,6 +299,7 @@ class JobRunner:
         self._pending: deque[tuple[str, AdapterRequest, Job]] = deque()
         # Also reserves a queued cancellation while its terminal snapshot is written.
         self._submitting: set[tuple[str, str]] = set()
+        self._submitting_jobs: dict[tuple[str, str], Job] = {}
         self._cancelled: set[tuple[str, str]] = set()
         #: Jobs whose result is being registered; a cancel no longer applies to them.
         self._finalizing: set[tuple[str, str]] = set()
@@ -322,6 +323,29 @@ class JobRunner:
             or key in self._finalizing
             or any((project_id, job.job_id) == key for project_id, _request, job in self._pending)
         )
+
+    @staticmethod
+    def _append_job_before_deadline(
+        root: ProjectRoot,
+        job: Job,
+        deadline: float,
+    ) -> bool:
+        """Append a snapshot while retrying the per-job lock only until deadline."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                with job_record_lock(root, job.job_id, blocking=False):
+                    if time.monotonic() >= deadline:
+                        return False
+                    append_job(root, job, lock_held=True)
+                return True
+            except ProcessLockBusy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.01, remaining))
 
     def _job_owner_conflict(self, job: Job, message: str) -> VersionConflict:
         conflict = VersionConflict(
@@ -802,43 +826,33 @@ class JobRunner:
             preflight(job)
             root = store._root
             submission_key = (project_id, job.job_id)
-            with self._condition:
-                self._submitting.add(submission_key)
+            shutdown_cancelled = False
             try:
+                with self._condition:
+                    self._submitting.add(submission_key)
+                    self._submitting_jobs[submission_key] = job
                 root.make_dir("state/jobs")
                 _write_recovery_request(root, job.job_id, request)
                 append_job(root, job)
-            except BaseException:
                 with self._condition:
-                    self._submitting.discard(submission_key)
-                    self._condition.notify_all()
-                raise
-        with self._condition:
-            try:
-                if self._closing or self._closed:
-                    job.state = "cancelled"
-                    job.error_kind = JobErrorKind.CANCELLED.value
-                    self._cancelled.add(submission_key)
-                    shutdown_cancelled = True
-                else:
-                    self._pending.append((project_id, request, job))
-                    self._submitting.discard(submission_key)
-                    self._condition.notify_all()
-                    shutdown_cancelled = False
-            except BaseException:
-                self._submitting.discard(submission_key)
-                self._condition.notify_all()
-                raise
-        if shutdown_cancelled:
-            try:
-                append_job(root, job)
+                    if self._closing or self._closed:
+                        job.state = "cancelled"
+                        job.error_kind = JobErrorKind.CANCELLED.value
+                        self._cancelled.add(submission_key)
+                        shutdown_cancelled = True
+                    else:
+                        self._pending.append((project_id, request, job))
+                if shutdown_cancelled:
+                    append_job(root, job)
+                    raise RuntimeError("job runner is shutting down; submission was cancelled")
+                return job
             finally:
                 with self._condition:
                     self._submitting.discard(submission_key)
-                    self._cancelled.discard(submission_key)
+                    self._submitting_jobs.pop(submission_key, None)
+                    if shutdown_cancelled:
+                        self._cancelled.discard(submission_key)
                     self._condition.notify_all()
-            raise RuntimeError("job runner is shutting down; submission was cancelled")
-        return job
 
     def cancel(
         self,
@@ -846,7 +860,10 @@ class JobRunner:
         job_id: str,
         *,
         wait_timeout: float | None = None,
+        deadline: float | None = None,
     ) -> Job:
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError("cancel deadline must be finite")
         store = self.store_for(project_id)
         root = store._root
         key = (project_id, job_id)
@@ -857,7 +874,22 @@ class JobRunner:
         # a completed result or process a cancellation.
         with self._condition:
             while key in self._submitting:
-                self._condition.wait()
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    # Preserve cancellation for work already queued or active, but do
+                    # not wait beyond the caller's shutdown deadline for submission.
+                    if (any((pending_project, pending_job.job_id) == key
+                            for pending_project, _, pending_job in self._pending)
+                            or key in self._active):
+                        self._cancelled.add(key)
+                    record = read_job(root, job_id)
+                    if record is not None:
+                        return Job.model_validate(record)
+                    submitting_job = self._submitting_jobs.get(key)
+                    if submitting_job is not None:
+                        return submitting_job.model_copy(deep=True)
+                    raise RecordNotFound(f"job {job_id!r} does not exist")
+                self._condition.wait(remaining)
             record = read_job(root, job_id)
             if record is None:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
@@ -939,17 +971,38 @@ class JobRunner:
                             # Keep reconciliation and a second cancel from mistaking the
                             # job for lost work while its terminal snapshot is appended.
                             self._submitting.add(key)
+                            self._submitting_jobs[key] = job
                             journal_queued_cancel = True
                         # A pending audio review still writes its project report. Its
                         # dispatcher path journals cancelled only after that hook runs.
                     if not journal_queued_cancel:
                         self._condition.notify_all()
         if journal_queued_cancel:
+            write_timed_out = False
             try:
-                append_job(root, job)
+                if deadline is None:
+                    append_job(root, job)
+                elif not self._append_job_before_deadline(root, job, deadline):
+                    write_timed_out = True
+                    _LOGGER.warning(
+                        "shutdown could not acquire the job journal lock before its deadline; "
+                        "job %s remains nonterminal for reconciliation",
+                        job_id,
+                    )
+                    record = read_job(root, job_id)
+                    if record is None:
+                        raise RecordNotFound(f"job {job_id!r} does not exist")
+                    return Job.model_validate(record)
             finally:
                 with self._condition:
                     self._submitting.discard(key)
+                    self._submitting_jobs.pop(key, None)
+                    if write_timed_out:
+                        self._pending = deque(
+                            item for item in self._pending
+                            if (item[0], item[2].job_id) != key
+                        )
+                        self._cancelled.discard(key)
                     self._condition.notify_all()
         if recover_untracked_self:
             with job_record_lock(root, job_id):
@@ -1076,14 +1129,15 @@ class JobRunner:
 
     def drain(self) -> None:
         with self._condition:
-            while self._pending or self._active:
+            while self._pending or self._active or self._submitting:
                 self._condition.wait()
 
     def wait(self, project_id: str, job_id: str) -> Job:
         """Wait for one submitted job and read its final project-local record."""
         key = (project_id, job_id)
         with self._condition:
-            while (key in self._active
+            while (key in self._submitting
+                   or key in self._active
                    or any(queued_project == project_id and queued_job.job_id == job_id
                           for queued_project, _, queued_job in self._pending)):
                 self._condition.wait()
@@ -1112,12 +1166,14 @@ class JobRunner:
         *,
         timeout_seconds: float = 10.0,
         adapter_close_timeout_seconds: float = 10.0,
-    ) -> None:
+    ) -> list[str]:
         """Cancel outstanding work, wait only for a bounded period, then close adapters.
 
         Adapter close runs in a daemon helper after the cancellation window. That gives
         native workers a chance to stop cleanly without making server shutdown wait
         forever; the Windows kill-on-close Job Object is the final child-process guard.
+
+        Return job ids whose terminal cancellation was not confirmed before the deadline.
         """
         if (
             not math.isfinite(timeout_seconds)
@@ -1128,35 +1184,61 @@ class JobRunner:
             raise ValueError("shutdown timeouts must be finite and nonnegative")
         with self._shutdown_lock:
             if self._adapters_closed:
-                return
+                return []
+            deadline = time.monotonic() + timeout_seconds
             with self._condition:
                 self._closing = True
                 jobs = {
                     (project_id, job.job_id)
                     for project_id, _, job in self._pending
-                } | set(self._active)
+                } | set(self._active) | set(self._submitting)
 
             first_error: Exception | None = None
+            unconfirmed: set[str] = set()
             for project_id, job_id in sorted(jobs):
                 try:
-                    self.cancel(project_id, job_id, wait_timeout=0.0)
+                    cancelled = self.cancel(
+                        project_id,
+                        job_id,
+                        wait_timeout=0.0,
+                        deadline=deadline,
+                    )
+                    if cancelled.state not in {"completed", "failed", "cancelled"}:
+                        unconfirmed.add(job_id)
+                        _LOGGER.warning(
+                            "shutdown cancellation was not confirmed for job %s; current state is %s",
+                            job_id,
+                            cancelled.state,
+                        )
                 except Exception as exc:  # noqa: BLE001 - attempt every cancellation and still close adapters.
                     first_error = first_error or exc
+                    unconfirmed.add(job_id)
                     _LOGGER.warning(
-                        "could not request cancellation of job %s during shutdown: %s",
+                        "could not confirm cancellation of job %s during shutdown: %s",
                         job_id,
                         exc,
                     )
 
-            deadline = time.monotonic() + timeout_seconds
             with self._condition:
-                while self._pending or self._active:
+                while self._pending or self._active or self._submitting:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        outstanding = (
+                            {(project_id, job.job_id) for project_id, _, job in self._pending}
+                            | set(self._active)
+                            | set(self._submitting)
+                        )
+                        for _, job_id in outstanding:
+                            unconfirmed.add(job_id)
+                            _LOGGER.warning(
+                                "shutdown deadline expired while job %s was still tracked by the runner",
+                                job_id,
+                            )
                         _LOGGER.warning(
-                            "job runner shutdown wait expired with %d pending and %d active jobs",
+                            "job runner shutdown wait expired with %d pending, %d active, and %d submitting jobs",
                             len(self._pending),
                             len(self._active),
+                            len(self._submitting),
                         )
                         break
                     self._condition.wait(remaining)
@@ -1188,6 +1270,7 @@ class JobRunner:
                 first_error = first_error or close_errors[0]
             if first_error is not None:
                 raise first_error
+            return sorted(unconfirmed)
 
     def _stop_dispatcher(self, *, join_timeout: float | None = None) -> None:
         with self._condition:

@@ -83,6 +83,32 @@ def _journal_job(root: ProjectRoot, job: Job, request: AdapterRequest | None = N
     append_job(root, job)
 
 
+def _queued_scene_job(env: SimpleNamespace, job_id: str) -> tuple[Job, AdapterRequest]:
+    job = Job(
+        job_id=job_id,
+        type=AdapterKind.SCENE.value,
+        owner_pid=env.runner.owner_pid,
+        owner_create_time=env.runner.owner_create_time,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id=f"scene-run-{job_id}",
+        state="queued",
+    )
+    request = _scene_request()
+    _journal_job(env.root, job, request)
+    with env.runner._condition:
+        env.runner._pending.append(("p1", request, job))
+    return job, request
+
+
+def _stop_dispatcher(env: SimpleNamespace) -> None:
+    with env.runner._condition:
+        env.runner._closed = True
+        env.runner._condition.notify_all()
+    env.runner._worker.join(timeout=2)
+    assert not env.runner._worker.is_alive(), "job dispatcher did not stop"
+
+
 def _scene_request() -> AdapterRequest:
     return AdapterRequest(
         kind=AdapterKind.SCENE,
@@ -576,6 +602,134 @@ def test_cancel_queued_job_does_not_deadlock_with_reconciliation_lock_order(
     env.runner.close()
 
 
+def _assert_completion_waits_for_queued_cancel_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    operation: str,
+) -> None:
+    from orchestrator.service import runner as runner_module
+
+    env = _environment(tmp_path)
+    _stop_dispatcher(env)
+    job, _request = _queued_scene_job(env, f"gated-cancel-{operation}")
+
+    append_entered = threading.Event()
+    allow_append = threading.Event()
+    observer_waiting = threading.Event()
+    observer_started = threading.Event()
+    observer_done = threading.Event()
+    cancel_results: list[Job] = []
+    cancel_errors: list[BaseException] = []
+    observed_results: list[Job | None] = []
+    observed_errors: list[BaseException] = []
+    real_append_job = runner_module.append_job
+
+    def gated_append_job(root, current_job, **kwargs):
+        if threading.current_thread().name == "queued-canceller":
+            append_entered.set()
+            if not allow_append.wait(timeout=5):
+                raise TimeoutError("test did not release queued cancellation append")
+        return real_append_job(root, current_job, **kwargs)
+
+    class ObservedCondition(threading.Condition):
+        def wait(self, timeout=None):
+            if threading.current_thread().name == "completion-observer":
+                observer_waiting.set()
+            return super().wait(timeout)
+
+    monkeypatch.setattr(runner_module, "append_job", gated_append_job)
+    env.runner._condition = ObservedCondition()
+
+    def cancel_job() -> None:
+        try:
+            cancel_results.append(env.runner.cancel("p1", job.job_id))
+        except BaseException as exc:  # captured for assertions in the main thread
+            cancel_errors.append(exc)
+
+    def observe_completion() -> None:
+        observer_started.set()
+        try:
+            if operation == "wait":
+                observed_results.append(env.runner.wait("p1", job.job_id))
+            else:
+                env.runner.drain()
+                observed_results.append(None)
+        except BaseException as exc:  # captured for assertions in the main thread
+            observed_errors.append(exc)
+        finally:
+            observer_done.set()
+
+    cancel_thread = threading.Thread(
+        target=cancel_job, name="queued-canceller", daemon=True,
+    )
+    dispatcher_thread = threading.Thread(
+        target=env.runner._dispatch, name="gated-test-dispatcher", daemon=True,
+    )
+    observer_thread = threading.Thread(
+        target=observe_completion, name="completion-observer", daemon=True,
+    )
+    try:
+        cancel_thread.start()
+        assert append_entered.wait(timeout=2), "cancel did not reach its gated journal append"
+        dispatcher_thread.start()
+
+        pending_deadline = time.monotonic() + 2
+        with env.runner._condition:
+            while any(
+                queued_project == "p1" and queued_job.job_id == job.job_id
+                for queued_project, _, queued_job in env.runner._pending
+            ):
+                remaining = pending_deadline - time.monotonic()
+                assert remaining > 0, "dispatcher did not remove the cancelled queued job"
+                env.runner._condition.wait(remaining)
+
+        observer_thread.start()
+        assert observer_started.wait(timeout=2)
+        assert observer_waiting.wait(timeout=0.5), (
+            f"{operation} returned while the cancelled job's snapshot was still being written"
+        )
+        assert not observer_done.is_set(), (
+            f"{operation} returned before the cancelled job's snapshot was written"
+        )
+    finally:
+        allow_append.set()
+        for thread in (cancel_thread, dispatcher_thread, observer_thread):
+            if thread.ident is not None:
+                thread.join(timeout=3)
+        env.runner.close()
+
+    assert not cancel_thread.is_alive(), "cancel did not finish after its append was released"
+    assert not dispatcher_thread.is_alive(), "dispatcher did not finish the cancelled job"
+    assert not observer_thread.is_alive(), f"{operation} did not finish after the append"
+    assert not cancel_errors
+    assert not observed_errors
+    assert cancel_results and cancel_results[0].state == "cancelled"
+    assert observer_done.is_set()
+    if operation == "wait":
+        assert observed_results and observed_results[0] is not None
+        assert observed_results[0].state == "cancelled"
+    assert read_job(env.root, job.job_id)["state"] == "cancelled"
+
+
+def test_wait_waits_for_reserved_queued_cancel_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _assert_completion_waits_for_queued_cancel_snapshot(
+        tmp_path, monkeypatch, operation="wait",
+    )
+
+
+def test_drain_waits_for_reserved_queued_cancel_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _assert_completion_waits_for_queued_cancel_snapshot(
+        tmp_path, monkeypatch, operation="drain",
+    )
+
+
 def test_submission_racing_shutdown_is_journalled_cancelled_before_error(
     tmp_path: Path,
 ) -> None:
@@ -637,6 +791,81 @@ def test_submission_racing_shutdown_is_journalled_cancelled_before_error(
     finally:
         release_preflight.set()
         submit_thread.join(timeout=3)
+        env.runner.close()
+
+
+def test_shutdown_bounds_queued_cancel_lock_wait_and_leaves_job_recoverable(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.jobs.journal import job_record_lock
+
+    env = _environment(tmp_path)
+    _stop_dispatcher(env)
+    job, _request = _queued_scene_job(env, "shutdown-locked-queued-job")
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    holder_errors: list[BaseException] = []
+
+    def hold_job_lock() -> None:
+        try:
+            with job_record_lock(env.root, job.job_id):
+                lock_held.set()
+                if not release_lock.wait(timeout=5):
+                    raise TimeoutError("test did not release the held job lock")
+        except BaseException as exc:  # captured for assertions in the main thread
+            holder_errors.append(exc)
+
+    lock_thread = threading.Thread(
+        target=hold_job_lock, name="job-lock-holder", daemon=True,
+    )
+    shutdown_results: list[list[str]] = []
+    shutdown_errors: list[BaseException] = []
+    shutdown_started = threading.Event()
+
+    def run_shutdown() -> None:
+        shutdown_started.set()
+        try:
+            shutdown_results.append(env.runner.shutdown(
+                timeout_seconds=0.15,
+                adapter_close_timeout_seconds=0.15,
+            ))
+        except BaseException as exc:  # captured for assertions in the main thread
+            shutdown_errors.append(exc)
+
+    shutdown_thread = threading.Thread(
+        target=run_shutdown, name="bounded-shutdown", daemon=True,
+    )
+    try:
+        lock_thread.start()
+        assert lock_held.wait(timeout=2), "test thread did not acquire the per-job lock"
+        shutdown_started_at = time.monotonic()
+        shutdown_thread.start()
+        assert shutdown_started.wait(timeout=2)
+        shutdown_thread.join(timeout=1)
+        elapsed = time.monotonic() - shutdown_started_at
+
+        assert not shutdown_thread.is_alive(), "shutdown blocked on a held per-job journal lock"
+        assert elapsed < 1.0, f"shutdown exceeded its bounded test window: {elapsed:.3f}s"
+        assert not shutdown_errors
+        assert shutdown_results == [[job.job_id]]
+        assert read_job(env.root, job.job_id)["state"] == "queued"
+        with env.runner._condition:
+            assert not env.runner._job_is_tracked_locked(("p1", job.job_id))
+
+        release_lock.set()
+        lock_thread.join(timeout=2)
+        assert not lock_thread.is_alive(), "test lock holder did not release the job lock"
+        assert not holder_errors
+
+        report = env.runner.reconcile_project("p1", store=env.store)
+        assert read_job(env.root, job.job_id)["state"] == "failed"
+        assert report["failed_jobs"][0]["job_id"] == job.job_id
+    finally:
+        release_lock.set()
+        for thread in (lock_thread, shutdown_thread):
+            if thread.ident is not None:
+                thread.join(timeout=3)
         env.runner.close()
 
 
