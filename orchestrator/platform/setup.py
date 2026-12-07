@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -36,12 +37,13 @@ from orchestrator.adapters.comfyui.profiles import (
     TRELLIS_GGUF_SOURCE,
 )
 from orchestrator.adapters.tts.core import (
+    INDEXTTS2_CHECKPOINTS,
     INDEXTTS2_COMMIT,
-    INDEXTTS2_CONFIG,
     INDEXTTS2_WEIGHT_PINS,
     PIPER_PYTHON,
-    load_piper_catalog,
 )
+from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
+from orchestrator.adapters.tts.piper import inspect_piper_runtime
 from orchestrator.platform import doctor
 from orchestrator.platform.containment import (
     ATOMIC_WRITE_DIRECTORY,
@@ -1316,9 +1318,23 @@ def _status_stable_audio(settings: Settings, ctx: SetupContext) -> StageStatus:
     check = doctor.check_stable_audio(settings)
     if check["status"] == "ok":
         return _stage_status(spec, "ready", check["message"], next_step="None.")
+    issues: list[str] = []
+    for role, row in check["pins"].items():
+        path = sa.checkpoint_path if role == "checkpoint" else sa.text_encoder_path
+        label = path.name if path is not None else role
+        if not row["present"]:
+            issues.append(f"missing {role} ({label})")
+        elif not row["size_matches"]:
+            issues.append(f"{role} ({label}: {row['observed_bytes']} != {row['expected_bytes']} bytes)")
+    summary = _summarize_issues(issues)
     return _stage_status(
-        spec, "misconfigured", check["message"],
-        next_step="Point stable_audio.checkpoint_path and text_encoder_path at valid pinned weights.",
+        spec,
+        "misconfigured",
+        f"Stable Audio pins are incomplete ({len(issues)} issue(s): {summary}).",
+        next_step=(
+            f"Fix Stable Audio weights ({len(issues)} issue(s): {summary}) at "
+            "stable_audio.checkpoint_path and text_encoder_path, or set stable_audio.enabled = false."
+        ),
     )
 
 
@@ -1385,32 +1401,40 @@ def _status_h3(settings: Settings, ctx: SetupContext) -> StageStatus:
     )
 
 
-def _piper_status_info(settings: Settings, repo_root: Path) -> tuple[bool, bool]:
-    if not repo_root.is_dir():
-        return False, False
-    python_path = repo_root / PIPER_PYTHON
-    if not python_path.is_file():
-        return False, False
-    voices = load_piper_catalog().values()
-    has_voice = any(
-        (repo_root / voice.onnx_relative).is_file() and (repo_root / voice.config_relative).is_file()
-        for voice in voices
-    )
-    return True, has_voice
+def _summarize_issues(issues: Sequence[str], *, limit: int = 3) -> str:
+    if not issues:
+        return ""
+    shown = ", ".join(issues[:limit])
+    remaining = len(issues) - limit
+    if remaining > 0:
+        return f"{shown}, ... (+{remaining} more)"
+    return shown
 
 
 def _detect_piper(ctx: SetupContext) -> StageCandidate | None:
-    rt, voice = _piper_status_info(ctx.settings, ctx.repo_root)
-    if rt and voice:
-        return StageCandidate(value={"present": True}, summary=str(ctx.repo_root / PIPER_PYTHON))
+    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    if rt_status.complete:
+        summary = str(ctx.repo_root / PIPER_PYTHON)
+        if rt_status.voice_issues:
+            summary = f"{summary} (warning: {_summarize_issues(rt_status.voice_issues)})"
+        return StageCandidate(value={"present": True}, summary=summary)
     return None
 
 
 def _validate_piper(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt, voice = _piper_status_info(ctx.settings, ctx.repo_root)
-    if rt and voice:
-        return StageValidation(ok=True, message="Piper runtime and voice catalog files found.", normalized=raw)
-    return StageValidation(ok=False, message="Piper runtime or voice files are missing under spikes/05_voice/_work.")
+    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    if rt_status.complete:
+        message = "Piper runtime and voice catalog files found."
+        if rt_status.voice_issues:
+            message = f"{message} Warning: {_summarize_issues(rt_status.voice_issues)}."
+        return StageValidation(ok=True, message=message, normalized=raw)
+    issues = rt_status.issues
+    summary = _summarize_issues(issues) if issues else "no catalog voices found"
+    count_prefix = f"{len(issues)} issue(s): " if issues else ""
+    return StageValidation(
+        ok=False,
+        message=f"Piper runtime is incomplete under spikes/05_voice/_work ({count_prefix}{summary}).",
+    )
 
 
 def _apply_piper(settings: Settings, value: Any) -> Settings:
@@ -1428,36 +1452,53 @@ def _status_piper(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "skipped", "Piper TTS is disabled (optional stage).",
             next_step="Enable [piper] once the Piper runtime and voices are present.",
         )
-    rt, voice = _piper_status_info(settings, ctx.repo_root)
-    if rt and voice:
+    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=False)
+    if rt_status.complete:
+        warnings = rt_status.voice_issues
+        if warnings:
+            summary = _summarize_issues(warnings)
+            voices = ", ".join(rt_status.valid_voices)
+            return _stage_status(
+                spec,
+                "ready",
+                f"Piper runtime and voice(s) ({voices}) are present; warning: {len(warnings)} other voice issue(s): {summary}.",
+                next_step=(
+                    f"Warning: {len(warnings)} other voice issue(s) ({summary}); "
+                    "restore or remove those partial voice files under spikes/05_voice/_work if needed."
+                ),
+            )
         return _stage_status(spec, "ready", "Piper runtime and at least one catalog voice are present.", next_step="None.")
+    issues = rt_status.issues
+    summary = _summarize_issues(issues) if issues else "no catalog voices configured or found"
+    count_prefix = f"{len(issues)} issue(s): " if issues else ""
     return _stage_status(
-        spec, "missing" if not rt else "misconfigured",
-        "Piper runtime or voice files are missing under spikes/05_voice/_work.",
-        next_step="Install Piper runtime/voices or set piper.enabled = false.",
+        spec,
+        "misconfigured" if rt_status.partial_present else "missing",
+        f"Piper runtime is incomplete ({count_prefix}{summary}).",
+        next_step=(
+            f"Restore missing/invalid Piper files under spikes/05_voice/_work ({count_prefix}{summary}), "
+            "or set piper.enabled = false."
+        ),
     )
 
 
-def _indextts2_present(repo_root: Path) -> tuple[bool, bool]:
-    if not repo_root.is_dir():
-        return False, False
-    from orchestrator.adapters.tts.core import INDEXTTS2_PYTHON
-
-    return (repo_root / INDEXTTS2_PYTHON).is_file(), (repo_root / INDEXTTS2_CONFIG).is_file()
-
-
 def _detect_indextts2(ctx: SetupContext) -> StageCandidate | None:
-    rt, ckpt = _indextts2_present(ctx.repo_root)
-    if rt and ckpt:
+    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    if rt_status.complete:
         return StageCandidate(value={"present": True}, summary="IndexTTS-2 runtime & checkpoints")
     return None
 
 
 def _validate_indextts2(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt, ckpt = _indextts2_present(ctx.repo_root)
-    if rt and ckpt:
+    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    if rt_status.complete:
         return StageValidation(ok=True, message="IndexTTS-2 runtime and checkpoints found.", normalized=raw)
-    return StageValidation(ok=False, message="IndexTTS-2 runtime or checkpoints are missing under spikes/05_voice/_work.")
+    issues = rt_status.issues
+    summary = _summarize_issues(issues)
+    return StageValidation(
+        ok=False,
+        message=f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+    )
 
 
 def _apply_indextts2(settings: Settings, value: Any) -> Settings:
@@ -1477,12 +1518,19 @@ def _status_indextts2(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "skipped", "IndexTTS-2 is disabled (optional stage).",
             next_step="Configure [indextts2] reservations and enabled = true when IndexTTS-2 is installed.",
         )
-    rt, ckpt = _indextts2_present(ctx.repo_root)
-    if rt and ckpt:
-        return _stage_status(spec, "ready", "IndexTTS-2 runtime and checkpoints are present.", next_step="None.")
+    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=False)
+    if rt_status.complete:
+        return _stage_status(spec, "ready", "IndexTTS-2 runtime and all pinned checkpoints are present.", next_step="None.")
+    issues = rt_status.issues
+    summary = _summarize_issues(issues)
     return _stage_status(
-        spec, "missing", "IndexTTS-2 runtime or checkpoints are missing under spikes/05_voice/_work.",
-        next_step="Install IndexTTS-2 or set indextts2.enabled = false.",
+        spec,
+        "misconfigured" if rt_status.partial_present else "missing",
+        f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+        next_step=(
+            f"Restore missing/invalid IndexTTS-2 files under {INDEXTTS2_CHECKPOINTS} "
+            f"({len(issues)} issue(s): {summary}), or set indextts2.enabled = false."
+        ),
     )
 
 
@@ -2008,6 +2056,32 @@ def get_setup_status(
     }
 
 
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
+_TOML_STRING_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+
+def _format_toml_basic_string(value: str) -> str:
+    parts: list[str] = ['"']
+    for ch in value:
+        escaped = _TOML_STRING_ESCAPES.get(ch)
+        if escaped is not None:
+            parts.append(escaped)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            parts.append(f"\\u{ord(ch):04x}")
+        else:
+            parts.append(ch)
+    parts.append('"')
+    return "".join(parts)
+
+
 def _format_toml_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -2018,9 +2092,9 @@ def _format_toml_scalar(value: Any) -> str:
             raise ValueError(f"cannot serialize non-finite float to TOML: {value!r}")
         return repr(value)
     if isinstance(value, Path):
-        return json.dumps(str(value), ensure_ascii=False)
+        return _format_toml_basic_string(str(value))
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return _format_toml_basic_string(value)
     if isinstance(value, list):
         formatted = ", ".join(_format_toml_scalar(item) for item in value)
         return f"[{formatted}]"
@@ -2028,9 +2102,9 @@ def _format_toml_scalar(value: Any) -> str:
 
 
 def _format_toml_key(key: str) -> str:
-    if key and all(ch.isalnum() or ch in "_-" for ch in key):
+    if _TOML_BARE_KEY_RE.fullmatch(key) is not None:
         return key
-    return json.dumps(key, ensure_ascii=False)
+    return _format_toml_basic_string(key)
 
 
 def dump_settings_toml(settings: Settings) -> str:
@@ -2223,7 +2297,7 @@ def _wizard_outcome_from_status(
             label=spec.label,
             status=success_status,
             optional=spec.optional,
-            next_action="None.",
+            next_action=post_status.next_step,
             detail=detail or post_status.reason,
         )
     return _WizardStepOutcome(

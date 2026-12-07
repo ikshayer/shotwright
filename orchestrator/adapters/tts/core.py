@@ -17,7 +17,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    find_symlink_or_junction_component,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind
 
 #: Fixed, repository-relative runtime layout. Deliberately not settings (contract 1).
@@ -539,3 +543,20 @@ def last_lines(data: bytes, count: int = 8) -> str:
 def require_cancel_clear(cancel: Callable[[], bool] | None, job: Any, message: str) -> None:
     if cancel is not None and cancel():
         raise job_error(JobErrorKind.CANCELLED, message, job)
+
+
+def check_runtime_link(repo_root: Path, relative: str, label: str) -> str | None:
+    """Return an issue string if ``relative`` below ``repo_root`` crosses a link/junction or is invalid."""
+    try:
+        link_path = find_symlink_or_junction_component(repo_root, relative)
+    except ContainmentError as exc:
+        return f"invalid path {label}: {exc.problem}"
+    if link_path is None:
+        return None
+    try:
+        link_rel = link_path.relative_to(repo_root).as_posix()
+    except ValueError:
+        link_rel = str(link_path)
+    if link_rel == relative:
+        return f"symlink or junction {label}"
+    return f"symlink or junction {label} (via {link_rel})"

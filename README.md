@@ -132,9 +132,14 @@ settings if not (pass `--no-auto-start` to disable auto-start):
 ```
 
 Manual fallback (if you prefer managing the token, `settings.toml`, and server yourself):
-make a token with `python -c "import secrets; print(secrets.token_hex(32))"`, store it in
-`SHOTWRIGHT_TOKEN` (open a new terminal afterwards), and start
-`shotwright-serve --settings settings.toml --project-root <dir>` before connecting.
+store a token in your user environment without displaying it (open a new terminal afterwards),
+then start `shotwright-serve --settings settings.toml --project-root <dir>` before connecting:
+
+```powershell
+$token = python -c "import secrets; print(secrets.token_hex(32))"
+[Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
+Remove-Variable token
+```
 
 Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The craft guidance
 is served as `shotwright://references/horror-direction`, `cinematography`, `sound-design`,

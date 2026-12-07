@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,11 @@ from orchestrator.adapters.worker_supervision import (
     write_json_request,
 )
 from orchestrator.domain.entities import Asset, Job
-from orchestrator.platform.containment import ContainmentError, ProjectRoot
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    find_symlink_or_junction_component,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
@@ -45,10 +50,12 @@ from .core import (
     EmotionReference,
     EmotionText,
     EmotionVector,
+    IndexTTS2WeightPin,
     IndexTts2Request,
     RunFiles,
     TtsResult,
     TtsSetupError,
+    check_runtime_link,
     inspect_wav,
     job_error,
     last_lines,
@@ -79,6 +86,169 @@ _WORKER_ERROR_KINDS = {
 
 _Attempt = WorkerAttempt
 _kill_process_tree = kill_process_tree
+
+
+@dataclass(frozen=True)
+class IndexTTS2RuntimeStatus:
+    """Read-only completeness inspection for the local IndexTTS-2 runtime and pins."""
+
+    python_present: bool
+    partial_present: bool
+    missing_files: tuple[str, ...]
+    size_mismatches: tuple[str, ...]
+    hash_mismatches: tuple[str, ...]
+    invalid_paths: tuple[str, ...]
+
+    @property
+    def complete(self) -> bool:
+        return (
+            self.python_present
+            and not self.missing_files
+            and not self.size_mismatches
+            and not self.hash_mismatches
+            and not self.invalid_paths
+        )
+
+    @property
+    def issues(self) -> tuple[str, ...]:
+        items: list[str] = []
+        if not self.python_present:
+            items.append(f"missing {INDEXTTS2_PYTHON}")
+        items.extend(f"missing {name}" for name in self.missing_files)
+        items.extend(self.size_mismatches)
+        items.extend(self.hash_mismatches)
+        items.extend(self.invalid_paths)
+        return tuple(items)
+
+
+def inspect_indextts2_runtime(
+    repo_root: Path,
+    *,
+    verify_hashes: bool = False,
+    hasher: Callable[[Path], str] | None = None,
+) -> IndexTTS2RuntimeStatus:
+    """Inspect IndexTTS-2 interpreter, required auxiliaries, and pinned checkpoints.
+
+    When ``verify_hashes`` is false (used by ``setup_status``), only regular-file
+    presence and pinned byte sizes are checked so inspection stays cheap and read-only.
+    """
+    pins: tuple[IndexTTS2WeightPin, ...] = tuple(INDEXTTS2_WEIGHT_PINS)
+    auxiliaries = tuple(INDEXTTS2_AUXILIARY_FILES)
+    checkpoints_rel = INDEXTTS2_CHECKPOINTS
+    config_rel = INDEXTTS2_CONFIG
+    python_rel = INDEXTTS2_PYTHON
+
+    if not repo_root.is_dir():
+        missing = [pin.path for pin in pins]
+        if config_rel not in {f"{checkpoints_rel}/{p}" for p in missing}:
+            missing.insert(0, config_rel)
+        return IndexTTS2RuntimeStatus(
+            python_present=False,
+            partial_present=False,
+            missing_files=tuple(missing),
+            size_mismatches=(),
+            hash_mismatches=(),
+            invalid_paths=(),
+        )
+
+    partial_present = (
+        (repo_root / INDEXTTS2_REPOSITORY).exists()
+        or (repo_root / checkpoints_rel).exists()
+    )
+
+    missing_files: list[str] = []
+    size_mismatches: list[str] = []
+    hash_mismatches: list[str] = []
+    invalid_paths: list[str] = []
+
+    python_present = False
+    python_link_issue = check_runtime_link(repo_root, python_rel, python_rel)
+    if python_link_issue is not None:
+        partial_present = True
+        invalid_paths.append(python_link_issue)
+    else:
+        try:
+            py_stat = (repo_root / python_rel).stat()
+        except OSError:
+            python_present = False
+        else:
+            partial_present = True
+            if stat.S_ISREG(py_stat.st_mode):
+                python_present = True
+            else:
+                invalid_paths.append(f"not a regular file {python_rel}")
+
+    pinned_rel_set: set[str] = set()
+    hash_fn = hasher or sha256_file
+    for pin in pins:
+        pin_rel = pin.path
+        expected_size = pin.size
+        expected_sha256 = pin.sha256
+        relative = f"{checkpoints_rel}/{pin_rel}"
+        pinned_rel_set.add(relative)
+        pin_link_issue = check_runtime_link(repo_root, relative, pin_rel)
+        if pin_link_issue is not None:
+            partial_present = True
+            invalid_paths.append(pin_link_issue)
+            continue
+        target = repo_root / relative
+        try:
+            file_stat = target.stat()
+        except OSError:
+            missing_files.append(pin_rel)
+            continue
+        partial_present = True
+        if not stat.S_ISREG(file_stat.st_mode):
+            invalid_paths.append(f"not a regular file {pin_rel}")
+            continue
+        if file_stat.st_size != expected_size:
+            size_mismatches.append(f"{pin_rel} ({file_stat.st_size} != {expected_size} bytes)")
+            continue
+        if verify_hashes:
+            try:
+                digest = hash_fn(target).lower()
+            except OSError:
+                invalid_paths.append(f"unreadable {pin_rel}")
+                continue
+            if digest != expected_sha256.lower():
+                hash_mismatches.append(f"{pin_rel} (SHA-256 mismatch)")
+
+    required_unpinned: list[tuple[str, str]] = []
+    if config_rel not in pinned_rel_set:
+        label = (
+            config_rel[len(checkpoints_rel) + 1 :]
+            if config_rel.startswith(f"{checkpoints_rel}/")
+            else config_rel
+        )
+        required_unpinned.append((config_rel, label))
+    for aux in auxiliaries:
+        aux_rel = f"{checkpoints_rel}/{aux}"
+        if aux_rel not in pinned_rel_set:
+            required_unpinned.append((aux_rel, aux))
+
+    for relative, label in required_unpinned:
+        aux_link_issue = check_runtime_link(repo_root, relative, label)
+        if aux_link_issue is not None:
+            partial_present = True
+            invalid_paths.append(aux_link_issue)
+            continue
+        try:
+            file_stat = (repo_root / relative).stat()
+        except OSError:
+            missing_files.append(label)
+            continue
+        partial_present = True
+        if not stat.S_ISREG(file_stat.st_mode):
+            invalid_paths.append(f"not a regular file {label}")
+
+    return IndexTTS2RuntimeStatus(
+        python_present=python_present,
+        partial_present=partial_present,
+        missing_files=tuple(missing_files),
+        size_mismatches=tuple(size_mismatches),
+        hash_mismatches=tuple(hash_mismatches),
+        invalid_paths=tuple(invalid_paths),
+    )
 
 
 class IndexTTS2WorkerControl(PerJobWorkerControl):
@@ -237,7 +407,7 @@ class IndexTTS2Adapter:
         # Resolve and stat every pin before hashing any of them. This rejects missing,
         # linked, non-regular and wrong-sized files without first reading large weights.
         pins = tuple(INDEXTTS2_WEIGHT_PINS)
-        pinned_files: list[tuple[Any, str, Path, os.stat_result]] = []
+        pinned_files: list[tuple[IndexTTS2WeightPin, str, Path, os.stat_result]] = []
         for pin in pins:
             relative = f"{INDEXTTS2_CHECKPOINTS}/{pin.path}"
             # The shared containment helper validates the relative path (including Windows
@@ -250,15 +420,14 @@ class IndexTTS2Adapter:
                     f"IndexTTS-2 pinned path is not contained: {relative}", job, exc,
                 ) from exc
             # resolve() follows links that stay inside the root; a pinned file must not be one.
-            symlink_check = self.repository.path
-            for component in relative.split("/"):
-                symlink_check /= component
-                if symlink_check.is_symlink():
-                    raise job_error(
-                        JobErrorKind.MISSING_MODEL_ARTIFACT,
-                        f"IndexTTS-2 pinned path contains a symlink; expected a regular file: "
-                        f"{relative}", job,
-                    )
+            link_path = find_symlink_or_junction_component(self.repository.path, relative)
+            if link_path is not None:
+                raise job_error(
+                    JobErrorKind.MISSING_MODEL_ARTIFACT,
+                    f"IndexTTS-2 pinned path contains a symlink or junction ({link_path}); "
+                    f"expected a regular file: {relative}",
+                    job,
+                )
             try:
                 file_stat = path.stat()
             except OSError as exc:

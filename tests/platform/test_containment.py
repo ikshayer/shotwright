@@ -9,6 +9,7 @@ from orchestrator.platform.containment import (
     ProjectRoot,
     UploadLimits,
     UploadRejected,
+    find_symlink_or_junction_component,
     sanitize_filename,
     validate_upload,
 )
@@ -276,3 +277,37 @@ def test_custom_limits_apply():
 
 def test_upload_filename_is_sanitized():
     assert validate_upload("../../x.png", PNG, 1, LIMITS).safe_filename == "x.png"
+
+
+def test_find_symlink_or_junction_component_rejects_reserved_device_name(tmp_path):
+    with pytest.raises(ContainmentError, match="reserved Windows device name"):
+        find_symlink_or_junction_component(tmp_path, "nested/AUX.bin")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction reparse tags")
+def test_find_symlink_or_junction_component_detects_mocked_junction(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    target_file = tmp_path / "a" / "junction_dir" / "file.bin"
+    target_file.parent.mkdir(parents=True)
+    target_file.write_bytes(b"ok")
+    junction_dir = tmp_path / "a" / "junction_dir"
+
+    assert find_symlink_or_junction_component(tmp_path, "a/junction_dir/file.bin") is None
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(str(junction_dir)):
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    assert not junction_dir.is_symlink()
+    assert find_symlink_or_junction_component(tmp_path, "a/junction_dir/file.bin") == junction_dir

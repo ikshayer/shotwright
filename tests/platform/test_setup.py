@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -960,13 +962,29 @@ def test_optional_stages_without_reservations_not_reported_ready_in_wizard(
     h3_base = repo / "spikes" / "22_minimax_h3_workflows"
     (h3_base / "_work" / "local_runtime").mkdir(parents=True)
     (h3_base / "LOCAL_MODEL_CATALOG.json").write_text("{}", encoding="utf-8")
-    # Populate IndexTTS-2 runtime + config
+    # Populate IndexTTS-2 runtime + config with tiny fake pin
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
     from orchestrator.adapters.tts.core import INDEXTTS2_CONFIG, INDEXTTS2_PYTHON
 
     (repo / INDEXTTS2_PYTHON).parent.mkdir(parents=True)
     (repo / INDEXTTS2_PYTHON).write_bytes(b"")
     (repo / INDEXTTS2_CONFIG).parent.mkdir(parents=True, exist_ok=True)
-    (repo / INDEXTTS2_CONFIG).write_text("{}", encoding="utf-8")
+    it2_cfg_data = b"{}"
+    (repo / INDEXTTS2_CONFIG).write_bytes(it2_cfg_data)
+    monkeypatch.setattr(
+        indextts2_mod,
+        "INDEXTTS2_WEIGHT_PINS",
+        (
+            tts_core.IndexTTS2WeightPin(
+                path="config.yaml",
+                size=len(it2_cfg_data),
+                sha256=hashlib.sha256(it2_cfg_data).hexdigest(),
+                source="test:config.yaml",
+            ),
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
 
     # Populate Stable Audio weights with tiny fake pins
     sa_root = tmp_path / "sa_weights"
@@ -1603,3 +1621,559 @@ def test_run_setup_creates_new_env_settings_file_with_containment_checks(
         )
     assert guarded.read_text(encoding="utf-8") == "# sentinel\n"
     assert not [p for p in guarded.parent.iterdir() if ".bak." in p.name]
+
+
+def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """IndexTTS-2 readiness and detection check all pinned & auxiliary files and sizes without hashing in status."""
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    cfg_bytes = b"cfg: 1\n"
+    gpt_bytes = b"gpt-weights-1234"
+    aux_bytes = b"aux-weights-5678"
+    pins = (
+        tts_core.IndexTTS2WeightPin(
+            path="config.yaml",
+            size=len(cfg_bytes),
+            sha256=hashlib.sha256(cfg_bytes).hexdigest(),
+            source="test:config.yaml",
+        ),
+        tts_core.IndexTTS2WeightPin(
+            path="gpt.pth",
+            size=len(gpt_bytes),
+            sha256=hashlib.sha256(gpt_bytes).hexdigest(),
+            source="test:gpt.pth",
+        ),
+        tts_core.IndexTTS2WeightPin(
+            path="hf_cache/extra.bin",
+            size=len(aux_bytes),
+            sha256=hashlib.sha256(aux_bytes).hexdigest(),
+            source="test:extra.bin",
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_WEIGHT_PINS", pins)
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ("hf_cache/extra.bin",))
+
+    def fail_hash(_path: Path) -> str:
+        raise AssertionError("setup_status must not hash weights")
+
+    monkeypatch.setattr(indextts2_mod, "sha256_file", fail_hash)
+
+    settings = _isolated_settings(
+        tmp_path,
+        indextts2={
+            "enabled": True,
+            "required_vram_gb": 8.0,
+            "required_ram_gb": 12.0,
+            "required_disk_gb": 1.0,
+        },
+    )
+
+    # 0. Absent runtime -> missing.
+    empty_repo = tmp_path / "empty_repo_for_it2"
+    empty_repo.mkdir()
+    missing_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=empty_repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert missing_row["status"] == "missing"
+    assert "config.yaml" in missing_row["next_step"] or "python.exe" in missing_row["next_step"]
+
+    # Seed complete fake IndexTTS-2 install.
+    repo = tmp_path / "repo_it2"
+    py_path = repo / tts_core.INDEXTTS2_PYTHON
+    py_path.parent.mkdir(parents=True)
+    py_path.write_bytes(b"py")
+    ckpt_dir = repo / tts_core.INDEXTTS2_CHECKPOINTS
+    (ckpt_dir / "hf_cache").mkdir(parents=True)
+    (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
+    (ckpt_dir / "gpt.pth").write_bytes(gpt_bytes)
+    (ckpt_dir / "hf_cache/extra.bin").write_bytes(aux_bytes)
+
+    # 1. Complete install -> ready in setup_status (no hashing), found & valid in setup.
+    ready_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert ready_row["status"] == "ready"
+    assert ready_row["next_step"] == "None."
+
+    hashed: list[Path] = []
+    ctx = setup_mod.SetupContext(
+        settings=settings,
+        repo_root=repo,
+        run_probes=False,
+        hasher=lambda p: (hashed.append(p), setup_mod.sha256_file(p))[1],
+    )
+    assert setup_mod._detect_indextts2(ctx) is not None
+    assert setup_mod._validate_indextts2(ctx, {"present": True}).ok
+    assert len(hashed) == 6
+
+    # 2. One pinned file missing -> misconfigured naming the absent file, not detected.
+    (ckpt_dir / "gpt.pth").unlink()
+    missing_pin_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert missing_pin_row["status"] == "misconfigured"
+    assert "1 issue(s)" in missing_pin_row["next_step"]
+    assert "gpt.pth" in missing_pin_row["next_step"]
+    assert setup_mod._detect_indextts2(ctx) is None
+    val_missing = setup_mod._validate_indextts2(ctx, {"present": True})
+    assert not val_missing.ok
+    assert "gpt.pth" in val_missing.message
+
+    # 3. Wrong size -> misconfigured naming the file, and setup detection skips hashing on size mismatch.
+    (ckpt_dir / "gpt.pth").write_bytes(b"short")
+    hashed.clear()
+    wrong_size_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert wrong_size_row["status"] == "misconfigured"
+    assert "gpt.pth" in wrong_size_row["next_step"]
+    assert setup_mod._detect_indextts2(ctx) is None
+    assert (ckpt_dir / "gpt.pth") not in hashed
+
+
+def test_piper_completeness_checks_sizes_and_hashes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Piper readiness checks onnx byte size without hashing; setup detection checks size then hash."""
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.piper as piper_mod
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    onnx_bytes = b"fake-piper-onnx-model"
+    cfg_bytes = b'{"sample_rate": 22050}'
+    fake_voice = tts_core.PiperVoice(
+        voice_id="test_voice",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
+        onnx_bytes=len(onnx_bytes),
+        config_sha256=hashlib.sha256(cfg_bytes).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"test_voice": fake_voice})
+
+    def fail_hash(_path: Path) -> str:
+        raise AssertionError("setup_status must not hash Piper weights")
+
+    monkeypatch.setattr(piper_mod, "sha256_file", fail_hash)
+
+    settings = _isolated_settings(tmp_path, piper={"enabled": True})
+
+    # 0. Empty repo -> missing.
+    empty_repo = tmp_path / "empty_piper"
+    empty_repo.mkdir()
+    missing_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=empty_repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert missing_row["status"] == "missing"
+
+    # Seed complete fake Piper install.
+    repo = tmp_path / "repo_piper"
+    py_path = repo / tts_core.PIPER_PYTHON
+    py_path.parent.mkdir(parents=True)
+    py_path.write_bytes(b"py")
+    onnx_path = repo / fake_voice.onnx_relative
+    cfg_path = repo / fake_voice.config_relative
+    onnx_path.write_bytes(onnx_bytes)
+    cfg_path.write_bytes(cfg_bytes)
+
+    # 1. Complete -> ready.
+    ready_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert ready_row["status"] == "ready"
+    assert ready_row["next_step"] == "None."
+
+    hashed: list[Path] = []
+    ctx = setup_mod.SetupContext(
+        settings=settings,
+        repo_root=repo,
+        run_probes=False,
+        hasher=lambda p: (hashed.append(p), setup_mod.sha256_file(p))[1],
+    )
+    assert setup_mod._detect_piper(ctx) is not None
+    assert setup_mod._validate_piper(ctx, {"present": True}).ok
+    assert onnx_path in hashed and cfg_path in hashed
+
+    # 2. One pinned file missing -> misconfigured naming the missing file.
+    onnx_path.unlink()
+    missing_onnx_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert missing_onnx_row["status"] == "misconfigured"
+    assert "test_voice.onnx" in missing_onnx_row["next_step"]
+    assert setup_mod._detect_piper(ctx) is None
+
+    # 3. Wrong size -> misconfigured naming the file; setup skips hashing onnx on size mismatch.
+    onnx_path.write_bytes(b"short")
+    hashed.clear()
+    wrong_size_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert wrong_size_row["status"] == "misconfigured"
+    assert "test_voice.onnx" in wrong_size_row["next_step"]
+    assert setup_mod._detect_piper(ctx) is None
+    assert onnx_path not in hashed
+
+
+def test_stable_audio_status_reports_missing_and_wrong_size_pins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Stable Audio status names absent or wrong-size pins in reason and next_step."""
+    import orchestrator.service.stable_audio as sa_service
+    from orchestrator.adapters.comfyui.profiles import PinSpec
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    ckpt_data = b"tiny-sa-ckpt"
+    enc_data = b"tiny-sa-enc"
+    fake_pins = (
+        PinSpec(
+            role="checkpoint",
+            category="checkpoints",
+            file_name="stable_audio_3_medium.safetensors",
+            sha256=hashlib.sha256(ckpt_data).hexdigest(),
+            source="test:ckpt",
+            license_id="test",
+            bytes=len(ckpt_data),
+        ),
+        PinSpec(
+            role="text_encoder",
+            category="text_encoders",
+            file_name="t5gemma_b_b_ul2.safetensors",
+            sha256=hashlib.sha256(enc_data).hexdigest(),
+            source="test:enc",
+            license_id="test",
+            bytes=len(enc_data),
+        ),
+    )
+    monkeypatch.setattr(sa_service, "STABLE_AUDIO_PINS", fake_pins)
+
+    ckpt_path = tmp_path / "sa" / "stable_audio_3_medium.safetensors"
+    enc_path = tmp_path / "sa" / "t5gemma_b_b_ul2.safetensors"
+    ckpt_path.parent.mkdir(parents=True)
+    ckpt_path.write_bytes(ckpt_data)
+    enc_path.write_bytes(enc_data)
+
+    settings = _isolated_settings(
+        tmp_path,
+        stable_audio={
+            "enabled": True,
+            "required_vram_gb": 6.0,
+            "required_ram_gb": 8.0,
+            "required_disk_gb": 1.0,
+            "checkpoint_path": ckpt_path,
+            "text_encoder_path": enc_path,
+        },
+    )
+
+    ready_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=tmp_path)["stages"]
+        if row["stage"] == "stable_audio"
+    )
+    assert ready_row["status"] == "ready"
+    assert ready_row["next_step"] == "None."
+
+    # Missing text encoder
+    enc_path.unlink()
+    missing_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=tmp_path)["stages"]
+        if row["stage"] == "stable_audio"
+    )
+    assert missing_row["status"] == "misconfigured"
+    assert "t5gemma_b_b_ul2.safetensors" in missing_row["next_step"]
+
+    # Wrong size text encoder
+    enc_path.write_bytes(b"bad")
+    wrong_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=tmp_path)["stages"]
+        if row["stage"] == "stable_audio"
+    )
+    assert wrong_row["status"] == "misconfigured"
+    assert "t5gemma_b_b_ul2.safetensors" in wrong_row["next_step"]
+
+
+def test_dump_and_write_settings_toml_roundtrip_quotes_non_bare_keys(tmp_path: Path) -> None:
+    """TOML serializer emits bare keys only for [A-Za-z0-9_-]+ and quotes/escapes everything else."""
+    creds = {
+        "café": "CAFE_TOKEN",
+        "my provider": "SPACE_TOKEN",
+        "a.b": "DOT_TOKEN",
+        'q"uote\\key': "QUOTE_TOKEN",
+        "del\x7fkey": "CTRL_TOKEN",
+        "ascii_ok-1": "ASCII_TOKEN",
+    }
+    settings = _isolated_settings(tmp_path, credentials=creds)
+    toml_text = setup_mod.dump_settings_toml(settings)
+
+    assert '\n"café" = "CAFE_TOKEN"' in toml_text
+    assert '\n"my provider" = "SPACE_TOKEN"' in toml_text
+    assert '\n"a.b" = "DOT_TOKEN"' in toml_text
+    assert '\n"q\\"uote\\\\key" = "QUOTE_TOKEN"' in toml_text
+    assert '\n"del\\u007fkey" = "CTRL_TOKEN"' in toml_text
+    assert '\nascii_ok-1 = "ASCII_TOKEN"' in toml_text
+
+    parsed = tomllib.loads(toml_text)
+    assert parsed["credentials"] == creds
+
+    target = tmp_path / "cfg" / "settings.toml"
+    setup_mod.write_settings_atomically(settings, target)
+    reloaded = load_settings(target, verify_paths=False)
+    assert reloaded.credentials == creds
+
+
+def _mock_windows_junction(monkeypatch: pytest.MonkeyPatch, junction_path: Path) -> None:
+    """Mock ``os.lstat`` so ``junction_path`` carries ``IO_REPARSE_TAG_MOUNT_POINT`` while staying a dir."""
+    real_lstat = os.lstat
+    target_norm = os.path.normcase(str(junction_path))
+
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        st = real_lstat(path, *args, **kwargs)
+        if os.path.normcase(os.fspath(path)) == target_norm:
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction reparse tags")
+def test_tts_runtime_inspection_rejects_mocked_junction_component(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Windows directory junction component makes IndexTTS-2 and Piper inspection report not ready."""
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.indextts2 as indextts2_mod
+    import orchestrator.adapters.tts.piper as piper_mod
+
+    _isolate_env(monkeypatch, tmp_path)
+
+    # 1. Seed a complete fake IndexTTS-2 runtime with real typed pin entries.
+    cfg_bytes = b"cfg: 1\n"
+    gpt_bytes = b"gpt-weights"
+    pins = (
+        tts_core.IndexTTS2WeightPin(
+            path="config.yaml",
+            size=len(cfg_bytes),
+            sha256=hashlib.sha256(cfg_bytes).hexdigest(),
+            source="test:config.yaml",
+        ),
+        tts_core.IndexTTS2WeightPin(
+            path="gpt.pth",
+            size=len(gpt_bytes),
+            sha256=hashlib.sha256(gpt_bytes).hexdigest(),
+            source="test:gpt.pth",
+        ),
+    )
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_WEIGHT_PINS", pins)
+    monkeypatch.setattr(indextts2_mod, "INDEXTTS2_AUXILIARY_FILES", ())
+    monkeypatch.setattr(indextts2_mod, "sha256_file", lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+
+    it2_repo = tmp_path / "repo_it2_junc"
+    it2_py = it2_repo / tts_core.INDEXTTS2_PYTHON
+    it2_py.parent.mkdir(parents=True)
+    it2_py.write_bytes(b"py")
+    ckpt_dir = it2_repo / tts_core.INDEXTTS2_CHECKPOINTS
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
+    (ckpt_dir / "gpt.pth").write_bytes(gpt_bytes)
+
+    # 2. Seed a complete fake Piper runtime.
+    onnx_bytes = b"piper-onnx"
+    piper_cfg_bytes = b'{"sample_rate": 22050}'
+    voice = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
+        onnx_bytes=len(onnx_bytes),
+        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
+
+    piper_repo = tmp_path / "repo_piper_junc"
+    piper_py = piper_repo / tts_core.PIPER_PYTHON
+    piper_py.parent.mkdir(parents=True)
+    piper_py.write_bytes(b"py")
+    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
+    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
+
+    settings = _isolated_settings(
+        tmp_path,
+        piper={"enabled": True},
+        indextts2={
+            "enabled": True,
+            "required_vram_gb": 8.0,
+            "required_ram_gb": 12.0,
+            "required_disk_gb": 1.0,
+        },
+    )
+
+    # Sanity check: both are ready before junction mocking.
+    assert indextts2_mod.inspect_indextts2_runtime(it2_repo).complete is True
+    assert piper_mod.inspect_piper_runtime(piper_repo).complete is True
+
+    # Mock checkpoints as a Windows junction (is_symlink() remains False).
+    _mock_windows_junction(monkeypatch, ckpt_dir)
+    assert not ckpt_dir.is_symlink()
+    it2_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
+    assert it2_status.complete is False
+    it2_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=it2_repo)["stages"]
+        if row["stage"] == "indextts2"
+    )
+    assert it2_row["status"] == "misconfigured"
+    assert "junction" in it2_row["reason"].lower()
+    assert "checkpoints" in it2_row["reason"]
+    assert setup_mod._detect_indextts2(setup_mod.SetupContext(settings=settings, repo_root=it2_repo, run_probes=False)) is None
+
+    # Mock piper_env as a Windows junction.
+    piper_env_dir = piper_repo / tts_core.WORK_DIRECTORY / "piper_env"
+    _mock_windows_junction(monkeypatch, piper_env_dir)
+    assert not piper_env_dir.is_symlink()
+    piper_status = piper_mod.inspect_piper_runtime(piper_repo)
+    assert piper_status.complete is False
+    piper_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert piper_row["status"] == "misconfigured"
+    assert "junction" in piper_row["reason"].lower()
+    assert "piper_env" in piper_row["reason"]
+    assert setup_mod._detect_piper(setup_mod.SetupContext(settings=settings, repo_root=piper_repo, run_probes=False)) is None
+
+
+def test_piper_ready_with_one_complete_voice_and_partial_second_voice_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One complete verified voice makes Piper ready even if another catalog voice is partial."""
+    import orchestrator.adapters.tts.core as tts_core
+    import orchestrator.adapters.tts.piper as piper_mod
+
+    _isolate_env(monkeypatch, tmp_path)
+    _fast_doctor_io(monkeypatch)
+    monkeypatch.setenv(TOKEN_ENV, "a" * 64)
+
+    onnx_a = b"piper-voice-a-onnx"
+    cfg_a = b'{"sample_rate": 22050, "voice": "A"}'
+    onnx_b = b"piper-voice-b-onnx"
+    cfg_b = b'{"sample_rate": 22050, "voice": "B"}'
+    voice_a = tts_core.PiperVoice(
+        voice_id="voice_a",
+        gender="female",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_a).hexdigest(),
+        onnx_bytes=len(onnx_a),
+        config_sha256=hashlib.sha256(cfg_a).hexdigest(),
+        sample_rate=22050,
+    )
+    voice_b = tts_core.PiperVoice(
+        voice_id="voice_b",
+        gender="male",
+        license="CC0-1.0",
+        license_source="test",
+        reuse_scope="ok",
+        onnx_sha256=hashlib.sha256(onnx_b).hexdigest(),
+        onnx_bytes=len(onnx_b),
+        config_sha256=hashlib.sha256(cfg_b).hexdigest(),
+        sample_rate=22050,
+    )
+    monkeypatch.setattr(
+        piper_mod,
+        "load_piper_catalog",
+        lambda: {"voice_a": voice_a, "voice_b": voice_b},
+    )
+
+    repo = tmp_path / "repo_piper_partial_b"
+    py_path = repo / tts_core.PIPER_PYTHON
+    py_path.parent.mkdir(parents=True)
+    py_path.write_bytes(b"py")
+    (repo / voice_a.onnx_relative).write_bytes(onnx_a)
+    (repo / voice_a.config_relative).write_bytes(cfg_a)
+    # Stray JSON only for voice_b; voice_b.onnx is missing.
+    (repo / voice_b.config_relative).write_bytes(cfg_b)
+
+    settings = _isolated_settings(tmp_path, piper={"enabled": True})
+
+    # Status must be ready (not misconfigured) with a warning naming voice_b.
+    monkeypatch.setattr(piper_mod, "sha256_file", lambda _p: (_ for _ in ()).throw(AssertionError("no hash in status")))
+    rt_status = piper_mod.inspect_piper_runtime(repo)
+    assert rt_status.complete is True
+    assert rt_status.valid_voices == ("voice_a",)
+    assert any("voice_b" in item for item in rt_status.voice_issues)
+
+    ready_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert ready_row["status"] == "ready"
+    assert "warning" in ready_row["reason"].lower()
+    assert "voice_b" in ready_row["reason"]
+    assert "warning" in ready_row["next_step"].lower()
+    assert "voice_b" in ready_row["next_step"]
+
+    # Detection, validation, and run_setup treat Piper as ready and surface the warning.
+    ctx = setup_mod.SetupContext(
+        settings=settings,
+        repo_root=repo,
+        run_probes=False,
+        hasher=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
+    )
+    candidate = setup_mod._detect_piper(ctx)
+    assert candidate is not None
+    assert "voice_b" in candidate.summary
+    validation = setup_mod._validate_piper(ctx, {"present": True})
+    assert validation.ok is True
+    assert "voice_b" in validation.message
+
+    target = tmp_path / "cfg" / "settings.toml"
+    _code, summary = setup_mod.run_setup(
+        settings_path=target,
+        project_root=tmp_path / "proj",
+        non_interactive=True,
+        accept_found=True,
+        repo_root=repo,
+        run_probes=False,
+        hasher=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
+    )
+    piper_summary = next(row for row in summary["stages"] if row["stage"] == "piper")
+    assert piper_summary["status"] == "ready"
+    assert "voice_b" in piper_summary["detail"]
+    assert "voice_b" in piper_summary["next_action"]
+
+    # Nothing complete -> not ready (misconfigured).
+    (repo / voice_a.onnx_relative).unlink()
+    not_ready_status = piper_mod.inspect_piper_runtime(repo)
+    assert not_ready_status.complete is False
+    assert not_ready_status.valid_voices == ()
+    not_ready_row = next(
+        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
+        if row["stage"] == "piper"
+    )
+    assert not_ready_row["status"] == "misconfigured"
+    assert setup_mod._detect_piper(ctx) is None
+    assert setup_mod._validate_piper(ctx, {"present": True}).ok is False

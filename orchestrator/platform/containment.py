@@ -447,6 +447,16 @@ def is_symlink_or_junction(path: Path) -> bool:
     return False
 
 
+def find_symlink_or_junction_component(root: Path, relative: str) -> Path | None:
+    """Return the first path component of ``relative`` below ``root`` that is a symlink or junction."""
+    current = root
+    for component in _split_relative(relative):
+        current = current / component
+        if is_symlink_or_junction(current):
+            return current
+    return None
+
+
 def ensure_root_directory(
     root: Path | str, *, use_windows_share_delete_reads: bool = False
 ) -> ProjectRoot:
