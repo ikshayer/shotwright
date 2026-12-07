@@ -30,7 +30,11 @@ def job_record_lock(
     *,
     blocking: bool = True,
 ) -> Iterator[None]:
-    """Serialize every writer and recovery decision for one job across processes."""
+    """Serialize writers and recovery decisions for one job across processes.
+
+    Lock order with the runner condition is per-job OS lock first. Never acquire
+    this lock while holding the runner condition.
+    """
     root.make_dir(JOB_DIRECTORY)
     lock_path = root.resolve(f"{JOB_DIRECTORY}/{job_id}.lock")
     with _ProcessLock(lock_path, blocking=blocking):

@@ -15,7 +15,7 @@ import psutil
 import pytest
 
 from orchestrator.domain.base import ShotStatus
-from orchestrator.domain.entities import GenerationRun, Job, Project, Shot
+from orchestrator.domain.entities import Episode, GenerationRun, Job, Project, Shot
 from orchestrator.domain.state import TransitionContext, check_transition
 from orchestrator.jobs.journal import append_job, read_job
 from orchestrator.jobs.runtime_ownership import RUNTIME_OWNER_FILE
@@ -451,10 +451,299 @@ def test_cancel_refuses_nonterminal_job_owned_by_another_process(
         if owner_status == "dead":
             assert "reconcile_jobs" in message
         elif owner_status == "ambiguous":
-            assert "force_recover_job" in message
+            assert "recorded owner identity" in message
+            assert "force_recover_job is limited" in message
+            assert "cancel through the owning process or wait" in message
         else:
             assert "cancel through the process that owns the job" in message
         assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
+    finally:
+        env.runner.close()
+
+
+def test_cancel_queued_job_does_not_deadlock_with_reconciliation_lock_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reconciling writer may hold the job lock while cancellation journals."""
+    from contextlib import contextmanager
+
+    from orchestrator.jobs import journal
+    from orchestrator.service import runner as runner_module
+
+    env = _environment(tmp_path)
+    # Stop the real dispatcher so this test controls the queued state precisely.
+    with env.runner._condition:
+        env.runner._closed = True
+        env.runner._condition.notify_all()
+    env.runner._worker.join(timeout=2)
+    assert not env.runner._worker.is_alive()
+
+    job = Job(
+        job_id="lock-order-cancel",
+        type=AdapterKind.SCENE.value,
+        owner_pid=env.runner.owner_pid,
+        owner_create_time=env.runner.owner_create_time,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="queued",
+    )
+    request = _scene_request()
+    _journal_job(env.root, job, request)
+    with env.runner._condition:
+        env.runner._pending.append(("p1", request, job))
+
+    reconcile_has_job_lock = threading.Event()
+    reconcile_waiting_for_condition = threading.Event()
+    allow_reconcile_condition = threading.Event()
+    cancel_entered_append = threading.Event()
+    real_job_record_lock = journal.job_record_lock
+    real_append_job = runner_module.append_job
+
+    @contextmanager
+    def observed_job_record_lock(root, job_id, **kwargs):
+        with real_job_record_lock(root, job_id, **kwargs):
+            if threading.current_thread().name == "reconciler":
+                reconcile_has_job_lock.set()
+            yield
+
+    class GatedCondition:
+        def __init__(self) -> None:
+            self._condition = threading.Condition()
+
+        def __enter__(self):
+            if threading.current_thread().name == "reconciler":
+                reconcile_waiting_for_condition.set()
+                assert allow_reconcile_condition.wait(timeout=5)
+            self._condition.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            self._condition.release()
+
+        def wait(self, timeout=None):
+            return self._condition.wait(timeout)
+
+        def notify_all(self):
+            return self._condition.notify_all()
+
+    def observed_append_job(root, current_job, **kwargs):
+        if threading.current_thread().name == "canceller":
+            cancel_entered_append.set()
+        return real_append_job(root, current_job, **kwargs)
+
+    monkeypatch.setattr(runner_module, "job_record_lock", observed_job_record_lock)
+    monkeypatch.setattr(runner_module, "append_job", observed_append_job)
+    env.runner._condition = GatedCondition()
+
+    reconcile_thread = threading.Thread(
+        target=lambda: env.runner.reconcile_project("p1", store=env.store),
+        name="reconciler",
+        daemon=True,
+    )
+    cancel_results: list[Job] = []
+    cancel_errors: list[BaseException] = []
+
+    def cancel_job() -> None:
+        try:
+            cancel_results.append(env.runner.cancel("p1", job.job_id))
+        except BaseException as exc:  # captured so the main thread can assert it
+            cancel_errors.append(exc)
+
+    cancel_thread = threading.Thread(target=cancel_job, name="canceller", daemon=True)
+    reconcile_thread.start()
+    assert reconcile_has_job_lock.wait(timeout=2)
+    assert reconcile_waiting_for_condition.wait(timeout=2)
+    cancel_thread.start()
+    try:
+        assert cancel_entered_append.wait(timeout=2)
+    finally:
+        # On the broken order, cancel is holding the condition while waiting for the
+        # reconciler's OS lock; on the fixed order, it is waiting with no condition held.
+        allow_reconcile_condition.set()
+    reconcile_thread.join(timeout=3)
+    cancel_thread.join(timeout=3)
+    assert not reconcile_thread.is_alive(), "reconciliation deadlocked with cancel"
+    assert not cancel_thread.is_alive(), "cancel deadlocked with reconciliation"
+    assert not cancel_errors
+    assert cancel_results and cancel_results[0].state == "cancelled"
+    assert read_job(env.root, job.job_id)["state"] == "cancelled"
+
+    with env.runner._condition:
+        env.runner._pending.clear()
+        env.runner._cancelled.clear()
+    env.runner.close()
+
+
+def test_submission_racing_shutdown_is_journalled_cancelled_before_error(
+    tmp_path: Path,
+) -> None:
+    env = _environment(tmp_path)
+    env.store.save(
+        Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
+        expected_version=0,
+    )
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5))
+
+    preflight_entered = threading.Event()
+    release_preflight = threading.Event()
+
+    class Queue:
+        def preflight(self, _job: Job) -> None:
+            preflight_entered.set()
+            assert release_preflight.wait(timeout=3)
+
+        def preflight_cpu(self, job: Job) -> None:
+            self.preflight(job)
+
+    env.runner.queue_for = lambda _project_id: Queue()
+    request = AdapterRequest(
+        kind=AdapterKind.SCENE,
+        payload={},
+        record_id="s1",
+        record_version=1,
+        episode_id="ep1",
+    )
+    results: list[Job] = []
+    errors: list[BaseException] = []
+
+    def submit_job() -> None:
+        try:
+            results.append(env.runner.submit("p1", request))
+        except BaseException as exc:  # captured for assertions in the main thread
+            errors.append(exc)
+
+    submit_thread = threading.Thread(target=submit_job, name="shutdown-submit", daemon=True)
+    submit_thread.start()
+    try:
+        assert preflight_entered.wait(timeout=3)
+        with env.runner._condition:
+            env.runner._closing = True
+        release_preflight.set()
+        submit_thread.join(timeout=3)
+        assert not submit_thread.is_alive()
+        assert not results
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert "submission was cancelled" in str(errors[0])
+
+        job_paths = list(env.root.resolve("state/jobs").glob("*.jsonl"))
+        assert len(job_paths) == 1
+        job_record = read_job(env.root, job_paths[0].stem)
+        assert job_record is not None
+        assert job_record["state"] == "cancelled"
+        assert job_record["error_kind"] == "cancelled"
+    finally:
+        release_preflight.set()
+        submit_thread.join(timeout=3)
+        env.runner.close()
+
+
+def test_force_recovery_refuses_recorded_ambiguous_owner_without_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="ambiguous-recorded-owner",
+        type=AdapterKind.SCENE.value,
+        owner_pid=81234,
+        owner_create_time=123.5,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="ambiguous-scene-run",
+        state="running",
+    )
+    _journal_job(env.root, job, _scene_request())
+    journal_path = env.root.resolve(f"state/jobs/{job.job_id}.jsonl")
+    before = journal_path.read_bytes()
+    monkeypatch.setattr(
+        "orchestrator.service.runner.process_identity_status",
+        lambda _pid, _created: "ambiguous",
+    )
+    try:
+        with pytest.raises(VersionConflict, match="recorded owner identity"):
+            env.runner.force_recover_job(
+                "p1", job.job_id, confirm_owner_stopped=True,
+            )
+        assert journal_path.read_bytes() == before
+        assert read_job(env.root, job.job_id)["state"] == "running"
+        report = env.runner.reconcile_project("p1", store=env.store)
+        hint = report["protected_jobs"][0]["recovery_hint"]
+        assert "force_recover_job" in hint
+        assert "recorded owner identity" in hint
+        assert "Cancel through the owning process or wait" in hint
+        assert journal_path.read_bytes() == before
+    finally:
+        env.runner.close()
+
+
+def test_cancel_reports_untracked_self_recovery_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="self-recovery-failure-cancel",
+        type=AdapterKind.SCENE.value,
+        owner_pid=env.runner.owner_pid,
+        owner_create_time=env.runner.owner_create_time,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="scene-run",
+        state="running",
+    )
+    _journal_job(env.root, job, _scene_request())
+
+    def fail_recovery(*_args, **_kwargs) -> None:
+        raise OSError("temporary terminal receipt write failure")
+
+    monkeypatch.setattr(env.runner, "_persist_recovered_terminal", fail_recovery)
+    try:
+        with pytest.raises(VersionConflict, match="temporary terminal receipt write failure"):
+            env.runner.cancel("p1", job.job_id)
+        assert read_job(env.root, job.job_id)["state"] == "running"
+    finally:
+        env.runner.close()
+
+
+def test_force_recovery_returns_recovery_failure_message_separately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="legacy-force-recovery-failure",
+        type=AdapterKind.SCENE.value,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="legacy-scene-run",
+        state="running",
+    )
+    record = job.model_dump(mode="json")
+    record.pop("owner_pid")
+    record.pop("owner_create_time")
+    env.root.append_line(
+        f"state/jobs/{job.job_id}.jsonl",
+        json.dumps(record, sort_keys=True),
+    )
+    _write_recovery_request(env.root, job.job_id, _scene_request())
+
+    def fail_recovery(*_args, **_kwargs) -> None:
+        raise OSError("temporary terminal receipt write failure")
+
+    monkeypatch.setattr(env.runner, "_persist_recovered_terminal", fail_recovery)
+    try:
+        result = env.runner.force_recover_job(
+            "p1", job.job_id, confirm_owner_stopped=True,
+        )
+        assert result["recovery_status"] == "recovery_failed"
+        assert result["message"] == (
+            "terminal recovery hook failed: OSError: temporary terminal receipt write failure"
+        )
+        assert "error_message" not in result
+        assert read_job(env.root, job.job_id)["state"] == "running"
     finally:
         env.runner.close()
 
@@ -821,6 +1110,8 @@ def test_force_recovery_fails_legacy_job_without_inventing_receipts(tmp_path: Pa
         assert "no receipts could be replayed" in recovered["error_message"]
         assert result["receipts_replayed"] is False
         assert result["state"] == "failed"
+        assert result["error_message"] == recovered["error_message"]
+        assert "message" not in result
         assert not env.root.resolve("audio_reviews").exists()
         assert not env.root.resolve("generations").exists()
     finally:
@@ -841,7 +1132,7 @@ def test_force_recovery_refuses_a_provably_alive_owner_without_writing(tmp_path:
     _journal_job(env.root, job)
     before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
     try:
-        with pytest.raises(VersionConflict, match="owner process is alive"):
+        with pytest.raises(VersionConflict, match="recorded owner identity that is alive"):
             env.runner.force_recover_job(
                 "p1", job.job_id, confirm_owner_stopped=True,
             )
@@ -930,7 +1221,7 @@ def test_force_recovery_refuses_a_held_job_lock_without_writing(tmp_path: Path) 
     try:
         assert process.stdout is not None
         assert process.stdout.readline().strip() == "locked"
-        with pytest.raises(VersionConflict, match="job record lock is held"):
+        with pytest.raises(VersionConflict, match="journal write is in progress"):
             env.runner.force_recover_job(
                 "p1", job.job_id, confirm_owner_stopped=True,
             )

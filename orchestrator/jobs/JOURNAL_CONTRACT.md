@@ -349,10 +349,14 @@ receipt.
 
 `JobRunner.cancel` changes the journal only for a job pending or active in that runner.
 For a nonterminal job absent from both sets, it checks the recorded `owner_pid` and
-`owner_create_time` and writes nothing. An alive or ambiguous owner produces HTTP 409 with
-the owning PID and an instruction to cancel through that process. A dead owner produces
-HTTP 409 and an instruction to run `reconcile_jobs`, which persists recovery receipts
-before marking the job failed.
+`owner_create_time` and writes nothing. An alive or ambiguous owner with both identity
+fields recorded produces HTTP 409 with the owning PID and an instruction to cancel through
+that process or wait. A job without a complete owner identity may be force-recovered only
+after the creator confirms that the owner stopped; that confirmation is the only evidence.
+A dead recorded owner produces HTTP 409 and an instruction to run `reconcile_jobs`, which
+persists recovery receipts before marking the job failed. If recovery for an untracked
+self-owned job fails, cancel returns HTTP 409 with the failure message and leaves the job
+nonterminal.
 
 Active cancellation follows the same ordering. `JobRunner.cancel` records the in-memory
 cancellation request but does not append a terminal snapshot for any active job. The
@@ -405,12 +409,17 @@ from both reconciliation and cancellation. Dispatch also changes pending to acti
 that same condition.
 
 Jobs with missing or otherwise ambiguous owner identity remain protected automatically.
-Their only recovery is the creator-only, one-job `force_recover_job` operation, which
-requires `confirm_owner_stopped: true`. It refuses terminal jobs, a provably live owner,
-jobs pending/active/finalizing/submitting in this runner, and a per-job lock that cannot
-be acquired immediately; refusals write no journal or receipts. After acquiring the lock
-without waiting it re-reads the job and owner identity, then uses the same recovery path.
-If the legacy job has no saved recovery request, it records that no receipts could be
-replayed and still journals the job failed; it never invents receipts. Malformed or
-unreadable saved requests and hook failures keep the job nonterminal and are reported for
+The creator-only, one-job `force_recover_job` operation accepts only legacy jobs where
+`owner_pid` or `owner_create_time` is missing, and requires
+`confirm_owner_stopped: true`. For these legacy jobs, the creator's confirmation is the
+only evidence that the owner stopped. The per-job OS lock only prevents recovery from
+overlapping a journal write; a free lock does not prove that a worker stopped. Jobs with
+both owner fields recorded are refused even when the process API cannot verify liveness. A
+dead recorded owner must be handled by `reconcile_jobs`; a live or ambiguous recorded
+owner must be cancelled through its process or left alone. Force recovery also refuses
+terminal jobs and jobs pending/active/finalizing/submitting in this runner. It takes the
+per-job lock without waiting, re-reads the job and owner identity, then uses the same
+recovery path. If the legacy job has no saved recovery request, it records that no receipts
+could be replayed and still journals the job failed; it never invents receipts. Malformed
+or unreadable saved requests and hook failures keep the job nonterminal and are reported for
 retry. Reconciliation's automatic protection for ambiguous owners is unchanged.

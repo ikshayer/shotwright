@@ -100,7 +100,7 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 | `resume_invalidations` | `POST /projects/{project_id}/invalidations/resume` | `{}` (extra forbidden) | `{"resumed": [cascade_id, ...]}` |
 | `revise_camera_profile` | `POST /projects/{project_id}/camera-profiles/{camera_id}/revise` | `{camera_profile, expected_version}` (extra forbidden) | `{"camera_profile": ..., "invalidated": [shot_id, ...]}` |
 | `cancel_job` | `POST /projects/{project_id}/jobs/{job_id}/cancel` | `{}` (extra forbidden) | `{"job_id", "state", "cancellation_requested": true}` |
-| `force_recover_job` | `POST /projects/{project_id}/jobs/{job_id}/force-recover` | `{confirm_owner_stopped: true}` (extra forbidden) | `{"job_id", "state", "recovery_status", "receipts_replayed", "error_message"}` |
+| `force_recover_job` | `POST /projects/{project_id}/jobs/{job_id}/force-recover` | `{confirm_owner_stopped: true}` (extra forbidden) | `{"job_id", "state", "recovery_status", "receipts_replayed", "error_message"}` on recovery; `{"job_id", "state", "recovery_status": "recovery_failed", "receipts_replayed", "message"}` on recovery failure |
 
 - `revise_camera_profile` requires `camera_profile.camera_id` to equal the path (the
   existing path-mismatch 400), and calls `service.dependencies.revise_camera_profile`,
@@ -112,21 +112,32 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
   `_pending`, `_active`, `_finalizing` and `_submitting` sets, an exact self-owner identity
   is recovered through the saved request and returned as `failed`. A live owner belonging
   to another process returns HTTP 409 and instructs the caller to cancel through that
-  process; a dead owner returns HTTP 409 and instructs the caller to run `reconcile_jobs`;
-  an ambiguous owner returns HTTP 409 and points to `force_recover_job`. Submission holds
-  a condition-protected reservation from before its first journal write until enqueue, so
-  cancellation and reconciliation cannot mistake the submit/enqueue window for lost work.
+  process; a dead recorded owner returns HTTP 409 and instructs the caller to run
+  `reconcile_jobs`. An ambiguous recorded owner returns HTTP 409 and instructs the caller
+  to cancel through its process or wait; it cannot be force-recovered. A job without a
+  complete owner identity may use `force_recover_job` only with the creator's confirmation
+  that the owner stopped, and that confirmation is the only evidence. If self-owner
+  recovery fails, cancel returns HTTP 409 with the recovery failure message and leaves the
+  job nonterminal for retry. Submission holds a condition-protected reservation from before
+  its first journal write until enqueue, so cancellation and reconciliation cannot mistake
+  the submit/enqueue window for lost work.
 - `force_recover_job` is creator-only and is never part of automatic reconciliation. It
-  recovers one named job only after the required `confirm_owner_stopped: true` confirmation.
-  It returns 409 without writing when the job is terminal, its owner is provably alive, it
-  is pending/active/finalizing/submitting in this runner, or its per-job OS lock is held.
-  Otherwise it acquires that lock without waiting, re-reads the job and uses reconciliation's
-  single-job recovery path. Saved receipts and hooks are replayed from the saved recovery
-  request. A legacy job without one is journalled failed with a message that no receipts
-  could be replayed; no receipt is fabricated. Recovery-hook failures keep it nonterminal
-  and are reported under the existing `recovery_failed` rules. The operation uses the
-  existing `creator_only` route flag, so the HTTP request needs the loopback token, the
-  CLI is available to the creator, and MCP omits it unless
+  recovers only a named nonterminal legacy job whose `owner_pid` or `owner_create_time`
+  is missing. The creator's `confirm_owner_stopped: true` confirmation is the only
+  evidence that the owner stopped; a free per-job OS lock proves nothing about the owner and
+  is retained only to guard against a journal write in progress. Jobs with both owner fields
+  recorded are refused with HTTP 409 even when liveness is ambiguous; a dead recorded owner
+  must go through `reconcile_jobs`, while a live or ambiguous recorded owner must be
+  cancelled through that process or left alone. It also returns 409 without writing when
+  the job is terminal or pending/active/finalizing/submitting in this runner. Otherwise it
+  acquires the lock without waiting, re-reads the job, and uses reconciliation's single-job
+  recovery path. Saved receipts and hooks are replayed from the saved recovery request. A
+  legacy job without one is journalled failed with a message that no receipts could be
+  replayed; no receipt is fabricated. Recovery-hook failures keep it nonterminal and return
+  `recovery_status: "recovery_failed"` with the failure under `message`, separate from
+  the successful recovery's `error_message`. The operation uses the existing
+  `creator_only` route flag, so the HTTP request needs the loopback token, the CLI is
+  available to the creator, and MCP omits it unless
   `approvals.agent_may_approve=true`. `cancel_h3_candidate` stays as it is.
 
 ## R6 — Reading outputs back

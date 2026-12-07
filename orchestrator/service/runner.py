@@ -292,8 +292,12 @@ class JobRunner:
         self.store_for, self.settings = store_for, settings
         self.queue_for, self.adapters, self.clock = queue_for, adapters, clock
         self.owner_pid, self.owner_create_time = current_process_identity()
+        # Lock order: a per-job OS lock is acquired before this condition. Never take
+        # a job lock or write a journal while holding the condition; lock-free read_job
+        # snapshots are allowed here.
         self._condition = threading.Condition()
         self._pending: deque[tuple[str, AdapterRequest, Job]] = deque()
+        # Also reserves a queued cancellation while its terminal snapshot is written.
         self._submitting: set[tuple[str, str]] = set()
         self._cancelled: set[tuple[str, str]] = set()
         #: Jobs whose result is being registered; a cancel no longer applies to them.
@@ -352,7 +356,8 @@ class JobRunner:
 
         if forced:
             message = (
-                "job was force-recovered by the operator after confirming that its owner stopped"
+                "job was force-recovered by the operator after the creator confirmed its "
+                "owner had stopped; for a legacy job, that confirmation is the only evidence"
             )
         elif owner_status == "untracked_self":
             message = (
@@ -532,9 +537,18 @@ class JobRunner:
                                 "submitting" if submission_reserved else "tracked"
                             )
                         if owner_state == "ambiguous":
-                            protected["recovery_hint"] = (
-                                "Use creator-only force_recover_job after confirming that the owner stopped."
-                            )
+                            if owner_pid is None or owner_create_time is None:
+                                protected["recovery_hint"] = (
+                                    "This legacy job has no complete owner identity. Only the "
+                                    "creator's confirmation that its owner stopped permits "
+                                    "force_recover_job; that confirmation is the only evidence."
+                                )
+                            else:
+                                protected["recovery_hint"] = (
+                                    "The recorded owner identity is ambiguous. Cancel through "
+                                    "the owning process or wait; force_recover_job only accepts "
+                                    "legacy jobs without a complete owner identity."
+                                )
                         report["protected_jobs"].append(protected)
                         _LOGGER.warning("leaving job %s %s during reconciliation: %s",
                                         job.job_id, job.state, reason)
@@ -804,13 +818,26 @@ class JobRunner:
                 if self._closing or self._closed:
                     job.state = "cancelled"
                     job.error_kind = JobErrorKind.CANCELLED.value
-                    append_job(root, job)
-                    raise RuntimeError("job runner is shutting down; submission was cancelled")
-                self._pending.append((project_id, request, job))
-                self._condition.notify_all()
-            finally:
+                    self._cancelled.add(submission_key)
+                    shutdown_cancelled = True
+                else:
+                    self._pending.append((project_id, request, job))
+                    self._submitting.discard(submission_key)
+                    self._condition.notify_all()
+                    shutdown_cancelled = False
+            except BaseException:
                 self._submitting.discard(submission_key)
                 self._condition.notify_all()
+                raise
+        if shutdown_cancelled:
+            try:
+                append_job(root, job)
+            finally:
+                with self._condition:
+                    self._submitting.discard(submission_key)
+                    self._cancelled.discard(submission_key)
+                    self._condition.notify_all()
+            raise RuntimeError("job runner is shutting down; submission was cancelled")
         return job
 
     def cancel(
@@ -825,6 +852,7 @@ class JobRunner:
         key = (project_id, job_id)
         wait_for_adapter_stop = False
         recover_untracked_self = False
+        journal_queued_cancel = False
         # Use the same lock the worker holds while it decides whether to publish
         # a completed result or process a cancellation.
         with self._condition:
@@ -862,11 +890,21 @@ class JobRunner:
                                 "marked failed."
                             )
                         elif owner_status == "ambiguous":
-                            message = (
-                                f"Job {job_id!r} has an ambiguous owner identity for PID "
-                                f"{job.owner_pid!r}; after confirming that the owner stopped, "
-                                "use creator-only force_recover_job."
-                            )
+                            if job.owner_pid is None or job.owner_create_time is None:
+                                message = (
+                                    f"Job {job_id!r} has no complete recorded owner identity; "
+                                    "only the creator's confirmation that the owner stopped "
+                                    "permits force_recover_job for this legacy job. That "
+                                    "confirmation is the only evidence."
+                                )
+                            else:
+                                message = (
+                                    f"Job {job_id!r} has a recorded owner identity for PID "
+                                    f"{job.owner_pid!r} that cannot be verified; cancel through "
+                                    "the owning process or wait. "
+                                    "force_recover_job is limited to legacy jobs without a "
+                                    "complete owner identity."
+                                )
                         else:
                             message = (
                                 f"Job {job_id!r} is owned by process PID {job.owner_pid!r} "
@@ -898,9 +936,20 @@ class JobRunner:
                             # Other queued jobs have not started work and owe no receipt.
                             job.state = "cancelled"
                             job.error_kind = JobErrorKind.CANCELLED.value
-                            append_job(root, job)
+                            # Keep reconciliation and a second cancel from mistaking the
+                            # job for lost work while its terminal snapshot is appended.
+                            self._submitting.add(key)
+                            journal_queued_cancel = True
                         # A pending audio review still writes its project report. Its
                         # dispatcher path journals cancelled only after that hook runs.
+                    if not journal_queued_cancel:
+                        self._condition.notify_all()
+        if journal_queued_cancel:
+            try:
+                append_job(root, job)
+            finally:
+                with self._condition:
+                    self._submitting.discard(key)
                     self._condition.notify_all()
         if recover_untracked_self:
             with job_record_lock(root, job_id):
@@ -912,6 +961,12 @@ class JobRunner:
                 outcome = self._recover_job_locked(
                     store, job, owner_status="untracked_self",
                 )
+                if outcome["status"] == "recovery_failed":
+                    raise self._job_owner_conflict(
+                        outcome["job"],
+                        f"job recovery failed and the job remains nonterminal: "
+                        f"{outcome['message']}. Retry cancellation after addressing the failure.",
+                    )
                 return outcome["job"]
         if wait_for_adapter_stop:
             deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
@@ -934,7 +989,7 @@ class JobRunner:
         *,
         confirm_owner_stopped: bool,
     ) -> dict[str, Any]:
-        """Recover one ambiguous-owner job after explicit operator confirmation."""
+        """Recover one legacy job after explicit creator confirmation."""
         if confirm_owner_stopped is not True:
             raise ValueError("confirm_owner_stopped must be true")
         store = self.store_for(project_id)
@@ -953,13 +1008,24 @@ class JobRunner:
                     "job is pending, active, finalizing, or being submitted in this runner",
                 )
 
-        owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
-        owner_is_self = (
-            job.owner_pid == self.owner_pid
-            and job.owner_create_time == self.owner_create_time
-        )
-        if owner_state == "alive" or owner_is_self:
-            raise self._job_owner_conflict(job, "job owner process is alive; force recovery refused")
+        if job.owner_pid is not None and job.owner_create_time is not None:
+            owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
+            if owner_state == "dead":
+                message = (
+                    "job has a recorded owner identity; run reconcile_jobs to recover a "
+                    "provably dead owner. force_recover_job only accepts legacy jobs without "
+                    "a complete owner identity"
+                )
+            else:
+                state_message = (
+                    "alive" if owner_state == "alive" else "ambiguous or unverifiable"
+                )
+                message = (
+                    f"job has a recorded owner identity that is {state_message}; cancel through the "
+                    "owning process or wait. force_recover_job only accepts legacy jobs "
+                    "without a complete owner identity"
+                )
+            raise self._job_owner_conflict(job, message)
 
         try:
             with job_record_lock(root, job_id, blocking=False):
@@ -975,21 +1041,18 @@ class JobRunner:
                 job = Job.model_validate(latest)
                 if job.state in {"completed", "failed", "cancelled"}:
                     raise self._job_owner_conflict(job, "terminal jobs cannot be force-recovered")
-                owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
-                owner_is_self = (
-                    job.owner_pid == self.owner_pid
-                    and job.owner_create_time == self.owner_create_time
-                )
-                if owner_state == "alive" or owner_is_self:
+                if job.owner_pid is not None and job.owner_create_time is not None:
                     raise self._job_owner_conflict(
-                        job, "job owner process is alive; force recovery refused",
+                        job,
+                        "job now has a recorded owner identity; force_recover_job only accepts "
+                        "legacy jobs without a complete owner identity",
                     )
                 outcome = self._recover_job_locked(
-                    store, job, owner_status=owner_state, forced=True,
+                    store, job, owner_status="legacy_owner_identity_missing", forced=True,
                 )
         except ProcessLockBusy as exc:
             conflict = self._job_owner_conflict(
-                job, "job record lock is held by another process; force recovery refused",
+                job, "a journal write is in progress for this job; retry after it completes",
             )
             conflict.__cause__ = exc
             raise conflict from exc
@@ -999,13 +1062,17 @@ class JobRunner:
                 outcome["job"], "terminal jobs cannot be force-recovered",
             )
         recovered = outcome["job"]
-        return {
+        response = {
             "job_id": recovered.job_id,
             "state": recovered.state,
             "recovery_status": outcome["status"],
             "receipts_replayed": outcome["receipts_replayed"],
-            "error_message": recovered.error_message,
         }
+        if outcome["status"] == "recovery_failed":
+            response["message"] = outcome["message"]
+        else:
+            response["error_message"] = recovered.error_message
+        return response
 
     def drain(self) -> None:
         with self._condition:
