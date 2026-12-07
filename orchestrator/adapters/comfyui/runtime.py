@@ -202,6 +202,12 @@ class OwnedComfyWorker(ComfyWorkerControl):
             return self._child.pid if self._child is not None and self._child.poll() is None else None
 
     @property
+    def has_unconfirmed_process_tree(self) -> bool:
+        """Whether an owned child or captured descendant still needs a stop confirmation."""
+        with self._lock:
+            return self._child is not None or bool(self._known_descendants)
+
+    @property
     def endpoint_verified(self) -> bool:
         return self._endpoint_verified and self.child_pid is not None
 
@@ -470,7 +476,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                 callback.join(timeout=5)
                 if callback.is_alive():
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI queue callback remained active; lease retained")
-        if self.child_pid is None:
+        if not self.has_unconfirmed_process_tree:
             return
         if not self._endpoint_verified:
             if not self.terminate(interrupt=False):
@@ -523,9 +529,8 @@ class OwnedComfyWorker(ComfyWorkerControl):
     def _stop_child(self) -> bool:
         with self._lock:
             child = self._child
-        stopped = child is None or kill_process_tree(
-            child, known_descendants=self._known_descendants,
-        )
+            had_owned_tree = child is not None or bool(self._known_descendants)
+        stopped = kill_process_tree(child, known_descendants=self._known_descendants)
         if stopped and self._log_stream is not None:
             self._log_stream.close()
             self._log_stream = None
@@ -534,7 +539,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
             # Forget the exited child so a later close() or respawn() does not report the
             # same stop again: by then a TRELLIS runtime, and its marker, may be gone.
             transitioned = False
-            if child is not None:
+            if had_owned_tree:
                 with self._lock:
                     if self._child is child:
                         self._child = None

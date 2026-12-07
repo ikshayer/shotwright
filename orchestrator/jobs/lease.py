@@ -190,14 +190,19 @@ class ComfyWorkerControl:
 
 #: msvcrt.locking reports a byte range held by another handle as EACCES or EDEADLOCK.
 _LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLOCK})
+_LOCK_NONBLOCKING_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
 _LOCK_OPEN_RETRY_SECONDS = 5.0
+
+
+class ProcessLockBusy(RuntimeError):
+    """The process lock is held and the caller requested a nonblocking attempt."""
 
 
 class _ProcessLock:
     """Cross-process lock using the OS byte-range lock APIs."""
 
-    def __init__(self, path: Path) -> None:
-        self._path = path
+    def __init__(self, path: Path, *, blocking: bool = True) -> None:
+        self._path, self._blocking = path, blocking
         self._handle = None
 
     def __enter__(self) -> Self:
@@ -210,6 +215,8 @@ class _ProcessLock:
             try:
                 handle = open(self._path, "a+b")
             except PermissionError:
+                if not self._blocking:
+                    raise ProcessLockBusy(f"process lock is unavailable: {self._path}")
                 if time.monotonic() >= open_deadline:
                     raise
                 time.sleep(0.005)
@@ -228,9 +235,12 @@ class _ProcessLock:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    operation = fcntl.LOCK_EX if self._blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                    fcntl.flock(handle.fileno(), operation)
             except OSError as exc:
                 handle.close()
+                if not self._blocking and exc.errno in _LOCK_NONBLOCKING_ERRNOS:
+                    raise ProcessLockBusy(f"process lock is held: {self._path}") from exc
                 if os.name != "nt" or exc.errno not in _LOCK_CONTENTION_ERRNOS:
                     raise
                 time.sleep(0.005)

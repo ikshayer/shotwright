@@ -417,7 +417,7 @@ def test_dead_shot_job_does_not_protect_shot_for_live_tts_sidecar(
         env.runner.close()
 
 
-@pytest.mark.parametrize("owner_status", ["alive", "dead"])
+@pytest.mark.parametrize("owner_status", ["alive", "dead", "ambiguous"])
 def test_cancel_refuses_nonterminal_job_owned_by_another_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -450,6 +450,8 @@ def test_cancel_refuses_nonterminal_job_owned_by_another_process(
         assert str(owner_pid) in message
         if owner_status == "dead":
             assert "reconcile_jobs" in message
+        elif owner_status == "ambiguous":
+            assert "force_recover_job" in message
         else:
             assert "cancel through the process that owns the job" in message
         assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
@@ -567,10 +569,12 @@ def test_cancel_pending_audio_review_writes_report_before_terminal_snapshot(
         env.runner.close()
 
 
+@pytest.mark.parametrize("recovery_method", ["reconcile", "cancel"])
 def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    recovery_method: str,
 ) -> None:
     from orchestrator.service import runner as runner_module
 
@@ -687,10 +691,255 @@ def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
         assert failed_record is not None and failed_record["state"] == "queued"
         assert failed_job_id in caplog.text
         assert "could not persist cancelled pending job" in caplog.text
+        if recovery_method == "reconcile":
+            recovered = env.runner.reconcile_project("p1", store=env.store)
+            assert recovered["failed_jobs"][0]["job_id"] == failed_job_id
+            assert recovered["failed_jobs"][0]["owner_status"] == "untracked_self"
+        else:
+            recovered_job = env.runner.cancel("p1", failed_job_id)
+            assert recovered_job.state == "failed"
+        final_record = read_job(env.root, failed_job_id)
+        assert final_record is not None and final_record["state"] == "failed"
+        audio_report = json.loads(env.root.read_text(
+            "audio_reviews/failed-journal-review.json", encoding="utf-8",
+        ))
+        assert audio_report["status"] == "cancelled"
     finally:
         with env.runner._condition:
             env.runner._pending.clear()
             env.runner._condition.notify_all()
+        env.runner.close()
+
+
+def test_submission_reservation_closes_journal_to_enqueue_reconciliation_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.service import runner as runner_module
+
+    env = _environment(tmp_path)
+
+    class Queue:
+        def preflight(self, _job: Job) -> None:
+            pass
+
+    env.runner.queue_for = lambda _project_id: Queue()
+    request = AdapterRequest(
+        kind=AdapterKind.AUDIO_REVIEW,
+        payload={"audio_review_id": "submit-window-review", "snapshot": {
+            "target": {
+                "kind": "asset",
+                "asset_id": "asset-1",
+                "path": "audio/source.wav",
+                "sha256": "a" * 64,
+            },
+            "brief": "A steady room tone.",
+            "brief_sha256": "b" * 64,
+            "brief_actor": "creator",
+            "mode": "audio",
+            "source_path": "audio/source.wav",
+            "start_sec": 0.0,
+            "duration_sec": 1.0,
+        }},
+        record_id="submit-window-review",
+        record_version=0,
+    )
+    journal_written = threading.Event()
+    allow_submit_to_enqueue = threading.Event()
+    submitted: list[Job] = []
+    submit_errors: list[BaseException] = []
+    original_append = runner_module.append_job
+
+    def pause_after_journal(root, job, **kwargs) -> None:
+        original_append(root, job, **kwargs)
+        if job.job_id not in {item.job_id for item in submitted} and not journal_written.is_set():
+            journal_written.set()
+            assert allow_submit_to_enqueue.wait(5), "submit did not leave the journal/enqueue window"
+
+    monkeypatch.setattr(runner_module, "append_job", pause_after_journal)
+
+    def submit() -> None:
+        try:
+            submitted.append(env.runner.submit("p1", request))
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the main test thread.
+            submit_errors.append(exc)
+
+    thread = threading.Thread(target=submit, daemon=True)
+    thread.start()
+    try:
+        assert journal_written.wait(5), "submit did not append its initial job snapshot"
+        job_id = next(path.stem for path in env.root.resolve("state/jobs").glob("*.jsonl"))
+        report = env.runner.reconcile_project("p1", store=env.store)
+        current = read_job(env.root, job_id)
+        assert current is not None and current["state"] == "queued"
+        assert report["failed_jobs"] == []
+        assert report["protected_jobs"] == [{
+            "job_id": job_id,
+            "state": "queued",
+            "owner_pid": env.runner.owner_pid,
+            "owner_create_time": env.runner.owner_create_time,
+            "reason": "job is reserved by this runner while submission is in progress",
+            "tracking_status": "submitting",
+        }]
+    finally:
+        allow_submit_to_enqueue.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    try:
+        assert not submit_errors
+        assert submitted and submitted[0].job_id == job_id
+    finally:
+        env.runner.close()
+
+
+def test_force_recovery_fails_legacy_job_without_inventing_receipts(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="legacy-force-recover",
+        type=AdapterKind.SCENE.value,
+        shot_id="missing-shot",
+        episode_id="missing-episode",
+        run_id="legacy-scene-run",
+        state="running",
+        attempts=1,
+    )
+    record = job.model_dump(mode="json")
+    record.pop("owner_pid")
+    record.pop("owner_create_time")
+    env.root.make_dir("state/jobs")
+    env.root.append_line(
+        f"state/jobs/{job.job_id}.jsonl",
+        json.dumps(record, sort_keys=True),
+    )
+    try:
+        result = env.runner.force_recover_job(
+            "p1", job.job_id, confirm_owner_stopped=True,
+        )
+        recovered = read_job(env.root, job.job_id)
+        assert recovered is not None and recovered["state"] == "failed"
+        assert "force-recovered by the operator" in recovered["error_message"]
+        assert "no receipts could be replayed" in recovered["error_message"]
+        assert result["receipts_replayed"] is False
+        assert result["state"] == "failed"
+        assert not env.root.resolve("audio_reviews").exists()
+        assert not env.root.resolve("generations").exists()
+    finally:
+        env.runner.close()
+
+
+def test_force_recovery_refuses_a_provably_alive_owner_without_writing(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="live-force-owner",
+        type=AdapterKind.SCENE.value,
+        owner_pid=env.runner.owner_pid,
+        owner_create_time=env.runner.owner_create_time,
+        shot_id="s1",
+        episode_id="ep1",
+        state="running",
+    )
+    _journal_job(env.root, job)
+    before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
+    try:
+        with pytest.raises(VersionConflict, match="owner process is alive"):
+            env.runner.force_recover_job(
+                "p1", job.job_id, confirm_owner_stopped=True,
+            )
+        assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
+    finally:
+        env.runner.close()
+
+
+@pytest.mark.parametrize("tracking_state", ["pending", "active", "finalizing", "submitting"])
+def test_force_recovery_refuses_jobs_tracked_by_this_runner(
+    tmp_path: Path,
+    tracking_state: str,
+) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id=f"tracked-force-{tracking_state}",
+        type=AdapterKind.SCENE.value,
+        shot_id="s1",
+        episode_id="ep1",
+        state="queued" if tracking_state == "pending" else "running",
+    )
+    _journal_job(env.root, job)
+    before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
+    key = ("p1", job.job_id)
+    with env.runner._condition:
+        if tracking_state == "pending":
+            env.runner._pending.append(("p1", _scene_request(), job))
+        elif tracking_state == "active":
+            env.runner._active[key] = _scene_request()
+        elif tracking_state == "finalizing":
+            env.runner._finalizing.add(key)
+        else:
+            env.runner._submitting.add(key)
+    try:
+        with pytest.raises(VersionConflict, match="pending, active|being submitted"):
+            env.runner.force_recover_job(
+                "p1", job.job_id, confirm_owner_stopped=True,
+            )
+        assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
+    finally:
+        with env.runner._condition:
+            env.runner._pending.clear()
+            env.runner._active.pop(key, None)
+            env.runner._finalizing.discard(key)
+            env.runner._submitting.discard(key)
+        env.runner.close()
+
+
+def test_force_recovery_refuses_a_held_job_lock_without_writing(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    job = Job(
+        job_id="locked-force-recovery",
+        type=AdapterKind.SCENE.value,
+        shot_id="s1",
+        episode_id="ep1",
+        state="queued",
+    )
+    record = job.model_dump(mode="json")
+    record.pop("owner_pid")
+    record.pop("owner_create_time")
+    env.root.make_dir("state/jobs")
+    env.root.append_line(
+        f"state/jobs/{job.job_id}.jsonl",
+        json.dumps(record, sort_keys=True),
+    )
+    journal = env.root.resolve(f"state/jobs/{job.job_id}.jsonl")
+    before = journal.read_bytes()
+    lock_path = env.root.resolve(f"state/jobs/{job.job_id}.lock")
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from orchestrator.jobs.lease import _ProcessLock\n"
+        "lock = _ProcessLock(Path(sys.argv[1]))\n"
+        "lock.__enter__()\n"
+        "print('locked', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path)],
+        cwd=Path(__file__).parents[2],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "locked"
+        with pytest.raises(VersionConflict, match="job record lock is held"):
+            env.runner.force_recover_job(
+                "p1", job.job_id, confirm_owner_stopped=True,
+            )
+        assert journal.read_bytes() == before
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+        if process.stdout is not None:
+            process.stdout.close()
         env.runner.close()
 
 
@@ -849,6 +1098,7 @@ def test_old_journal_without_owner_identity_loads_but_remains_ambiguous(tmp_path
         current = read_job(env.root, old_job.job_id)
         assert current is not None and current["state"] == "queued"
         assert report["protected_jobs"][0]["reason"] == "owner identity is missing or cannot be verified"
+        assert "force_recover_job" in report["protected_jobs"][0]["recovery_hint"]
         assert report["failed_jobs"] == []
     finally:
         env.runner.close()

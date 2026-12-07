@@ -24,11 +24,16 @@ class JobJournalError(ValueError):
 
 
 @contextmanager
-def job_record_lock(root: ProjectRoot, job_id: str) -> Iterator[None]:
+def job_record_lock(
+    root: ProjectRoot,
+    job_id: str,
+    *,
+    blocking: bool = True,
+) -> Iterator[None]:
     """Serialize every writer and recovery decision for one job across processes."""
     root.make_dir(JOB_DIRECTORY)
     lock_path = root.resolve(f"{JOB_DIRECTORY}/{job_id}.lock")
-    with _ProcessLock(lock_path):
+    with _ProcessLock(lock_path, blocking=blocking):
         yield
 
 

@@ -385,3 +385,32 @@ must be replay-safe: H3 and existing audio-review reports are returned without r
 take and Stable Audio receipts return an existing terminal receipt or repair a partial
 registration; prop hooks return existing receipts; and the Shot transition changes only a
 matching `building` version, so an already-failed Shot is left alone.
+
+### Amendment 3 follow-up — untracked self-owned and legacy jobs
+
+A nonterminal job is recoverable by reconciliation when its recorded `(owner_pid,
+owner_create_time)` exactly matches this `JobRunner`'s process identity and the runner is
+not tracking the job in `_pending`, `_active`, `_finalizing` or `_submitting`. Such a job
+cannot still be executing in this runner; it is reported in `failed_jobs` with
+`owner_status: "untracked_self"` and uses the same per-job lock, saved-request restoration,
+receipt/hook replay and `recovery_failed` behavior as a dead-owner job. `cancel` performs
+that same single-job recovery for an untracked self-owned job and returns the resulting
+`failed` snapshot. A terminal hook or journal failure still follows the recovery-failure
+rules above.
+
+Submission reserves its job key in `_submitting` under the runner condition before writing
+the recovery request or first journal entry. The reservation remains until the job is
+enqueued (or synchronously cancelled during shutdown), closing the journal-to-enqueue gap
+from both reconciliation and cancellation. Dispatch also changes pending to active under
+that same condition.
+
+Jobs with missing or otherwise ambiguous owner identity remain protected automatically.
+Their only recovery is the creator-only, one-job `force_recover_job` operation, which
+requires `confirm_owner_stopped: true`. It refuses terminal jobs, a provably live owner,
+jobs pending/active/finalizing/submitting in this runner, and a per-job lock that cannot
+be acquired immediately; refusals write no journal or receipts. After acquiring the lock
+without waiting it re-reads the job and owner identity, then uses the same recovery path.
+If the legacy job has no saved recovery request, it records that no receipts could be
+replayed and still journals the job failed; it never invents receipts. Malformed or
+unreadable saved requests and hook failures keep the job nonterminal and are reported for
+retry. Reconciliation's automatic protection for ambiguous owners is unchanged.

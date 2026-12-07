@@ -70,13 +70,21 @@ class AdapterRequestInvalid(Exception):
 
 
 class CreatorOnly(Exception):
-    """An agent attempted a creator-only approval while the override is disabled."""
+    """An agent attempted a creator-only operation while the override is disabled."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            "Approvals are made by the creator through the CLI. To allow agent approvals, "
-            "set approvals.agent_may_approve=true."
-        )
+    def __init__(self, *, operation: str | None = None) -> None:
+        if operation == "force_recover_job":
+            message = (
+                "Force-recovering a job is restricted to the creator through the CLI. "
+                "To allow agent access to creator-only operations, set "
+                "approvals.agent_may_approve=true."
+            )
+        else:
+            message = (
+                "Approvals are made by the creator through the CLI. To allow agent approvals, "
+                "set approvals.agent_may_approve=true."
+            )
+        super().__init__(message)
 
 
 class OutputInspectionInvalid(Exception):

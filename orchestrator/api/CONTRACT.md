@@ -37,6 +37,8 @@ Every operation below must be reachable from **both** the HTTP API and the CLI.
 | sample references | *adapter absent* |
 | report jobs | `jobs.queue` |
 | reconcile jobs | `service.runner.JobRunner.reconcile_project` |
+| cancel job | `service.runner.JobRunner.cancel` |
+| creator-only force-recover one ambiguous-owner job | `service.runner.JobRunner.force_recover_job` |
 | apply typed feedback | `service` |
 | score rubric | `domain.entities.RubricScores` |
 | export | *adapter absent* |

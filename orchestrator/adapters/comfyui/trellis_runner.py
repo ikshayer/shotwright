@@ -42,7 +42,7 @@ from orchestrator.adapters.comfyui.trellis_workflow import (
 from orchestrator.domain.entities import Job
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.jobs.runtime_ownership import record_runtime_owner, remove_contained_tree
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
@@ -390,19 +390,41 @@ class TrellisAdapter:
             raise self._error(_os_error_kind(exc), f"TRELLIS runtime failed: {exc}", job) from exc
         finally:
             self._active_prompt = None
-            if self._control.child_pid is not None:
-                server_stopped = self._control.terminate(interrupt=False)
-                if not server_stopped:
-                    self._control.mark_unsafe_stop()
-            if runtime_created:
-                if server_stopped:
-                    self._remove_runtime()
-                else:
-                    # Do not delete a runtime still owned by a process that may write to it.
-                    pass
-            quiescent = self._control.deactivate(epoch)
-            self._queue, self._token, self._cancel = None, None, None
-            self._run_lock.release()
+            quiescent = False
+            try:
+                if getattr(
+                    self._control,
+                    "has_unconfirmed_process_tree",
+                    self._control.child_pid is not None,
+                ):
+                    server_stopped = self._control.terminate(interrupt=False)
+                    if not server_stopped:
+                        self._control.mark_unsafe_stop()
+                if runtime_created and server_stopped:
+                    try:
+                        self._remove_runtime()
+                    except JobError:
+                        raise
+                    except ContainmentError as exc:
+                        raise self._error(
+                            JobErrorKind.INVALID_MANIFEST,
+                            f"TRELLIS runtime removal failed: {exc}",
+                            job,
+                        ) from exc
+                    except OSError as exc:
+                        raise self._error(
+                            _os_error_kind(exc),
+                            f"TRELLIS runtime removal failed: {exc}",
+                            job,
+                        ) from exc
+                # If shutdown was not confirmed, preserve the runtime because a writer
+                # may still be using it. The failure below retains the GPU lease.
+            finally:
+                try:
+                    quiescent = self._control.deactivate(epoch)
+                finally:
+                    self._queue, self._token, self._cancel = None, None, None
+                    self._run_lock.release()
             if not server_stopped or not quiescent:
                 raise self._error(JobErrorKind.WORKER_UNREACHABLE,
                                   "TRELLIS owned ComfyUI shutdown was not confirmed; GPU lease retained", job)

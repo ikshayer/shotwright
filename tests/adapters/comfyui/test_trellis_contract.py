@@ -653,6 +653,170 @@ def test_reference_is_staged_before_object_info_lists_image_choices(
     assert events == ["copy reference", "GET /object_info"]
 
 
+def test_exited_parent_with_live_descendant_retains_runtime_and_gpu_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import orchestrator.adapters.comfyui.runtime as runtime_module
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.adapters.comfyui.runtime import OwnedComfyWorker
+    from orchestrator.platform.containment import ProjectRoot
+
+    class ExitedChild:
+        pid = 12345
+
+        def poll(self) -> int:
+            return 17
+
+    child = ExitedChild()
+    descendant = object()
+    control = object.__new__(OwnedComfyWorker)
+    control._lock = threading.RLock()
+    control._child = child
+    control._known_descendants = [descendant]
+    control._identity = None
+    control._closed = False
+    control._attempt_thread = None
+    control._attempt_stop = None
+    control._callback_thread = None
+    control._callback_epoch = None
+    control._callback_token = None
+    control._epoch = None
+    control._accepting = False
+    control._lease_provider = None
+    control._blocked_tokens = set()
+    control._interrupt_active = None
+    control._log_stream = None
+    control._unsafe_stop = False
+    control._endpoint_verified = False
+    control.runtime_process_state = None
+    assert control.child_pid is None
+    assert control.has_unconfirmed_process_tree is True
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    adapter.settings = SimpleNamespace(trellis=SimpleNamespace(execution_timeout_seconds=60))
+    adapter._run_lock = threading.Lock()
+    adapter._epoch = 0
+    runtime = adapter.root.resolve(adapter._runtime_rel)
+    removed: list[str] = []
+    kill_calls: list[tuple[object, list[object]]] = []
+    monkeypatch.setattr(
+        runtime_module,
+        "kill_process_tree",
+        lambda target, *, known_descendants: kill_calls.append((target, list(known_descendants))) or False,
+    )
+    monkeypatch.setattr(adapter, "_verify_model_pins", lambda _job: ({}, {}))
+    monkeypatch.setattr(adapter, "_verify_custom_nodes", lambda _job: ({}, 0, {}))
+
+    def prepare(*_args) -> None:
+        adapter.root.make_dir(adapter._runtime_rel)
+
+    monkeypatch.setattr(adapter, "_prepare_runtime", prepare)
+    monkeypatch.setattr(adapter, "_remove_runtime", lambda: removed.append("removed"))
+    monkeypatch.setattr(adapter, "_copy_reference_input", lambda *_args: "reference.png")
+    control.ensure_ready = lambda *_args, **_kwargs: {
+        "system": {"comfyui_version": trellis_runner.COMFYUI_VERSION},
+    }
+    adapter._control = control
+
+    class Stop(Exception):
+        pass
+
+    class Transport:
+        def request(self, *_args, **_kwargs):
+            raise Stop
+
+    adapter.transport = Transport()
+    queue = SimpleNamespace(
+        root=adapter.root,
+        lease=SimpleNamespace(worker=control, _owned=True, _record={"token": "t"}),
+    )
+    request = trellis_runner.TrellisMeshRequest(
+        run_id="run-1", reference_asset_id="reference-1",
+        reference_path="props/references/reference-1/image.png",
+        reference_sha256="0" * 64, detail="standard", seed=7,
+    )
+
+    with pytest.raises(JobError, match="shutdown was not confirmed; GPU lease retained"):
+        adapter.invoke(request, _job(), queue=queue)
+    assert kill_calls == [(child, [descendant])]
+    assert removed == []
+    assert runtime.is_dir()
+
+
+def test_runtime_removal_failure_releases_trellis_run_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import orchestrator.adapters.comfyui.trellis_runner as trellis_runner
+    from orchestrator.platform.containment import ProjectRoot
+
+    adapter = _bare_trellis_adapter(tmp_path)
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    adapter.root = ProjectRoot(project_path)
+    adapter.settings = SimpleNamespace(trellis=SimpleNamespace(execution_timeout_seconds=60))
+    adapter._run_lock = threading.Lock()
+    adapter._epoch = 0
+    removals = 0
+
+    class Control:
+        child_pid = None
+        has_unconfirmed_process_tree = False
+
+        def activate(self, *_args, **_kwargs) -> None:
+            pass
+
+        def begin_callback(self, *_args, **_kwargs) -> None:
+            pass
+
+        def ensure_ready(self, *_args, **_kwargs) -> dict:
+            return {"system": {"comfyui_version": trellis_runner.COMFYUI_VERSION}}
+
+        def deactivate(self, _epoch: int) -> bool:
+            return True
+
+    class Stop(Exception):
+        pass
+
+    class Transport:
+        def request(self, *_args, **_kwargs):
+            raise Stop
+
+    control = Control()
+    adapter._control = control
+    adapter.transport = Transport()
+    monkeypatch.setattr(adapter, "_verify_model_pins", lambda _job: ({}, {}))
+    monkeypatch.setattr(adapter, "_verify_custom_nodes", lambda _job: ({}, 0, {}))
+    monkeypatch.setattr(adapter, "_prepare_runtime", lambda *_args: None)
+    monkeypatch.setattr(adapter, "_copy_reference_input", lambda *_args: "reference.png")
+
+    def remove_runtime() -> None:
+        nonlocal removals
+        removals += 1
+        if removals == 1:
+            raise PermissionError(5, "runtime still locked")
+
+    monkeypatch.setattr(adapter, "_remove_runtime", remove_runtime)
+    queue = SimpleNamespace(
+        root=adapter.root,
+        lease=SimpleNamespace(worker=control, _owned=True, _record={"token": "t"}),
+    )
+    request = trellis_runner.TrellisMeshRequest(
+        run_id="run-1", reference_asset_id="reference-1",
+        reference_path="props/references/reference-1/image.png",
+        reference_sha256="0" * 64, detail="standard", seed=7,
+    )
+
+    with pytest.raises(JobError, match="runtime removal failed"):
+        adapter.invoke(request, _job(), queue=queue)
+    assert adapter._run_lock.locked() is False
+    with pytest.raises(Stop):
+        adapter.invoke(request, _job(), queue=queue)
+    assert removals == 2
+
+
 @pytest.mark.parametrize(("locked_for", "removed"), [(2, True), (None, False)])
 def test_runtime_removal_waits_out_a_brief_windows_file_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked_for: int | None, removed: bool,

@@ -33,14 +33,14 @@ class WorkerAttempt:
 
 
 def kill_process_tree(
-    process: Any,
+    process: Any | None,
     *,
     grace_seconds: float = TERMINATE_GRACE_SECONDS,
     known_descendants: list[psutil.Process] | None = None,
 ) -> bool:
     """Terminate and confirm a process tree, retaining captured descendants across retries."""
     descendants = known_descendants if known_descendants is not None else []
-    if isinstance(process, subprocess.Popen) and process.poll() is None:
+    if process is not None and isinstance(process, subprocess.Popen) and process.poll() is None:
         # Only a real child is swept: an injected test double's pid names nothing of ours.
         try:
             discovered = psutil.Process(process.pid).children(recursive=True)
@@ -50,8 +50,8 @@ def kill_process_tree(
         except psutil.AccessDenied:
             return False
 
-    process_stopped = process.poll() is not None
-    if not process_stopped:
+    process_stopped = process is None or process.poll() is not None
+    if process is not None and not process_stopped:
         try:
             process.terminate()
         except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):

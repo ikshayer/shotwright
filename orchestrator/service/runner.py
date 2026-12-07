@@ -49,6 +49,7 @@ from orchestrator.jobs.journal import (
     read_job_records,
 )
 from orchestrator.jobs.lease import (
+    ProcessLockBusy,
     current_process_identity,
     process_identity_status,
     reclaim_stale_gpu_lease,
@@ -293,6 +294,7 @@ class JobRunner:
         self.owner_pid, self.owner_create_time = current_process_identity()
         self._condition = threading.Condition()
         self._pending: deque[tuple[str, AdapterRequest, Job]] = deque()
+        self._submitting: set[tuple[str, str]] = set()
         self._cancelled: set[tuple[str, str]] = set()
         #: Jobs whose result is being registered; a cancel no longer applies to them.
         self._finalizing: set[tuple[str, str]] = set()
@@ -307,6 +309,133 @@ class JobRunner:
         self._gpu_lock = threading.Lock()
         self._worker = threading.Thread(target=self._dispatch, name="adapter-job-runner", daemon=True)
         self._worker.start()
+
+    def _job_is_tracked_locked(self, key: tuple[str, str]) -> bool:
+        """Whether this runner has reserved or currently owns the job in memory."""
+        return (
+            key in self._submitting
+            or key in self._active
+            or key in self._finalizing
+            or any((project_id, job.job_id) == key for project_id, _request, job in self._pending)
+        )
+
+    def _job_owner_conflict(self, job: Job, message: str) -> VersionConflict:
+        conflict = VersionConflict(
+            f"job {job.job_id!r} owner",
+            job.owner_pid if type(job.owner_pid) is int else -1,
+            self.owner_pid,
+            job,
+        )
+        conflict.args = (message,)
+        return conflict
+
+    def _recover_job_locked(
+        self,
+        project_store: ProjectStore,
+        job: Job,
+        *,
+        owner_status: str,
+        forced: bool = False,
+    ) -> dict[str, Any]:
+        """Replay a job's saved terminal hook and append its failed snapshot.
+
+        The caller holds this job's per-record process lock and has checked that the
+        current runner is not tracking it.
+        """
+        root = project_store._root
+        latest = read_job(root, job.job_id)
+        if latest is None:
+            raise RecordNotFound(f"job {job.job_id!r} does not exist")
+        job = Job.model_validate(latest)
+        if job.state in {"completed", "failed", "cancelled"}:
+            return {"status": "terminal", "job": job, "receipts_replayed": False}
+
+        if forced:
+            message = (
+                "job was force-recovered by the operator after confirming that its owner stopped"
+            )
+        elif owner_status == "untracked_self":
+            message = (
+                f"job owner PID {job.owner_pid} matches this process, but the job is untracked; "
+                "the job was recovered as failed"
+            )
+        else:
+            message = (
+                f"owning orchestrator process PID {job.owner_pid} created at "
+                f"{job.owner_create_time} is dead; the in-flight job was reconciled as failed"
+            )
+        error = JobError(
+            JobErrorKind.WORKER_UNREACHABLE,
+            message,
+            job_id=job.job_id,
+            shot_id=job.shot_id,
+            run_id=job.run_id,
+        )
+        recovery_failure: str | None = None
+        shot_protectors: list[dict[str, Any]] = []
+        receipts_replayed = False
+        try:
+            try:
+                saved_request = _read_recovery_request(root, job.job_id)
+            except FileNotFoundError:
+                if not forced:
+                    raise
+                error.message += (
+                    "; no saved recovery request exists, so no receipts could be replayed"
+                )
+                error.args = (error.message,)
+            else:
+                recovered_request = _restore_adapter_request(saved_request)
+                if _recovery_applies_shot_failure(recovered_request):
+                    shot_protectors = _other_jobs_protecting_shot(
+                        root, job, recovered_request,
+                    )
+                self._persist_recovered_terminal(
+                    project_store,
+                    job,
+                    recovered_request,
+                    error,
+                    apply_shot_failure=not shot_protectors,
+                )
+                receipts_replayed = True
+        except Exception as exc:  # noqa: BLE001 - keep recovery failure visible and retryable.
+            recovery_failure = f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
+
+        notes = list(getattr(error, "__notes__", ()))
+        if notes:
+            note_message = "; ".join(notes)
+            recovery_failure = (
+                f"{recovery_failure}; {note_message}"
+                if recovery_failure else note_message
+            )
+        if recovery_failure is not None:
+            if job.state != "running":
+                job.state = "running"
+                try:
+                    append_job(root, job, lock_held=True)
+                except Exception as exc:  # noqa: BLE001 - previous nonterminal snapshot stays retryable.
+                    recovery_failure += (
+                        f"; could not retain running state: {type(exc).__name__}: {exc}"
+                    )
+            return {
+                "status": "recovery_failed",
+                "job": job,
+                "message": recovery_failure,
+                "receipts_replayed": receipts_replayed,
+            }
+
+        _apply_job_failure(job, error, self.settings)
+        append_job(root, job, lock_held=True)
+        return {
+            "status": "failed",
+            "job": job,
+            "error_kind": error.kind.value,
+            "owner_pid": job.owner_pid,
+            "owner_create_time": job.owner_create_time,
+            "owner_status": owner_status,
+            "shot_protectors": shot_protectors,
+            "receipts_replayed": receipts_replayed,
+        }
 
     def ensure_project_reconciled(self, project_id: str, *, store: ProjectStore | None = None) -> None:
         """Reconcile a project once when this service process first encounters it."""
@@ -368,11 +497,29 @@ class JobRunner:
                     owner_pid = latest.get("owner_pid")
                     owner_create_time = latest.get("owner_create_time")
                     owner_state = process_identity_status(owner_pid, owner_create_time)
-                    if owner_state != "dead":
-                        reason = (
-                            "owner process is alive" if owner_state == "alive"
-                            else "owner identity is missing or cannot be verified"
-                        )
+                    key = (project_id, job.job_id)
+                    with self._condition:
+                        tracked = self._job_is_tracked_locked(key)
+                        submission_reserved = key in self._submitting
+                    owner_is_self = (
+                        owner_pid == self.owner_pid
+                        and owner_create_time == self.owner_create_time
+                    )
+                    recovery_owner_status = (
+                        "untracked_self" if owner_is_self and not tracked else owner_state
+                    )
+                    if tracked or (owner_state != "dead" and not owner_is_self):
+                        if tracked:
+                            reason = (
+                                "job is reserved by this runner while submission is in progress"
+                                if submission_reserved
+                                else "job is pending, active, or finalizing in this runner"
+                            )
+                        else:
+                            reason = (
+                                "owner process is alive" if owner_state == "alive"
+                                else "owner identity is missing or cannot be verified"
+                            )
                         protected = {
                             "job_id": job.job_id,
                             "state": job.state,
@@ -380,73 +527,44 @@ class JobRunner:
                             "owner_create_time": owner_create_time,
                             "reason": reason,
                         }
+                        if tracked:
+                            protected["tracking_status"] = (
+                                "submitting" if submission_reserved else "tracked"
+                            )
+                        if owner_state == "ambiguous":
+                            protected["recovery_hint"] = (
+                                "Use creator-only force_recover_job after confirming that the owner stopped."
+                            )
                         report["protected_jobs"].append(protected)
                         _LOGGER.warning("leaving job %s %s during reconciliation: %s",
                                         job.job_id, job.state, reason)
                         continue
-
-                    error = JobError(
-                        JobErrorKind.WORKER_UNREACHABLE,
-                        f"owning orchestrator process PID {owner_pid} created at "
-                        f"{owner_create_time} is dead; the in-flight job was reconciled as failed",
-                        job_id=job.job_id,
-                        shot_id=job.shot_id,
-                        run_id=job.run_id,
+                    outcome = self._recover_job_locked(
+                        project_store,
+                        job,
+                        owner_status=recovery_owner_status,
                     )
-                    recovery_failure: str | None = None
-                    shot_protectors: list[dict[str, Any]] = []
-                    try:
-                        saved_request = _read_recovery_request(root, job.job_id)
-                        recovered_request = _restore_adapter_request(saved_request)
-                        if _recovery_applies_shot_failure(recovered_request):
-                            shot_protectors = _other_jobs_protecting_shot(
-                                root, job, recovered_request,
-                            )
-                        self._persist_recovered_terminal(
-                            project_store,
-                            job,
-                            recovered_request,
-                            error,
-                            apply_shot_failure=not shot_protectors,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - the failed job must retain the recovery defect.
-                        recovery_failure = (
-                            f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
-                        )
-                    notes = list(getattr(error, "__notes__", ()))
-                    if notes:
-                        note_message = "; ".join(notes)
-                        recovery_failure = (
-                            f"{recovery_failure}; {note_message}"
-                            if recovery_failure else note_message
-                        )
-                    if recovery_failure is not None:
-                        if job.state != "running":
-                            job.state = "running"
-                            try:
-                                append_job(root, job, lock_held=True)
-                            except Exception as exc:  # noqa: BLE001 - the previous nonterminal snapshot remains retryable.
-                                recovery_failure += (
-                                    f"; could not retain running state: {type(exc).__name__}: {exc}"
-                                )
-                        item = {"job_id": job.job_id, "message": recovery_failure}
+                    if outcome["status"] == "recovery_failed":
+                        item = {"job_id": job.job_id, "message": outcome["message"]}
                         report["recovery_failed"].append(item)
                         report["errors"].append(item)
                         _LOGGER.warning(
                             "leaving job %s nonterminal after recovery failure: %s",
                             job.job_id,
-                            recovery_failure,
+                            outcome["message"],
                         )
                         continue
-
-                    _apply_job_failure(job, error, self.settings)
-                    append_job(root, job, lock_held=True)
+                    if outcome["status"] == "terminal":
+                        continue
+                    shot_protectors = outcome["shot_protectors"]
                     failed_report: dict[str, Any] = {
                         "job_id": job.job_id,
-                        "error_kind": error.kind.value,
+                        "error_kind": outcome["error_kind"],
                         "owner_pid": owner_pid,
                         "owner_create_time": owner_create_time,
                     }
+                    if recovery_owner_status == "untracked_self":
+                        failed_report["owner_status"] = "untracked_self"
                     if shot_protectors:
                         blocker_ids = [item["job_id"] for item in shot_protectors]
                         reason = (
@@ -669,18 +787,30 @@ class JobRunner:
             preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
             preflight(job)
             root = store._root
-            root.make_dir("state/jobs")
-            _write_recovery_request(root, job.job_id, request)
-            append_job(root, job)
-        with self._condition:
-            if self._closing or self._closed:
-                job.state = "cancelled"
-                job.error_kind = JobErrorKind.CANCELLED.value
+            submission_key = (project_id, job.job_id)
+            with self._condition:
+                self._submitting.add(submission_key)
+            try:
+                root.make_dir("state/jobs")
+                _write_recovery_request(root, job.job_id, request)
                 append_job(root, job)
+            except BaseException:
+                with self._condition:
+                    self._submitting.discard(submission_key)
+                    self._condition.notify_all()
+                raise
+        with self._condition:
+            try:
+                if self._closing or self._closed:
+                    job.state = "cancelled"
+                    job.error_kind = JobErrorKind.CANCELLED.value
+                    append_job(root, job)
+                    raise RuntimeError("job runner is shutting down; submission was cancelled")
+                self._pending.append((project_id, request, job))
                 self._condition.notify_all()
-                raise RuntimeError("job runner is shutting down; submission was cancelled")
-            self._pending.append((project_id, request, job))
-            self._condition.notify_all()
+            finally:
+                self._submitting.discard(submission_key)
+                self._condition.notify_all()
         return job
 
     def cancel(
@@ -694,9 +824,12 @@ class JobRunner:
         root = store._root
         key = (project_id, job_id)
         wait_for_adapter_stop = False
+        recover_untracked_self = False
         # Use the same lock the worker holds while it decides whether to publish
         # a completed result or process a cancellation.
         with self._condition:
+            while key in self._submitting:
+                self._condition.wait()
             record = read_job(root, job_id)
             if record is None:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
@@ -712,50 +845,74 @@ class JobRunner:
                     None,
                 )
                 if active_request is None and pending_request is None:
-                    owner_status = process_identity_status(
-                        job.owner_pid, job.owner_create_time,
+                    owner_is_self = (
+                        job.owner_pid == self.owner_pid
+                        and job.owner_create_time == self.owner_create_time
                     )
-                    if owner_status == "dead":
-                        message = (
-                            f"Job {job_id!r} is owned by dead process PID {job.owner_pid!r}; "
-                            "run reconcile_jobs so its receipts are persisted and the job is "
-                            "marked failed."
+                    if owner_is_self:
+                        recover_untracked_self = True
+                    else:
+                        owner_status = process_identity_status(
+                            job.owner_pid, job.owner_create_time,
+                        )
+                        if owner_status == "dead":
+                            message = (
+                                f"Job {job_id!r} is owned by dead process PID {job.owner_pid!r}; "
+                                "run reconcile_jobs so its receipts are persisted and the job is "
+                                "marked failed."
+                            )
+                        elif owner_status == "ambiguous":
+                            message = (
+                                f"Job {job_id!r} has an ambiguous owner identity for PID "
+                                f"{job.owner_pid!r}; after confirming that the owner stopped, "
+                                "use creator-only force_recover_job."
+                            )
+                        else:
+                            message = (
+                                f"Job {job_id!r} is owned by process PID {job.owner_pid!r} "
+                                f"({owner_status} owner identity); cancel through the process "
+                                "that owns the job."
+                            )
+                        conflict = VersionConflict(
+                            f"job {job_id!r} owner",
+                            job.owner_pid if type(job.owner_pid) is int else -1,
+                            self.owner_pid,
+                            job,
+                        )
+                        conflict.args = (message,)
+                        raise conflict
+                if not recover_untracked_self:
+                    self._cancelled.add(key)
+                    if active_request is not None:
+                        # Every active kind persists its terminal receipts and lifecycle
+                        # hooks in the worker's failure path. Keep the journal nonterminal
+                        # until that path has completed.
+                        wait_for_adapter_stop = (
+                            active_request.kind is AdapterKind.ASSEMBLE
+                            or active_request.is_analog_degrade
+                            or active_request.kind in _PROP_KINDS
                         )
                     else:
-                        message = (
-                            f"Job {job_id!r} is owned by process PID {job.owner_pid!r} "
-                            f"({owner_status} owner identity); cancel through the process "
-                            "that owns the job."
+                        if (pending_request is None
+                                or pending_request.kind is not AdapterKind.AUDIO_REVIEW):
+                            # Other queued jobs have not started work and owe no receipt.
+                            job.state = "cancelled"
+                            job.error_kind = JobErrorKind.CANCELLED.value
+                            append_job(root, job)
+                        # A pending audio review still writes its project report. Its
+                        # dispatcher path journals cancelled only after that hook runs.
+                    self._condition.notify_all()
+        if recover_untracked_self:
+            with job_record_lock(root, job_id):
+                with self._condition:
+                    if self._job_is_tracked_locked(key):
+                        raise self._job_owner_conflict(
+                            job, "job became tracked by this runner before recovery"
                         )
-                    conflict = VersionConflict(
-                        f"job {job_id!r} owner",
-                        job.owner_pid if type(job.owner_pid) is int else -1,
-                        self.owner_pid,
-                        job,
-                    )
-                    conflict.args = (message,)
-                    raise conflict
-
-                self._cancelled.add(key)
-                if active_request is not None:
-                    # Every active kind persists its terminal receipts and lifecycle
-                    # hooks in the worker's failure path. Keep the journal nonterminal
-                    # until that path has completed.
-                    wait_for_adapter_stop = (
-                        active_request.kind is AdapterKind.ASSEMBLE
-                        or active_request.is_analog_degrade
-                        or active_request.kind in _PROP_KINDS
-                    )
-                else:
-                    if (pending_request is None
-                            or pending_request.kind is not AdapterKind.AUDIO_REVIEW):
-                        # Other queued jobs have not started work and owe no receipt.
-                        job.state = "cancelled"
-                        job.error_kind = JobErrorKind.CANCELLED.value
-                        append_job(root, job)
-                    # A pending audio review still writes its project report. Its
-                    # dispatcher path journals cancelled only after that hook runs.
-                self._condition.notify_all()
+                outcome = self._recover_job_locked(
+                    store, job, owner_status="untracked_self",
+                )
+                return outcome["job"]
         if wait_for_adapter_stop:
             deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
             with self._condition:
@@ -769,6 +926,86 @@ class JobRunner:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
             return Job.model_validate(record)
         return job
+
+    def force_recover_job(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        confirm_owner_stopped: bool,
+    ) -> dict[str, Any]:
+        """Recover one ambiguous-owner job after explicit operator confirmation."""
+        if confirm_owner_stopped is not True:
+            raise ValueError("confirm_owner_stopped must be true")
+        store = self.store_for(project_id)
+        root = store._root
+        key = (project_id, job_id)
+        with self._condition:
+            record = read_job(root, job_id)
+            if record is None:
+                raise RecordNotFound(f"job {job_id!r} does not exist")
+            job = Job.model_validate(record)
+            if job.state in {"completed", "failed", "cancelled"}:
+                raise self._job_owner_conflict(job, "terminal jobs cannot be force-recovered")
+            if self._job_is_tracked_locked(key):
+                raise self._job_owner_conflict(
+                    job,
+                    "job is pending, active, finalizing, or being submitted in this runner",
+                )
+
+        owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
+        owner_is_self = (
+            job.owner_pid == self.owner_pid
+            and job.owner_create_time == self.owner_create_time
+        )
+        if owner_state == "alive" or owner_is_self:
+            raise self._job_owner_conflict(job, "job owner process is alive; force recovery refused")
+
+        try:
+            with job_record_lock(root, job_id, blocking=False):
+                with self._condition:
+                    if self._job_is_tracked_locked(key):
+                        raise self._job_owner_conflict(
+                            job,
+                            "job is pending, active, finalizing, or being submitted in this runner",
+                        )
+                latest = read_job(root, job_id)
+                if latest is None:
+                    raise RecordNotFound(f"job {job_id!r} does not exist")
+                job = Job.model_validate(latest)
+                if job.state in {"completed", "failed", "cancelled"}:
+                    raise self._job_owner_conflict(job, "terminal jobs cannot be force-recovered")
+                owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
+                owner_is_self = (
+                    job.owner_pid == self.owner_pid
+                    and job.owner_create_time == self.owner_create_time
+                )
+                if owner_state == "alive" or owner_is_self:
+                    raise self._job_owner_conflict(
+                        job, "job owner process is alive; force recovery refused",
+                    )
+                outcome = self._recover_job_locked(
+                    store, job, owner_status=owner_state, forced=True,
+                )
+        except ProcessLockBusy as exc:
+            conflict = self._job_owner_conflict(
+                job, "job record lock is held by another process; force recovery refused",
+            )
+            conflict.__cause__ = exc
+            raise conflict from exc
+
+        if outcome["status"] == "terminal":
+            raise self._job_owner_conflict(
+                outcome["job"], "terminal jobs cannot be force-recovered",
+            )
+        recovered = outcome["job"]
+        return {
+            "job_id": recovered.job_id,
+            "state": recovered.state,
+            "recovery_status": outcome["status"],
+            "receipts_replayed": outcome["receipts_replayed"],
+            "error_message": recovered.error_message,
+        }
 
     def drain(self) -> None:
         with self._condition:

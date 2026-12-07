@@ -97,13 +97,15 @@ OPERATIONS = {
     "revise_camera_profile": (
         "post", "/projects/{project_id}/camera-profiles/{camera_id}/revise"),
     "cancel_job": ("post", "/projects/{project_id}/jobs/{job_id}/cancel"),
+    "force_recover_job": (
+        "post", "/projects/{project_id}/jobs/{job_id}/force-recover"),
     "list_shot_outputs": (
         "get", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs"),
     "list_cuts": ("get", "/projects/{project_id}/episodes/{episode_id}/cuts"),
     "inspect_output": (
         "get", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/frame"),
 }
-CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut"]
+CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut", "force_recover_job"]
 
 
 # --------------------------------------------------------------------------
@@ -1140,6 +1142,25 @@ def test_r5_cancel_job_is_not_creator_only(client: TestClient, world: World) -> 
         job_id="queued3", type="generate_media", state="cancelled",
     )
     assert _cancel(client, "queued3").status_code == 200
+
+
+def test_r5_force_recovery_route_requires_token_and_is_creator_only(
+    client: TestClient, world: World,
+) -> None:
+    _job(world, "legacy-force-token", "queued")
+    journal = world.store._root.resolve("state/jobs/legacy-force-token.jsonl")
+    before = journal.read_bytes()
+    url = f"/projects/{PID}/jobs/legacy-force-token/force-recover"
+    body = {"confirm_owner_stopped": True}
+
+    unauthenticated = client.post(url, json=body)
+    assert unauthenticated.status_code == 401, unauthenticated.text
+    assert journal.read_bytes() == before
+
+    authenticated = client.post(url, json=body, headers=AUTH)
+    assert authenticated.status_code == 403, authenticated.text
+    assert authenticated.json()["error"] == "creator_only"
+    assert journal.read_bytes() == before
 
 
 # --------------------------------------------------------------------------
