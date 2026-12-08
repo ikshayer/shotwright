@@ -1,7 +1,8 @@
-"""The one source of the loopback token, shared by the server launcher and the MCP adapter.
+"""The one source of the loopback token, shared by setup, the server launcher, and the MCP adapter.
 
-Both read ``SHOTWRIGHT_TOKEN`` through ``read_token`` so they cannot disagree about it.
-No message raised or defined here ever contains the token itself.
+Both ``shotwright-serve`` and ``shotwright-mcp`` read ``SHOTWRIGHT_TOKEN`` through
+``read_token`` so they cannot disagree about it. No message raised or defined here ever
+contains the token itself.
 """
 
 from __future__ import annotations

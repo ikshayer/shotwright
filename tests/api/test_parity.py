@@ -56,13 +56,14 @@ CONTRACT_OPERATIONS = {
     "review audio": r"review.*audio|audio.*review",
     "get audio review": r"get.*audio.*review|audio.*review.*get",
     "list audio reviews": r"list.*audio.*review|audio.*review.*list",
+    "setup status": r"setup.*status",
     "export": r"export",
 }
 
 
-# The one sanctioned CLI-only command (AUDIO_SOURCES_CONTRACT A1.11): an interactive OAuth
-# login that must never be an HTTP route, a manifest tool or an MCP tool.
-CLI_ONLY_COMMANDS = {"freesound-login"}
+# Sanctioned CLI-only commands (AUDIO_SOURCES_CONTRACT A1.11, SETUP_CONTRACT):
+# interactive OAuth login and local setup must never be HTTP routes or MCP tools.
+CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
 
 
 def _cli() -> Any:

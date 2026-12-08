@@ -54,6 +54,7 @@ from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, vali
 from orchestrator.platform.doctor import run_doctor
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.setup import get_setup_status
 from orchestrator.service.assets import (
     AssetRegistrationInvalid,
     register_asset,
@@ -235,10 +236,12 @@ class OperationContext:
         job_queues: dict[str, JobQueue] | None = None,
         job_runner: JobRunner | None = None,
         actor: Literal["creator", "agent"] = "agent",
+        instance_id: str | None = None,
     ) -> None:
         self.settings = settings
         self.root = root
         self.actor = actor
+        self.instance_id = instance_id
         self.job_queues = job_queues or {}
         self._runtime: _DefaultRuntime | None = None
         if job_runner is None and root is not None:
@@ -313,9 +316,15 @@ class OperationContext:
             raise CreatorOnly(operation=operation)
         self.ensure_project_reconciled(operation, data)
         if operation == "health":
-            return run_doctor(self.settings, deep=False) if data.get("detailed") else {"status": "ok"}
+            return (
+                run_doctor(self.settings, deep=False)
+                if data.get("detailed")
+                else {"status": "ok", "instance_id": self.instance_id}
+            )
         if operation == "doctor":
             return run_doctor(self.settings, deep=data.get("deep", False))
+        if operation == "setup_status":
+            return get_setup_status(self.settings)
         if operation == "generate_episode_sound":
             store = self._store(data["project_id"])
             store.load(Project)
@@ -1536,6 +1545,7 @@ def create_app(
     *,
     job_queues: dict[str, JobQueue] | None = None,
     job_runner: JobRunner | None = None,
+    instance_id: str | None = None,
 ) -> FastAPI:
     """Create an app; invalid/non-loopback settings fail immediately at startup."""
     configured = settings
@@ -1554,7 +1564,8 @@ def create_app(
         )
     runner = job_runner
     context = OperationContext(
-        configured, root, job_queues=job_queues, job_runner=runner, actor="agent"
+        configured, root, job_queues=job_queues, job_runner=runner, actor="agent",
+        instance_id=instance_id,
     )
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -1576,6 +1587,7 @@ def create_app(
     )
     app.state.settings = configured
     app.state.loopback_token = token
+    app.state.instance_id = instance_id
     app.state.context = context
     app.state.operations = OPERATIONS
 
@@ -2027,12 +2039,53 @@ def get_tool_manifest(app: FastAPI) -> dict[str, Any]:
     return build_manifest(app)
 
 
-def serve(settings: Settings, token: str, *, job_queues: dict[str, JobQueue] | None = None) -> None:
+def serve(
+    settings: Settings,
+    token: str,
+    *,
+    job_queues: dict[str, JobQueue] | None = None,
+    instance_id: str | None = None,
+    exit_on_stdin_eof: bool = False,
+) -> None:
     """Run the local server at the validated bind address and port from Settings."""
+    import sys
+
     import uvicorn
 
-    uvicorn.run(
-        create_app(settings, token, job_queues=job_queues),
+    app = create_app(settings, token, job_queues=job_queues, instance_id=instance_id)
+    if not exit_on_stdin_eof:
+        uvicorn.run(
+            app,
+            host=settings.server.host,
+            port=settings.server.port,
+        )
+        return
+
+    config = uvicorn.Config(
+        app,
         host=settings.server.host,
         port=settings.server.port,
     )
+    server = uvicorn.Server(config=config)
+    stdin_stream = getattr(sys.stdin, "buffer", sys.stdin)
+
+    def _watch_stdin_eof() -> None:
+        try:
+            if stdin_stream is not None:
+                while True:
+                    chunk = stdin_stream.read(4096)
+                    if not chunk:
+                        break
+        except (OSError, ValueError):
+            pass
+        finally:
+            server.should_exit = True
+
+    watcher = threading.Thread(target=_watch_stdin_eof, name="stdin-eof-watcher", daemon=True)
+    watcher.start()
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(3)

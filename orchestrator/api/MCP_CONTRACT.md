@@ -77,8 +77,9 @@ top-level `components`) keep their current meaning. Existing tests must still pa
 
 ## Part B — the adapter (`orchestrator/api/mcp.py`)
 
-A single module. Standard library plus `orchestrator.platform.settings` only — no new
-dependency, no MCP SDK. It must **not** be imported by `orchestrator/api/__init__.py`.
+A single module. Standard library plus `orchestrator.platform` (`settings`, `containment`,
+`loopback_token`) and `orchestrator.jobs.process_lifetime` only — no new dependency, no MCP
+SDK. It must **not** be imported by `orchestrator/api/__init__.py`.
 
 ### B1. Interface — binding on implementation and tests alike
 
@@ -119,16 +120,18 @@ def serve_stdio(server: McpServer, stdin: BinaryIO, stdout: BinaryIO) -> None: .
 def main(argv: Sequence[str] | None = None) -> int: ...
 ```
 
-`python -m orchestrator.api.mcp [--settings settings.toml] [--timeout SECONDS]` runs
+`python -m orchestrator.api.mcp [--settings settings.toml] [--timeout SECONDS] [--no-auto-start]` runs
 `main`. Add a console script `shotwright-mcp = "orchestrator.api.mcp:main"` to
 `pyproject.toml`. `--timeout` defaults to 120.
 
 ### B2. Configuration and startup
 
-- The base URL comes from `Settings.server.host` / `.port` (loaded with
-  `load_settings(..., verify_paths=False)` when `--settings` is given, else `Settings()`;
-  the adapter starts no Blender, FFmpeg or ComfyUI, so their paths are not its concern). Settings already refuses a non-loopback
-  host; there is deliberately **no** `--url` override. An IPv6 host is bracketed in the URL.
+- The base URL comes from `Settings.server.host` / `.port` loaded through the shared
+  `resolve_settings(..., verify_paths=False)` helper (`--settings` > `SHOTWRIGHT_SETTINGS` >
+  per-user default `settings.toml` > `Settings()` defaults; the adapter starts no Blender,
+  FFmpeg or ComfyUI directly, so their paths are checked by the server). Settings already
+  refuses a non-loopback host; there is deliberately **no** `--url` override. An IPv6 host
+  is bracketed in the URL.
 - The token is read from the environment variable `SHOTWRIGHT_TOKEN`. If it is absent
   or empty, `main` writes one line to stderr naming the variable and returns `2` without
   reading stdin. It never reads a token from argv (argv is visible to other processes).
@@ -142,8 +145,38 @@ def main(argv: Sequence[str] | None = None) -> int: ...
 - An invalid command line returns `2` (not `SystemExit`) and **does not echo the
   arguments**: argparse's own message quotes them, so a token passed as `--token X` by
   mistake would be copied into stderr, which MCP clients commonly log to disk.
-- `main` does not contact the server at startup. The server may legitimately start after
-  the client launches the adapter; reachability is reported per request (B5).
+- Unless `--no-auto-start` is passed, `main` probes the configured server (`GET /health`,
+  `GET /tool-manifest`, and token verification via `POST /health`, expecting HTTP `405`
+  with `{"error": "http_error"}`), enforcing one overall wall-clock deadline across connect,
+  status line, headers, chunk framing, and bounded response body size:
+  - If a healthy Shotwright server accepts the token, `main` connects without owning it.
+  - If the port answers with a rejected token (`401`), another rejecting/unexpected status
+    (`403`/`500`/`302`/etc.), or non-Shotwright / oversized responses, `main` writes a
+    clear diagnostic to stderr and returns `2` without starting a second server.
+  - If nothing answers, `main` generates a fresh random `SHOTWRIGHT_INSTANCE_ID`
+    (`secrets.token_hex(16)`) and starts `shotwright-serve`
+    (`python -m orchestrator.api.launch --exit-on-stdin-eof` with the same resolved
+    `--settings` if any, `stdin=PIPE`, stdout/stderr redirected through the contained
+    configuration root of the resolved settings file's directory — falling back to
+    `default_settings_dir()` only when built-in defaults are in use — to
+    `shotwright-serve.log`, token and `SHOTWRIGHT_INSTANCE_ID` passed only via the
+    inherited environment, on Windows placed in a per-child kill-on-close Job Object with
+    `CREATE_NO_WINDOW` + hidden console window, and on POSIX in `start_new_session=True`),
+    waits up to a bounded wall-clock timeout for health, and owns that child process only
+    if the ready probe's `GET /health` reports its own `instance_id` (and the child is
+    still running). If a healthy Shotwright server answers with a different or absent
+    `instance_id`, `main` stops its own child if it is still running and connects as
+    non-owner without touching the other server. On startup failure or timeout (including
+    its own child exiting before any healthy answer), `main` stops any child it started,
+    reports the log path and redacted tail lines from the end of the log bounded below by
+    the launch offset to stderr, and returns `2`. On session end, `main` stops the owned
+    child cooperatively by closing its `stdin` pipe so `shotwright-serve` triggers
+    uvicorn's normal graceful shutdown, waits bounded, and falls back to forced tree
+    termination (terminating and closing the per-child Windows Job Object or signalling
+    the POSIX process group with `SIGKILL`), while keeping the parent-death Job Object
+    backstop.
+- With `--no-auto-start`, `main` does not contact the server at startup; reachability is
+  reported per request (B5).
 
 ### B3. `LoopbackTransport` — the token must reach only the orchestrator
 
@@ -261,7 +294,7 @@ The adapter is useless unless the server can be started with the same token, and
 now the only way was a Python snippet passing `token=` in source. Both entry points read
 the token from the same place, through one module, so they cannot disagree about it.
 
-### C1. `orchestrator/api/loopback_token.py` — binding interface
+### C1. `orchestrator/platform/loopback_token.py` — binding interface
 
 ```python
 TOKEN_ENV = "SHOTWRIGHT_TOKEN"
@@ -290,15 +323,16 @@ remains importable (it is the same object), `LoopbackTransport` validates with
 def main(argv: Sequence[str] | None = None) -> int
 ```
 
-`python -m orchestrator.api.launch [--settings settings.toml] [--project-root DIR]`, and a
-console script `shotwright-serve = "orchestrator.api.launch:main"`. (Not `serve.py`:
+`python -m orchestrator.api.launch [--settings settings.toml] [--project-root DIR] [--exit-on-stdin-eof]`,
+and a console script `shotwright-serve = "orchestrator.api.launch:main"`. (Not `serve.py`:
 `orchestrator/api/__init__.py` exports the function `serve`, and a submodule of that name
 would replace the attribute.)
 
 - The token comes from `read_token(argv)`; a `TokenError` prints its message to stderr and
   returns `2`. **No token is ever generated or printed**: a printed token lands in
-  terminal scrollback and logs. The error tells the user how to make one:
-  `python -c "import secrets; print(secrets.token_hex(32))"`.
+  terminal scrollback and logs. The error points to `shotwright setup` (to create and
+  store `SHOTWRIGHT_TOKEN` without displaying it) and, as a manual alternative, the
+  non-displaying PowerShell `SetEnvironmentVariable` snippet from `README.md`.
 - Settings: `load_settings(path, verify_paths=False)` when `--settings` is given, else
   `Settings()`; then `--project-root` overrides `project_root`; **then**, when `--settings`
   was given, `check_paths_exist` runs on the final settings and any issue is a
@@ -314,8 +348,15 @@ would replace the attribute.)
 - **Known limit, not addressed:** uvicorn's access log records request URLs. The adapter
   sends the token only as a header, but a client that puts it in a query string would
   have it logged. Tracebacks propagating from `serve` are not redacted either.
-- Then it calls `serve(settings, token)` from `orchestrator.api.app`, imported at module
-  level as `serve` so a test can replace `launch.serve`.
+- Then it reads `SHOTWRIGHT_INSTANCE_ID` from the environment (if present and non-empty)
+  and calls `serve(settings, token, ...)` (passing `instance_id=...` when set, and
+  `exit_on_stdin_eof=True` when `--exit-on-stdin-eof` is passed) from
+  `orchestrator.api.app`, imported at module level as `serve` so a test can replace
+  `launch.serve`. `GET /health` (unauthenticated) returns
+  `{"status": "ok", "instance_id": <id-or-null>}`. When `exit_on_stdin_eof` is enabled,
+  a daemon thread watches stdin for EOF and triggers uvicorn's normal graceful shutdown
+  (`server.should_exit = True`, running lifespan shutdown and `JobRunner.shutdown()`);
+  without the flag, `serve` behaviour is unchanged.
 - `SettingsError` and `ContainmentError` (a missing project root) raised before serving
   starts print to stderr and return `2`. Nothing else is caught: a failure while serving
   is a real failure and propagates.

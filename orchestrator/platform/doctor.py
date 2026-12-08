@@ -43,16 +43,13 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     renderer. It does not render or warm a shader cache.
     """
     checks: list[dict[str, Any]] = []
-    _safe_probe(checks, "binary_blender", lambda: _check_binary(
-        checks, "blender", settings.binaries.blender_exe, "--version", "5.2.0"
+    _safe_probe(checks, "binary_blender", lambda: checks.append(
+        check_blender_binary(settings.binaries.blender_exe, run_probe=True)
     ))
     _safe_probe(checks, "binary_ffmpeg", lambda: _check_binary(
         checks, "ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1"
     ))
-    configured_ffmpeg = settings.binaries.ffmpeg_exe
-    configured_ffprobe = configured_ffmpeg.with_name("ffprobe" + configured_ffmpeg.suffix)
-    if not configured_ffmpeg.is_absolute() or not configured_ffprobe.is_file():
-        configured_ffprobe = Path("ffprobe")
+    configured_ffprobe = resolve_ffprobe_path(settings.binaries.ffmpeg_exe)
     _safe_probe(checks, "binary_ffprobe", lambda: _check_binary(
         checks, "ffprobe", configured_ffprobe, "-version", "8.1.1"
     ))
@@ -60,13 +57,13 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     _safe_probe(checks, "comfyui", lambda: _check_comfyui(checks, settings))
     _safe_probe(checks, "host_resources", lambda: _check_resources(checks, settings))
     _safe_probe(checks, "model_roots", lambda: _check_model_roots(checks, settings))
-    _safe_probe(checks, "freesound", lambda: checks.append(_check_freesound(settings)))
-    _safe_probe(checks, "stable_audio", lambda: checks.append(_check_stable_audio(settings)))
-    _safe_probe(checks, "trellis", lambda: checks.append(_check_trellis(settings)))
-    _safe_probe(checks, "matfuse", lambda: checks.append(_check_matfuse(settings)))
+    _safe_probe(checks, "freesound", lambda: checks.append(check_freesound(settings)))
+    _safe_probe(checks, "stable_audio", lambda: checks.append(check_stable_audio(settings)))
+    _safe_probe(checks, "trellis", lambda: checks.append(check_trellis(settings)))
+    _safe_probe(checks, "matfuse", lambda: checks.append(check_matfuse(settings)))
 
     if deep:
-        blender = _resolve_executable(settings.binaries.blender_exe)
+        blender = resolve_executable(settings.binaries.blender_exe)
         if blender is None:
             checks.append(_check(
                 "blender_render_engine", "blocked", "Blender executable is unavailable."
@@ -94,38 +91,88 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     return {"status": status, "checks": checks}
 
 
-def _check_binary(
-    checks: list[dict[str, Any]], name: str, configured: Path, argument: str, expected: str
-) -> None:
-    executable = _resolve_executable(configured)
+def resolve_ffprobe_path(ffmpeg_exe: Path) -> Path:
+    """Resolve the ffprobe binary beside ``ffmpeg_exe`` or fall back to PATH."""
+    configured_ffprobe = ffmpeg_exe.with_name("ffprobe" + ffmpeg_exe.suffix)
+    if not ffmpeg_exe.is_absolute() or not configured_ffprobe.is_file():
+        return Path("ffprobe")
+    return configured_ffprobe
+
+
+def check_binary(
+    name: str,
+    configured: Path,
+    argument: str,
+    expected: str,
+    *,
+    run_probe: bool = True,
+) -> dict[str, Any]:
+    """Verify an executable exists and, when ``run_probe`` is true, matches ``expected`` version."""
+    executable = resolve_executable(configured)
     if executable is None:
-        checks.append(_check(
+        return _check(
             f"binary_{name}", "blocked",
             f"Configured executable {str(configured)!r} was not found. Check the binary setting or PATH.",
             path=str(configured),
-        ))
-        return
+        )
+    if not run_probe:
+        return _check(
+            f"binary_{name}", "ok",
+            f"Found {executable}. Version was not probed.",
+            path=str(executable), expected=expected,
+        )
     try:
         return_code, output = _run_bounded([str(executable), argument], _BINARY_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        checks.append(_check(
+        return _check(
             f"binary_{name}", "blocked", f"Could not read the executable version: {exc}",
             path=str(executable),
-        ))
-        return
+        )
     identity = output.decode("utf-8", errors="replace").strip()
     first_line = identity.splitlines()[0] if identity else "(no version output)"
     found_version = _version_token(name, first_line)
     expected_components = tuple(expected.split("."))
     matches = return_code == 0 and found_version == expected_components
-    checks.append(_check(
+    return _check(
         f"binary_{name}", "ok" if matches else "blocked",
         f"Found {executable}. Version output: {first_line}"
         if matches else
         f"Found {executable}, but expected version text {expected!r}. Version output: {first_line}",
         path=str(executable), version_output=first_line,
         version=".".join(found_version) if found_version else None, expected=expected,
-    ))
+    )
+
+
+def check_blender_binary(blender_exe: Path, *, run_probe: bool = True) -> dict[str, Any]:
+    """Check Blender executable presence and optional version output."""
+    return check_binary("blender", blender_exe, "--version", "5.2.0", run_probe=run_probe)
+
+
+def check_ffmpeg_binary(ffmpeg_exe: Path, *, run_probe: bool = True) -> list[dict[str, Any]]:
+    """Check both FFmpeg and sibling/PATH FFprobe executables."""
+    ffprobe_exe = resolve_ffprobe_path(ffmpeg_exe)
+    return [
+        check_binary("ffmpeg", ffmpeg_exe, "-version", "8.1.1", run_probe=run_probe),
+        check_binary("ffprobe", ffprobe_exe, "-version", "8.1.1", run_probe=run_probe),
+    ]
+
+
+def check_ntsc_pipe(ntsc_pipe_exe: Path) -> dict[str, Any]:
+    """Check whether the optional ntsc-pipe binary exists without running it."""
+    executable = resolve_executable(ntsc_pipe_exe)
+    if executable is None:
+        return _check(
+            "binary_ntsc_pipe", "blocked",
+            f"Configured executable {str(ntsc_pipe_exe)!r} was not found.",
+            path=str(ntsc_pipe_exe),
+        )
+    return _check("binary_ntsc_pipe", "ok", f"Found {executable}.", path=str(executable))
+
+
+def _check_binary(
+    checks: list[dict[str, Any]], name: str, configured: Path, argument: str, expected: str
+) -> None:
+    checks.append(check_binary(name, configured, argument, expected, run_probe=True))
 
 
 def _version_token(name: str, first_line: str) -> tuple[str, ...] | None:
@@ -141,7 +188,8 @@ def _version_token(name: str, first_line: str) -> tuple[str, ...] | None:
     return match.groups() if match else None
 
 
-def _resolve_executable(configured: Path) -> Path | None:
+def resolve_executable(configured: Path) -> Path | None:
+    """Resolve an explicit path or bare executable name on PATH."""
     raw = str(configured)
     if configured.is_absolute() or len(raw) > 1 and raw[1] == ":":
         candidate = configured
@@ -154,6 +202,9 @@ def _resolve_executable(configured: Path) -> Path | None:
     except OSError:
         return None
     return None
+
+
+_resolve_executable = resolve_executable
 
 
 def _run_bounded(command: list[str], timeout: float) -> tuple[int, bytes]:
@@ -195,16 +246,21 @@ def _run_bounded(command: list[str], timeout: float) -> tuple[int, bytes]:
     return return_code, b"".join(chunks)
 
 
-def _check_comfyui(checks: list[dict[str, Any]], settings: Settings) -> None:
-    embedded_python = settings.binaries.comfyui_root / "python_embeded" / "python.exe"
-    install_status = "ok" if settings.binaries.comfyui_root.is_dir() and embedded_python.is_file() else "blocked"
-    checks.append(_check(
+def check_comfyui_install(comfyui_root: Path) -> dict[str, Any]:
+    """Check ComfyUI portable root and embedded Python without contacting a running server."""
+    embedded_python = comfyui_root / "python_embeded" / "python.exe"
+    install_status = "ok" if comfyui_root.is_dir() and embedded_python.is_file() else "blocked"
+    return _check(
         "comfyui_install", install_status,
         "ComfyUI portable root and embedded Python were found."
         if install_status == "ok" else
-        f"ComfyUI root or embedded Python is missing under {settings.binaries.comfyui_root}.",
-        path=str(settings.binaries.comfyui_root), embedded_python=str(embedded_python),
-    ))
+        f"ComfyUI root or embedded Python is missing under {comfyui_root}.",
+        path=str(comfyui_root), embedded_python=str(embedded_python),
+    )
+
+
+def _check_comfyui(checks: list[dict[str, Any]], settings: Settings) -> None:
+    checks.append(check_comfyui_install(settings.binaries.comfyui_root))
     url = f"http://127.0.0.1:{settings.binaries.comfyui_port}/system_stats"
     request = urllib.request.Request(url, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -323,17 +379,22 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
     ))
 
 
-def _check_model_roots(checks: list[dict[str, Any]], settings: Settings) -> None:
+def check_pinned_image_weights(settings: Settings) -> dict[str, Any]:
+    """Check whether all pinned image weights for the default profile exist on disk."""
     pins = PROFILES[settings.image_models.default_profile].pins
     paths = [settings.image_models.weights_dir / pin.category / pin.file_name for pin in pins]
     missing = [str(path) for path in paths if not path.is_file()]
-    checks.append(_check(
+    return _check(
         "pinned_model_weights", "blocked" if missing else "ok",
         f"Missing {len(missing)} file(s) for image profile {settings.image_models.default_profile}."
         if missing else
         f"All {len(pins)} expected weight files for {settings.image_models.default_profile} exist. Hashes were not rechecked.",
         profile=settings.image_models.default_profile, missing=missing,
-    ))
+    )
+
+
+def _check_model_roots(checks: list[dict[str, Any]], settings: Settings) -> None:
+    checks.append(check_pinned_image_weights(settings))
 
     root = settings.binaries.comfyui_root
     candidates = (
@@ -365,7 +426,8 @@ def _check_model_roots(checks: list[dict[str, Any]], settings: Settings) -> None
     ))
 
 
-def _check_freesound(settings: Settings) -> dict[str, Any]:
+def check_freesound(settings: Settings) -> dict[str, Any]:
+    """Inspect Freesound enablement, env-var credentials, and OAuth token file."""
     policy = settings.freesound
     if not policy.enabled:
         return _check("freesound", "skipped", "Freesound is disabled.", enabled=False)
@@ -394,7 +456,11 @@ def _check_freesound(settings: Settings) -> dict[str, Any]:
     )
 
 
-def _check_stable_audio(settings: Settings) -> dict[str, Any]:
+_check_freesound = check_freesound
+
+
+def check_stable_audio(settings: Settings) -> dict[str, Any]:
+    """Inspect Stable Audio enablement and configured pin file presence and sizes."""
     from orchestrator.service.stable_audio import inspect_stable_audio
 
     status = inspect_stable_audio(settings)
@@ -409,7 +475,11 @@ def _check_stable_audio(settings: Settings) -> dict[str, Any]:
     )
 
 
-def _check_trellis(settings: Settings) -> dict[str, Any]:
+_check_stable_audio = check_stable_audio
+
+
+def check_trellis(settings: Settings, *, run_probe: bool = True) -> dict[str, Any]:
+    """Inspect TRELLIS.2 ComfyUI paths, node lock, model sizes, and optional Python probe."""
     policy = settings.trellis
     if not policy.enabled:
         return _check("trellis", "skipped", "TRELLIS is disabled.", enabled=False)
@@ -463,7 +533,7 @@ def _check_trellis(settings: Settings) -> dict[str, Any]:
         missing.append("trellis.python_exe is not configured")
     elif not policy.python_exe.is_file():
         missing.append(f"TRELLIS Python executable is missing: {policy.python_exe}")
-    else:
+    elif run_probe:
         try:
             runtime_versions = _python_runtime_versions(policy.python_exe)
             python_version = runtime_versions["python"]
@@ -491,7 +561,11 @@ def _check_trellis(settings: Settings) -> dict[str, Any]:
     )
 
 
-def _check_matfuse(settings: Settings) -> dict[str, Any]:
+_check_trellis = check_trellis
+
+
+def check_matfuse(settings: Settings, *, run_probe: bool = True) -> dict[str, Any]:
+    """Inspect MatFuse model/CLIP paths and optional Python runtime probe."""
     policy = settings.matfuse
     if not policy.enabled:
         return _check("matfuse", "skipped", "MatFuse is disabled.", enabled=False)
@@ -520,7 +594,7 @@ def _check_matfuse(settings: Settings) -> dict[str, Any]:
         missing.append("matfuse.python_exe is not configured")
     elif not policy.python_exe.is_file():
         missing.append(f"MatFuse Python executable is missing: {policy.python_exe}")
-    else:
+    elif run_probe:
         try:
             runtime_versions = _python_runtime_versions(policy.python_exe)
             python_version = runtime_versions["python"]
@@ -544,6 +618,9 @@ def _check_matfuse(settings: Settings) -> dict[str, Any]:
         required_ram_gb=policy.required_ram_gb,
         required_disk_gb=policy.required_disk_gb,
     )
+
+
+_check_matfuse = check_matfuse
 
 
 def _record_directory(path: Path, label: str, missing: list[str]) -> None:

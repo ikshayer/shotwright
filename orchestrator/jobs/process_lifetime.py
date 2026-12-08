@@ -91,6 +91,10 @@ class _WindowsJobApi:
         self._close.argtypes = [wintypes.HANDLE]
         self._close.restype = wintypes.BOOL
 
+        self._terminate = kernel32.TerminateJobObject
+        self._terminate.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self._terminate.restype = wintypes.BOOL
+
     def create_job(self) -> object:
         handle = self._create(None, None)
         if not handle:
@@ -107,8 +111,14 @@ class _WindowsJobApi:
             ctypes.sizeof(information),
         ))
 
+    def assign_process(self, job: object, process_handle: int) -> bool:
+        return bool(self._assign(job, process_handle))
+
     def assign_current_process(self, job: object) -> bool:
-        return bool(self._assign(job, self._current_process()))
+        return self.assign_process(job, self._current_process())
+
+    def terminate_job(self, job: object, exit_code: int = 1) -> bool:
+        return bool(self._terminate(job, exit_code))
 
     def close_handle(self, handle: object) -> None:
         self._close(handle)
@@ -169,3 +179,66 @@ def ensure_process_job_object() -> bool:
 def process_in_kill_on_close_job() -> bool:
     """Whether this process successfully joined the orchestrator's kill-on-close job."""
     return _JOB_HANDLE is not None
+
+
+class ChildProcessJob:
+    """Per-child kill-on-close Windows Job Object for full process-tree cleanup."""
+
+    def __init__(self, *, api: _WindowsJobApi | None = None) -> None:
+        self._api = api or _WindowsJobApi()
+        self._lock = threading.Lock()
+        job = self._api.create_job()
+        try:
+            if not self._api.set_kill_on_close(job):
+                raise _win32_failure("SetInformationJobObject")
+        except Exception:
+            try:
+                self._api.close_handle(job)
+            except Exception:  # noqa: BLE001 - preserve the setup failure.
+                pass
+            raise
+        self._handle: object | None = job
+
+    def assign(self, process_handle: int) -> bool:
+        """Assign an existing child process handle to this job."""
+        with self._lock:
+            handle = self._handle
+        if handle is None:
+            return False
+        if not self._api.assign_process(handle, process_handle):
+            raise _win32_failure("AssignProcessToJobObject")
+        return True
+
+    def terminate(self, exit_code: int = 1) -> None:
+        """Terminate every process in the job tree and close the job handle."""
+        with self._lock:
+            handle = self._handle
+            self._handle = None
+        if handle is None:
+            return
+        try:
+            self._api.terminate_job(handle, exit_code)
+        finally:
+            self._api.close_handle(handle)
+
+    def close(self) -> None:
+        """Close the job handle (also kills any surviving members via kill-on-close)."""
+        with self._lock:
+            handle = self._handle
+            self._handle = None
+        if handle is not None:
+            self._api.close_handle(handle)
+
+
+def create_child_kill_on_close_job() -> ChildProcessJob | None:
+    """Create a per-child kill-on-close Job Object on Windows, else None."""
+    if not _IS_WINDOWS:
+        return None
+    try:
+        return ChildProcessJob()
+    except Exception as exc:  # noqa: BLE001 - process containment is a best-effort backstop.
+        _LOGGER.warning(
+            "could not create a kill-on-close Windows Job Object for child process: %s",
+            exc,
+        )
+        return None

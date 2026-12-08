@@ -17,7 +17,7 @@ import urllib.request
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from orchestrator.platform.containment import ATOMIC_WRITE_DIRECTORY, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -328,6 +328,35 @@ def token_file_parseable(settings: Settings) -> bool:
     return True
 
 
+def inspect_token_file_readonly(settings: Settings) -> Literal["valid", "invalid", "unconfirmed"]:
+    """Inspect the Freesound OAuth token file without locking or writing anything.
+
+    A concurrent update or unreadable lock/encoding state returns ``"unconfirmed"`` rather
+    than creating a ``.lock`` file.
+    """
+    try:
+        root, relative = _token_root(settings)
+    except FreesoundConfigurationError:
+        return "invalid"
+    try:
+        text = root.read_text(relative, encoding="utf-8")
+    except PermissionError:
+        return "unconfirmed"
+    except UnicodeError:
+        return "unconfirmed"
+    except OSError:
+        return "invalid"
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        return "unconfirmed"
+    try:
+        _validate_token_payload(raw, settings, register_secrets=False)
+    except FreesoundConfigurationError:
+        return "invalid"
+    return "valid"
+
+
 def _credentials(settings: Settings) -> tuple[str, str]:
     try:
         client_id = settings.resolve_credential("freesound_client_id")
@@ -373,11 +402,12 @@ def _token_root(settings: Settings, additional_roots: tuple[Path, ...] = ()) -> 
     return root, token_path.name
 
 
-def _read_tokens(root: ProjectRoot, relative: str, settings: Settings) -> dict[str, str | int | float]:
-    try:
-        raw = json.loads(root.read_text(relative, encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        raise FreesoundConfigurationError(f"Freesound token file is missing or malformed; {_TOKEN_HINT}") from None
+def _validate_token_payload(
+    raw: Any,
+    settings: Settings,
+    *,
+    register_secrets: bool = True,
+) -> dict[str, str | int | float]:
     if (not isinstance(raw, dict) or set(raw) != _TOKEN_FIELDS or raw.get("schema_version") != 1
             or type(raw.get("schema_version")) is not int
             or not _valid_token(raw.get("access_token"))
@@ -387,8 +417,9 @@ def _read_tokens(root: ProjectRoot, relative: str, settings: Settings) -> dict[s
             or not math.isfinite(raw["expires_at"])
             or not isinstance(raw.get("scope"), str)):
         raise FreesoundConfigurationError(f"Freesound token file is missing or malformed; {_TOKEN_HINT}")
-    settings.register_runtime_secret(raw["access_token"])
-    settings.register_runtime_secret(raw["refresh_token"])
+    if register_secrets:
+        settings.register_runtime_secret(raw["access_token"])
+        settings.register_runtime_secret(raw["refresh_token"])
     return {
         "schema_version": 1,
         "access_token": raw["access_token"],
@@ -396,6 +427,14 @@ def _read_tokens(root: ProjectRoot, relative: str, settings: Settings) -> dict[s
         "expires_at": float(raw["expires_at"]),
         "scope": raw["scope"],
     }
+
+
+def _read_tokens(root: ProjectRoot, relative: str, settings: Settings) -> dict[str, str | int | float]:
+    try:
+        raw = json.loads(root.read_text(relative, encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise FreesoundConfigurationError(f"Freesound token file is missing or malformed; {_TOKEN_HINT}") from None
+    return _validate_token_payload(raw, settings, register_secrets=True)
 
 
 def _write_tokens(root: ProjectRoot, relative: str, data: dict[str, str | int | float]) -> None:

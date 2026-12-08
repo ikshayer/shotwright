@@ -1,6 +1,8 @@
+import errno
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +11,8 @@ from orchestrator.platform.containment import (
     ProjectRoot,
     UploadLimits,
     UploadRejected,
+    find_symlink_or_junction_component,
+    is_symlink_or_junction,
     sanitize_filename,
     validate_upload,
 )
@@ -276,3 +280,93 @@ def test_custom_limits_apply():
 
 def test_upload_filename_is_sanitized():
     assert validate_upload("../../x.png", PNG, 1, LIMITS).safe_filename == "x.png"
+
+
+def test_find_symlink_or_junction_component_rejects_reserved_device_name(tmp_path):
+    with pytest.raises(ContainmentError, match="reserved Windows device name"):
+        find_symlink_or_junction_component(tmp_path, "nested/AUX.bin")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction reparse tags")
+def test_find_symlink_or_junction_component_detects_mocked_junction(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    target_file = tmp_path / "a" / "junction_dir" / "file.bin"
+    target_file.parent.mkdir(parents=True)
+    target_file.write_bytes(b"ok")
+    junction_dir = tmp_path / "a" / "junction_dir"
+
+    assert find_symlink_or_junction_component(tmp_path, "a/junction_dir/file.bin") is None
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(str(junction_dir)):
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    assert not junction_dir.is_symlink()
+    assert find_symlink_or_junction_component(tmp_path, "a/junction_dir/file.bin") == junction_dir
+
+
+def test_is_symlink_or_junction_propagates_permission_error_and_ignores_missing(tmp_path, monkeypatch):
+    target = tmp_path / "guarded" / "file.bin"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"ok")
+
+    # 1. Path.is_symlink raises PermissionError -> guard raises.
+    real_is_symlink = Path.is_symlink
+
+    def denied_is_symlink(self):
+        if self == target:
+            raise PermissionError(errno.EACCES, "is_symlink denied", str(self))
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", denied_is_symlink)
+    with pytest.raises(PermissionError, match="is_symlink denied"):
+        is_symlink_or_junction(target)
+    with pytest.raises(PermissionError, match="is_symlink denied"):
+        find_symlink_or_junction_component(tmp_path, "guarded/file.bin")
+
+    # 2. Path.is_symlink raises FileNotFoundError / NotADirectoryError -> False.
+    for exc_type in (FileNotFoundError, NotADirectoryError):
+        def missing_is_symlink(self, _exc=exc_type):
+            if self == target:
+                raise _exc(errno.ENOENT, "not found", str(self))
+            return real_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", missing_is_symlink)
+        assert is_symlink_or_junction(target) is False
+
+    # 3. Path.is_symlink returns False, os.lstat raises PermissionError -> guard raises on nt.
+    monkeypatch.setattr(Path, "is_symlink", lambda _self: False)
+    real_lstat = os.lstat
+
+    def denied_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == os.path.normcase(str(target)):
+            raise PermissionError(errno.EACCES, "lstat denied", os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", denied_lstat)
+    if os.name == "nt":
+        with pytest.raises(PermissionError, match="lstat denied"):
+            is_symlink_or_junction(target)
+        with pytest.raises(PermissionError, match="lstat denied"):
+            find_symlink_or_junction_component(tmp_path, "guarded/file.bin")
+
+    # 4. os.lstat raises FileNotFoundError / NotADirectoryError -> False.
+    for exc_type in (FileNotFoundError, NotADirectoryError):
+        def missing_lstat(path, *args, _exc=exc_type, **kwargs):
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(str(target)):
+                raise _exc(errno.ENOENT, "not found", os.fspath(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", missing_lstat)
+        assert is_symlink_or_junction(target) is False

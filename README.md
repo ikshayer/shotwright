@@ -16,7 +16,7 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
 
 ## What your AI gets
 
-- **84 tools, generated from the API's route table.** They cover projects, scripts, locations and
+- **85 tools, generated from the API's route table.** They cover projects, scripts, locations and
   shots; scene builds and renders; image, sound, speech and footage generation; prop meshes and
   surface materials; licensed asset
   sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
@@ -95,34 +95,30 @@ Requires Python 3.11+ on Windows. The orchestrator and its tests run without a G
 ```bash
 python -m venv .venv
 .venv/Scripts/pip install -e ".[dev]"
+.venv/Scripts/shotwright setup
 ```
 
-Each production stage uses its own local tool: Blender for scenes, a ComfyUI install with pinned
-weights for images and Stable Audio, MiniMax H3 for footage (an NVIDIA GPU with 12 GB), Piper or
-IndexTTS-2 for speech, and FFmpeg for post. Point the settings file at the ones you have, then run
-`shotwright doctor` to see what is ready.
+`shotwright setup` creates your loopback token (`SHOTWRIGHT_TOKEN`), sets up your project
+root, detects local tools and pinned weights (Blender, FFmpeg, ComfyUI + image weights, and
+optional stages), writes your per-user settings (`%APPDATA%\Shotwright\settings.toml` on
+Windows or `~/.config/shotwright/settings.toml` elsewhere), runs `shotwright doctor`, and
+prints the `.mcp.json` snippet for your AI client.
+
+You can also run it non-interactively (for scripts or agents) or inspect stage readiness
+with `shotwright setup-status`:
+
+```bash
+shotwright setup --non-interactive --accept-found --json
+shotwright setup-status
+```
 
 ## Connect your AI
 
-Make a token once and keep it in the environment, never on a command line. In PowerShell this
-stores one in your user environment without displaying it (open a new terminal afterwards):
-
-```powershell
-$token = python -c "import secrets; print(secrets.token_hex(32))"
-[Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
-Remove-Variable token
-```
-
-Then start the server, which reads it from there (with `.venv` activated, or call
-`.venv\Scripts\shotwright-serve`):
-
-```
-shotwright-serve --project-root <dir>
-```
-
-Register the MCP adapter with a project `.mcp.json`. It references the token by
-environment-variable expansion and does not contain it. An MCP client does not activate
-the virtualenv, so give the command's full path:
+Register the MCP adapter in your project `.mcp.json` (printed at the end of
+`shotwright setup`). It references `SHOTWRIGHT_TOKEN` by environment-variable expansion
+and never embeds the secret. On startup, `shotwright-mcp` checks if the orchestrator server
+is running and automatically starts and manages `shotwright-serve` with your resolved
+settings if not (pass `--no-auto-start` to disable auto-start):
 
 ```json
 {
@@ -133,6 +129,17 @@ the virtualenv, so give the command's full path:
     }
   }
 }
+```
+
+Manual fallback (if you prefer managing the token, `settings.toml`, and server yourself):
+store a token in your user environment without displaying it (open a new terminal afterwards),
+then start `shotwright-serve --settings settings.toml --project-root <dir>` before connecting:
+
+```powershell
+$token = python -c "import secrets; print(secrets.token_hex(32))"
+if ([string]::IsNullOrWhiteSpace($token)) { throw "Failed to generate SHOTWRIGHT_TOKEN" }
+[Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
+Remove-Variable token
 ```
 
 Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The craft guidance

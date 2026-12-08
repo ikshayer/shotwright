@@ -10,14 +10,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import wave
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    find_symlink_or_junction_component,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind
 
 #: Fixed, repository-relative runtime layout. Deliberately not settings (contract 1).
@@ -484,11 +490,13 @@ class RunFiles:
         os.replace(self.root.resolve(self.temporary_take), self.root.resolve(self.take))
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, on_chunk: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
+            if on_chunk is not None:
+                on_chunk()
     return digest.hexdigest()
 
 
@@ -539,3 +547,93 @@ def last_lines(data: bytes, count: int = 8) -> str:
 def require_cancel_clear(cancel: Callable[[], bool] | None, job: Any, message: str) -> None:
     if cancel is not None and cancel():
         raise job_error(JobErrorKind.CANCELLED, message, job)
+
+
+def _format_link_issue(base_root: Path, link_path: Path, relative: str, label: str) -> str:
+    link_rel = link_path.relative_to(base_root).as_posix()
+    if link_rel == relative:
+        return f"symlink or junction {label}"
+    return f"symlink or junction {label} (via {link_rel})"
+
+
+def inspect_runtime_directory(path: Path, label: str) -> tuple[bool, str | None, OSError | None]:
+    """Check directory existence via ``stat()`` without letting non-missing OSError escape.
+
+    Returns ``(present, unreadable_issue, cause)``.
+    """
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None, None
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return True, f"unreadable {label}: {detail}", exc
+    return True, None, None
+
+
+@dataclass(frozen=True)
+class RuntimeFileCheck:
+    """Result of checking one runtime file without following symlinks or junctions."""
+
+    kind: Literal["ok", "invalid_path", "link", "missing", "unreadable", "not_regular", "size_mismatch"]
+    path: Path | None = None
+    file_stat: os.stat_result | None = None
+    issue: str | None = None
+    link_path: Path | None = None
+    cause: BaseException | None = None
+
+
+def inspect_runtime_file(
+    repo_root: Path,
+    relative: str,
+    label: str,
+    *,
+    project_root: ProjectRoot | None = None,
+    expected_size: int | None = None,
+) -> RuntimeFileCheck:
+    """Validate one runtime path for containment, links/junctions, regular-file stat, and size."""
+    base_root = project_root.path if project_root is not None else repo_root
+    target: Path | None = None
+    try:
+        target = project_root.resolve(relative) if project_root is not None else (repo_root / relative)
+        link_path = find_symlink_or_junction_component(base_root, relative)
+    except ContainmentError as exc:
+        return RuntimeFileCheck(kind="invalid_path", issue=f"invalid path {label}: {exc.problem}", cause=exc)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return RuntimeFileCheck(
+            kind="unreadable",
+            path=target,
+            issue=f"unreadable {label}: {detail}",
+            cause=exc,
+        )
+    if link_path is not None:
+        issue = _format_link_issue(base_root, link_path, relative, label)
+        return RuntimeFileCheck(kind="link", path=target, issue=issue, link_path=link_path)
+    try:
+        file_stat = target.stat()
+    except FileNotFoundError as exc:
+        return RuntimeFileCheck(kind="missing", path=target, issue=f"missing {label}", cause=exc)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return RuntimeFileCheck(
+            kind="unreadable",
+            path=target,
+            issue=f"unreadable {label}: {detail}",
+            cause=exc,
+        )
+    if not stat.S_ISREG(file_stat.st_mode):
+        return RuntimeFileCheck(
+            kind="not_regular",
+            path=target,
+            file_stat=file_stat,
+            issue=f"not a regular file {label}",
+        )
+    if expected_size is not None and file_stat.st_size != expected_size:
+        return RuntimeFileCheck(
+            kind="size_mismatch",
+            path=target,
+            file_stat=file_stat,
+            issue=f"{label} ({file_stat.st_size} != {expected_size} bytes)",
+        )
+    return RuntimeFileCheck(kind="ok", path=target, file_stat=file_stat)

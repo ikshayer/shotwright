@@ -162,9 +162,20 @@ accept a positive floor; that depends on their separately owned integration.
   its id as unconfirmed. Reconciliation can then recover it as untracked self-owned work
   (or as dead-owner work after process exit) once the journal lock is available. The lock
   is never bypassed. The Windows Job Object is the backstop when a native worker does not
-  stop in that window. MCP stdio is a proxy client and closes only its locally owned
-  transport resources; the separate HTTP process owns and closes the actual runner and
-  adapters.
+  stop in that window.
+- `shotwright-mcp` runs as a pure HTTP proxy client: when a server is already running (or
+  when `--no-auto-start` is passed), MCP stdio does not own the server process and closes
+  only its locally owned transport resources. When nothing is listening on startup and
+  auto-start is active, `shotwright-mcp` launches `shotwright-serve --exit-on-stdin-eof`
+  as an owned child process (`stdin=PIPE`, inheriting the parent's Windows Job Object,
+  assigned on Windows to a per-child kill-on-close Job Object with `CREATE_NO_WINDOW` +
+  hidden console window, or `start_new_session=True` on POSIX, never with
+  breakaway/detached flags) and stops it cooperatively by closing `stdin` when the MCP
+  session ends so uvicorn runs lifespan shutdown and `JobRunner.shutdown()`, falling back
+  after a bounded wait to forced tree termination (terminating and closing the per-child
+  Windows Job Object or signalling the POSIX process group with `SIGKILL`) while relying
+  on the parent-death Job Object and stdin-EOF watcher as backstops if the MCP process
+  dies or the server does not exit in the shutdown window.
 - No orchestrator child is intended to outlive its parent. Do not launch one with
   `CREATE_BREAKAWAY_FROM_JOB` or detached-process flags. Linux process-tree cleanup needs
   `PR_SET_PDEATHSIG` or a process group and remains a separate roadmap item.

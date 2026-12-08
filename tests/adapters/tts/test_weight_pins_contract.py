@@ -20,6 +20,8 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -445,6 +447,52 @@ def test_r2_structural_failures_refuse_before_launch_and_name_the_file(
     assert job.state == "failed"
     assert job.error_kind == MISSING
     assert rel in (job.error_message or "").replace("\\", "/")
+    assert rig.launches() == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junctions")
+def test_r2_real_junction_on_pinned_weight_refuses_before_launch(make_rig) -> None:
+    import _winapi
+
+    rig = make_rig()
+    rel = "sub/dir/model.safetensors"
+    elsewhere = rig.checkpoints.parent / "elsewhere_pinned_junction"
+    elsewhere.mkdir()
+    (elsewhere / "model.safetensors").write_bytes(rig.files[rel])
+    junction_dir = rig.checkpoints / "sub" / "dir"
+    shutil.rmtree(junction_dir)
+    _winapi.CreateJunction(str(elsewhere), str(junction_dir))
+
+    job = rig.run_job()
+
+    message = (job.error_message or "").replace("\\", "/")
+    assert job.state == "failed"
+    assert job.error_kind == MISSING
+    assert rel in message
+    assert "junction" in message.lower()
+    assert rig.launches() == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junctions")
+def test_r2_real_junction_on_non_pin_runtime_file_refuses_before_launch(make_rig) -> None:
+    import _winapi
+
+    rig = make_rig()
+    repo_root = rig.checkpoints.parents[4]
+    scripts_dir = (repo_root / PYTHON).parent
+    elsewhere = rig.checkpoints.parent / "elsewhere_scripts_junction"
+    elsewhere.mkdir()
+    (elsewhere / "python.exe").write_bytes(b"")
+    shutil.rmtree(scripts_dir)
+    _winapi.CreateJunction(str(elsewhere), str(scripts_dir))
+
+    job = rig.run_job()
+
+    message = (job.error_message or "").replace("\\", "/")
+    assert job.state == "failed"
+    assert job.error_kind == MISSING
+    assert PYTHON in message
+    assert "junction" in message.lower()
     assert rig.launches() == 0
 
 
