@@ -25,7 +25,6 @@ from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
 from tests.service.conftest import Environment
 
 
-PIPER_PATH = "/projects/p1/episodes/ep1/shots/s1/speech/piper"
 INDEX_PATH = "/projects/p1/episodes/ep1/shots/s1/speech/indextts2"
 PENDING_LICENSE = "Generated speech; rights classification pending creator decision"
 INDEX_LICENSE = "bilibili Model Use License (IndexTTS-2; royalty-free below 100M MAU / RMB 1bn)"
@@ -39,13 +38,20 @@ EMOTION_KEYS = (
 )
 
 
-def _wav_bytes(*, frames: int = 32, channels: int = 1, sample_rate: int = 24000) -> bytes:
+def _wav_bytes(
+    *,
+    frames: int = 32,
+    channels: int = 1,
+    sample_rate: int = 24000,
+    amplitude: int = 0,
+) -> bytes:
     stream = io.BytesIO()
     with wave.open(stream, "wb") as output:
         output.setnchannels(channels)
         output.setsampwidth(2)
         output.setframerate(sample_rate)
-        output.writeframes(b"\x00\x00" * channels * frames)
+        sample = struct.pack("<h", amplitude)
+        output.writeframes(sample * (channels * frames))
     return stream.getvalue()
 
 
@@ -163,8 +169,6 @@ class FakeSpeechProcess:
             ]
             self.result_path = next((path for path in reversed(json_paths)
                                      if path != self.request_path and not path.exists()), None)
-        elif "-f" in self.argv:
-            self.output_path = Path(self.argv[self.argv.index("-f") + 1])
         else:
             raise AssertionError(f"unknown speech command shape: {self.argv!r}")
 
@@ -176,8 +180,7 @@ class FakeSpeechProcess:
         else:
             frame_count = 0 if self.invalid == "zero_frames" else 32
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            sample_rate = 22050 if "piper" in self.argv else 24000
-            self.output_path.write_bytes(_wav_bytes(frames=frame_count, sample_rate=sample_rate))
+            self.output_path.write_bytes(_wav_bytes(frames=frame_count, sample_rate=24000))
         if self.result_path is not None:
             self.result_path.parent.mkdir(parents=True, exist_ok=True)
             self.result_path.write_text(json.dumps({
@@ -243,46 +246,39 @@ class ProcessCallList(list[FakeSpeechProcess]):
 @pytest.fixture
 def tts_execution(tmp_path: Path, request):
     """The only implementation-name assumption: adapter module/class and popen constructor."""
-    params = request.param if hasattr(request, "param") else ("piper", None)
+    params = request.param if hasattr(request, "param") else ("indextts2", None)
     engine, invalid = params[:2]
+    assert engine == "indextts2"
     fail = bool(params[2]) if len(params) > 2 else False
     fail_after_output = bool(params[3]) if len(params) > 3 else False
     pause_after_output = bool(params[4]) if len(params) > 4 else False
     failure_stderr = params[5] if len(params) > 5 else b"controlled subprocess failure\n"
-    module_name, class_name = {
-        "piper": ("orchestrator.adapters.tts.piper", "PiperAdapter"),
-        "indextts2": ("orchestrator.adapters.tts.indextts2", "IndexTTS2Adapter"),
-    }[engine]
-    module = pytest.importorskip(module_name)
-    adapter_type = getattr(module, class_name)
+    module = pytest.importorskip("orchestrator.adapters.tts.indextts2")
+    adapter_type = module.IndexTTS2Adapter
 
     parent = tmp_path / "projects"
     project_path = parent / "p1"
     project_path.mkdir(parents=True)
     env = Environment(project_path)
-    if engine == "piper":
-        env.settings.piper.enabled = True
-    else:
-        env.settings.indextts2.enabled = True
-        for key, value in INDEX_RESERVATIONS.items():
-            setattr(env.settings.indextts2, key, value)
+    env.settings.indextts2.enabled = True
+    for key, value in INDEX_RESERVATIONS.items():
+        setattr(env.settings.indextts2, key, value)
     env.store.save(Project(project_id="p1", title=f"{engine} service contract"), expected_version=0)
     env.store.save(Episode(
         episode_id="ep1", project_id="p1", number=1, duration_target_sec=30,
     ), expected_version=0)
     env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
 
-    if engine == "indextts2":
-        speaker_bytes = _wav_bytes()
-        speaker_path = "assets/audio/speaker/source.wav"
-        env.root.write_bytes(speaker_path, speaker_bytes)
-        env.store.save(Asset.model_validate({
-            "asset_id": "speaker", "type": "voice", "generated": False,
-            "license": "creator supplied reference", "file_path": speaker_path,
-            "checksum": hashlib.sha256(speaker_bytes).hexdigest(),
-            "voice_consent": "licensed_for_cloning",
-            "voice_consent_basis": "The licence permits cloning for this project.",
-        }), expected_version=0)
+    speaker_bytes = _wav_bytes()
+    speaker_path = "assets/audio/speaker/source.wav"
+    env.root.write_bytes(speaker_path, speaker_bytes)
+    env.store.save(Asset.model_validate({
+        "asset_id": "speaker", "type": "voice", "generated": False,
+        "license": "creator supplied reference", "file_path": speaker_path,
+        "checksum": hashlib.sha256(speaker_bytes).hexdigest(),
+        "voice_consent": "licensed_for_cloning",
+        "voice_consent_basis": "The licence permits cloning for this project.",
+    }), expected_version=0)
 
     calls: ProcessCallList = ProcessCallList()
     cancel_check = [lambda: False]
@@ -312,11 +308,7 @@ def tts_execution(tmp_path: Path, request):
     env.adapter.invoke = invoke
     api_sections = {
         "project_root": parent,
-        "piper": {"enabled": engine == "piper"},
-        "indextts2": {
-            "enabled": engine == "indextts2",
-            **(INDEX_RESERVATIONS if engine == "indextts2" else {}),
-        },
+        "indextts2": {"enabled": True, **INDEX_RESERVATIONS},
     }
     api_settings = Settings.model_validate(api_sections)
     app = create_app(settings=api_settings, token=TOKEN, job_runner=env.runner)
@@ -325,9 +317,7 @@ def tts_execution(tmp_path: Path, request):
     env.runner.close()
 
 
-def _body(engine: str, text: str = "  Quiet corridor.\nDo not normalize.  ") -> dict[str, Any]:
-    if engine == "piper":
-        return {"expected_version": 1, "text": text, "voice_id": "en_US-ryan-high"}
+def _body(text: str = "  Quiet corridor.\nDo not normalize.  ") -> dict[str, Any]:
     return {
         "expected_version": 1,
         "text": text,
@@ -336,9 +326,8 @@ def _body(engine: str, text: str = "  Quiet corridor.\nDo not normalize.  ") -> 
     }
 
 
-def _post(client: TestClient, engine: str, body: dict[str, Any]):
-    path = PIPER_PATH if engine == "piper" else INDEX_PATH
-    return client.post(path, json=body, headers={TOKEN_HEADER: TOKEN})
+def _post(client: TestClient, body: dict[str, Any]):
+    return client.post(INDEX_PATH, json=body, headers={TOKEN_HEADER: TOKEN})
 
 
 def _run_id_from_job(job) -> str:
@@ -347,12 +336,11 @@ def _run_id_from_job(job) -> str:
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", "zero_frames"), ("piper", "non_pcm"),
-                                            ("indextts2", "zero_frames"), ("indextts2", "non_pcm")],
+@pytest.mark.parametrize("tts_execution", [("indextts2", "zero_frames"), ("indextts2", "non_pcm")],
                          indirect=True)
 def test_invalid_wav_fails_run_without_take_or_asset(tts_execution) -> None:
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
     run_id = _run_id_from_job(job)
@@ -367,10 +355,10 @@ def test_invalid_wav_fails_run_without_take_or_asset(tts_execution) -> None:
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", None, True, True)], indirect=True)
+@pytest.mark.parametrize("tts_execution", [("indextts2", None, True, True)], indirect=True)
 def test_failed_run_after_output_is_cleaned_up(tts_execution) -> None:
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
 
@@ -385,12 +373,12 @@ def test_failed_run_after_output_is_cleaned_up(tts_execution) -> None:
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", None)], indirect=True)
+@pytest.mark.parametrize("tts_execution", [("indextts2", None)], indirect=True)
 def test_asset_save_failure_repairs_saved_generation_run_and_discards_take(
     tts_execution, monkeypatch,
 ) -> None:
     client, env, _calls, _lease_states, engine = tts_execution
-    assert engine == "piper"
+    assert engine == "indextts2"
     original_save = env.store.save
 
     def fail_generated_asset_save(record, *args, **kwargs):
@@ -399,7 +387,7 @@ def test_asset_save_failure_repairs_saved_generation_run_and_discards_take(
         return original_save(record, *args, **kwargs)
 
     monkeypatch.setattr(env.store, "save", fail_generated_asset_save)
-    response = _post(client, engine, _body(engine))
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
 
@@ -420,15 +408,15 @@ def test_asset_save_failure_repairs_saved_generation_run_and_discards_take(
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", None, False, False, True)], indirect=True)
+@pytest.mark.parametrize("tts_execution", [("indextts2", None, False, False, True)], indirect=True)
 def test_cancel_after_fake_worker_wrote_wav_leaves_no_take_or_asset(tts_execution) -> None:
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job_id = response.json()["job_id"]
-    assert calls.started.wait(5), "fake Piper process was not started"
+    assert calls.started.wait(5), "fake IndexTTS-2 process was not started"
     process = calls[0]
-    assert process.output_written.wait(5), "fake Piper process did not produce its temporary WAV"
+    assert process.output_written.wait(5), "fake IndexTTS-2 process did not produce its temporary WAV"
 
     env.runner.cancel("p1", job_id)
     job = env.runner.wait("p1", job_id)
@@ -444,15 +432,15 @@ def test_cancel_after_fake_worker_wrote_wav_leaves_no_take_or_asset(tts_executio
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", None, False, False, True)], indirect=True)
+@pytest.mark.parametrize("tts_execution", [("indextts2", None, False, False, True)], indirect=True)
 def test_completion_racing_cancel_has_one_consistent_take_outcome(tts_execution) -> None:
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job_id = response.json()["job_id"]
-    assert calls.started.wait(5), "fake Piper process was not started"
+    assert calls.started.wait(5), "fake IndexTTS-2 process was not started"
     process = calls[0]
-    assert process.output_written.wait(5), "fake Piper process did not produce its temporary WAV"
+    assert process.output_written.wait(5), "fake IndexTTS-2 process did not produce its temporary WAV"
     race = threading.Barrier(2)
     cancel_failures: list[BaseException] = []
 
@@ -500,8 +488,8 @@ def test_completion_racing_cancel_has_one_consistent_take_outcome(tts_execution)
 def test_worker_download_forbidden_failure_maps_to_missing_model_artifact(tts_execution) -> None:
     from orchestrator.platform.errors import JobErrorKind
 
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
 
@@ -511,13 +499,13 @@ def test_worker_download_forbidden_failure_maps_to_missing_model_artifact(tts_ex
 
 
 @pytest.mark.local_runtime
-@pytest.mark.parametrize("tts_execution", [("piper", None), ("indextts2", None)], indirect=True)
+@pytest.mark.parametrize("tts_execution", [("indextts2", None)], indirect=True)
 def test_success_retains_exact_take_report_run_asset_and_unchanged_shot(tts_execution) -> None:
     client, env, calls, lease_states, engine = tts_execution
     original_text = "  Quiet corridor.\r\nNo normalization.\u00a0  "
     shot_before = env.store.load(Shot, "s1", episode_id="ep1").model_dump(mode="json")
     outputs_before = env.store.list_shot_outputs("s1", episode_id="ep1")
-    response = _post(client, engine, _body(engine, original_text))
+    response = _post(client, _body(original_text))
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
     run_id = _run_id_from_job(job)
@@ -558,9 +546,9 @@ def test_success_retains_exact_take_report_run_asset_and_unchanged_shot(tts_exec
     assert _first_value(report_pairs, "channels") == channels
     assert _first_value(report_pairs, "duration_seconds") == pytest.approx(duration_seconds)
     assert any("tim" in str(key).lower() for key, _value in report_pairs)
-    assert report_keys & {"engine_version", "piper_version", "runtime_version"}
+    assert report_keys & {"engine_version", "runtime_version"}
     assert report_keys & {"request_settings", "settings", "request"}
-    assert any(_first_value(report_pairs, key) for key in ("engine_version", "piper_version", "runtime_version")
+    assert any(_first_value(report_pairs, key) for key in ("engine_version", "runtime_version")
                if key in report_keys)
 
     saved_run = env.store.load(GenerationRun, run_id)
@@ -575,37 +563,25 @@ def test_success_retains_exact_take_report_run_asset_and_unchanged_shot(tts_exec
     assert asset.file_path == take_path
     assert asset.checksum == hashlib.sha256(wav_bytes).hexdigest()
     assert asset.license == PENDING_LICENSE
-    if engine == "piper":
-        # Contract 1.1 amendment: both catalogued voices are non-commercial, so their takes
-        # are internal evaluation only (a publication blocker in credits).
-        assert asset.reuse_scope == "internal evaluation only"
-        assert asset.model_or_voice_license.startswith("CC BY-NC-SA 4.0")
-        assert asset.voice_consent == "synthetic"
-        assert asset.voice_consent_basis is None
-        assert lease_states == [False]
-        assert "en_US-ryan-high" in report_values
-        assert "b3990d7606e183ec8dbfba70a4607074f162de1a0c412e0180d1ff60bb154eca" in report_values
-        assert "c6d3b98f08315cb4bebf0d49d50fc4ff491b503c64b940cd3d5ca28543b48011" in report_values
-    else:
-        assert asset.model_or_voice_license == INDEX_LICENSE
-        # A clone inherits its speaker reference's reuse scope.
-        assert asset.reuse_scope == env.store.load(Asset, "speaker").reuse_scope
-        assert asset.voice_consent == "licensed_for_cloning"
-        assert asset.voice_consent_basis == "The licence permits cloning for this project."
-        assert lease_states == [True]
-        assert report.get("deterministic") is False
-        assert "speaker_asset_id" in report_keys
-        assert "voice_consent" in report_keys
-        speaker_checksum = env.store.load(Asset, "speaker").checksum
-        assert speaker_checksum in report_values
-        assert "d9e41aac89fd00b3d71497fddb287b7f24613712" in report_values
-        assert "ea9c2815ecc3874577c7ac158b97248c027250e5b05972fbbb1216b6d6539081" in report_values
-        allocated_key = next(key for key in ("max_memory_allocated_bytes", "max_memory_allocated")
-                             if key in report_keys)
-        reserved_key = next(key for key in ("max_memory_reserved_bytes", "max_memory_reserved")
-                            if key in report_keys)
-        assert _first_value(report_pairs, allocated_key) == 123456
-        assert _first_value(report_pairs, reserved_key) == 234567
+    assert asset.model_or_voice_license == INDEX_LICENSE
+    # A clone inherits its speaker reference's reuse scope.
+    assert asset.reuse_scope == env.store.load(Asset, "speaker").reuse_scope
+    assert asset.voice_consent == "licensed_for_cloning"
+    assert asset.voice_consent_basis == "The licence permits cloning for this project."
+    assert lease_states == [True]
+    assert report.get("deterministic") is False
+    assert "speaker_asset_id" in report_keys
+    assert "voice_consent" in report_keys
+    speaker_checksum = env.store.load(Asset, "speaker").checksum
+    assert speaker_checksum in report_values
+    assert "d9e41aac89fd00b3d71497fddb287b7f24613712" in report_values
+    assert "ea9c2815ecc3874577c7ac158b97248c027250e5b05972fbbb1216b6d6539081" in report_values
+    allocated_key = next(key for key in ("max_memory_allocated_bytes", "max_memory_allocated")
+                         if key in report_keys)
+    reserved_key = next(key for key in ("max_memory_reserved_bytes", "max_memory_reserved")
+                        if key in report_keys)
+    assert _first_value(report_pairs, allocated_key) == 123456
+    assert _first_value(report_pairs, reserved_key) == 234567
 
 
 @pytest.mark.local_runtime
@@ -621,11 +597,11 @@ def test_reference_emotion_report_run_inputs_and_take_restrictions(tts_execution
     speaker = env.store.load(Asset, "speaker")
     emotion = _register_emotion_reference(env, reuse_scope="internal evaluation only")
 
-    body = _body("indextts2")
+    body = _body()
     body["emotion"] = {
         "mode": "reference", "emotion_asset_id": emotion.asset_id, "strength": 0.63,
     }
-    response = _post(client, engine, body)
+    response = _post(client, body)
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
     assert job.state == "completed"
@@ -738,8 +714,8 @@ def test_synthetic_consent_does_not_require_basis() -> None:
 @pytest.mark.local_runtime
 @pytest.mark.parametrize("tts_execution", [("indextts2", None, True)], indirect=True)
 def test_indextts2_failure_is_not_retried(tts_execution) -> None:
-    client, env, calls, _lease_states, engine = tts_execution
-    response = _post(client, engine, _body(engine))
+    client, env, calls, _lease_states, _engine = tts_execution
+    response = _post(client, _body())
     assert response.status_code == 202, response.text
     job = env.runner.wait("p1", response.json()["job_id"])
 
@@ -751,7 +727,7 @@ def test_indextts2_failure_is_not_retried(tts_execution) -> None:
 
 @pytest.fixture
 def two_project_tts_jobs(tmp_path: Path):
-    """Capture public TTS requests, then fake one shared worker across two project roots."""
+    """Capture public TTS/edit requests, then fake one shared worker across two project roots."""
     from orchestrator.platform.errors import JobError, JobErrorKind
     from orchestrator.service.runner import JobRunner
 
@@ -760,6 +736,9 @@ def two_project_tts_jobs(tmp_path: Path):
         project_id: Environment(parent / project_id)
         for project_id in ("p1", "p2")
     }
+    environments["p1"].settings.indextts2.enabled = True
+    for key, value in INDEX_RESERVATIONS.items():
+        setattr(environments["p1"].settings.indextts2, key, value)
     for project_id, episode_id, shot_id in (("p1", "ep1", "s1"), ("p2", "ep2", "s2")):
         store = environments[project_id].store
         store.save(Project(project_id=project_id, title=f"TTS callback {project_id}"), expected_version=0)
@@ -767,6 +746,19 @@ def two_project_tts_jobs(tmp_path: Path):
             episode_id=episode_id, project_id=project_id, number=1, duration_target_sec=30,
         ), expected_version=0)
         store.create(Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=10))
+        speaker_bytes = _wav_bytes(frames=4800, amplitude=8000)
+        speaker_path = "assets/audio/speaker/source.wav"
+        environments[project_id].root.write_bytes(speaker_path, speaker_bytes)
+        store.save(Asset.model_validate({
+            "asset_id": "speaker",
+            "type": "voice",
+            "generated": False,
+            "license": "synthetic fixture",
+            "file_path": speaker_path,
+            "checksum": hashlib.sha256(speaker_bytes).hexdigest(),
+            "voice_consent": "synthetic",
+            "reuse_scope": "project fixture",
+        }), expected_version=0)
 
     class CaptureRequests:
         def __init__(self) -> None:
@@ -777,17 +769,34 @@ def two_project_tts_jobs(tmp_path: Path):
             return SimpleNamespace(job_id=f"captured-{project_id}", run_id=f"run-{project_id}", state="queued")
 
     capture = CaptureRequests()
-    api_settings = Settings.model_validate({"project_root": parent, "piper": {"enabled": True}})
+    api_settings = Settings.model_validate({
+        "project_root": parent,
+        "indextts2": {"enabled": True, **INDEX_RESERVATIONS},
+    })
     app = create_app(settings=api_settings, token=TOKEN, job_runner=capture)
     with TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False) as client:
-        for project_id, episode_id, shot_id in (("p1", "ep1", "s1"), ("p2", "ep2", "s2")):
-            response = client.post(
-                f"/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/piper",
-                headers={TOKEN_HEADER: TOKEN},
-                json={"expected_version": 1, "text": "Two projects can run concurrently.",
-                      "voice_id": "en_US-ryan-high"},
-            )
-            assert response.status_code == 202, response.text
+        p1_response = client.post(
+            "/projects/p1/episodes/ep1/shots/s1/speech/indextts2",
+            headers={TOKEN_HEADER: TOKEN},
+            json={
+                "expected_version": 1,
+                "text": "Two projects can run concurrently.",
+                "speaker_asset_id": "speaker",
+                "emotion": {"mode": "none"},
+            },
+        )
+        assert p1_response.status_code == 202, p1_response.text
+        p2_response = client.post(
+            "/projects/p2/episodes/ep2/shots/s2/speech/edit",
+            headers={TOKEN_HEADER: TOKEN},
+            json={
+                "expected_version": 1,
+                "take_asset_id": "speaker",
+                "seed": 1,
+                "segment_gain_db": [-1.0],
+            },
+        )
+        assert p2_response.status_code == 202, p2_response.text
     assert set(capture.submissions) == {"p1", "p2"}
 
     class SharedFakeAdapter:
@@ -826,7 +835,7 @@ def two_project_tts_jobs(tmp_path: Path):
                     queue.root.write_bytes(report_path, report_bytes)
                     queue.root.write_bytes(log_path, b"fake persistence race worker\n")
                     result = TtsResult(
-                        engine="piper", run_id=speech.run_id, tool_version="fake-piper",
+                        engine="indextts2", run_id=speech.run_id, tool_version="fake-indextts2",
                         take_path=take_path, take_sha256=hashlib.sha256(take_bytes).hexdigest(),
                         text_path=text_path, text_sha256=hashlib.sha256(text_bytes).hexdigest(),
                         report_path=report_path, report_sha256=hashlib.sha256(report_bytes).hexdigest(),

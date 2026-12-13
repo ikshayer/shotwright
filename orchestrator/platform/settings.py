@@ -230,18 +230,6 @@ def _strict_finite_number(value: object, label: str) -> object:
     return value
 
 
-class PiperSettings(_Section):
-    """Piper (CPU) text-to-speech for processed-source voices. Disabled by default."""
-
-    enabled: bool = False
-    timeout_seconds: float = Field(120.0, gt=0, description="Wall clock for one synthesis subprocess.")
-
-    @field_validator("timeout_seconds", mode="before")
-    @classmethod
-    def _strict_timeout(cls, value: object) -> object:
-        return _strict_finite_number(value, "piper.timeout_seconds")
-
-
 class Indextts2Settings(_Section):
     """IndexTTS-2 (GPU) diegetic voice synthesis. Disabled by default.
 
@@ -565,7 +553,6 @@ class Settings(_Section):
     resources: ResourceSettings = ResourceSettings()
     asset_providers: AssetProviderSettings = AssetProviderSettings()
     minimax_h3: MinimaxH3Settings = MinimaxH3Settings()
-    piper: PiperSettings = PiperSettings()
     indextts2: Indextts2Settings = Indextts2Settings()
     freesound: FreesoundSettings = FreesoundSettings()
     stable_audio: StableAudioSettings = StableAudioSettings()

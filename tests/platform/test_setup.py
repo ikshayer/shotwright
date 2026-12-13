@@ -1794,98 +1794,6 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     assert setup_mod._detect_indextts2(ctx) is None
 
 
-def test_piper_completeness_checks_sizes_and_hashes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Piper readiness checks onnx byte size without hashing; setup detection checks size then hash."""
-    import orchestrator.adapters.tts.core as tts_core
-    import orchestrator.adapters.tts.piper as piper_mod
-
-    _isolate_env(monkeypatch, tmp_path)
-
-    onnx_bytes = b"fake-piper-onnx-model"
-    cfg_bytes = b'{"sample_rate": 22050}'
-    fake_voice = tts_core.PiperVoice(
-        voice_id="test_voice",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
-        onnx_bytes=len(onnx_bytes),
-        config_sha256=hashlib.sha256(cfg_bytes).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"test_voice": fake_voice})
-
-    def fail_hash(_path: Path) -> str:
-        raise AssertionError("setup_status must not hash Piper weights")
-
-    monkeypatch.setattr(piper_mod, "sha256_file", fail_hash)
-
-    settings = _isolated_settings(tmp_path, piper={"enabled": True})
-
-    # 0. Empty repo -> missing.
-    empty_repo = tmp_path / "empty_piper"
-    empty_repo.mkdir()
-    missing_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=empty_repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert missing_row["status"] == "missing"
-
-    # Seed complete fake Piper install.
-    repo = tmp_path / "repo_piper"
-    py_path = repo / tts_core.PIPER_PYTHON
-    py_path.parent.mkdir(parents=True)
-    py_path.write_bytes(b"py")
-    onnx_path = repo / fake_voice.onnx_relative
-    cfg_path = repo / fake_voice.config_relative
-    onnx_path.write_bytes(onnx_bytes)
-    cfg_path.write_bytes(cfg_bytes)
-
-    # 1. Complete -> ready.
-    ready_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert ready_row["status"] == "ready"
-    assert ready_row["next_step"] == "None."
-
-    hashed: list[Path] = []
-    ctx = setup_mod.SetupContext(
-        settings=settings,
-        repo_root=repo,
-        run_probes=False,
-        hasher=lambda p: (hashed.append(p), setup_mod.sha256_file(p))[1],
-    )
-    assert setup_mod._detect_piper(ctx) is not None
-    assert setup_mod._validate_piper(ctx, {"present": True}).ok
-    assert onnx_path in hashed and cfg_path in hashed
-
-    # 2. One pinned file missing -> misconfigured naming the missing file.
-    onnx_path.unlink()
-    missing_onnx_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert missing_onnx_row["status"] == "misconfigured"
-    assert "test_voice.onnx" in missing_onnx_row["next_step"]
-    assert setup_mod._detect_piper(ctx) is None
-
-    # 3. Wrong size -> misconfigured naming the file; setup skips hashing onnx on size mismatch.
-    onnx_path.write_bytes(b"short")
-    hashed.clear()
-    wrong_size_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert wrong_size_row["status"] == "misconfigured"
-    assert "test_voice.onnx" in wrong_size_row["next_step"]
-    assert setup_mod._detect_piper(ctx) is None
-    assert onnx_path not in hashed
-
-
 def test_stable_audio_status_reports_missing_and_wrong_size_pins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2014,14 +1922,13 @@ def _mock_windows_junction(monkeypatch: pytest.MonkeyPatch, junction_path: Path)
 def test_tts_runtime_inspection_rejects_mocked_junction_component(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A Windows directory junction component makes IndexTTS-2 and Piper inspection report not ready."""
+    """A Windows directory junction component makes IndexTTS-2 inspection report not ready."""
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
-    import orchestrator.adapters.tts.piper as piper_mod
 
     _isolate_env(monkeypatch, tmp_path)
 
-    # 1. Seed a complete fake IndexTTS-2 runtime with real typed weight pin + config sha + commit.
+    # Seed a complete fake IndexTTS-2 runtime with real typed weight pin + config sha + commit.
     cfg_bytes = b"cfg: 1\n"
     gpt_bytes = b"gpt-weights"
     pins = (
@@ -2049,32 +1956,8 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
     it2_git.mkdir(parents=True)
     (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
 
-    # 2. Seed a complete fake Piper runtime.
-    onnx_bytes = b"piper-onnx"
-    piper_cfg_bytes = b'{"sample_rate": 22050}'
-    voice = tts_core.PiperVoice(
-        voice_id="voice_a",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
-        onnx_bytes=len(onnx_bytes),
-        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
-
-    piper_repo = tmp_path / "repo_piper_junc"
-    piper_py = piper_repo / tts_core.PIPER_PYTHON
-    piper_py.parent.mkdir(parents=True)
-    piper_py.write_bytes(b"py")
-    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
-    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
-
     settings = _isolated_settings(
         tmp_path,
-        piper={"enabled": True},
         indextts2={
             "enabled": True,
             "required_vram_gb": 8.0,
@@ -2083,9 +1966,8 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
         },
     )
 
-    # Sanity check: both are ready before junction mocking.
+    # Sanity check: ready before junction mocking.
     assert indextts2_mod.inspect_indextts2_runtime(it2_repo).complete is True
-    assert piper_mod.inspect_piper_runtime(piper_repo).complete is True
 
     # Mock checkpoints as a Windows junction (is_symlink() remains False).
     _mock_windows_junction(monkeypatch, ckpt_dir)
@@ -2101,138 +1983,6 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
     assert "checkpoints" in it2_row["reason"]
     assert setup_mod._detect_indextts2(setup_mod.SetupContext(settings=settings, repo_root=it2_repo, run_probes=False)) is None
 
-    # Mock piper_env as a Windows junction.
-    piper_env_dir = piper_repo / tts_core.WORK_DIRECTORY / "piper_env"
-    _mock_windows_junction(monkeypatch, piper_env_dir)
-    assert not piper_env_dir.is_symlink()
-    piper_status = piper_mod.inspect_piper_runtime(piper_repo)
-    assert piper_status.complete is False
-    assert len(piper_status.issues) == 1
-    assert "junction" in piper_status.issues[0].lower()
-    assert not any(item.startswith("missing ") for item in piper_status.issues)
-    piper_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert piper_row["status"] == "misconfigured"
-    assert "junction" in piper_row["reason"].lower()
-    assert "piper_env" in piper_row["reason"]
-    assert setup_mod._detect_piper(setup_mod.SetupContext(settings=settings, repo_root=piper_repo, run_probes=False)) is None
-
-
-def test_piper_ready_with_one_complete_voice_and_partial_second_voice_warns(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """One complete verified voice makes Piper ready even if another catalog voice is partial."""
-    import orchestrator.adapters.tts.core as tts_core
-    import orchestrator.adapters.tts.piper as piper_mod
-
-    _isolate_env(monkeypatch, tmp_path)
-    _fast_doctor_io(monkeypatch)
-    monkeypatch.setenv(TOKEN_ENV, "a" * 64)
-
-    onnx_a = b"piper-voice-a-onnx"
-    cfg_a = b'{"sample_rate": 22050, "voice": "A"}'
-    onnx_b = b"piper-voice-b-onnx"
-    cfg_b = b'{"sample_rate": 22050, "voice": "B"}'
-    voice_a = tts_core.PiperVoice(
-        voice_id="voice_a",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_a).hexdigest(),
-        onnx_bytes=len(onnx_a),
-        config_sha256=hashlib.sha256(cfg_a).hexdigest(),
-        sample_rate=22050,
-    )
-    voice_b = tts_core.PiperVoice(
-        voice_id="voice_b",
-        gender="male",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_b).hexdigest(),
-        onnx_bytes=len(onnx_b),
-        config_sha256=hashlib.sha256(cfg_b).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(
-        piper_mod,
-        "load_piper_catalog",
-        lambda: {"voice_a": voice_a, "voice_b": voice_b},
-    )
-
-    repo = tmp_path / "repo_piper_partial_b"
-    py_path = repo / tts_core.PIPER_PYTHON
-    py_path.parent.mkdir(parents=True)
-    py_path.write_bytes(b"py")
-    (repo / voice_a.onnx_relative).write_bytes(onnx_a)
-    (repo / voice_a.config_relative).write_bytes(cfg_a)
-    # Stray JSON only for voice_b; voice_b.onnx is missing.
-    (repo / voice_b.config_relative).write_bytes(cfg_b)
-
-    settings = _isolated_settings(tmp_path, piper={"enabled": True})
-
-    # Status must be ready (not misconfigured) with a warning naming voice_b.
-    monkeypatch.setattr(piper_mod, "sha256_file", lambda _p: (_ for _ in ()).throw(AssertionError("no hash in status")))
-    rt_status = piper_mod.inspect_piper_runtime(repo)
-    assert rt_status.complete is True
-    assert rt_status.valid_voices == ("voice_a",)
-    assert any("voice_b" in item for item in rt_status.voice_issues)
-
-    ready_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert ready_row["status"] == "ready"
-    assert "warning" in ready_row["reason"].lower()
-    assert "voice_b" in ready_row["reason"]
-    assert "warning" in ready_row["next_step"].lower()
-    assert "voice_b" in ready_row["next_step"]
-
-    # Detection, validation, and run_setup treat Piper as ready and surface the warning.
-    ctx = setup_mod.SetupContext(
-        settings=settings,
-        repo_root=repo,
-        run_probes=False,
-        hasher=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
-    )
-    candidate = setup_mod._detect_piper(ctx)
-    assert candidate is not None
-    assert "voice_b" in candidate.summary
-    validation = setup_mod._validate_piper(ctx, {"present": True})
-    assert validation.ok is True
-    assert "voice_b" in validation.message
-
-    target = tmp_path / "cfg" / "settings.toml"
-    _code, summary = setup_mod.run_setup(
-        settings_path=target,
-        project_root=tmp_path / "proj",
-        non_interactive=True,
-        accept_found=True,
-        repo_root=repo,
-        run_probes=False,
-        hasher=lambda p: hashlib.sha256(p.read_bytes()).hexdigest(),
-    )
-    piper_summary = next(row for row in summary["stages"] if row["stage"] == "piper")
-    assert piper_summary["status"] == "ready"
-    assert "voice_b" in piper_summary["detail"]
-    assert "voice_b" in piper_summary["next_action"]
-
-    # Nothing complete -> not ready (misconfigured).
-    (repo / voice_a.onnx_relative).unlink()
-    not_ready_status = piper_mod.inspect_piper_runtime(repo)
-    assert not_ready_status.complete is False
-    assert not_ready_status.valid_voices == ()
-    not_ready_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert not_ready_row["status"] == "misconfigured"
-    assert setup_mod._detect_piper(ctx) is None
-    assert setup_mod._validate_piper(ctx, {"present": True}).ok is False
-
 
 def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2241,7 +1991,6 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     import errno
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
-    import orchestrator.adapters.tts.piper as piper_mod
 
     _isolate_env(monkeypatch, tmp_path)
 
@@ -2276,38 +2025,11 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert it2_status.complete is False
     assert it2_status.issues == (f"not a regular file {tts_core.INDEXTTS2_PYTHON}",)
 
-    onnx_bytes = b"onnx"
-    piper_cfg_bytes = b"{}"
-    voice = tts_core.PiperVoice(
-        voice_id="voice_a",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
-        onnx_bytes=len(onnx_bytes),
-        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
-
-    piper_repo = tmp_path / "piper_issues"
-    piper_py = piper_repo / tts_core.PIPER_PYTHON
-    piper_py.mkdir(parents=True)  # directory instead of regular file
-    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
-    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
-
-    piper_status = piper_mod.inspect_piper_runtime(piper_repo)
-    assert piper_status.complete is False
-    assert piper_status.issues == (f"not a regular file {tts_core.PIPER_PYTHON}",)
-
-    # Mock PermissionError from stat() on interpreter and weight/voice files -> unreadable with strerror, not missing.
+    # Mock PermissionError from stat() on interpreter and weight files -> unreadable with strerror, not missing.
     real_stat = Path.stat
     denied_targets = {
         os.path.normcase(str(it2_py)),
         os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_CHECKPOINTS / "gpt.pth")),
-        os.path.normcase(str(piper_py)),
-        os.path.normcase(str(piper_repo / voice.onnx_relative)),
     }
 
     def failing_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
@@ -2323,13 +2045,6 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert len(it2_perm.issues) == 2
     assert all("unreadable" in item and "Mocked access denied" in item for item in it2_perm.issues)
     assert not any(item.startswith("missing ") for item in it2_perm.issues)
-
-    piper_perm = piper_mod.inspect_piper_runtime(piper_repo)
-    assert piper_perm.complete is False
-    assert piper_perm.missing_files == ()
-    assert len(piper_perm.issues) == 2
-    assert all("unreadable" in item and "Mocked access denied" in item for item in piper_perm.issues)
-    assert not any(item.startswith("missing ") for item in piper_perm.issues)
 
     # Restore Path.stat and mock PermissionError from os.lstat / Path.is_symlink during link checks:
     # inspectors, setup_status, and inspect_runtime_file report "unreadable ...: <strerror>" without crashing.
@@ -2356,12 +2071,6 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert len(it2_link_err.issues) == 2
     assert all("unreadable" in item and "Mocked link stat denied" in item for item in it2_link_err.issues)
 
-    piper_link_err = piper_mod.inspect_piper_runtime(piper_repo)
-    assert piper_link_err.complete is False
-    assert piper_link_err.missing_files == ()
-    assert len(piper_link_err.issues) == 2
-    assert all("unreadable" in item and "Mocked link stat denied" in item for item in piper_link_err.issues)
-
     py_link_check = tts_core.inspect_runtime_file(it2_repo, tts_core.INDEXTTS2_PYTHON, tts_core.INDEXTTS2_PYTHON)
     assert py_link_check.kind == "unreadable"
     assert py_link_check.issue == f"unreadable {tts_core.INDEXTTS2_PYTHON}: Mocked link stat denied"
@@ -2374,7 +2083,6 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
             "required_ram_gb": 12.0,
             "required_disk_gb": 1.0,
         },
-        piper={"enabled": True},
     )
     it2_row = next(
         row for row in setup_mod.get_setup_status(it2_settings, repo_root=it2_repo)["stages"]
@@ -2384,23 +2092,14 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
     assert "unreadable" in it2_row["reason"]
     assert "Mocked link stat denied" in it2_row["reason"]
 
-    piper_row = next(
-        row for row in setup_mod.get_setup_status(it2_settings, repo_root=piper_repo)["stages"]
-        if row["stage"] == "piper"
-    )
-    assert piper_row["status"] == "misconfigured"
-    assert "unreadable" in piper_row["reason"]
-    assert "Mocked link stat denied" in piper_row["reason"]
-
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction reparse tags")
 def test_tts_generation_verification_rejects_mocked_junction_on_non_pin_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """IndexTTS2Adapter._verify_runtime and PiperAdapter._verified_voice reject junctions on non-pin runtime files."""
+    """IndexTTS2Adapter._verify_runtime rejects junctions on non-pin runtime files."""
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
-    import orchestrator.adapters.tts.piper as piper_mod
     from orchestrator.domain.entities import Job
     from orchestrator.platform.containment import ProjectRoot
     from orchestrator.platform.errors import JobError, JobErrorKind
@@ -2450,48 +2149,14 @@ def test_tts_generation_verification_rejects_mocked_junction_on_non_pin_files(
     assert "junction" in str(it2_exc.value).lower()
     assert tts_core.INDEXTTS2_PYTHON in str(it2_exc.value).replace("\\", "/")
 
-    # Piper: _verified_voice rejects junction on voice files.
-    onnx_bytes = b"piper-onnx"
-    piper_cfg_bytes = b'{"sample_rate": 22050}'
-    voice = tts_core.PiperVoice(
-        voice_id="voice_a",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
-        onnx_bytes=len(onnx_bytes),
-        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
-
-    piper_repo = tmp_path / "piper_gen_junc"
-    piper_py = piper_repo / tts_core.PIPER_PYTHON
-    piper_py.parent.mkdir(parents=True)
-    piper_py.write_bytes(b"py")
-    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
-    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
-
-    piper_adapter = piper_mod.PiperAdapter(
-        ProjectRoot(project_dir), settings, repository=ProjectRoot(piper_repo)
-    )
-    _mock_windows_junction(monkeypatch, piper_repo / voice.onnx_relative)
-    with pytest.raises(JobError) as piper_exc:
-        piper_adapter._verified_voice("voice_a", job)
-    assert piper_exc.value.kind == JobErrorKind.MISSING_MODEL_ARTIFACT
-    assert "junction" in str(piper_exc.value).lower()
-    assert voice.onnx_relative in str(piper_exc.value).replace("\\", "/")
-
 
 def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """PermissionError on index-tts, checkpoints, or piper_env directories reports unreadable instead of escaping."""
+    """PermissionError on index-tts or checkpoints directories reports unreadable instead of escaping."""
     import errno
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
-    import orchestrator.adapters.tts.piper as piper_mod
     from orchestrator.domain.entities import Job
     from orchestrator.platform.containment import ProjectRoot
     from orchestrator.platform.errors import JobError, JobErrorKind
@@ -2526,28 +2191,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
     it2_git.mkdir(parents=True)
     (it2_git / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
 
-    onnx_bytes = b"piper-onnx"
-    piper_cfg_bytes = b'{"sample_rate": 22050}'
-    voice = tts_core.PiperVoice(
-        voice_id="voice_a",
-        gender="female",
-        license="CC0-1.0",
-        license_source="test",
-        reuse_scope="ok",
-        onnx_sha256=hashlib.sha256(onnx_bytes).hexdigest(),
-        onnx_bytes=len(onnx_bytes),
-        config_sha256=hashlib.sha256(piper_cfg_bytes).hexdigest(),
-        sample_rate=22050,
-    )
-    monkeypatch.setattr(piper_mod, "load_piper_catalog", lambda: {"voice_a": voice})
-
-    piper_repo = tmp_path / "piper_dir_perm"
-    piper_py = piper_repo / tts_core.PIPER_PYTHON
-    piper_py.parent.mkdir(parents=True)
-    piper_py.write_bytes(b"py")
-    (piper_repo / voice.onnx_relative).write_bytes(onnx_bytes)
-    (piper_repo / voice.config_relative).write_bytes(piper_cfg_bytes)
-
     project_dir = tmp_path / "proj_dir_perm"
     project_dir.mkdir()
     settings = _isolated_settings(
@@ -2558,7 +2201,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
             "required_ram_gb": 12.0,
             "required_disk_gb": 1.0,
         },
-        piper={"enabled": True},
     )
     job = Job(job_id="j_perm", type="tts")
     it2_adapter = indextts2_mod.IndexTTS2Adapter(
@@ -2572,7 +2214,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
     # 1. Mock PermissionError from Path.stat() (which Path.exists() calls) on the directories themselves.
     denied_dirs = {
         os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_REPOSITORY)),
-        os.path.normcase(str(piper_repo / tts_core.WORK_DIRECTORY / "piper_env")),
     }
 
     def failing_dir_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
@@ -2588,11 +2229,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
         assert it2_status.partial_present is True
         assert any("unreadable" in item and "Mocked dir stat denied" in item for item in it2_status.issues)
 
-        piper_status = piper_mod.inspect_piper_runtime(piper_repo)
-        assert piper_status.complete is False
-        assert piper_status.partial_present is True
-        assert any("unreadable" in item and "Mocked dir stat denied" in item for item in piper_status.issues)
-
         it2_row = next(
             row for row in setup_mod.get_setup_status(settings, repo_root=it2_repo)["stages"]
             if row["stage"] == "indextts2"
@@ -2600,14 +2236,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
         assert it2_row["status"] == "misconfigured"
         assert "unreadable" in it2_row["reason"]
         assert "Mocked dir stat denied" in it2_row["reason"]
-
-        piper_row = next(
-            row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
-            if row["stage"] == "piper"
-        )
-        assert piper_row["status"] == "misconfigured"
-        assert "unreadable" in piper_row["reason"]
-        assert "Mocked dir stat denied" in piper_row["reason"]
 
         with pytest.raises(JobError) as it2_gen_exc:
             it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]
@@ -2627,7 +2255,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
     # 2. Mock PermissionError from os.lstat / Path.is_symlink on the directories themselves.
     denied_link_dirs = {
         os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_REPOSITORY)),
-        os.path.normcase(str(piper_repo / tts_core.WORK_DIRECTORY / "piper_env")),
     }
 
     def failing_dir_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2649,11 +2276,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
         assert it2_link_status.partial_present is True
         assert any("unreadable" in item and "Mocked dir link denied" in item for item in it2_link_status.issues)
 
-        piper_link_status = piper_mod.inspect_piper_runtime(piper_repo)
-        assert piper_link_status.complete is False
-        assert piper_link_status.partial_present is True
-        assert any("unreadable" in item and "Mocked dir link denied" in item for item in piper_link_status.issues)
-
         it2_row = next(
             row for row in setup_mod.get_setup_status(settings, repo_root=it2_repo)["stages"]
             if row["stage"] == "indextts2"
@@ -2661,14 +2283,6 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
         assert it2_row["status"] == "misconfigured"
         assert "unreadable" in it2_row["reason"]
         assert "Mocked dir link denied" in it2_row["reason"]
-
-        piper_row = next(
-            row for row in setup_mod.get_setup_status(settings, repo_root=piper_repo)["stages"]
-            if row["stage"] == "piper"
-        )
-        assert piper_row["status"] == "misconfigured"
-        assert "unreadable" in piper_row["reason"]
-        assert "Mocked dir link denied" in piper_row["reason"]
 
         with pytest.raises(JobError) as it2_link_gen_exc:
             it2_adapter._verify_runtime(None, job)  # type: ignore[arg-type]

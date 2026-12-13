@@ -1,8 +1,7 @@
-"""Shared request, result and filesystem model for the Piper and IndexTTS-2 adapters.
+"""Shared request, result and filesystem model for the IndexTTS-2 adapter.
 
-Nothing here starts a process or imports a model runtime. The two engines differ in how
-they synthesise, not in what a run leaves behind, so the run layout, the WAV check and
-the report plumbing are written once.
+Nothing here starts a process or imports a model runtime. The run layout, the WAV check
+and the report plumbing live here.
 """
 
 from __future__ import annotations
@@ -28,8 +27,6 @@ from orchestrator.platform.errors import JobError, JobErrorKind
 
 #: Fixed, repository-relative runtime layout. Deliberately not settings (contract 1).
 WORK_DIRECTORY = "spikes/05_voice/_work"
-PIPER_PYTHON = f"{WORK_DIRECTORY}/piper_env/Scripts/python.exe"
-PIPER_SITE_PACKAGES = f"{WORK_DIRECTORY}/piper_env/Lib/site-packages"
 INDEXTTS2_REPOSITORY = f"{WORK_DIRECTORY}/index-tts"
 INDEXTTS2_PYTHON = f"{INDEXTTS2_REPOSITORY}/.venv/Scripts/python.exe"
 INDEXTTS2_CHECKPOINTS = f"{INDEXTTS2_REPOSITORY}/checkpoints"
@@ -194,7 +191,6 @@ MAX_TEXT_BYTES = 8192
 MAX_EMOTION_DESCRIPTION_CHARS = 500
 
 _ID = r"^[A-Za-z0-9_-]+$"
-_CATALOG_PATH = Path(__file__).with_name("piper_voices.json")
 
 
 def repository_root() -> ProjectRoot:
@@ -207,45 +203,6 @@ class TtsRequestError(ValueError):
 
 class TtsSetupError(RuntimeError):
     """A speech engine is disabled or its runtime is missing. Mapped to 503."""
-
-
-# --- Piper voice catalog ----------------------------------------------------------------
-
-
-class PiperVoice(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    voice_id: str = Field(pattern=_ID)
-    gender: str = Field(min_length=1)
-    license: str = Field(min_length=1)
-    license_source: str = Field(min_length=1)
-    #: Copied onto every take: a voice whose licence forbids commercial use is usable for
-    #: internal evaluation only, and `credits.py` blocks publication of such takes.
-    reuse_scope: str = Field(min_length=1)
-    onnx_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    onnx_bytes: StrictInt = Field(gt=0)
-    config_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    sample_rate: StrictInt = Field(gt=0)
-
-    @property
-    def onnx_relative(self) -> str:
-        return f"{WORK_DIRECTORY}/{self.voice_id}.onnx"
-
-    @property
-    def config_relative(self) -> str:
-        return f"{WORK_DIRECTORY}/{self.voice_id}.onnx.json"
-
-
-def load_piper_catalog(path: Path = _CATALOG_PATH) -> dict[str, PiperVoice]:
-    """The committed catalog is the only source of allowed voices (contract 1.1)."""
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if document.get("schema_version") != 1:
-        raise ValueError(f"unsupported Piper voice catalog schema in {path}")
-    voices = [PiperVoice.model_validate(entry) for entry in document["voices"]]
-    catalog = {voice.voice_id: voice for voice in voices}
-    if len(catalog) != len(voices):
-        raise ValueError(f"duplicate voice_id in {path}")
-    return catalog
 
 
 # --- emotion steering (IndexTTS-2) ------------------------------------------------------
@@ -380,21 +337,6 @@ class _SpeechRequest(BaseModel):
         return f"generated/tts/{self.shot_id}/v{self.shot_version:04d}/{self.run_id}"
 
 
-class PiperRequest(_SpeechRequest):
-    voice_id: str = Field(pattern=_ID)
-    length_scale: float | None = Field(None, ge=0.5, le=2.0, allow_inf_nan=False)
-    sentence_silence_seconds: float | None = Field(None, ge=0.0, le=2.0, allow_inf_nan=False)
-
-    @property
-    def settings_record(self) -> dict[str, str | bool | int | float]:
-        record: dict[str, str | bool | int | float] = {"voice_id": self.voice_id}
-        if self.length_scale is not None:
-            record["length_scale"] = self.length_scale
-        if self.sentence_silence_seconds is not None:
-            record["sentence_silence_seconds"] = self.sentence_silence_seconds
-        return record
-
-
 class IndexTts2Request(_SpeechRequest):
     speaker_asset_id: str = Field(min_length=1)
     speaker_path: str = Field(min_length=1)
@@ -439,7 +381,7 @@ class TtsResult(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    engine: Literal["piper", "indextts2"]
+    engine: Literal["indextts2"]
     run_id: str
     tool_version: str
     take_path: str

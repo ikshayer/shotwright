@@ -50,7 +50,7 @@ from orchestrator.service.props import (
     RegisterPropBody,
     SurfaceMapsBody,
 )
-from orchestrator.service.tts import IndexTts2SpeechBody, PiperSpeechBody
+from orchestrator.service.tts import IndexTts2SpeechBody
 from orchestrator.service.stable_audio import StableAudioBody
 
 
@@ -600,10 +600,9 @@ OPERATIONS = (
     Operation("promote_h3_candidate", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates/{candidate_id}/promote", "Promote an approved H3 candidate to a production output", True, "service.minimax_h3", H3PromoteBody, _call("promote_h3_candidate")),
     Operation("cancel_h3_candidate", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/h3-candidates/{job_id}/cancel", "Cancel an H3 candidate job", True, "jobs.queue", H3CancelBody, _call("cancel_h3_candidate")),
     Operation("inspect_h3", "GET", "/models/minimax-h3", "Inspect configured MiniMax H3 runtime", False, "service.minimax_h3", None, _call("inspect_h3")),
-    Operation("inspect_tts", "GET", "/models/tts", "Inspect configured text-to-speech runtimes (Piper, IndexTTS-2) and the Piper voice catalog", False, "service.tts", None, _call("inspect_tts")),
+    Operation("inspect_tts", "GET", "/models/tts", "Inspect configured text-to-speech runtime (IndexTTS-2)", False, "service.tts", None, _call("inspect_tts")),
     Operation("inspect_stable_audio", "GET", "/models/stable-audio", "Inspect Stable Audio enablement and configured pin file presence/size without hashing weights or launching ComfyUI.", False, "service.stable_audio", None, _call("inspect_stable_audio")),
     Operation("generate_stable_audio", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/audio/stable-audio", "Queue a deterministic, shot-bound Stable Audio 3 Medium generated WAV take. Send prompt, optional negative_prompt, seconds, seed, optional steps/cfg/sampler and expected_version (the current Shot mutation token). The immutable take does not change Shot status; its rights basis is the Stability AI Community License.", True, "service.stable_audio", StableAudioBody, _call("generate_stable_audio")),
-    Operation("generate_piper_speech", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/piper", "Synthesise a processed-source voice take (PA, answering machine, broadcast) with Piper on the CPU", True, "service.tts", PiperSpeechBody, _call("generate_piper_speech")),
     Operation("generate_indextts2_speech", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/indextts2", "Synthesise a diegetic voice take with IndexTTS-2 on the GPU, cloning a consented speaker reference and steering emotion", True, "service.tts", IndexTts2SpeechBody, _call("generate_indextts2_speech")),
     Operation("apply_audio_post_profile", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/post", "Degrade a registered voice take with an AudioPostProfile on the CPU; the result is a new voice Asset with the source take's rights", True, "service.audiopost", AudioPostApplyBody, _call("apply_audio_post_profile")),
     Operation("inspect_take_pauses", "GET", "/projects/{project_id}/assets/{asset_id}/pauses", "Find the pauses in a registered voice take (read-only, model-free), so an agent can write a performance edit", False, "service.perfedit", PauseDetection, _call("inspect_take_pauses")),
@@ -645,7 +644,6 @@ ASYNC_ADAPTER_OPERATIONS = frozenset({
     "degrade_media",
     "assemble_cut",
     "generate_h3_candidate",
-    "generate_piper_speech",
     "generate_indextts2_speech",
     "generate_stable_audio",
     "apply_audio_post_profile",

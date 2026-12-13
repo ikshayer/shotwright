@@ -75,7 +75,6 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
 _LOCALLY_OWNED_JOBS = {
     "assemble_cut": "Cut assembly",
     "generate_h3_candidate": "H3",
-    "generate_piper_speech": "Piper",
     "generate_indextts2_speech": "IndexTTS-2",
     "generate_stable_audio": "Stable Audio",
     "apply_audio_post_profile": "Audio post",

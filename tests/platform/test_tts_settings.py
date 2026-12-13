@@ -1,4 +1,4 @@
-"""Settings contract for the opt-in local TTS engines."""
+"""Settings contract for the opt-in local TTS engine."""
 
 from __future__ import annotations
 
@@ -16,17 +16,15 @@ INDEX_RESERVATIONS = {
 }
 
 
-def test_both_tts_sections_are_disabled_by_default() -> None:
+def test_tts_section_is_disabled_by_default() -> None:
     settings = Settings()
 
-    assert settings.piper.enabled is False
     assert settings.indextts2.enabled is False
 
 
 @pytest.mark.parametrize(
     "section",
     [
-        {"piper": {"not_a_setting": 1}},
         {"indextts2": {"not_a_setting": 1}},
     ],
 )
@@ -60,7 +58,6 @@ def test_indextts2_reservations_are_strict_finite_positive_numbers(
 @pytest.mark.parametrize(
     "section,key",
     [
-        ("piper", "timeout_seconds"),
         ("indextts2", "startup_allowance_seconds"),
         ("indextts2", "execution_timeout_seconds"),
     ],
@@ -69,9 +66,7 @@ def test_indextts2_reservations_are_strict_finite_positive_numbers(
 def test_tts_timeouts_must_be_greater_than_zero(
     section: str, key: str, timeout: float
 ) -> None:
-    values: dict[str, object] = {key: timeout}
-    if section == "indextts2":
-        values.update(INDEX_RESERVATIONS)
+    values: dict[str, object] = {key: timeout, **INDEX_RESERVATIONS}
 
     with pytest.raises(SettingsError):
         parse_settings({section: values})
@@ -80,8 +75,6 @@ def test_tts_timeouts_must_be_greater_than_zero(
 def test_tts_timeout_defaults_are_positive() -> None:
     settings = Settings()
 
-    assert math.isfinite(settings.piper.timeout_seconds)
-    assert settings.piper.timeout_seconds > 0
     assert math.isfinite(settings.indextts2.startup_allowance_seconds)
     assert settings.indextts2.startup_allowance_seconds > 0
     assert math.isfinite(settings.indextts2.execution_timeout_seconds)

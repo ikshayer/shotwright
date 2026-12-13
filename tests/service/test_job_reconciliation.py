@@ -417,7 +417,7 @@ def test_dead_shot_job_does_not_protect_shot_for_live_tts_sidecar(
     )
     live_tts = Job(
         job_id="live-tts-sidecar",
-        type=AdapterKind.TTS_PIPER.value,
+        type=AdapterKind.AUDIO_POST.value,
         owner_pid=live_owner.pid,
         owner_create_time=live_created,
         shot_id="s1",
@@ -1519,16 +1519,24 @@ def test_pending_audio_review_report_failure_is_journalled_and_logged(
 
 
 def test_dead_tts_job_rehydrates_request_and_persists_failed_take_receipt(tmp_path: Path) -> None:
-    from orchestrator.adapters.tts import PiperRequest
+    from orchestrator.adapters.tts import IndexTts2Request
 
     env = _environment(tmp_path)
     owner_pid, owner_created = _dead_process_identity()
-    tts_request = PiperRequest(
-        shot_id="s1", shot_version=1, run_id="tts-run", text="A short line", voice_id="voice-1",
+    tts_request = IndexTts2Request(
+        shot_id="s1",
+        shot_version=1,
+        run_id="tts-run",
+        text="A short line",
+        speaker_asset_id="speaker",
+        speaker_path="assets/audio/speaker/source.wav",
+        speaker_sha256="0" * 64,
+        speaker_consent="synthetic",
+        emotion={"mode": "none"},
     )
     job = Job(
         job_id="dead-tts-job",
-        type=AdapterKind.TTS_PIPER.value,
+        type=AdapterKind.TTS_INDEXTTS2.value,
         owner_pid=owner_pid,
         owner_create_time=owner_created,
         shot_id="s1",
@@ -1538,7 +1546,7 @@ def test_dead_tts_job_rehydrates_request_and_persists_failed_take_receipt(tmp_pa
         attempts=1,
     )
     request = AdapterRequest(
-        kind=AdapterKind.TTS_PIPER,
+        kind=AdapterKind.TTS_INDEXTTS2,
         payload={"request": tts_request, "expected_version": 1},
         record_id="s1",
         record_version=1,

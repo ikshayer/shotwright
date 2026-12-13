@@ -45,7 +45,7 @@ single helper `resolve_settings` / `resolve_settings_path`:
 `"ffmpeg"`, or `"comfyui"`, `check_paths_exist` skips path existence checks for that stage's
 paths (`binaries.blender_exe`, `binaries.ffmpeg_exe`, and
 `binaries.comfyui_root` / `image_models.weights_dir` respectively). Stages with an `enabled`
-flag (`trellis`, `matfuse`, `stable_audio`, `minimax_h3`, `piper`, `indextts2`, `freesound`)
+flag (`trellis`, `matfuse`, `stable_audio`, `minimax_h3`, `indextts2`, `freesound`)
 already skip path checks when `enabled = false`.
 
 ## 2. Loopback token handling (`orchestrator/platform/loopback_token.py`)
@@ -82,7 +82,6 @@ per-stage callables), apply/disable transforms, and read-only status inspection.
 | `matfuse` | Yes | `matfuse.*` (`enabled` flag) | `False` |
 | `stable_audio` | Yes | `stable_audio.*` (`enabled` flag) | `False` |
 | `minimax_h3` | Yes | `minimax_h3.*` (`enabled` flag) | `False` |
-| `piper` | Yes | `piper.enabled` | `False` |
 | `indextts2` | Yes | `indextts2.*` (`enabled` flag) | `False` |
 | `qwen_review` | Yes | `qwen_review.*`, `setup.skipped_stages` | `False` |
 | `freesound` | Yes | `freesound.*` (`enabled` flag), `credentials.freesound_*` | `False` |
@@ -218,7 +217,7 @@ reading on every probe:
 - **Phase 2 (pinned downloads):** sets `installable = True` on supported `StageSpec` entries,
   displays download size and licence, and inserts an `"install"` action alongside
   `"found"`, `"point"`, and `"skip"` without changing the registry shape or `[setup]` schema.
-- **Phase 3 (isolated envs & relocations):** updates `minimax_h3`, `qwen_review`, `piper`,
+- **Phase 3 (isolated envs & relocations):** updates `minimax_h3`, `qwen_review`,
   `indextts2`, `trellis`, and `matfuse` detection/installers out of `spikes/_work`.
 - **Phase 4 (tool gating):** filters `build_manifest` / MCP tool publication against
   `get_setup_status` / `[setup].skipped_stages` / stage `enabled` flags so agents see only

@@ -65,7 +65,7 @@ their old string); nothing rewrites history.
 
 ## Non-goals
 
-Re-downloading or moving weights; pinning Piper (separate); changing IndexTTS behaviour.
+Re-downloading or moving weights; changing IndexTTS behaviour.
 
 ## File ownership
 

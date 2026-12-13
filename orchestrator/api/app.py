@@ -149,12 +149,9 @@ from orchestrator.service.stable_audio import (
 )
 from orchestrator.service.tts import (
     IndexTts2SpeechBody,
-    PiperSpeechBody,
     compose_indextts2_request,
-    compose_piper_request,
     effective_indextts2_settings,
     inspect_tts,
-    require_piper_enabled,
 )
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
@@ -915,8 +912,8 @@ class OperationContext:
             return inspect_stable_audio(self.settings)
         if operation == "generate_stable_audio":
             return self._submit_stable_audio(data)
-        if operation in {"generate_piper_speech", "generate_indextts2_speech"}:
-            return self._submit_speech(operation, data)
+        if operation == "generate_indextts2_speech":
+            return self._submit_speech(data)
         if operation == "apply_audio_post_profile":
             return self._submit_audio_post(data)
         if operation == "inspect_take_pauses":
@@ -1232,41 +1229,35 @@ class OperationContext:
             )
         return {"reference": reference.model_dump(mode="json"), "expected_version": token}
 
-    def _submit_speech(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+    def _submit_speech(self, data: dict[str, Any]) -> dict[str, Any]:
         """Validate a speech request, then submit it as a job bound to its Shot."""
         if self.job_runner is None:
             raise RuntimeError("default JobRunner was not configured")
-        piper = operation == "generate_piper_speech"
-        kind = AdapterKind.TTS_PIPER if piper else AdapterKind.TTS_INDEXTTS2
+        kind = AdapterKind.TTS_INDEXTTS2
         # Settings first, as for H3: a disabled engine names its section before anything
         # about the body is judged.
-        if piper:
-            require_piper_enabled(self.settings)
-        else:
-            effective_indextts2_settings(self.settings)
+        effective_indextts2_settings(self.settings)
         if self._runtime is not None:
             adapter = self._runtime.adapter_for(self._project_root(data["project_id"]), kind)
-            if piper:
-                adapter.require_ready(data.get("voice_id", ""))
-            else:
-                adapter.require_ready()
-        body_model = PiperSpeechBody if piper else IndexTts2SpeechBody
-        body = body_model.model_validate({key: value for key, value in data.items()
-                                          if key in body_model.model_fields})
+            adapter.require_ready()
+        body = IndexTts2SpeechBody.model_validate({
+            key: value for key, value in data.items()
+            if key in IndexTts2SpeechBody.model_fields
+        })
         store = self._store(data["project_id"])
         run_id = uuid.uuid4().hex
-        compose = compose_piper_request if piper else compose_indextts2_request
-        speech = compose(store, shot_id=data["shot_id"], episode_id=data["episode_id"],
-                         body=body, run_id=run_id)
+        speech = compose_indextts2_request(
+            store, shot_id=data["shot_id"], episode_id=data["episode_id"],
+            body=body, run_id=run_id,
+        )
         policy = self.settings.indextts2
-        reservations = {} if piper else {
-            "required_vram_gb": policy.required_vram_gb, "required_ram_gb": policy.required_ram_gb,
-            "required_disk_gb": policy.required_disk_gb,
-        }
         request = AdapterRequest(
             kind=kind, payload={"request": speech, "expected_version": body.expected_version},
             record_id=data["shot_id"], record_version=speech.shot_version,
-            episode_id=data["episode_id"], **reservations,
+            episode_id=data["episode_id"],
+            required_vram_gb=policy.required_vram_gb,
+            required_ram_gb=policy.required_ram_gb,
+            required_disk_gb=policy.required_disk_gb,
         )
         job = self.job_runner.submit(data["project_id"], request)
         return {"job_id": job.job_id, "state": job.state, "run_id": run_id,
@@ -1926,9 +1917,6 @@ class _DefaultRuntime:
                 elif kind is AdapterKind.H3_CANDIDATE:
                     from orchestrator.adapters.minimax_h3 import MinimaxH3Adapter
                     adapter = MinimaxH3Adapter(project_root, effective_h3_settings(self.settings))
-                elif kind is AdapterKind.TTS_PIPER:
-                    from orchestrator.adapters.tts import PiperAdapter
-                    adapter = PiperAdapter(project_root, self.settings)
                 elif kind is AdapterKind.TTS_INDEXTTS2:
                     from orchestrator.adapters.tts import IndexTTS2Adapter
                     adapter = IndexTTS2Adapter(project_root, effective_indextts2_settings(self.settings))

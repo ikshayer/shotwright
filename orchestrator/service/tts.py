@@ -9,23 +9,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
 from orchestrator.adapters.tts.core import (
     INDEXTTS2_CONFIG,
     INDEXTTS2_MODEL_LICENSE,
     INDEXTTS2_PYTHON,
-    PIPER_PYTHON,
     TAKE_LICENSE_PENDING,
     Emotion,
     EmotionReference,
     IndexTts2Request,
-    PiperRequest,
     TtsRequestError,
     TtsResult,
     TtsSetupError,
     VoiceReferenceBinding,
-    load_piper_catalog,
     repository_root,
     sha256_file,
     validate_speech_text,
@@ -37,9 +34,9 @@ from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
 
 __all__ = [
-    "IndexTts2SpeechBody", "PiperSpeechBody", "compose_indextts2_request",
-    "compose_piper_request", "effective_indextts2_settings", "inspect_tts", "persist_tts_success",
-    "persist_tts_terminal", "require_piper_enabled",
+    "IndexTts2SpeechBody", "compose_indextts2_request",
+    "effective_indextts2_settings", "inspect_tts", "persist_tts_success",
+    "persist_tts_terminal",
 ]
 
 _VOICE_ASSET_TYPES = frozenset({"voice", "audio"})
@@ -59,19 +56,6 @@ class _SpeechBody(BaseModel):
         if self.text is not None:
             validate_speech_text(self.text)
         return self
-
-
-class PiperSpeechBody(_SpeechBody):
-    voice_id: str = Field(min_length=1)
-    length_scale: float | None = Field(None, ge=0.5, le=2.0, allow_inf_nan=False)
-    sentence_silence_seconds: float | None = Field(None, ge=0.0, le=2.0, allow_inf_nan=False)
-
-    @field_validator("length_scale", "sentence_silence_seconds", mode="before")
-    @classmethod
-    def _number_not_boolean(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("must be a number, not a boolean")
-        return value
 
 
 class IndexTts2SpeechBody(_SpeechBody):
@@ -97,16 +81,6 @@ def inspect_tts(settings: Settings, repository: ProjectRoot | None = None) -> di
     """Model-free: file presence only. No process, no torch/onnxruntime import, no hashing."""
     repo = repository or repository_root()
     return {
-        "piper": {
-            "enabled": settings.piper.enabled,
-            "runtime_present": repo.resolve(PIPER_PYTHON).is_file(),
-            "voices": [{
-                "voice_id": voice.voice_id, "gender": voice.gender, "license": voice.license,
-                "sample_rate": voice.sample_rate,
-                "present": (repo.resolve(voice.onnx_relative).is_file()
-                            and repo.resolve(voice.config_relative).is_file()),
-            } for voice in load_piper_catalog().values()],
-        },
         "indextts2": {
             "enabled": settings.indextts2.enabled,
             "runtime_present": repo.resolve(INDEXTTS2_PYTHON).is_file(),
@@ -114,7 +88,7 @@ def inspect_tts(settings: Settings, repository: ProjectRoot | None = None) -> di
         },
         "limitations": [
             "synthesis only: no mixing, loudness normalisation, resampling or PerformanceEdit",
-            "Piper is for processed-source voices; IndexTTS-2 is for diegetic voices and needs a "
+            "IndexTTS-2 is for diegetic voices and needs a "
             "speaker reference with recorded voice consent",
             "IndexTTS-2 sampling is not deterministic and has no seed",
             "IndexTTS-2 reservations are operator admission policy, not measured minima",
@@ -125,11 +99,6 @@ def inspect_tts(settings: Settings, repository: ProjectRoot | None = None) -> di
 
 
 # --- settings ---------------------------------------------------------------------------
-
-
-def require_piper_enabled(settings: Settings) -> None:
-    if not settings.piper.enabled:
-        raise TtsSetupError("Piper is disabled; set enabled = true under [piper] in settings.toml")
 
 
 def effective_indextts2_settings(settings: Settings) -> Settings:
@@ -182,24 +151,6 @@ def _current_shot(store: ProjectStore, shot_id: str, episode_id: str, expected_v
     if token != expected_version:
         raise VersionConflict(f"episodes/{episode_id}/shots/{shot_id}", expected_version, token, shot)
     return shot
-
-
-def compose_piper_request(store: ProjectStore, *, shot_id: str, episode_id: str,
-                          body: PiperSpeechBody, run_id: str) -> PiperRequest:
-    """Validate a Piper body against the project and bind it to the Shot's current version."""
-    if not isinstance(body, PiperSpeechBody):
-        body = PiperSpeechBody.model_validate(body)
-    if body.voice_id not in load_piper_catalog():
-        raise TtsRequestError(
-            f"voice_id {body.voice_id!r} is not in the Piper voice catalog; "
-            f"allowed: {sorted(load_piper_catalog())}"
-        )
-    with store.command():
-        shot = _current_shot(store, shot_id, episode_id, body.expected_version)
-        text = _resolve_text(store._root, body)
-        return _build(PiperRequest, shot_id=shot_id, shot_version=shot.version, run_id=run_id,
-                      text=text, voice_id=body.voice_id, length_scale=body.length_scale,
-                      sentence_silence_seconds=body.sentence_silence_seconds)
 
 
 def compose_indextts2_request(store: ProjectStore, *, shot_id: str, episode_id: str,
@@ -287,12 +238,8 @@ def _verified_speaker(store: ProjectStore, asset_id: str, *, role: str = "speake
 # --- persistence ------------------------------------------------------------------------
 
 
-def _engine_of(request: PiperRequest | IndexTts2Request) -> str:
-    return "piper" if isinstance(request, PiperRequest) else "indextts2"
-
-
 def persist_tts_success(store: ProjectStore, job: Job, result: TtsResult,
-                        request: PiperRequest | IndexTts2Request) -> Asset:
+                        request: IndexTts2Request) -> Asset:
     """Save the GenerationRun and register the take, once its files are verified."""
     root = store._root
     if result.run_id != request.run_id or job.run_id != request.run_id:
@@ -311,31 +258,23 @@ def persist_tts_success(store: ProjectStore, job: Job, result: TtsResult,
         hashes[result.log_path] = sha256_file(log)
     metrics = {key: float(value) for key, value in job.resource_metrics.items()}
     metrics["wall_seconds"] = float(report["timings"]["wall_seconds"])
-    if isinstance(request, PiperRequest):
-        voice = load_piper_catalog()[request.voice_id]
-        model_license, consent, basis = voice.license, "synthetic", None
-        reuse_scope = voice.reuse_scope
-        inputs: list[str] = []
-    else:
-        # The IndexTTS-2 weights permit commercial use; the speaker reference may not, and
-        # a clone of a restricted voice is restricted the same way.
-        model_license = INDEXTTS2_MODEL_LICENSE
-        consent, basis = request.speaker_consent, request.speaker_consent_basis
-        reuse_scope = None  # read under the store lock below, so no change slips in between
-        inputs = _reference_paths(request)
+    # The IndexTTS-2 weights permit commercial use; the speaker reference may not, and
+    # a clone of a restricted voice is restricted the same way.
+    model_license = INDEXTTS2_MODEL_LICENSE
+    consent, basis = request.speaker_consent, request.speaker_consent_basis
+    inputs = _reference_paths(request)
     generation = GenerationRun(
-        run_id=request.run_id, tool=_engine_of(request), tool_version=result.tool_version,
+        run_id=request.run_id, tool="indextts2", tool_version=result.tool_version,
         invocation=request.text, seed=None, settings=request.settings_record,
         input_paths=inputs, output_paths=list(hashes), output_hashes=hashes,
         log_path=result.log_path if result.log_path in hashes else None,
         status="completed", resource_metrics=metrics,
     )
     with store.command():
-        if reuse_scope is None:
-            reuse_scope = _restricted_scope(store, request)
+        reuse_scope = _restricted_scope(store, request)
         asset = Asset(
             asset_id=f"tts-{request.run_id}", type="voice", generated=True,
-            provider=_engine_of(request), license=TAKE_LICENSE_PENDING,
+            provider="indextts2", license=TAKE_LICENSE_PENDING,
             model_or_voice_license=model_license, file_path=result.take_path,
             checksum=result.take_sha256, reuse_scope=reuse_scope,
             voice_consent=consent, voice_consent_basis=basis,
@@ -388,7 +327,7 @@ def _reference_paths(request: IndexTts2Request) -> list[str]:
     return paths
 
 
-def persist_tts_terminal(store: ProjectStore, job: Job, request: PiperRequest | IndexTts2Request,
+def persist_tts_terminal(store: ProjectStore, job: Job, request: IndexTts2Request,
                          *, status: str) -> GenerationRun:
     """Record a failed or cancelled run: a GenerationRun, no take, no Asset.
 
@@ -434,9 +373,9 @@ def persist_tts_terminal(store: ProjectStore, job: Job, request: PiperRequest | 
         version = str(report.get("engine_version", version))
     log_rel = f"{directory}/logs/stderr.txt"
     run = GenerationRun(
-        run_id=request.run_id, tool=_engine_of(request), tool_version=version,
+        run_id=request.run_id, tool="indextts2", tool_version=version,
         invocation=request.text, settings=request.settings_record,
-        input_paths=_reference_paths(request) if isinstance(request, IndexTts2Request) else [],
+        input_paths=_reference_paths(request),
         output_paths=outputs,
         output_hashes={path: sha256_file(root.resolve(path)) for path in outputs
                        if path == report_rel},

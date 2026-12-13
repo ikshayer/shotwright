@@ -40,10 +40,8 @@ from orchestrator.adapters.tts.core import (
     INDEXTTS2_CHECKPOINTS,
     INDEXTTS2_COMMIT,
     INDEXTTS2_WEIGHT_PINS,
-    PIPER_PYTHON,
 )
 from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
-from orchestrator.adapters.tts.piper import inspect_piper_runtime
 from orchestrator.platform import doctor
 from orchestrator.platform.containment import (
     ATOMIC_WRITE_DIRECTORY,
@@ -1411,77 +1409,6 @@ def _summarize_issues(issues: Sequence[str], *, limit: int = 3) -> str:
     return shown
 
 
-def _detect_piper(ctx: SetupContext) -> StageCandidate | None:
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
-    if rt_status.complete:
-        summary = str(ctx.repo_root / PIPER_PYTHON)
-        if rt_status.voice_issues:
-            summary = f"{summary} (warning: {_summarize_issues(rt_status.voice_issues)})"
-        return StageCandidate(value={"present": True}, summary=summary)
-    return None
-
-
-def _validate_piper(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
-    if rt_status.complete:
-        message = "Piper runtime and voice catalog files found."
-        if rt_status.voice_issues:
-            message = f"{message} Warning: {_summarize_issues(rt_status.voice_issues)}."
-        return StageValidation(ok=True, message=message, normalized=raw)
-    issues = rt_status.issues
-    summary = _summarize_issues(issues) if issues else "no catalog voices found"
-    count_prefix = f"{len(issues)} issue(s): " if issues else ""
-    return StageValidation(
-        ok=False,
-        message=f"Piper runtime is incomplete under spikes/05_voice/_work ({count_prefix}{summary}).",
-    )
-
-
-def _apply_piper(settings: Settings, value: Any) -> Settings:
-    return settings.model_copy(update={"piper": settings.piper.model_copy(update={"enabled": True})})
-
-
-def _disable_piper(settings: Settings) -> Settings:
-    return settings.model_copy(update={"piper": settings.piper.model_copy(update={"enabled": False})})
-
-
-def _status_piper(settings: Settings, ctx: SetupContext) -> StageStatus:
-    spec = STAGE_BY_ID["piper"]
-    if not settings.piper.enabled:
-        return _stage_status(
-            spec, "skipped", "Piper TTS is disabled (optional stage).",
-            next_step="Enable [piper] once the Piper runtime and voices are present.",
-        )
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=False)
-    if rt_status.complete:
-        warnings = rt_status.voice_issues
-        if warnings:
-            summary = _summarize_issues(warnings)
-            voices = ", ".join(rt_status.valid_voices)
-            return _stage_status(
-                spec,
-                "ready",
-                f"Piper runtime and voice(s) ({voices}) are present; warning: {len(warnings)} other voice issue(s): {summary}.",
-                next_step=(
-                    f"Warning: {len(warnings)} other voice issue(s) ({summary}); "
-                    "restore or remove those partial voice files under spikes/05_voice/_work if needed."
-                ),
-            )
-        return _stage_status(spec, "ready", "Piper runtime and at least one catalog voice are present.", next_step="None.")
-    issues = rt_status.issues
-    summary = _summarize_issues(issues) if issues else "no catalog voices configured or found"
-    count_prefix = f"{len(issues)} issue(s): " if issues else ""
-    return _stage_status(
-        spec,
-        "misconfigured" if rt_status.partial_present else "missing",
-        f"Piper runtime is incomplete ({count_prefix}{summary}).",
-        next_step=(
-            f"Restore missing/invalid Piper files under spikes/05_voice/_work ({count_prefix}{summary}), "
-            "or set piper.enabled = false."
-        ),
-    )
-
-
 def _detect_indextts2(ctx: SetupContext) -> StageCandidate | None:
     rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
     if rt_status.complete:
@@ -1914,20 +1841,6 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         disable_fn=_disable_h3,
         status_fn=_status_h3,
         unrelocatable_spike_note="not yet installable or relocatable; skip",
-    ),
-    StageSpec(
-        stage_id="piper",
-        label="Piper TTS",
-        optional=True,
-        has_enabled_flag=True,
-        settings_paths=("piper.enabled",),
-        sources=("https://github.com/rhasspy/piper (rhasspy/piper-voices)",),
-        prompt_hint="Repo-relative Piper runtime",
-        detect_fn=_detect_piper,
-        validate_fn=_validate_piper,
-        apply_fn=_apply_piper,
-        disable_fn=_disable_piper,
-        status_fn=_status_piper,
     ),
     StageSpec(
         stage_id="indextts2",

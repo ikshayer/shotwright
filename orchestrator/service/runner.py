@@ -71,7 +71,6 @@ class AdapterKind(StrEnum):
     GENERATE = "generate"
     DEGRADE = "degrade"
     H3_CANDIDATE = "h3_candidate"
-    TTS_PIPER = "tts_piper"
     TTS_INDEXTTS2 = "tts_indextts2"
     GENERATE_AUDIO = "generate_audio"
     AUDIO_POST = "audio_post"
@@ -86,7 +85,7 @@ class AdapterKind(StrEnum):
 
 #: Kinds that never take the GPU lease: they pass CPU admission and run outside the GPU lock.
 _CPU_KINDS = frozenset({
-    AdapterKind.SCENE, AdapterKind.DEGRADE, AdapterKind.TTS_PIPER, AdapterKind.AUDIO_POST,
+    AdapterKind.SCENE, AdapterKind.DEGRADE, AdapterKind.AUDIO_POST,
     AdapterKind.PERFORMANCE_EDIT, AdapterKind.ASSEMBLE,
 })
 #: Kinds that run under the GPU lease, the budget ledger and the watchdog.
@@ -100,13 +99,13 @@ _GPU_KINDS = frozenset({
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
 _SIDECAR_KINDS = frozenset({
-    AdapterKind.H3_CANDIDATE, AdapterKind.TTS_PIPER, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
+    AdapterKind.H3_CANDIDATE, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
     AdapterKind.PERFORMANCE_EDIT,
     AdapterKind.GENERATE_AUDIO,
 })
 #: Kinds whose success registers a take Asset, so a cancel must resolve to exactly one outcome.
 _TAKE_KINDS = frozenset({
-    AdapterKind.TTS_PIPER, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
+    AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_POST,
     AdapterKind.PERFORMANCE_EDIT,
     AdapterKind.GENERATE_AUDIO,
 })
@@ -2480,10 +2479,6 @@ def _restore_request_body(kind: AdapterKind, body: dict[str, Any]) -> Any:
         from orchestrator.adapters.minimax_h3 import H3Request
 
         return H3Request.model_validate(body)
-    if kind is AdapterKind.TTS_PIPER:
-        from orchestrator.adapters.tts import PiperRequest
-
-        return PiperRequest.model_validate(body)
     if kind is AdapterKind.TTS_INDEXTTS2:
         from orchestrator.adapters.tts import IndexTts2Request
 

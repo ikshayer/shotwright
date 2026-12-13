@@ -24,7 +24,6 @@ from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, operations
 from tests.api.test_parity import _manifest
 
 
-PIPER_PATH = "/projects/p1/episodes/ep1/shots/s1/speech/piper"
 INDEX_PATH = "/projects/p1/episodes/ep1/shots/s1/speech/indextts2"
 VOICE_WAV = "assets/audio/speaker/source.wav"
 INDEX_RESERVATIONS = {
@@ -53,7 +52,6 @@ def tts_api(tmp_path: Path):
     project_path.mkdir()
     settings = Settings.model_validate({
         "project_root": parent,
-        "piper": {"enabled": True},
         "indextts2": {"enabled": True, **INDEX_RESERVATIONS},
     })
     runner = CaptureRunner()
@@ -122,15 +120,6 @@ def _snapshot(root: ProjectRoot) -> dict[str, bytes]:
     }
 
 
-def _piper_body(**updates: Any) -> dict[str, Any]:
-    return {
-        "expected_version": 1,
-        "text": "Quiet corridor.",
-        "voice_id": "en_US-ryan-high",
-        **updates,
-    }
-
-
 def _index_body(**updates: Any) -> dict[str, Any]:
     return {
         "expected_version": 1,
@@ -149,9 +138,6 @@ def test_tts_operations_have_exact_registry_methods_paths_and_manifest(tts_api) 
     client, app, *_ = tts_api
     expected = {
         "inspect_tts": ("GET", "/models/tts"),
-        "generate_piper_speech": (
-            "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/piper",
-        ),
         "generate_indextts2_speech": (
             "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/indextts2",
         ),
@@ -167,7 +153,7 @@ def test_tts_operations_have_exact_registry_methods_paths_and_manifest(tts_api) 
         str(item.get("name", "")).lower().replace("-", "_")
         for item in _manifest(app)
     }
-    assert {"generate_piper_speech", "generate_indextts2_speech"} <= names
+    assert "generate_indextts2_speech" in names
     manifest_response = client.get("/tool-manifest")
     assert manifest_response.status_code == 200, manifest_response.text
 
@@ -206,12 +192,10 @@ def test_generation_operations_are_http_202_and_inspection_is_get(tts_api) -> No
     client, _app, _settings, store, root, runner = tts_api
     _register_speaker(store, root)
 
-    piper = _post(client, PIPER_PATH, _piper_body())
     index = _post(client, INDEX_PATH, _index_body())
 
-    assert piper.status_code == 202, piper.text
     assert index.status_code == 202, index.text
-    assert len(runner.submissions) == 2
+    assert len(runner.submissions) == 1
 
 
 def _walk_mappings(value: Any):
@@ -263,43 +247,42 @@ def test_inspect_tts_is_model_free_and_reports_runtime_status(tts_api, monkeypat
     response = client.get("/models/tts")
     assert response.status_code == 200, response.text
     payload = response.json()
-    piper = _engine_info(payload, "piper")
     index = _engine_info(payload, "indextts2")
-    assert isinstance(piper.get("enabled"), bool)
-    assert isinstance(piper.get("runtime_present"), bool)
-    assert isinstance(piper.get("voices"), (list, dict))
     assert isinstance(index.get("enabled"), bool)
     assert isinstance(index.get("runtime_present"), bool)
     assert isinstance(index.get("checkpoints_present"), bool)
     assert isinstance(payload.get("limitations"), list)
-    assert any(
-        voice.get("voice_id") == "en_US-ryan-high" and isinstance(voice.get("present"), bool)
-        for voice in _walk_mappings(piper.get("voices"))
-    )
 
 
 @pytest.mark.parametrize(
     "body",
     [
-        {"expected_version": 1, "voice_id": "en_US-ryan-high"},
-        {"expected_version": 1, "text": "x", "text_file": "script.txt",
-         "voice_id": "en_US-ryan-high"},
+        {"expected_version": 1, "speaker_asset_id": "speaker", "emotion": {"mode": "none"}},
+        {
+            "expected_version": 1,
+            "text": "x",
+            "text_file": "script.txt",
+            "speaker_asset_id": "speaker",
+            "emotion": {"mode": "none"},
+        },
     ],
 )
-def test_piper_requires_exactly_one_text_source_without_side_effects(tts_api, body) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+def test_indextts2_requires_exactly_one_text_source_without_side_effects(tts_api, body) -> None:
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
-    response = _post(client, PIPER_PATH, body)
+    response = _post(client, INDEX_PATH, body)
 
     assert response.status_code == 422, response.text
     assert _snapshot(root) == before
     assert runner.submissions == []
 
 
-def test_piper_rejects_blank_text_without_side_effects(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+def test_indextts2_rejects_blank_text_without_side_effects(tts_api) -> None:
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(text=" \t\n"))
+    response = _post(client, INDEX_PATH, _index_body(text=" \t\n"))
 
     assert response.status_code == 422, response.text
     assert _snapshot(root) == before
@@ -307,24 +290,26 @@ def test_piper_rejects_blank_text_without_side_effects(tts_api) -> None:
 
 
 def test_utf8_text_limit_accepts_exact_multibyte_boundary_and_rejects_overage(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     boundary = "🙂" * 2048
-    accepted = _post(client, PIPER_PATH, _piper_body(text=boundary))
+    accepted = _post(client, INDEX_PATH, _index_body(text=boundary))
     assert len(boundary.encode("utf-8")) == 8192
     assert accepted.status_code == 202, accepted.text
     assert len(runner.submissions) == 1
 
     before = _snapshot(root)
-    rejected = _post(client, PIPER_PATH, _piper_body(text="🙂" * 2049))
+    rejected = _post(client, INDEX_PATH, _index_body(text="🙂" * 2049))
     assert rejected.status_code == 422, rejected.text
     assert _snapshot(root) == before
     assert len(runner.submissions) == 1
 
 
 def test_text_file_path_cannot_escape_project_root(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(text=None, text_file="../outside.txt"))
+    response = _post(client, INDEX_PATH, _index_body(text=None, text_file="../outside.txt"))
 
     assert response.status_code in {400, 422}, response.text
     assert _snapshot(root) == before
@@ -332,9 +317,10 @@ def test_text_file_path_cannot_escape_project_root(tts_api) -> None:
 
 
 def test_stale_expected_version_is_409_without_job_or_files(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(expected_version=99))
+    response = _post(client, INDEX_PATH, _index_body(expected_version=99))
 
     assert response.status_code == 409, response.text
     assert _snapshot(root) == before
@@ -342,9 +328,10 @@ def test_stale_expected_version_is_409_without_job_or_files(tts_api) -> None:
 
 
 def test_generation_request_rejects_unknown_fields_before_submission(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(unrecognized="forbidden"))
+    response = _post(client, INDEX_PATH, _index_body(unrecognized="forbidden"))
 
     assert response.status_code == 422, response.text
     assert _snapshot(root) == before
@@ -354,7 +341,6 @@ def test_generation_request_rejects_unknown_fields_before_submission(tts_api) ->
 @pytest.mark.parametrize(
     "section,path,body",
     [
-        ("piper", PIPER_PATH, _piper_body()),
         ("indextts2", INDEX_PATH, _index_body()),
     ],
 )
@@ -372,15 +358,16 @@ def test_disabled_engine_refusal_names_its_settings_section(tts_api, section, pa
 
 
 def test_invalid_speech_request_uses_tts_validation_error_envelope(tts_api) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
+    client, _app, _settings, store, root, runner = tts_api
+    _register_speaker(store, root)
     before = _snapshot(root)
 
     # A semantic refusal (the request parses, but names a text_file that does not exist).
     # Schema failures, such as blank text rejected by the body model, use the shared
     # request-validation envelope like every other operation (contract 5.4 amendment).
-    body = _piper_body(text_file="prompts/missing.txt")
+    body = _index_body(text_file="prompts/missing.txt")
     del body["text"]
-    response = _post(client, PIPER_PATH, body)
+    response = _post(client, INDEX_PATH, body)
 
     assert response.status_code == 422, response.text
     payload = response.json()
@@ -390,43 +377,53 @@ def test_invalid_speech_request_uses_tts_validation_error_envelope(tts_api) -> N
     assert runner.submissions == []
 
 
-@pytest.mark.parametrize("voice_id", ["unlisted-voice", "en_US-amy-medium"])
-def test_piper_refuses_unlisted_voices_before_job_creation(tts_api, voice_id: str) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
-    before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(voice_id=voice_id))
+def test_piper_speech_is_removed_from_surfaces_and_setup_registry(tts_api) -> None:
+    from orchestrator.api import mcp
+    from orchestrator.api.routes import OPERATIONS
+    from orchestrator.platform.setup import STAGE_BY_ID, STAGE_REGISTRY
+    from tests.api.test_mcp_adapter import AppTransport
 
-    assert response.status_code == 422, response.text
-    assert _snapshot(root) == before
-    assert runner.submissions == []
+    client, app, *_ = tts_api
 
+    route_names = {getattr(route, "name", None) for route in app.routes}
+    route_paths = {getattr(route, "path", None) for route in app.routes}
+    assert "generate_piper_speech" not in route_names
+    assert not any(isinstance(path, str) and path.endswith("/speech/piper") for path in route_paths)
+    assert "generate_piper_speech" not in {op.name for op in OPERATIONS}
 
-@pytest.mark.parametrize("field,value", [
-    ("length_scale", 0.5), ("length_scale", 2.0),
-    ("sentence_silence_seconds", 0.0), ("sentence_silence_seconds", 2.0),
-])
-def test_piper_numeric_bounds_are_inclusive(tts_api, field: str, value: float) -> None:
-    client, _app, _settings, _store, _root, runner = tts_api
-    response = _post(client, PIPER_PATH, _piper_body(**{field: value}))
+    manifest_response = client.get("/tool-manifest")
+    assert manifest_response.status_code == 200, manifest_response.text
+    manifest_payload = manifest_response.json()
+    manifest_names = {tool["name"] for tool in manifest_payload["tools"]}
+    assert "generate_piper_speech" not in manifest_names
+    assert "generate_indextts2_speech" in manifest_names
+    assert f"{mcp.TOOL_PREFIX}generate_piper_speech" not in {
+        tool["name"] for tool in mcp.tools_from_manifest(manifest_payload)
+    }
 
-    assert response.status_code == 202, response.text
-    assert len(runner.submissions) == 1
+    listing = mcp.McpServer(AppTransport(client)).handle(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    )
+    assert listing is not None and "result" in listing, listing
+    mcp_names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert f"{mcp.TOOL_PREFIX}generate_piper_speech" not in mcp_names
+    assert f"{mcp.TOOL_PREFIX}generate_indextts2_speech" in mcp_names
 
+    inspect_response = client.get("/models/tts")
+    assert inspect_response.status_code == 200, inspect_response.text
+    inspect_payload = inspect_response.json()
+    assert "piper" not in inspect_payload
+    assert "indextts2" in inspect_payload
 
-@pytest.mark.parametrize("field,value", [
-    ("length_scale", 0.49), ("length_scale", 2.01),
-    ("sentence_silence_seconds", -0.01), ("sentence_silence_seconds", 2.01),
-])
-def test_piper_rejects_values_outside_numeric_bounds_without_side_effects(
-    tts_api, field: str, value: float,
-) -> None:
-    client, _app, _settings, _store, root, runner = tts_api
-    before = _snapshot(root)
-    response = _post(client, PIPER_PATH, _piper_body(**{field: value}))
-
-    assert response.status_code == 422, response.text
-    assert _snapshot(root) == before
-    assert runner.submissions == []
+    assert "piper" not in STAGE_BY_ID
+    stage_ids = {
+        getattr(stage, "stage_id", None)
+        or getattr(stage, "id", None)
+        or getattr(stage, "name", None)
+        for stage in STAGE_REGISTRY
+    }
+    assert "indextts2" in stage_ids
+    assert "piper" not in stage_ids
 
 
 @pytest.mark.parametrize(
