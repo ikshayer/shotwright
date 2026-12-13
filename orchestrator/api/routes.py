@@ -39,6 +39,10 @@ from orchestrator.domain.entities import (
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.service.audiopost import AudioPostApplyBody, AudioPostProfileCreation
+from orchestrator.service.dependencies import (
+    SCRIPT_SERVER_MANAGED_KEYS,
+    SHOT_SERVER_MANAGED_KEYS,
+)
 from orchestrator.service.episode_sound import EpisodeSoundRequest
 from orchestrator.service.minimax_h3 import H3CancelBody, H3GenerateBody, H3PromoteBody
 from orchestrator.service.master_import import MasterImportBody
@@ -62,16 +66,6 @@ class OpenRequest(BaseModel):
     project_id: str | None = None
     episode_id: str | None = None
     shot_id: str | None = None
-
-
-class ScriptRevision(BaseModel):
-    script: Script
-    expected_version: int
-
-
-class ShotRevision(BaseModel):
-    shot: Shot
-    expected_version: int
 
 
 class EpisodeCreation(BaseModel):
@@ -138,16 +132,26 @@ def _camera_profile_field_summary(*, include_profile_name: bool) -> str:
     return "Settable fields — " + "; ".join(parts) + "."
 
 
+_PATCH_MERGE_RULE = (
+    "Non-empty objects merge recursively into model-typed fields "
+    "(and matching-discriminator union fields); `{}`, mappings, lists, scalars, `null`, "
+    "and union objects switching discriminator replace whole"
+)
+
+_CAMERA_PATCH_MERGE_RULE = (
+    f"{_PATCH_MERGE_RULE} (`{{}}` takes model defaults — off for the four top-level "
+    "effect fields, on with defaults for an `analog_artifacts` group — while `null` "
+    "switches an `analog_artifacts` group off)."
+)
+
 _CREATE_CAMERA_PROFILE_SUMMARY = (
     "Create a CameraProfile (version 1) for camera_id from required `based_on` "
     "(404 if missing, 409 if camera_id exists). Seeded bases: `dvr-2005` "
     "(color CCTV DVR, 640x480, 12 fps); `low-light-bw` (night mono CCTV, 352x288, "
     "10 fps, 'CAM 03'); `consumer-2002` (handheld non-CCTV, 640x480, 30 fps). "
-    "Non-empty objects in `overrides` merge recursively; `{}` takes model defaults "
-    "(off for the four top-level effect fields, on with defaults for an "
-    "`analog_artifacts` group), while arrays, scalars and `null` replace (`null` "
-    "switches a group off); server-managed keys and `profile_name` are refused in "
-    "`overrides`. "
+    "In `overrides`: "
+    + _CAMERA_PATCH_MERGE_RULE
+    + " Server-managed keys and `profile_name` are refused in `overrides`. "
     + _camera_profile_field_summary(include_profile_name=False)
     + " Checks overlay fit and returns the profile with `overlay_fit`; "
     "`overlay_model.clock_format` works for `in_recording` and `on_playback`. Read "
@@ -158,10 +162,8 @@ _CREATE_CAMERA_PROFILE_SUMMARY = (
 _REVISE_CAMERA_PROFILE_SUMMARY = (
     "Revise a CameraProfile by merging non-empty `changes` onto the head "
     "(`expected_version` CAS token; 409 on conflict). "
-    "Non-empty objects merge recursively; `{}` takes model defaults (off for the four "
-    "top-level effect fields, on with defaults for an `analog_artifacts` group), while "
-    "arrays, scalars and `null` replace (`null` switches a group off); server-managed "
-    "keys are refused (`profile_name` is allowed). "
+    + _CAMERA_PATCH_MERGE_RULE
+    + " Server-managed keys are refused (`profile_name` is allowed). "
     + _camera_profile_field_summary(include_profile_name=True)
     + " Post-only edits mark review/approved Shots `post_stale` when derived spec "
     "changes; rebuild edits mark approved Shots `stale` (mixed edits rebuild); both "
@@ -206,12 +208,162 @@ class PostProfileCreation(BaseModel):
     post_profile: PostProfile
 
 
+_SCRIPT_FIELDS_RESOURCE_URI = "shotwright://references/script-fields"
+_SHOT_FIELDS_RESOURCE_URI = "shotwright://references/shot-fields"
+_SCRIPT_SERVER_MANAGED_FIELDS = SCRIPT_SERVER_MANAGED_KEYS
+_SCRIPT_CREATION_EXCLUDED_FIELDS = frozenset({
+    "version",
+    "supersedes",
+    "schema_version",
+    "approval_review_id",
+})
+_SHOT_SERVER_MANAGED_FIELDS = SHOT_SERVER_MANAGED_KEYS
+_SHOT_CREATION_EXCLUDED_FIELDS = frozenset({
+    "version",
+    "supersedes",
+    "schema_version",
+    "status",
+    "approval_review_id",
+})
+
+
+def _creation_field_summary(
+    model: type[BaseModel],
+    excluded_fields: frozenset[str],
+) -> str:
+    required = [
+        name for name, info in model.model_fields.items()
+        if name not in excluded_fields and info.is_required()
+    ]
+    optional = [
+        name for name, info in model.model_fields.items()
+        if name not in excluded_fields and not info.is_required()
+    ]
+    return (
+        f"Fields — required: {', '.join(required)}; "
+        f"optional: {', '.join(optional)}."
+    )
+
+
+def _revision_field_summary(
+    model: type[BaseModel],
+    server_managed_fields: frozenset[str],
+) -> str:
+    settable = [
+        name for name in model.model_fields
+        if name not in server_managed_fields
+    ]
+    return f"Settable fields: {', '.join(settable)}."
+
+
+_DRAFT_SCRIPT_SUMMARY = (
+    "Save an agent-written Script as version 1 for an existing Episode; generates and "
+    "invalidates nothing. Send `script` with `episode_id` matching the path (`400` on "
+    "mismatch; `404` if Episode missing; `409` if `script_id` exists — use "
+    "`revise_script` afterwards). Checks cut-wide `on_playback` overlay fit against "
+    "first-shot cut resolution. "
+    + _creation_field_summary(Script, _SCRIPT_CREATION_EXCLUDED_FIELDS)
+    + " Server-managed `version=1`, `supersedes=null`, `approval_review_id=null` are "
+    "enforced. Read "
+    + _SCRIPT_FIELDS_RESOURCE_URI
+    + " for nested Beat, BeatSceneDirection, Location blueprint, and validation rules."
+)
+
+_REVISE_SCRIPT_SUMMARY = (
+    "Revise the named Script (`script_id`) by merging non-empty `changes` onto the head "
+    "(`expected_version` CAS token; `409` on conflict, `404` if Episode or Script missing). "
+    + _PATCH_MERGE_RULE
+    + ". Server-managed keys (`script_id`, `episode_id`, `version`, `supersedes`, "
+    "`schema_version`, `approval_review_id`) are refused. "
+    + _revision_field_summary(Script, _SCRIPT_SERVER_MANAGED_FIELDS)
+    + " Approved Shots affected by changed `beats`, `beat_to_shot`, or `scenes` become "
+    "`stale` and Episodes with affected Shots lose cut approval; `logline`-only edits "
+    "invalidate nothing. Checks cut-wide `on_playback` overlay fit. Returns `{script, "
+    "invalidated}`. Read "
+    + _SCRIPT_FIELDS_RESOURCE_URI
+    + " for nested Beat, BeatSceneDirection, Location blueprint, and validation rules."
+)
+
+_PROPOSE_SHOTS_SUMMARY = (
+    "Append new draft Shots (version 1) to an existing Episode and its `shot_ids` list; "
+    "generates nothing. Prefer derive_script_scene_plan when the shots come from a script. "
+    "Send non-empty `shots` where each Shot's `episode_id` matches the path (`400` on "
+    "mismatch; `404` if Episode missing; `409` if any `shot_id` exists without writing). "
+    "Adding Shots to `episode.shot_ids` revokes the Episode's cut approval and checks "
+    "cut-wide `on_playback` overlay fit. "
+    + _creation_field_summary(Shot, _SHOT_CREATION_EXCLUDED_FIELDS)
+    + " Server-managed `version=1`, `supersedes=null`, `status='draft'`, "
+    "`approval_review_id=null` are enforced. Read "
+    + _SHOT_FIELDS_RESOURCE_URI
+    + " for field semantics, AnomalySpec variants, and validation rules."
+)
+
+_REVISE_SHOT_SUMMARY = (
+    "Revise a Shot by merging non-empty `changes` onto the head (`expected_version` CAS "
+    "token; `409` on conflict, `404` if missing), resetting `status` to `draft` and "
+    "clearing `approval_review_id`. "
+    + _PATCH_MERGE_RULE
+    + ". Server-managed keys (`shot_id`, `episode_id`, `version`, `supersedes`, "
+    "`schema_version`, `status`, `approval_review_id`) are refused. "
+    + _revision_field_summary(Shot, _SHOT_SERVER_MANAGED_FIELDS)
+    + " Changing `camera_profile` when `camera_profile_version` is set requires passing "
+    "`\"camera_profile_version\": null` (`422` otherwise). Revising a Shot revokes the "
+    "Episode's cut approval and checks cut-wide `on_playback` overlay fit when cut format "
+    "or camera changes. Read "
+    + _SHOT_FIELDS_RESOURCE_URI
+    + " for field semantics, AnomalySpec variants, and validation rules."
+)
+
+
 class ScriptDraft(BaseModel):
-    script: Script
+    model_config = ConfigDict(extra="forbid")
+
+    script: dict[str, Any] = Field(
+        description=(
+            "Version-1 Script object (`script_id`, `episode_id` matching path, `logline`, "
+            "and optional `beats`/`beat_to_shot`/`scenes`); see "
+            f"{_SCRIPT_FIELDS_RESOURCE_URI}."
+        ),
+    )
+
+
+class ScriptRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changes: dict[str, Any] = Field(
+        min_length=1,
+        description=(
+            f"Non-empty partial Script fields merged onto the head Script ({_PATCH_MERGE_RULE}); "
+            f"see {_SCRIPT_FIELDS_RESOURCE_URI}."
+        ),
+    )
+    expected_version: int = Field(ge=1, description="Current Script mutation token.")
 
 
 class ShotProposal(BaseModel):
-    shots: list[Shot]
+    model_config = ConfigDict(extra="forbid")
+
+    shots: list[dict[str, Any]] = Field(
+        min_length=1,
+        description=(
+            "Non-empty list of version-1 Shot objects (`shot_id`, `episode_id` matching path, "
+            "`duration_sec` > 0, and optional shot fields); see "
+            f"{_SHOT_FIELDS_RESOURCE_URI}."
+        ),
+    )
+
+
+class ShotRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changes: dict[str, Any] = Field(
+        min_length=1,
+        description=(
+            f"Non-empty partial Shot fields merged onto the head Shot ({_PATCH_MERGE_RULE}); "
+            f"see {_SHOT_FIELDS_RESOURCE_URI}."
+        ),
+    )
+    expected_version: int = Field(ge=1, description="Current Shot mutation token.")
 
 
 class ReviewRecording(BaseModel):
@@ -556,12 +708,12 @@ OPERATIONS = (
     Operation("list_projects", "GET", "/projects", "List every project as its full Project record (read-only). Start here to find a project_id.", False, "store", None, _call("list_projects")),
     Operation("load_project", "GET", "/projects/{project_id}", "Load one project's Project record (read-only); answers 404 if it does not exist.", False, "store", None, _call("load_project")),
     Operation("install_default_overlay_font", "POST", "/projects/{project_id}/assets/fonts/install-default", "Install the pinned DejaVu Sans Mono font and licence into an existing project at assets/fonts/overlay.ttf and assets/fonts/LICENSE-DejaVu.txt. Send an empty object. Never overwrites; if a target already exists it refuses and names the existing file's SHA-256. Returns the installed relative paths and font digest. Use this when a project-local overlay font is missing.", True, "service.dependencies.install_default_overlay_font", EmptyRequest, _call("install_default_overlay_font")),
-    Operation("draft_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/draft", "Save an agent-written Script as version 1; it generates and invalidates nothing. payload {script: Script}: script_id, episode_id (must match the path), logline, beats (beat_id, target_sec, subtlety 1-5, optional narration_text, caption_text and scene_direction), beat_to_shot and scenes (embedded Location blueprints). The episode must exist. An existing script_id answers 409; use revise_script after the first draft.", True, "service.dependencies.draft_script", ScriptDraft, _call("draft_script")),
-    Operation("revise_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/revise", "Append a new Script version. payload {script, expected_version}: script is the full successor (version + 1, supersedes = the current version, no approval) and expected_version is the current mutation token (a 409 version_conflict reports it as actual). Approved shots affected by changed beats, beat_to_shot entries or scenes become stale, and episodes with affected shots lose their approved cut; a change that touches no shot (a logline, say) invalidates nothing. Returns the script and the shot_ids invalidated.", True, "service.dependencies.revise_script", ScriptRevision, _call("revise_script")),
+    Operation("draft_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/draft", _DRAFT_SCRIPT_SUMMARY, True, "service.dependencies.draft_script", ScriptDraft, _call("draft_script")),
+    Operation("revise_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/revise", _REVISE_SCRIPT_SUMMARY, True, "service.dependencies.revise_script_fields", ScriptRevision, _call("revise_script")),
     Operation("derive_script_scene_plan", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/derive", "Turn a structured Script into production records: a Location for each of Script.scenes and one Shot per beat (duration from target_sec; location_id, camera_profile, framing, event_sec and anomaly from the beat's scene_direction), checking each shot's scene plan without rendering. Missing records are created (new shots are draft Blender shots), changed ones get a new version (shots return to draft), and unchanged ones, including approved shots, are kept as they are. Every beat needs a scene_direction and a beat_to_shot entry. payload {expected_version, expected_episode_version, expected_shot_versions, expected_location_versions}: the script and episode mutation tokens, then maps of tokens covering exactly the beat_to_shot shot ids and the Script.scenes location ids (0 for records that do not exist yet). It proposes and revises shots itself, so there is no need to call propose_shots afterwards. Returns what changed, the new tokens and a timing summary against the episode target.", True, "service.script_authoring.derive_script_scene_plan", ScriptDerivationRequest, _call("derive_script_scene_plan")),
     Operation("list_episode_credits", "GET", "/projects/{project_id}/episodes/{episode_id}/credits", "List the licence credits for every asset in an episode's built scenes, plus publication blockers (a licence other than CC0 or CC-BY-4.0, or an unsuitable reuse scope). Read-only, but it fails unless every shot in the episode already has a build_scene output.", False, "service.credits.collect_episode_credits", None, _call("list_episode_credits")),
-    Operation("propose_shots", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/propose", "Append new draft Shots (version 1) to an episode and its shot list; generates nothing. payload {shots: [Shot]}: each needs shot_id, episode_id (must match the path) and duration_sec, plus optional location_id, camera_profile, beat_id, narrative_beat, framing, event_sec and anomaly. If any shot_id already exists it answers 409 and writes nothing. Prefer derive_script_scene_plan when the shots come from a script.", True, "service.dependencies.propose_shots", ShotProposal, _call("propose_shots")),
-    Operation("revise_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/revise", "Append a new Shot version. payload {shot, expected_version}: shot is the full successor (version + 1, supersedes = the current version, status draft, no approval) whose shot_id and episode_id match the path, and expected_version is the current mutation token (a 409 version_conflict reports it as actual). Changing camera_profile requires clearing camera_profile_version.", True, "service.dependencies.revise_shot", ShotRevision, _call("revise_shot")),
+    Operation("propose_shots", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/propose", _PROPOSE_SHOTS_SUMMARY, True, "service.dependencies.propose_shots", ShotProposal, _call("propose_shots")),
+    Operation("revise_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/revise", _REVISE_SHOT_SUMMARY, True, "service.dependencies.revise_shot_fields", ShotRevision, _call("revise_shot")),
     Operation("search_assets", "GET", "/projects/{project_id}/assets/search", "Search Poly Haven (CC0 models, textures and HDRIs) or Sketchfab (downloadable models only, CC0 or CC-BY-4.0 only); writes nothing. Params: q (required), provider (polyhaven or sketchfab), asset_type (model, texture or hdri), limit (1-50), page (1-3) and categories (slugs from list_asset_categories). Each result has a source_asset_id, licence, attribution and thumbnail_url; pass source_asset_id to asset_preview or acquire_asset.", False, "service.sourcing.search_assets", AssetSearchRequest, _call("search_assets")),
     Operation("list_asset_categories", "GET", "/projects/{project_id}/assets/categories", "List the category slugs a provider offers for an asset_type (Sketchfab offers models only), for filtering search_assets. Read-only.", False, "service.sourcing.list_asset_categories", AssetCategoryRequest, _call("list_asset_categories")),
     Operation("asset_preview", "GET", "/projects/{project_id}/assets/preview", "Fetch one search result's thumbnail as an image (JPEG, PNG or WebP, at most 2 MiB and 2048 px) so you can look at it before acquiring. Params: provider and source_asset_id (for Sketchfab, the 32-hex model uid). Read-only.", False, "service.sourcing.preview_asset", AssetPreviewRequest, _call("asset_preview")),

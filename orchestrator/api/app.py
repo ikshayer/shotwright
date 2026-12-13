@@ -17,6 +17,7 @@ from urllib.parse import quote, urlsplit
 from fastapi import Body, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -115,8 +116,8 @@ from orchestrator.service.dependencies import (
     resume_invalidations,
     revise_camera_profile_fields,
     revise_location,
-    revise_script,
-    revise_shot,
+    revise_script_fields,
+    revise_shot_fields,
 )
 from orchestrator.service.minimax_h3 import (
     H3CancelBody,
@@ -208,6 +209,18 @@ _PROP_OPERATIONS = frozenset({
     "generate_prop_reference", "generate_prop_mesh", "render_prop_turntable",
     "register_prop", "generate_surface_maps", "get_prop_reference", "get_prop_turntable",
 })
+
+
+class _ScriptDraftPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    script: Script
+
+
+class _ShotProposalPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shots: list[Shot] = Field(min_length=1)
 
 
 def _annotate_recorded_review_failure(exc: Exception, review_id: str) -> None:
@@ -405,7 +418,7 @@ class OperationContext:
             )
             return {"location": location.model_dump(mode="json"), "invalidated": list(changed)}
         if operation == "draft_script":
-            script = Script.model_validate(data["script"])
+            script = _ScriptDraftPayload.model_validate({"script": data["script"]}).script
             _require_path_match(data, "episode_id", script.episode_id)
             created = draft_script(
                 self._store(data["project_id"]),
@@ -414,7 +427,7 @@ class OperationContext:
             )
             return created.model_dump(mode="json")
         if operation == "propose_shots":
-            shots = [Shot.model_validate(item) for item in data["shots"]]
+            shots = _ShotProposalPayload.model_validate({"shots": data["shots"]}).shots
             for shot in shots:
                 _require_path_match(data, "episode_id", shot.episode_id)
             created = propose_shots(
@@ -424,22 +437,21 @@ class OperationContext:
             )
             return [shot.model_dump(mode="json") for shot in created]
         if operation == "revise_script":
-            script = Script.model_validate(data["script"])
-            _require_path_match(data, "episode_id", script.episode_id)
-            changed = revise_script(
+            result = revise_script_fields(
                 self._store(data["project_id"]),
-                script,
+                data["episode_id"],
+                data["script_id"],
+                changes=data["changes"],
                 expected_version=data["expected_version"],
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
-            return {"script": script.model_dump(mode="json"), "invalidated": list(changed)}
+            return {"script": result.script.model_dump(mode="json"), "invalidated": list(result)}
         if operation == "revise_shot":
-            shot = Shot.model_validate(data["shot"])
-            _require_path_match(data, "shot_id", shot.shot_id)
-            _require_path_match(data, "episode_id", shot.episode_id)
-            revised = revise_shot(
+            revised = revise_shot_fields(
                 self._store(data["project_id"]),
-                shot,
+                data["episode_id"],
+                data["shot_id"],
+                changes=data["changes"],
                 expected_version=data["expected_version"],
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )

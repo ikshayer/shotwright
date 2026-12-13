@@ -1591,3 +1591,107 @@ def test_camera_profile_tool_descriptions_list_all_settable_fields(server: mcp.M
     assert "based_on" in create_schema.get("required", [])
     assert "default" not in create_schema["properties"]["based_on"]
 
+
+def test_script_and_shot_tools_are_slim_and_omit_domain_defs(server: mcp.McpServer) -> None:
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    expected_uris = {
+        "pipeline_draft_script": "shotwright://references/script-fields",
+        "pipeline_revise_script": "shotwright://references/script-fields",
+        "pipeline_propose_shots": "shotwright://references/shot-fields",
+        "pipeline_revise_shot": "shotwright://references/shot-fields",
+    }
+    allowed_defs = {"ScriptDraft", "ScriptRevision", "ShotProposal", "ShotRevision"}
+    forbidden_defs = {
+        "Script",
+        "Shot",
+        "Beat",
+        "Location",
+        "AnomalySpec",
+        "BeatSceneDirection",
+        "AudioCue",
+        "CameraOverlayModel",
+    }
+
+    for name, ref_uri in expected_uris.items():
+        assert name in tools, f"{name} missing from tools/list"
+        tool = tools[name]
+        serialized = json.dumps(tool, ensure_ascii=False)
+        assert len(serialized) < 4000, f"{name} is {len(serialized)} chars"
+        assert ref_uri in tool["description"], f"{name} description missing {ref_uri}"
+        defs = tool["inputSchema"].get("$defs", {})
+        assert not (set(defs) & forbidden_defs), f"{name} $defs leaked domain types: {set(defs)}"
+        assert set(defs) <= allowed_defs, f"{name} unexpected $defs: {set(defs)}"
+
+    assert "derive_script_scene_plan" in tools["pipeline_propose_shots"]["description"]
+
+
+def test_script_and_shot_tool_descriptions_list_all_settable_fields(server: mcp.McpServer) -> None:
+    from orchestrator.domain.entities import Script, Shot
+
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    script_server_owned = {
+        "script_id",
+        "episode_id",
+        "version",
+        "supersedes",
+        "schema_version",
+        "approval_review_id",
+    }
+    shot_server_owned = {
+        "shot_id",
+        "episode_id",
+        "version",
+        "supersedes",
+        "schema_version",
+        "status",
+        "approval_review_id",
+    }
+
+    cases = [
+        (
+            "pipeline_draft_script",
+            set(Script.model_fields) - script_server_owned,
+            {"version", "supersedes", "schema_version", "approval_review_id"},
+        ),
+        (
+            "pipeline_revise_script",
+            set(Script.model_fields) - script_server_owned,
+            script_server_owned,
+        ),
+        (
+            "pipeline_propose_shots",
+            set(Shot.model_fields) - shot_server_owned,
+            {"version", "supersedes", "schema_version", "status", "approval_review_id"},
+        ),
+        (
+            "pipeline_revise_shot",
+            set(Shot.model_fields) - shot_server_owned,
+            shot_server_owned,
+        ),
+    ]
+
+    for tool_name, expected_settable, excluded_fields in cases:
+        desc = tools[tool_name]["description"]
+        match = re.search(
+            r"(?:Settable|Editable|Patchable|Top-level)\s+fields\s*(?:—|:|-)\s*([^.]+)\.",
+            desc,
+            re.IGNORECASE,
+        )
+        if match is not None:
+            field_clause = match.group(1)
+            listed_tokens = set(re.findall(r"[a-z][a-z0-9_]*", field_clause))
+            missing = expected_settable - listed_tokens
+            assert not missing, f"{tool_name} field list missing {sorted(missing)}: {field_clause}"
+            leaked = excluded_fields & listed_tokens
+            assert not leaked, f"{tool_name} field list leaked {sorted(leaked)}: {field_clause}"
+        else:
+            all_tokens = set(re.findall(r"[a-z][a-z0-9_]*", desc))
+            missing = expected_settable - all_tokens
+            assert not missing, f"{tool_name} description missing {sorted(missing)}: {desc}"
+

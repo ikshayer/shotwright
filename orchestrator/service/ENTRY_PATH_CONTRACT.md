@@ -74,8 +74,11 @@ amend `orchestrator/api/CONTRACT.md` accordingly.
 4. **Validate the payload as the domain entity.** `Episode`, `Script` and `Shot` already
    carry their own validators and `Script` has a model validator; call them, do not restate
    their rules. A rule appearing in this layer is a defect.
-5. **Identifiers in the URL must match the body**, exactly as `revise_shot` now enforces —
-   a `POST` to `.../episodes/E1/...` carrying `episode_id: E2` is `400 request_mismatch`.
+5. **Identifiers in the URL must match the body** on creation and full-entity routes (such
+   as `revise_location` and `revise_reference`) — a `POST` to `.../episodes/E1/...`
+   carrying `episode_id: E2` is `400 request_mismatch`. (`revise_script`, `revise_shot`
+   and `revise_camera_profile` now take their identity from the URL path only and refuse
+   identity fields inside `changes` with `422 validation_error`.)
 6. `propose_shots` accepts **a list** and persists each shot. It is append-only: proposing
    again adds shots, it does not replace the set. Partial failure must not leave half a set
    silently — report what was and was not written.

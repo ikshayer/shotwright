@@ -248,12 +248,10 @@ def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
         assert _digest(pipeline.root.read_bytes(outputs[0].relative_path)) == outputs[0].content_sha256
     assert pipeline.store.load(Shot, "control", episode_id=_EPISODE_ID).status is ShotStatus.APPROVED
 
-    stale, shot_token = pipeline.store.load_with_version(Shot, "first", episode_id=_EPISODE_ID)
-    successor = stale.model_copy(update={
-        **stale.next_version(), "status": ShotStatus.DRAFT, "approval_review_id": None,
-    })
+    _stale, shot_token = pipeline.store.load_with_version(Shot, "first", episode_id=_EPISODE_ID)
     response = pipeline.client.post("/projects/p1/episodes/ep1/shots/first/revise", json={
-        "shot": successor.model_dump(mode="json"), "expected_version": shot_token,
+        "changes": {"narrative_beat": "re-render after location revision"},
+        "expected_version": shot_token,
     })
     assert response.status_code == 200, response.text
     next_plan = pipeline.render("first")

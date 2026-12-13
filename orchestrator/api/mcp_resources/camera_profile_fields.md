@@ -13,9 +13,7 @@ Every project is seeded with three base profiles:
 
 ## Patch Merge & Server-Managed Fields
 
-- Non-empty nested JSON objects merge recursively onto the base profile (`based_on` head for creation, or the current head for revision after CAS on `expected_version`).
-- An empty JSON object (`{}`) replaces the field with `{}`, so it takes that model's defaults: for the four top-level effect fields (`noise_model`, `grade_white_balance`, `overlay_model`, `analog_artifacts`) that means neutral/off, whereas an `analog_artifacts` group (`head_switching`, `tracking_noise`, `vhs`, `signal`, `noise`, `ringing`) set to `{}` is switched on with its non-neutral defaults (for example, `{"analog_artifacts": {"vhs": {}}}` enables LP tape processing with edge wave 0.5, and `{"analog_artifacts": {"head_switching": {}}}` enables head switching at height 8, shift 72).
-- Arrays, scalars, and `null` replace the base value (`null` switches an `analog_artifacts` group or nullable field off).
+- Non-empty objects merge recursively into model-typed fields (and matching-discriminator union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching discriminator replace whole (`{}` takes model defaults — off for the four top-level effect fields `noise_model`, `grade_white_balance`, `overlay_model`, `analog_artifacts`, and on with non-neutral defaults for an `analog_artifacts` group such as `head_switching`, `tracking_noise`, `vhs`, `signal`, `noise`, or `ringing` — while `null` switches an `analog_artifacts` group or nullable field off, applied onto `based_on` head for creation or current head after CAS on `expected_version` for revision).
 - Server-managed keys refused in `overrides` and `changes`: `camera_id`, `version`, `supersedes`, `schema_version`.
 - `profile_name` is supplied as its own top-level field on creation (refused in `overrides`) and is allowed in `changes` for renaming (pure label: changing it invalidates no shots and revokes no cut approvals).
 

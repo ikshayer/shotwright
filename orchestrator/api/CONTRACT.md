@@ -28,7 +28,7 @@ Every operation below must be reachable from **both** the HTTP API and the CLI.
 | create episode | `service.dependencies.create_episode` / `store` |
 | draft script | `service.dependencies.draft_script` / `store` |
 | propose shots | `service.dependencies.propose_shots` / `store` |
-| revise script, revise shot | `service.dependencies.revise_script`, `service.dependencies.revise_shot` |
+| revise script, revise shot | `service.dependencies.revise_script_fields`, `service.dependencies.revise_shot_fields` |
 | search assets, create asset | *adapter absent* |
 | build scene | `service.runner` / Blender adapter |
 | render preview | `service.runner` / Blender adapter |
@@ -49,17 +49,20 @@ and the UI is built against it.
 
 `create_camera_profile` accepts `{profile_name, based_on, overrides}` at
 `POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` is required
-with `min_length=1`, `overrides` defaults to `{}`, `camera_id` comes from the path, non-empty
-nested JSON objects merge recursively while `{}` replaces the field with its model
-defaults (off for the four top-level effect fields, on with defaults for an
-`analog_artifacts` group) and arrays/scalars/`null` replace (`null` switches a group off),
-and server-managed keys
+with `min_length=1`, `overrides` defaults to `{}`, `camera_id` comes from the path;
+non-empty objects merge recursively into model-typed fields (and matching-discriminator
+union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching
+discriminator replace whole — `{}` takes model defaults, off for the four top-level
+effect fields and on with defaults for an `analog_artifacts` group, while `null`
+switches an `analog_artifacts` group off — and server-managed keys
 `camera_id`, `version`, `supersedes`, `schema_version`, `profile_name` are refused in
 `overrides`). Other creation requests wrap the persisted entity:
 `create_post_profile` accepts `{"post_profile": ...}` at
 `POST /projects/{project_id}/post-profiles/{profile_name}`; `create_episode` accepts `{"episode": ...}`;
-`draft_script` accepts `{"script": ...}`; `propose_shots` accepts `{"shots": [...]}`.
-These operations persist the supplied, domain-validated content and do not generate
+`draft_script` accepts `{"script": <object>}` (`extra="forbid"`) and validates the
+wrapped object server-side into `Script`; `propose_shots` accepts `{"shots": [<object>, ...]}`
+(non-empty list, `extra="forbid"`) and validates each item server-side into `Shot`.
+These creation operations persist the supplied, domain-validated content and do not generate
 content or run dependency invalidation. `CameraProfile`, `Script` and `Shot` start at
 content version 1; `Episode` has no content-version field and is saved with initial
 mutation token 1. Creation uses the store's absent-record token (`expected_version=0`);
@@ -72,6 +75,20 @@ URL identifiers must match the body entity identifiers (`create_camera_profile` 
 CameraProfile and PostProfile records from the measured spike profile (alongside
 `low-light-bw` and `consumer-2002`); their provenance is stored on the records, and
 render-time composition reads those records.
+
+`revise_script` (`POST /projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/revise`)
+and `revise_shot` (`POST /projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/revise`)
+accept `{"changes": <non-empty object>, "expected_version": <int >= 1>}` (`extra="forbid"`),
+compare `expected_version` against the head mutation token (`409` on conflict), merge
+`changes` onto the head (non-empty objects merge recursively into model-typed fields and
+matching-discriminator union fields; `{}`, mappings, lists, scalars, `null`, and union
+objects switching discriminator replace whole), refuse server-owned keys (`script_id` /
+`shot_id`, `episode_id`, `version`, `supersedes`, `schema_version`, `approval_review_id`,
+and `status` on `Shot`) with `422`, and construct the successor with `version + 1`,
+`supersedes = head.version`, `approval_review_id = None`, and (for `Shot`) `status = "draft"`
+(changing `Shot.camera_profile` still requires `"camera_profile_version": null` when pinned).
+`revise_script` runs dependency invalidation (and cut-wide `on_playback` overlay preflight);
+`revise_shot` revokes episode cut approval and runs cut-wide `on_playback` overlay preflight.
 
 ## Security (FR-25, AT-17)
 
@@ -328,11 +345,18 @@ methods is not disclosed to an unauthenticated caller.
 
 ### The URL must identify the record being changed
 
-`revise_shot` and `revise_script` took their target from the body and ignored the
-identifiers in the path, so a POST to `.../shots/A/revise` carrying shot `B` revised
+`revise_shot` and `revise_script` originally took their target from the body and ignored
+the identifiers in the path, so a POST to `.../shots/A/revise` carrying shot `B` revised
 `B`. The URL was decorative, and any log, audit trail or future authorisation placed on
-the path would have described the wrong record. A body that contradicts its own URL is
-now `400 request_mismatch`, carrying the field and both values. This is request
+the path would have described the wrong record. `revise_script`, `revise_shot` and
+`revise_camera_profile` are now patch routes (`{changes, expected_version}`) that take
+their target identifiers from the URL path only and refuse server-owned identity fields
+(`script_id`, `shot_id`, `episode_id`, `camera_id`) inside `changes` with
+`422 validation_error`. On routes that still accept entity payloads carrying an
+identifier present in the URL (`create_post_profile`, `create_audio_post_profile`,
+`create_episode`, `create_location`, `revise_location`, `draft_script`, `propose_shots`,
+`write_style_bible`, and `revise_reference`), a body that contradicts its own URL is
+still `400 request_mismatch`, carrying the field and both values. This is request
 validation, not a business rule: it decides nothing about the record.
 
 ### Uploads are no longer buffered, and `observed` is the real size

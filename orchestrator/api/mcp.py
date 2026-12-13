@@ -85,7 +85,7 @@ class ReferenceResource:
     file: str
     title: str
     description: str
-    include_camera_profile_schema: bool = False
+    schema_model: str | None = None
 
 
 REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
@@ -126,7 +126,24 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "CameraProfile fields",
         "Read this before creating or revising a CameraProfile: field semantics, ranges, defaults, "
         "post-only vs rebuild-triggering split, and live JSON schema.",
-        include_camera_profile_schema=True,
+        schema_model="CameraProfile",
+    ),
+    ReferenceResource(
+        "script-fields",
+        "script_fields.md",
+        "Script fields",
+        "Read this before drafting or revising a Script: field semantics, Beat and "
+        "BeatSceneDirection shapes, embedded Location blueprints, patch merge rules, "
+        "invalidation, and live JSON schema.",
+        schema_model="Script",
+    ),
+    ReferenceResource(
+        "shot-fields",
+        "shot_fields.md",
+        "Shot fields",
+        "Read this before proposing or revising a Shot: field semantics, AnomalySpec "
+        "variants, patch merge rules, camera_profile_version clearing, and live JSON schema.",
+        schema_model="Shot",
     ),
 )
 
@@ -436,7 +453,9 @@ class McpServer:
                     "cinematography before framing, moving or lighting a shot, sound-design "
                     "before spotting or mixing sound, and preview-review before judging a "
                     "preview, take or edit. "
-                    "Read camera-profile-fields before creating or revising a CameraProfile."
+                    "Read camera-profile-fields before creating or revising a CameraProfile. "
+                    "Read script-fields before drafting or revising a Script, and shot-fields "
+                    "before proposing or revising a Shot."
                 ),
             }
         if method == "ping":
@@ -480,17 +499,18 @@ class McpServer:
                     _INTERNAL_ERROR,
                     f"cannot read packaged reference document {resource.file!r}: {error}",
                 ) from error
-            if resource.include_camera_profile_schema:
-                from orchestrator.domain.entities import CameraProfile
+            if resource.schema_model is not None:
+                from orchestrator.domain import entities
 
+                model_cls = getattr(entities, resource.schema_model)
                 schema_json = json.dumps(
-                    CameraProfile.model_json_schema(),
+                    model_cls.model_json_schema(),
                     indent=2,
                     ensure_ascii=False,
                 )
                 text = (
                     f"{text.rstrip()}\n\n"
-                    "## CameraProfile JSON Schema\n\n"
+                    f"## {resource.schema_model} JSON Schema\n\n"
                     f"```json\n{schema_json}\n```\n"
                 )
             return {

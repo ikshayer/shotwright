@@ -5,11 +5,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import types
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
+
+from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
 from orchestrator.domain.base import ShotStatus, VersionedEntity
 from orchestrator.domain.entities import (
@@ -48,7 +52,14 @@ DEFAULT_OVERLAY_FONT_PROJECT_LICENSE = "assets/fonts/LICENSE-DejaVu.txt"
 _ENTITY_TYPES = {"Script": Script, "Location": Location, "CameraProfile": CameraProfile, "Shot": Shot}
 
 
-class CameraProfileRequestError(ValueError):
+E = TypeVar("E", bound=BaseModel)
+
+
+class PatchRequestError(ValueError):
+    """Invalid entity creation override or partial revision patch."""
+
+
+class CameraProfileRequestError(PatchRequestError):
     """Invalid CameraProfile creation override or partial revision patch."""
 
 
@@ -58,18 +69,166 @@ _CAMERA_PROFILE_SERVER_MANAGED_KEYS = frozenset({
     "supersedes",
     "schema_version",
 })
+SCRIPT_SERVER_MANAGED_KEYS = frozenset({
+    "script_id",
+    "episode_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "approval_review_id",
+})
+SHOT_SERVER_MANAGED_KEYS = frozenset({
+    "shot_id",
+    "episode_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "status",
+    "approval_review_id",
+})
 
 
-def _deep_merge_json_objects(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    """Merge non-empty JSON objects recursively; empty objects, arrays, scalars, and null replace."""
+def _unwrap_annotated(annotation: Any) -> tuple[Any, str | None]:
+    """Unwrap ``Annotated`` wrappers, returning ``(inner_type, discriminator)``."""
+    discriminator: str | None = None
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        current = args[0]
+        for meta in args[1:]:
+            disc = getattr(meta, "discriminator", None)
+            if isinstance(disc, str) and discriminator is None:
+                discriminator = disc
+    return current, discriminator
+
+
+def _discriminated_union_spec(
+    field_info: FieldInfo,
+) -> tuple[str, dict[Any, type[BaseModel]]] | None:
+    """Return ``(discriminator, value_to_model)`` when ``field_info`` is a discriminated union."""
+    discriminator = field_info.discriminator if isinstance(field_info.discriminator, str) else None
+    inner, ann_disc = _unwrap_annotated(field_info.annotation)
+    if discriminator is None:
+        discriminator = ann_disc
+
+    if get_origin(inner) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+        if len(non_none) == 1:
+            inner, sub_disc = _unwrap_annotated(non_none[0])
+            if discriminator is None:
+                discriminator = sub_disc
+
+    if get_origin(inner) not in (Union, types.UnionType) or discriminator is None:
+        return None
+
+    variants: dict[Any, type[BaseModel]] = {}
+    for branch in get_args(inner):
+        if branch is type(None):
+            continue
+        branch_cls, _ = _unwrap_annotated(branch)
+        if not (isinstance(branch_cls, type) and issubclass(branch_cls, BaseModel)):
+            return None
+        disc_field = branch_cls.model_fields.get(discriminator)
+        if disc_field is None:
+            return None
+        disc_type, _ = _unwrap_annotated(disc_field.annotation)
+        if get_origin(disc_type) is Literal:
+            for literal_val in get_args(disc_type):
+                variants[literal_val] = branch_cls
+    return (discriminator, variants) if variants else None
+
+
+def _single_model_type(field_info: FieldInfo) -> type[BaseModel] | None:
+    """Return the ``BaseModel`` class when ``field_info`` is typed as a single (possibly optional) model."""
+    inner, _ = _unwrap_annotated(field_info.annotation)
+    if get_origin(inner) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+        if len(non_none) != 1:
+            return None
+        inner, _ = _unwrap_annotated(non_none[0])
+    if isinstance(inner, type) and issubclass(inner, BaseModel):
+        return inner
+    return None
+
+
+def _deep_merge_for_model(
+    model_cls: type[BaseModel],
+    base: dict[str, Any],
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge ``patch`` onto ``base`` following ``model_cls`` field annotations.
+
+    Non-empty objects merge recursively into model-typed fields (and matching-
+    discriminator union fields); ``{}``, mappings (``dict[...]``), lists, scalars,
+    ``null``, and union objects switching discriminator replace whole.
+    """
     merged = dict(base)
     for key, value in patch.items():
         existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict) and value:
-            merged[key] = _deep_merge_json_objects(existing, value)
-        else:
+        field_info = model_cls.model_fields.get(key)
+        if (
+            field_info is None
+            or not isinstance(existing, dict)
+            or not isinstance(value, dict)
+            or not value
+        ):
             merged[key] = copy.deepcopy(value)
+            continue
+
+        union_spec = _discriminated_union_spec(field_info)
+        if union_spec is not None:
+            discriminator, variants = union_spec
+            head_disc = existing.get(discriminator)
+            # Switching to a different discriminator value replaces the union value whole.
+            if discriminator in value and value[discriminator] != head_disc:
+                merged[key] = copy.deepcopy(value)
+                continue
+            target_model = variants.get(head_disc)
+            if target_model is None:
+                merged[key] = copy.deepcopy(value)
+                continue
+            merged[key] = _deep_merge_for_model(target_model, existing, value)
+            continue
+
+        nested_model = _single_model_type(field_info)
+        if nested_model is not None:
+            merged[key] = _deep_merge_for_model(nested_model, existing, value)
+            continue
+
+        # Mappings (dict[...]), lists, scalars, etc. replace whole.
+        merged[key] = copy.deepcopy(value)
     return merged
+
+
+def merge_entity_patch(
+    base: E,
+    patch: Mapping[str, Any],
+    *,
+    refused_keys: AbstractSet[str] = (),
+    fixed_fields: Mapping[str, Any] | None = None,
+    error_cls: type[ValueError] = PatchRequestError,
+    entity_label: str | None = None,
+) -> E:
+    """Merge a partial JSON patch onto a base entity and validate the result.
+
+    Non-empty objects merge recursively into model-typed fields (and matching-
+    discriminator union fields); ``{}``, mappings, lists, scalars, ``null``, and
+    union objects switching discriminator replace whole.
+    """
+    if not isinstance(patch, Mapping):
+        raise error_cls("patch must be a JSON object")
+    refused = set(refused_keys)
+    forbidden_keys = sorted(str(key) for key in patch if key in refused)
+    if forbidden_keys:
+        names = ", ".join(forbidden_keys)
+        label = entity_label or type(base).__name__
+        raise error_cls(
+            f"server-managed {label} field(s) cannot be set in patch: {names}"
+        )
+    merged = _deep_merge_for_model(type(base), base.model_dump(mode="json"), dict(patch))
+    if fixed_fields:
+        merged.update(fixed_fields)
+    return type(base).model_validate(merged)
 
 
 def merge_camera_profile_patch(
@@ -81,27 +240,22 @@ def merge_camera_profile_patch(
 ) -> CameraProfile:
     """Merge a partial field patch onto a base CameraProfile and validate the result.
 
-    Non-empty nested JSON objects merge recursively onto the base record; an empty
-    JSON object (``{}``) replaces the field with ``{}``, so it takes that model's
-    defaults (off for the four top-level effect fields, on with defaults for an
-    ``analog_artifacts`` group); arrays, scalars, and ``null`` replace the base
-    value (``null`` switches an ``analog_artifacts`` group off).
+    Non-empty objects merge recursively into model-typed fields; ``{}``, mappings,
+    lists, scalars, and ``null`` replace whole (``{}`` takes model defaults — off
+    for the four top-level effect fields, on with defaults for an ``analog_artifacts``
+    group — while ``null`` switches an ``analog_artifacts`` group off).
     """
-    if not isinstance(patch, Mapping):
-        raise CameraProfileRequestError("patch must be a JSON object")
     refused = set(_CAMERA_PROFILE_SERVER_MANAGED_KEYS)
     if not allow_profile_name:
         refused.add("profile_name")
-    forbidden_keys = sorted(str(key) for key in patch if key in refused)
-    if forbidden_keys:
-        names = ", ".join(forbidden_keys)
-        raise CameraProfileRequestError(
-            f"server-managed CameraProfile field(s) cannot be set in patch: {names}"
-        )
-    merged = _deep_merge_json_objects(base.model_dump(mode="json"), dict(patch))
-    if fixed_fields:
-        merged.update(fixed_fields)
-    return CameraProfile.model_validate(merged)
+    return merge_entity_patch(
+        base,
+        patch,
+        refused_keys=refused,
+        fixed_fields=fixed_fields,
+        error_cls=CameraProfileRequestError,
+        entity_label="CameraProfile",
+    )
 
 
 class ShotProposalWriteFailure(RuntimeError):
@@ -140,6 +294,21 @@ class CameraProfileRevisionResult(tuple):
         result = super().__new__(cls, tuple(shot_ids))
         result.overlay_fit = overlay_fit
         result.camera_profile = camera_profile
+        return result
+
+
+class ScriptRevisionResult(tuple):
+    """The invalidated Shot ids (a plain tuple, as before) plus the revised Script."""
+
+    script: Script
+
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        script: Script,
+    ):
+        result = super().__new__(cls, tuple(shot_ids))
+        result.script = script
         return result
 
 
@@ -980,6 +1149,26 @@ def _revise(store: ProjectStore, revised: VersionedEntity, expected_version: int
     return _roll_forward(store, plan)
 
 
+def _revise_script_locked(
+    store: ProjectStore,
+    revised: Script,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> ScriptRevisionResult:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    revised = store.validate_entity_payload(revised)
+    _preflight_cut_format_change(
+        store,
+        revised.episode_id,
+        script_override=revised,
+        ffmpeg_exe=ffmpeg_exe,
+    )
+    invalidated = _revise(store, revised, expected_version)
+    return ScriptRevisionResult(invalidated, revised)
+
+
 def revise_script(
     store: ProjectStore,
     revised: Script,
@@ -988,16 +1177,54 @@ def revise_script(
     ffmpeg_exe: Path | str = "ffmpeg",
 ) -> tuple[str, ...]:
     with store.command():
+        return tuple(
+            _revise_script_locked(
+                store,
+                revised,
+                expected_version=expected_version,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+        )
+
+
+def revise_script_fields(
+    store: ProjectStore,
+    episode_id: str,
+    script_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> ScriptRevisionResult:
+    """Merge partial field changes onto the named head Script after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
         _pending_error(store)
-        store.validate_revision(revised, expected_version=expected_version)
-        revised = store.validate_entity_payload(revised)
-        _preflight_cut_format_change(
+        store.load(Episode, episode_id)
+        head, token = store.load_with_version(Script, script_id, episode_id=episode_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"episodes/{episode_id}/scripts/{script_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=SCRIPT_SERVER_MANAGED_KEYS,
+            fixed_fields={**head.next_version(), "approval_review_id": None},
+            entity_label="Script",
+        )
+        return _revise_script_locked(
             store,
-            revised.episode_id,
-            script_override=revised,
+            revised,
+            expected_version=expected_version,
             ffmpeg_exe=ffmpeg_exe,
         )
-        return _revise(store, revised, expected_version)
 
 
 def revise_location(store: ProjectStore, revised: Location, *, expected_version: int) -> tuple[str, ...]:
@@ -1071,6 +1298,28 @@ def revise_camera_profile_fields(
         )
 
 
+def _revise_shot_locked(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> Shot:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    revised = store.validate_entity_payload(revised)
+    if preflight_cut_format:
+        _preflight_cut_format_change(
+            store,
+            revised.episode_id,
+            shot_overrides={revised.shot_id: revised},
+            ffmpeg_exe=ffmpeg_exe,
+        )
+    _revise(store, revised, expected_version, [revised.episode_id])
+    return revised
+
+
 def _revise_shot_impl(
     store: ProjectStore,
     revised: Shot,
@@ -1080,18 +1329,13 @@ def _revise_shot_impl(
     preflight_cut_format: bool = True,
 ) -> Shot:
     with store.command():
-        _pending_error(store)
-        store.validate_revision(revised, expected_version=expected_version)
-        revised = store.validate_entity_payload(revised)
-        if preflight_cut_format:
-            _preflight_cut_format_change(
-                store,
-                revised.episode_id,
-                shot_overrides={revised.shot_id: revised},
-                ffmpeg_exe=ffmpeg_exe,
-            )
-        _revise(store, revised, expected_version, [revised.episode_id])
-        return revised
+        return _revise_shot_locked(
+            store,
+            revised,
+            expected_version=expected_version,
+            ffmpeg_exe=ffmpeg_exe,
+            preflight_cut_format=preflight_cut_format,
+        )
 
 
 def revise_shot(
@@ -1108,6 +1352,50 @@ def revise_shot(
         ffmpeg_exe=ffmpeg_exe,
         preflight_cut_format=True,
     )
+
+
+def revise_shot_fields(
+    store: ProjectStore,
+    episode_id: str,
+    shot_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Shot:
+    """Merge partial field changes onto the head Shot after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
+        _pending_error(store)
+        head, token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"episodes/{episode_id}/shots/{shot_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=SHOT_SERVER_MANAGED_KEYS,
+            fixed_fields={
+                **head.next_version(),
+                "status": ShotStatus.DRAFT,
+                "approval_review_id": None,
+            },
+            entity_label="Shot",
+        )
+        return _revise_shot_locked(
+            store,
+            revised,
+            expected_version=expected_version,
+            ffmpeg_exe=ffmpeg_exe,
+            preflight_cut_format=True,
+        )
 
 
 def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
@@ -1617,6 +1905,25 @@ def _propose_shots_impl(
     with store.command():
         validated = tuple(store.validate_entity_payload(shot) for shot in shots)
         _require_unique_shot_ids(validated, context="propose_shots")
+        for shot in validated:
+            if shot.version != 1 or shot.supersedes is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "a new record must be version 1 with no `supersedes`",
+                    shot_id=shot.shot_id,
+                )
+            if shot.approval_review_id is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "`approval_review_id` may not be set on creation; approval is set only by the approval service",
+                    shot_id=shot.shot_id,
+                )
+            if shot.status is not ShotStatus.DRAFT:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "a new Shot must be draft",
+                    shot_id=shot.shot_id,
+                )
         episode_ids = {shot.episode_id for shot in validated}
         episodes: dict[str, tuple[Episode, int]] = {}
         for episode_id in sorted(episode_ids):

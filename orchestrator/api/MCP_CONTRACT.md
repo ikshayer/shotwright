@@ -79,9 +79,9 @@ top-level `components`) keep their current meaning. Existing tests must still pa
 
 A single module. Standard library plus `orchestrator.platform` (`settings`, `containment`,
 `loopback_token`) and `orchestrator.jobs.process_lifetime` at import time (plus a lazy
-in-read import of `orchestrator.domain.entities.CameraProfile` for the
-`camera-profile-fields` resource) — no new dependency, no MCP SDK. It must **not** be
-imported by `orchestrator/api/__init__.py`.
+in-read import from `orchestrator.domain.entities` for field resources with
+`schema_model` set: `camera-profile-fields`, `script-fields`, `shot-fields`) — no new
+dependency, no MCP SDK. It must **not** be imported by `orchestrator/api/__init__.py`.
 
 ### B1. Interface — binding on implementation and tests alike
 
@@ -381,10 +381,10 @@ while the server is down.
 - Read with `importlib.resources.files("orchestrator.api") / "mcp_resources" / <file>`,
   decoded as UTF-8, **on every read** (no cache), so an edited document is served without a
   restart. Plain resources return the packaged file's exact text using the standard library
-  alone. `camera-profile-fields` (`include_camera_profile_schema=True`) returns the
-  packaged text followed by the generated `CameraProfile` JSON schema
-  (`CameraProfile.model_json_schema()`), built in-process at read time with no transport
-  call.
+  alone. Field resources with `schema_model` set (`camera-profile-fields` -> `"CameraProfile"`,
+  `script-fields` -> `"Script"`, `shot-fields` -> `"Shot"`) return the packaged text
+  followed by the generated `<Model>.model_json_schema()` under `## <Model> JSON Schema`,
+  built in-process at read time with no transport call.
 
 ### D2. The registry — binding interface
 
@@ -397,7 +397,7 @@ class ReferenceResource:
     file: str          # file name inside mcp_resources/, e.g. "scene_realism.md"
     title: str         # human-readable
     description: str   # one sentence: what it is and when an agent should read it
-    include_camera_profile_schema: bool = False  # append live CameraProfile JSON schema on read
+    schema_model: str | None = None  # append live entities.<schema_model> JSON schema on read
 
 REFERENCE_RESOURCES: tuple[ReferenceResource, ...]   # the single source; order = list order
 ```
@@ -412,8 +412,13 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...]   # the single source; order 
 | `sound-design` | `sound_design.md` | spotting, designing, mixing or revising sound |
 | `preview-review` | `preview_review.md` | judging a preview, take or edit |
 | `camera-profile-fields` | `camera_profile_fields.md` | creating or revising a `CameraProfile` (includes live `CameraProfile` JSON schema) |
+| `script-fields` | `script_fields.md` | drafting or revising a `Script` (includes live `Script` JSON schema) |
+| `shot-fields` | `shot_fields.md` | proposing or revising a `Shot` (includes live `Shot` JSON schema) |
 
-Each entry's description is one sentence saying when to read it. A resource's URI is
+Each entry's description is one sentence saying when to read it, and the three field
+references share the patch merge rule (non-empty objects merge recursively into model-typed
+fields and matching-discriminator union fields; `{}`, mappings, lists, scalars, `null`, and
+union objects switching discriminator replace whole). A resource's URI is
 `RESOURCE_URI_PREFIX + slug`. The craft documents are the packaged, self-contained guidance.
 The Claude Code skills under `.claude/skills/` point to them, and their evidence IDs trace to
 `spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`.
@@ -422,10 +427,10 @@ The Claude Code skills under `.claude/skills/` point to them, and their evidence
 
 | Message | Response |
 |---|---|
-| `initialize` | as B5, plus `capabilities.resources = {"subscribe": false, "listChanged": false}` and a top-level `instructions` string that names every resource URI and says when to read each one: `scene-realism` before building, dressing or lighting a 3D scene; `horror-direction` before planning a horror scene or sequence; `cinematography` before framing, moving or lighting a shot; `sound-design` before spotting or mixing sound; `preview-review` before judging a preview, take or edit; `camera-profile-fields` before creating or revising a `CameraProfile` |
+| `initialize` | as B5, plus `capabilities.resources = {"subscribe": false, "listChanged": false}` and a top-level `instructions` string that names every resource URI and says when to read each one: `scene-realism` before building, dressing or lighting a 3D scene; `horror-direction` before planning a horror scene or sequence; `cinematography` before framing, moving or lighting a shot; `sound-design` before spotting or mixing sound; `preview-review` before judging a preview, take or edit; `camera-profile-fields` before creating or revising a `CameraProfile`; `script-fields` before drafting or revising a `Script`; `shot-fields` before proposing or revising a `Shot` |
 | `resources/list` | `{"resources": [{"uri", "name": slug, "title", "description", "mimeType": "text/markdown"}, ...]}` in registry order. Static: needs no manifest and makes **no** transport request. No pagination. |
 | `resources/templates/list` | `{"resourceTemplates": []}` |
-| `resources/read` | params must be an object with a string `uri`, else `-32602`. A URI not in the registry is error `-32002` (the MCP "resource not found" code) whose message quotes the URI. Otherwise `{"contents": [{"uri", "mimeType": "text/markdown", "text": <file text>}]}` (with `CameraProfile.model_json_schema()` appended when `include_camera_profile_schema` is true). |
+| `resources/read` | params must be an object with a string `uri`, else `-32602`. A URI not in the registry is error `-32002` (the MCP "resource not found" code) whose message quotes the URI. Otherwise `{"contents": [{"uri", "mimeType": "text/markdown", "text": <file text>}]}` (with `<Model>.model_json_schema()` appended when `schema_model` is set). |
 | `resources/subscribe`, `resources/unsubscribe` | `-32601` (subscribe is advertised as unsupported) |
 
 - A registered document that is missing or unreadable from the package is `-32603` naming
@@ -461,8 +466,8 @@ documents as resources and naming the `scene-realism` URI.
   `scene-realism` URI; `resources/list` and `resources/read` succeed through a transport
   that **fails the test if called at all**; the listed URIs equal the registry's;
   `resources/read` returns the packaged file's exact text for plain resources, and the
-  packaged text followed by a schema equal to `CameraProfile.model_json_schema()` for
-  `camera-profile-fields`; an unknown URI is `-32002`; a
+  packaged text followed by a schema equal to `<Model>.model_json_schema()` for
+  `camera-profile-fields`, `script-fields`, and `shot-fields`; an unknown URI is `-32002`; a
   missing or non-string `uri` is `-32602`; `resources/templates/list` is empty;
   `resources/subscribe` is `-32601`; a registry entry whose file does not exist yields
   `-32603` (patch the registry, do not delete the real file); `tools/list` contains no

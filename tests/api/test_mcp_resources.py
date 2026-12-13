@@ -73,6 +73,8 @@ def test_registry_holds_craft_resources_in_contract_order() -> None:
         "scene-realism",
         *CRAFT_RESOURCES,
         "camera-profile-fields",
+        "script-fields",
+        "shot-fields",
     ]
     entries = {r.slug: r for r in mcp.REFERENCE_RESOURCES}
     for slug, (file, _) in CRAFT_RESOURCES.items():
@@ -80,8 +82,17 @@ def test_registry_holds_craft_resources_in_contract_order() -> None:
         assert entries[slug].title
         assert entries[slug].description.startswith("Read this before")
     assert entries["camera-profile-fields"].file == "camera_profile_fields.md"
-    assert entries["camera-profile-fields"].include_camera_profile_schema is True
+    assert entries["camera-profile-fields"].schema_model == "CameraProfile"
+    assert not hasattr(mcp.ReferenceResource, "include_camera_profile_schema")
     assert entries["camera-profile-fields"].description.startswith("Read this before")
+    assert entries["script-fields"].file == "script_fields.md"
+    assert entries["script-fields"].schema_model == "Script"
+    assert entries["script-fields"].title
+    assert entries["script-fields"].description
+    assert entries["shot-fields"].file == "shot_fields.md"
+    assert entries["shot-fields"].schema_model == "Shot"
+    assert entries["shot-fields"].title
+    assert entries["shot-fields"].description
 
 
 def test_initialize_says_when_to_read_each_craft_resource(
@@ -99,6 +110,30 @@ def test_initialize_says_when_to_read_each_craft_resource(
         clause = guidance[start:end]  # bounded by the next resource's name
         assert clause.startswith(f"{slug} before "), (slug, clause)
         assert all(word in clause for word in CRAFT_RESOURCES[slug][1]), (slug, clause)
+    assert transport.calls == []
+
+
+def test_initialize_says_when_to_read_script_and_shot_fields_resources(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+) -> None:
+    server, transport = offline
+    result = _result(
+        server.handle(_rpc("initialize", params={"protocolVersion": "2025-06-18", "capabilities": {}}))
+    )
+    instructions = result["instructions"]
+    lowered = instructions.lower()
+    for slug, keywords in (
+        ("script-fields", ("script", "draft", "revise")),
+        ("shot-fields", ("shot", "propose", "revise")),
+    ):
+        uri = mcp.RESOURCE_URI_PREFIX + slug
+        assert uri in instructions
+        assert slug in lowered
+        relevant_lines = [line for line in lowered.splitlines() if slug in line]
+        assert relevant_lines
+        combined = " ".join(relevant_lines)
+        assert "before" in combined or "when" in combined, (slug, combined)
+        assert any(word in combined for word in keywords), (slug, combined)
     assert transport.calls == []
 
 
@@ -176,8 +211,13 @@ def test_resources_read_returns_exact_packaged_text_without_transport(
 def test_every_registered_resource_reads_its_file(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
-    from orchestrator.domain.entities import CameraProfile
+    from orchestrator.domain.entities import CameraProfile, Script, Shot
 
+    schema_models = {
+        "CameraProfile": CameraProfile,
+        "Script": Script,
+        "Shot": Shot,
+    }
     server, transport = offline
     for resource in mcp.REFERENCE_RESOURCES:
         expected = (RESOURCES_DIR / resource.file).read_text(encoding="utf-8")
@@ -185,9 +225,10 @@ def test_every_registered_resource_reads_its_file(
             server.handle(_rpc("resources/read", params={"uri": _resource_uri(resource)}))
         )["contents"]
         text = contents[0]["text"]
-        if resource.include_camera_profile_schema:
+        if resource.schema_model is not None:
+            model = schema_models[resource.schema_model]
             assert text.startswith(expected.rstrip())
-            assert json.dumps(CameraProfile.model_json_schema(), indent=2, ensure_ascii=False) in text
+            assert json.dumps(model.model_json_schema(), indent=2, ensure_ascii=False) in text
         else:
             assert text == expected
     assert transport.calls == []
@@ -247,6 +288,46 @@ def test_camera_profile_fields_resource_includes_guidance_and_live_schema(
     match = re.search(r"## CameraProfile JSON Schema\s+```json\n(.*?)\n```", text, re.DOTALL)
     assert match is not None, "CameraProfile JSON Schema block missing"
     assert json.loads(match.group(1)) == CameraProfile.model_json_schema()
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    ("slug", "filename", "schema_heading", "model_name"),
+    [
+        ("script-fields", "script_fields.md", "## Script JSON Schema", "Script"),
+        ("shot-fields", "shot_fields.md", "## Shot JSON Schema", "Shot"),
+    ],
+)
+def test_script_and_shot_fields_resources_include_guidance_and_live_schema(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+    slug: str,
+    filename: str,
+    schema_heading: str,
+    model_name: str,
+) -> None:
+    from orchestrator.domain.entities import Script, Shot
+
+    models = {"Script": Script, "Shot": Shot}
+    model = models[model_name]
+    server, transport = offline
+    uri = mcp.RESOURCE_URI_PREFIX + slug
+    listed = _result(server.handle(_rpc("resources/list")))["resources"]
+    assert any(item["uri"] == uri and item["mimeType"] == "text/markdown" for item in listed)
+
+    expected = (RESOURCES_DIR / filename).read_text(encoding="utf-8")
+    result = _result(server.handle(_rpc("resources/read", params={"uri": uri})))
+    text = result["contents"][0]["text"]
+    assert text.startswith(expected.rstrip())
+    assert schema_heading in text, f"{schema_heading} missing from {slug}"
+    match = re.search(
+        rf"{re.escape(schema_heading)}\s+```json\n(.*?)\n```",
+        text,
+        re.DOTALL,
+    )
+    assert match is not None, f"{schema_heading} JSON block missing from {slug}"
+    assert json.loads(match.group(1)) == model.model_json_schema()
+    if slug == "shot-fields":
+        assert 'clear it with `{"anomaly": null}` first' not in text
     assert transport.calls == []
 
 

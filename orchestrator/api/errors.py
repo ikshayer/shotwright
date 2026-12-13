@@ -27,7 +27,11 @@ from orchestrator.domain.state import ReviewApprovalError, TransitionError
 from orchestrator.platform.containment import ContainmentError, UploadRejected
 from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
-from orchestrator.service.dependencies import CameraProfileRequestError, ShotProposalWriteFailure
+from orchestrator.service.dependencies import (
+    CameraProfileRequestError,
+    PatchRequestError,
+    ShotProposalWriteFailure,
+)
 from orchestrator.service.references import ReferenceRequestError
 from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
@@ -110,6 +114,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     PropRequestError, PropSetupError,
     ProviderConfigurationError,
     CameraProfileRequestError,
+    PatchRequestError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
 )
@@ -225,7 +230,7 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
             "partial_write", str(exc), written=list(exc.written),
             not_written=list(exc.not_written), cause=str(exc.cause),
         )
-    if isinstance(exc, CameraProfileRequestError):
+    if isinstance(exc, PatchRequestError):
         return 422, error_body("validation_error", str(exc), field="payload")
     if isinstance(exc, ValidationError):
         return 422, error_body("validation_error", str(exc), field="payload")

@@ -1,0 +1,96 @@
+# Shot Fields, AnomalySpec Variants, Validation, and Merge Rules
+
+Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`changes` +
+`expected_version`). When shots originate from a structured `Script`, prefer
+`pipeline_derive_script_scene_plan` instead of authoring shots manually.
+
+## Creation vs Revision
+
+- `pipeline_propose_shots`: appends a non-empty list of version-1 draft `Shot`s to an existing `Episode` (`404` if missing) and appends any new `shot_id`s to `Episode.shot_ids`.
+  - Required fields per Shot: `shot_id`, `episode_id` (must match the path `episode_id`; `400` on mismatch), `duration_sec` (`> 0`).
+  - Duplicate `(episode_id, shot_id)` entries in the same batch are refused (`422`). If any `shot_id` already exists in the Episode, the call answers `409` before writing any Shot.
+  - Server-enforced on creation: `version=1`, `supersedes=null`, `status="draft"`, `approval_review_id=null` (`schema_version` defaults to `2`).
+  - Appending new Shots to `Episode.shot_ids` revokes the Episode's cut approval and runs cut-wide `on_playback` overlay preflight against the cut resolution.
+- `pipeline_revise_shot`: revises an existing `Shot` by merging non-empty `changes` onto the current head after CAS on `expected_version` (`409` on conflict, `404` if missing).
+  - Server-managed keys refused in `changes`: `shot_id`, `episode_id`, `version`, `supersedes`, `schema_version`, `status`, `approval_review_id`.
+  - Fixed fields set automatically by the service: `version` increments by 1, `supersedes` is set to the prior version, `status` resets to `"draft"`, and `approval_review_id` is cleared to `null`.
+  - Revising a Shot revokes the Episode's cut approval and runs cut-wide `on_playback` overlay preflight whenever the cut resolution or the Shot's `camera_profile` changes.
+
+## Patch Merge Rules (`pipeline_revise_shot`)
+
+- Non-empty objects merge recursively into model-typed fields (and matching-discriminator union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching discriminator replace whole.
+- `figure_params` is a mapping (`dict[str, float | str | bool]`): sending `figure_params` replaces the entire mapping (to add, update, or remove keys in one revision, or clear it with `{"figure_params": {}}`).
+- `anomaly` is a discriminated union (`discriminator="kind"`): when `Shot.anomaly` is set and `changes.anomaly` keeps the same `kind` (or omits `kind`), it merges recursively (including nested `timing`); when `Shot.anomaly` is `null` or `changes.anomaly` specifies a different `kind`, the new object replaces the old variant in one revision.
+- Lists (`asset_ids`, `audio_refs`, `artifact_schedule`, `dependencies`, `creator_authored`), scalars, and `null` replace the base value whole.
+
+## `camera_profile` and `camera_profile_version` Rule
+
+- `camera_profile_version` (`int >= 1 | null`, default `null`) pins the `CameraProfile` version accepted during FR-29 framing approval (post-only fields continue to resolve from the latest `CameraProfile`).
+- `camera_profile_version` is **not** server-managed. If `camera_profile_version` is currently set on the head Shot and `changes` modifies `camera_profile`, you **must** also pass `"camera_profile_version": null` in `changes`; otherwise the revision is refused (`422`) until framing is re-accepted against the new profile.
+
+## Shot Fields
+
+### Identity & Structure
+
+- `shot_id` (`str`, required on propose, refused in `changes`): identifier of the Shot within the Episode.
+- `episode_id` (`str`, required on propose and must match the URL path, refused in `changes`): owning Episode identifier.
+- `duration_sec` (`float > 0`, required on propose): Shot runtime in seconds.
+- `beat_id` (`str | null`, default `null`): linked `Beat.beat_id`.
+- `narrative_beat` (`str`, default `""`): prose description of the shot's narrative beat.
+- `dependencies` (`list[str]`, default `[]`): upstream record ids whose revisions invalidate this Shot when approved.
+
+### Scene, Camera & Post Binding
+
+- `location_id` (`str | null`, default `null`): project `Location.location_id`.
+- `camera_id` (`str | null`, default `null`): descriptive camera identifier.
+- `camera_profile` (`str`, default `"dvr-2005"`): `CameraProfile.camera_id` used for scene rendering and degradation.
+- `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from FR-29 framing approval.
+- `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (defaults to `Project.output_profile` or matching profile).
+- `scene_look` (`str | null`, default `null`): legacy look (`"bright"` or `"low_key"`) used only when `location_id` is `null`; a bound `Location` owns its own `scene_look`.
+- `camera_motion` (`str | null`, default `null`): FR-30 camera motion setting (non-CCTV profiles only).
+- `framing` (`str`, default `""`): framing and composition notes.
+
+### Routing, Assets & Audio
+
+- `production_method` (`"blender" | "image_composite" | "blender_with_insert" | "image_to_video" | "sourced_media" | null`, default `null`): primary production method.
+- `fallback_method` (same enum `| null`, default `null`): fallback production method.
+- `routing_rationale` (`str`, default `""`): explanation for routing choice.
+- `asset_ids` (`list[str]`, default `[]`): registered project `Asset` ids referenced by the Shot.
+- `audio_refs` (`list[str]`, default `[]`): project-relative audio asset file paths attached to the Shot (validated by `ProjectRoot` containment).
+- `figure_params` (`dict[str, float | str | bool]`, default `{}`): scalar figure parameters.
+
+### Timing, Seeds & Degradation
+
+- `event_sec` (`float >= 0 | null`, default `null`): anomaly event offset within the Shot in seconds; must satisfy `event_sec <= duration_sec`, and is required whenever `anomaly` is non-null.
+- `anomaly` (`AnomalySpec | null`, default `null`): typed FR-20 anomaly specification (see below).
+- `degrade_seed` (`int >= 0`, default `0`): deterministic seed for post-processing noise and degradation.
+- `motion_seed` (`int >= 0`, default `0`): deterministic seed for procedural camera motion.
+- `motion_model_semver` (`str`, default `"0.1.0"`): `MAJOR.MINOR.PATCH` version string for the camera motion model.
+- `artifact_schedule` (`list[ArtifactScheduleEntry]`, default `[]`): list of `{type, start_frame >= 0, count >= 1}` entries (`type` such as `"drop"`, `"freeze"`, `"timestamp_jump"`).
+- `degradation_level` (`int >= 0`, default `0`): integer degradation level.
+
+### Framing & Review/Authoring Metadata
+
+- `framing_status` (`"none" | "pending" | "approved"`, default `"none"`): FR-29 framing approval gate state.
+- `framing_panel_ref` (`str | null`, default `null`): project-relative path to a framing panel image (validated by `ProjectRoot` containment).
+- `creator_authored` (`list[str]` / `set[str]`, default `[]`): field names authored by the creator (protected by FR-29; serialized sorted).
+- `approval_notes` (`str`, default `""`): optional notes attached to review/approval.
+- Server-managed (`status`, `approval_review_id`, `version`, `supersedes`, `schema_version`): cannot be set in `changes`.
+
+## `AnomalySpec` Variants (`discriminator="kind"`)
+
+Every `AnomalySpec` forbids extra keys and non-finite floats, and accepts:
+
+- `timing` (`{duration_sec: float > 0}`, default `{duration_sec: 1.0}`): duration after `Shot.event_sec`.
+- `subtlety` (`int`, `1-5`, default `3`): anomaly subtlety level.
+
+Figure variants (`static_silhouette`, `linear_walk_path`, `appear_disappear`, `partial_occlusion`) also require:
+`height_m > 0`, `width_m > 0`, `depth_m > 0`, `minimum_distance_m > 0`, `maximum_on_frame_height_px: int > 0`, and optional `figure_asset_id: str | null` (non-blank if provided).
+
+- `static_silhouette`: figure fields + `position: [x, y, z]`.
+- `linear_walk_path`: figure fields + `path: [[x, y, z], ...]` (`min_length=2`, no repeated consecutive points).
+- `appear_disappear`: figure fields + `position: [x, y, z]`.
+- `partial_occlusion`: figure fields + `position: [x, y, z]`, `occluder: str` (non-blank).
+- `light_flicker`: `light_name: str` (non-blank), `flicker_fraction: float` (`0 < x <= 1`), `frequency_hz: float > 0`.
+- `door_or_object_movement`: `target_object: str` (non-blank), `path: [[x, y, z], ...]` (`min_length=2`, no repeated consecutive points).
+- `object_appearing_disappearing`: `target_object: str` (non-blank).
