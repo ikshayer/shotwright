@@ -45,15 +45,12 @@ def _post_profile(*, font_relative: str | None = _FONT_RELATIVE) -> PostProfile:
     return PostProfile(
         name="dvr-2005",
         semver="0.2.0",
-        output_fps=12,
-        storage_resolution=(640, 480),
-        sample_aspect_ratio="1/1",
         overlay=PostProfileOverlay(
             camera_id="CAM 03", clock_epoch=1131984000, fontsize=16,
             x=8, y="h-24", placement="in_recording", font_relative=font_relative,
         ),
         encode=PostProfileEncode(
-            codec="libx264", preset="medium", crf=30,
+            preset="medium", crf=30,
             pix_fmt="yuv420p", threads=1,
         ),
         provenance="assembly composer fixture",
@@ -201,7 +198,8 @@ def test_degrade_composition_uses_the_shot_profile_override(
     )
     _install_real_font(root)
 
-    selected = compose_module.compose_post_profile_spec(store, shot=shot)
+    camera = compose_module.resolve_camera_profile_for_shot(store, shot)
+    selected = compose_module.compose_post_profile_spec(store, camera, shot=shot)
     request = _compose(store, shot)
 
     assert selected.identity.name == "low-light-bw"

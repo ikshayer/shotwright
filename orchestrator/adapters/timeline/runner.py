@@ -491,7 +491,12 @@ class TimelineAssembler:
                     clock_offset_seconds=clock_offset_seconds,
                 )
             except OverlayFitError as exc:
-                raise _invalid(str(exc)) from exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Shot {shot_id!r}: {exc}",
+                    shot_id=shot_id,
+                    cause=exc,
+                ) from exc
             except (OSError, ValueError) as exc:
                 raise _invalid(
                     f"Shot {shot_id!r} on_playback overlay fit is undecidable: {exc}"

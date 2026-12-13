@@ -33,8 +33,8 @@ Candidate exposed controls (ranges are from v0.9.7's public setting descriptors)
 | `ringing` | `frequency` 0–100%; `power` 1–10; `intensity` 0–10. |
 
 The library's `random_seed` is internal and is never creator supplied. `ScaleSettings` is
-excluded initially because resolution and scaling already belong to PostProfile. An
-active stage always includes the crate's NTSC encode/decode path; a `head_switching`-only
+excluded initially because resolution belongs to `CameraProfile` and scaling stages belong
+to `PostProfileSpec`. An active stage always includes the crate's NTSC encode/decode path; a `head_switching`-only
 profile is not a pixel-preserving pass-through.
 
 ## R2 — Derived plan and measured order

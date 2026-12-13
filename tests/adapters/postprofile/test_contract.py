@@ -14,6 +14,7 @@ from orchestrator.adapters.postprofile.profile import (
     OverlayIndicatorSpec,
     OverlaySpec,
     PostProfileSpec,
+    ValidatedPostProfile,
     build_filter_graph,
     camera_profile_impact,
     validate_profile,
@@ -779,3 +780,46 @@ def test_drawtext_rejects_unknown_composite_stage():
     with pytest.raises((ValueError, JobError), match="composite_stage"):
         validate_profile(_spec(stages=stages), _camera(),
                          master_frames=300, master_rate=Fraction(60, 1))
+
+
+def test_pilot_direct_spec_construction_with_camera_none_builds_filter_graph() -> None:
+    """Mirror direct library usage where ValidatedPostProfile has camera=None."""
+    fps = 24
+    width, height = 640, 480
+    frames = 48
+    stages = [
+        PostStage(name="vhs_grade", filter="eq",
+                  params={"brightness": 0.0, "contrast": 1.12, "saturation": 0.78}),
+        PostStage(name="chroma_softness", filter="gblur",
+                  params={"sigma": 0.22, "sigmaV": -1.0, "planes": 15}),
+        PostStage(name="sensor_noise", filter="noise",
+                  params={"alls": 18, "allf": "t+u", "all_seed_max": INT32_MAX}),
+    ]
+    identity = PostProfile(name="pilot-vhs-preview", semver="1.0.0", stages=stages)
+    spec = PostProfileSpec(
+        identity=identity,
+        output_fps=fps,
+        storage_resolution=(width, height),
+        sample_aspect_ratio="1/1",
+        encode=EncodeSpec(codec="libx264", preset="veryfast", crf=18, pix_fmt="yuv420p", threads=2),
+    )
+    validated = ValidatedPostProfile(
+        profile=spec,
+        camera=None,
+        master_frames=frames,
+        source_rate=Fraction(fps, 1),
+        output_rate=Fraction(fps, 1),
+        decimated_frames=frames,
+        predicted_frames=frames,
+        clock_steps=(),
+        schedule=(),
+    )
+    graph = build_filter_graph(
+        validated,
+        shot_id="S01",
+        degrade_seed=2025,
+        font_path="authoring/fonts/DejaVuSansMono.ttf",
+    )
+    assert "eq=brightness=0.0:contrast=1.12:saturation=0.78" in graph
+    assert "gblur=sigma=0.22:sigmaV=-1:planes=15" in graph
+    assert "noise=alls=18:allf=t+u:all_seed=" in graph

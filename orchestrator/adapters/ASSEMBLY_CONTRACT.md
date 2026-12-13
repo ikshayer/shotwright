@@ -123,8 +123,9 @@ precisely what an encode's parameters are. Put the transfer function and bit dep
 
 **Do not add fields to `ShotOutput`.** Two reasons beyond the schema cost (FR-28 migration):
 its provenance fields answer "which engine identity produced this artifact", which codec
-parameters do not; and the `PostProfile` already owns encode settings for the delivery
-side, so a third home for the same kind of information invites the two to disagree.
+parameters do not; and the `PostProfile` already owns encode quality settings (while
+`CameraProfile` owns `codec`) for the delivery side, so a third home for the same kind of
+information invites the two to disagree.
 
 The requirement itself is unchanged and is not softened: the transfer function and bit
 depth must be **explicit in the argv** rather than left to an FFmpeg default, because the

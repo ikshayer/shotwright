@@ -58,18 +58,68 @@ class TimelineEncoder(Protocol):
     ) -> TimelineAssemblyResult: ...
 
 
-def compose_timeline(
-    store: ProjectStore, *, episode_id: str, audio_tracks: Sequence[str] = (),
-) -> Timeline:
-    """Build an ordered shot-only cut from the current Episode and Script manifests."""
-    episode = store.load(Episode, episode_id)
+def _default_edit_shot_order(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+) -> tuple[Episode, tuple[str, ...]]:
+    """Return the Episode and ordered shot_ids that ``assemble_episode`` uses by default."""
+    episode = episode_override if episode_override is not None else store.load(Episode, episode_id)
     shot_ids = tuple(episode.shot_ids)
     if not shot_ids:
         raise _invalid(f"Episode {episode_id!r} has no shots to assemble")
     if len(set(shot_ids)) != len(shot_ids):
         raise _invalid(f"Episode {episode_id!r} contains duplicate shot ids")
+    return episode, _ordered_shots(store, episode, shot_ids, script_override=script_override)
 
-    ordered_ids = _ordered_shots(store, episode, shot_ids)
+
+def first_cut_shot_id(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    timeline: Timeline | None = None,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+) -> str | None:
+    """Return the shot_id of the cut's first shot in timeline order.
+
+    When ``timeline`` is provided, returns the ``ref`` of its earliest ``shot``
+    entry by ``start_sec`` ascending (ties broken by ``entries`` list index;
+    leading ``card`` or ``pause`` entries do not count), or ``None`` if the
+    timeline has no ``shot`` entries. When ``timeline`` is ``None``, returns the
+    first shot of the default edit that ``assemble_episode`` would assemble from
+    the current ``Episode`` and ``Script`` manifests (ignoring any persisted
+    ``Timeline``), or ``None`` when ``Episode.shot_ids`` is empty.
+    """
+    if timeline is not None:
+        shot_entries = [
+            (index, entry)
+            for index, entry in enumerate(timeline.entries)
+            if entry.type == "shot" and entry.ref
+        ]
+        if not shot_entries:
+            return None
+        _, first_entry = min(shot_entries, key=lambda item: (item[1].start_sec, item[0]))
+        return first_entry.ref
+    episode = episode_override if episode_override is not None else store.load(Episode, episode_id)
+    if not episode.shot_ids:
+        return None
+    _, ordered_ids = _default_edit_shot_order(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+    )
+    return ordered_ids[0]
+
+
+def compose_timeline(
+    store: ProjectStore, *, episode_id: str, audio_tracks: Sequence[str] = (),
+) -> Timeline:
+    """Build an ordered shot-only cut from the current Episode and Script manifests."""
+    episode, ordered_ids = _default_edit_shot_order(store, episode_id)
     entries: list[TimelineEntry] = []
     cursor = 0.0
     for shot_id in ordered_ids:
@@ -119,7 +169,31 @@ def assemble_episode(
     _validate_timeline_shape(cut)
     outputs = _outputs_for_timeline(store, episode, cut)
     audio_asset_bindings = _audio_asset_bindings(store, cut.audio_tracks)
-    profile = compose_post_profile_spec(store)
+    # Keep the persisted Timeline narrative-only. Credit cards are an adapter render
+    # extension over the exact selected Shot versions and never mutate that source.
+    first_shot_id = first_cut_shot_id(store, episode_id, timeline=cut)
+    selected_ids = tuple(dict.fromkeys(
+        entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
+    ))
+    if first_shot_id is None or not selected_ids:
+        raise _invalid(
+            f"Timeline for episode {episode_id!r} has no shot entries; "
+            "a cut requires at least one shot to define its delivery format"
+        )
+    selected_shots: list[Shot] = []
+    for shot_id in selected_ids:
+        delivered = outputs.get(shot_id)
+        if delivered is None or delivered.kind is not ShotOutputKind.DEGRADED:
+            raise _invalid(f"Timeline Shot {shot_id!r} has no pinned degraded receipt")
+        selected_shots.append(store.load(
+            Shot, shot_id, episode_id=episode_id, version=delivered.record_version,
+        ))
+    shot_derivations = {
+        shot.shot_id: derive_postprofile_spec_for_shot(store, shot)
+        for shot in selected_shots
+    }
+    first_camera = shot_derivations[first_shot_id][0]
+    profile = compose_post_profile_spec(store, first_camera)
     font_relative = (
         profile.identity.overlay.font_relative
         if profile.identity.overlay is not None else None
@@ -130,22 +204,9 @@ def assemble_episode(
     if not math.isfinite(clock_offset_seconds) or clock_offset_seconds < 0:
         raise _invalid("clock_offset_seconds must be finite and nonnegative")
 
-    # Keep the persisted Timeline narrative-only. Credit cards are an adapter render
-    # extension over the exact selected Shot versions and never mutate that source.
-    selected_ids = tuple(dict.fromkeys(
-        entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
-    ))
-    selected_shots: list[Shot] = []
-    for shot_id in selected_ids:
-        delivered = outputs.get(shot_id)
-        if delivered is None or delivered.kind is not ShotOutputKind.DEGRADED:
-            raise _invalid(f"Timeline Shot {shot_id!r} has no pinned degraded receipt")
-        selected_shots.append(store.load(
-            Shot, shot_id, episode_id=episode_id, version=delivered.record_version,
-        ))
     shot_profiles = {
-        shot.shot_id: derive_postprofile_spec_for_shot(store, shot)[2]
-        for shot in selected_shots
+        shot_id: derivation[2]
+        for shot_id, derivation in shot_derivations.items()
     }
     playback_overlay_fonts = _playback_overlay_font_bindings(
         store, selected_shots, shot_profiles=shot_profiles,
@@ -812,11 +873,24 @@ def _require_assembly_status(shot: Shot) -> None:
     )
 
 
-def _ordered_shots(store: ProjectStore, episode: Episode, shot_ids: Sequence[str]) -> tuple[str, ...]:
+def _ordered_shots(
+    store: ProjectStore,
+    episode: Episode,
+    shot_ids: Sequence[str],
+    *,
+    script_override: Script | None = None,
+) -> tuple[str, ...]:
     scripts = [
         store.load(Script, script_id, episode_id=episode.episode_id)
         for script_id in store.ids(Script, episode_id=episode.episode_id)
     ]
+    if script_override is not None:
+        scripts = [
+            script_override if script.script_id == script_override.script_id else script
+            for script in scripts
+        ]
+        if all(script.script_id != script_override.script_id for script in scripts):
+            scripts.append(script_override)
     candidates: list[tuple[Script, tuple[str, ...]]] = []
     known = set(shot_ids)
     for script in scripts:

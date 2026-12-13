@@ -519,7 +519,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         store, shot_id=shot.shot_id, episode_id=shot.episode_id,
         run_id="run-fresh-project", mode="master",
     )
-    profile_spec = compose_post_profile_spec(store)
+    profile_spec = compose_post_profile_spec(store, camera_profile)
     after = _tree_snapshot(project_root)
 
     assert isinstance(request, RenderRequest)
@@ -544,17 +544,20 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
 
     low_light_spec = PostProfileSpec(
         identity=low_light_post,
-        output_fps=low_light_post.output_fps,
-        storage_resolution=low_light_post.storage_resolution,
-        sample_aspect_ratio=low_light_post.sample_aspect_ratio,
-        artifact_schedule=tuple(low_light_post.artifact_schedule),
+        output_fps=int(low_light_camera.fps),
+        storage_resolution=low_light_camera.storage_resolution,
+        sample_aspect_ratio="12/11",
+        artifact_schedule=tuple(low_light_camera.frame_drop_schedule),
         overlay=OverlaySpec.model_validate(
             low_light_post.overlay.model_dump(
                 exclude={"schema_version": True, "font_relative": True,
                          "indicator": {"schema_version"}}
             )
         ),
-        encode=EncodeSpec.model_validate(low_light_post.encode.model_dump(exclude={"schema_version"})),
+        encode=EncodeSpec.model_validate(
+            low_light_post.encode.model_dump(exclude={"schema_version"})
+            | {"codec": low_light_camera.codec}
+        ),
     )
     # Real composition of a profile with a battery/REC indicator. The nested indicator
     # entity's schema_version must not leak into the FFmpeg spec (it broke when entity
@@ -564,7 +567,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         camera_profile=low_light_camera.camera_id, duration_sec=5.625,
         post_profile=low_light_post.name,
     )
-    assert compose_post_profile_spec(store, shot=low_light_override) == low_light_spec
+    assert compose_post_profile_spec(store, low_light_camera, shot=low_light_override) == low_light_spec
     assert Fraction(*low_light_spec.storage_resolution) == Fraction(11, 9)
     assert Fraction(*low_light_spec.storage_resolution) * Fraction(12, 11) == Fraction(4, 3)
     low_light_checked = validate_profile(
@@ -607,9 +610,114 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         expected_version=mutation_token,
     )
     before_selected = _tree_snapshot(project_root)
-    selected_spec = compose_post_profile_spec(store)
+    selected_spec = compose_post_profile_spec(store, camera_profile)
     after_selected = _tree_snapshot(project_root)
 
     assert selected_spec.identity == selected_profile
     assert selected_spec.identity.name == "selected-profile"
     assert after_selected == before_selected, "PostProfile composition changed the project tree"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("output_fps", 12),
+        ("storage_resolution", [640, 480]),
+        ("sample_aspect_ratio", "1/1"),
+        ("artifact_schedule", []),
+    ],
+)
+def test_create_post_profile_refuses_removed_post_profile_fields(
+    app: FastAPI, client: TestClient, field_name: str, value: object,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_post_profile"]
+    body = {
+        "post_profile": {
+            "name": "bad-fields",
+            "semver": "1.0.0",
+            "stages": [],
+            field_name: value,
+        }
+    }
+
+    response = _post(client, op, body, profile_id="bad-fields")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert field_name in payload.get("message", ""), payload
+
+
+def test_create_post_profile_refuses_codec_on_encode(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_post_profile"]
+    body = {
+        "post_profile": {
+            "name": "bad-encode-codec",
+            "semver": "1.0.0",
+            "stages": [],
+            "encode": {
+                "codec": "libx264",
+                "preset": "medium",
+                "crf": 30,
+                "pix_fmt": "yuv420p",
+                "threads": 1,
+            },
+        }
+    }
+
+    response = _post(client, op, body, profile_id="bad-encode-codec")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert "codec" in payload.get("message", ""), payload
+
+
+def test_seed_profiles_produce_same_spec_values_for_paired_cameras(tmp_path: Path) -> None:
+    from orchestrator.service.compose import compose_post_profile_spec
+    from orchestrator.service.dependencies import create_project
+    from orchestrator.service.runner import postprofile_spec_from_camera
+
+    store = ProjectStore(ProjectRoot(tmp_path))
+    create_project(store, Project(project_id="seed-check", title="Seed check"))
+    store.save(
+        Episode(episode_id="ep1", project_id="seed-check", number=1, duration_target_sec=30),
+        expected_version=0,
+    )
+
+    expected = {
+        "dvr-2005": (
+            12,
+            (640, 480),
+            "1/1",
+            "libx264",
+            (
+                ArtifactScheduleEntry(type="drop", start_frame=24, count=6),
+                ArtifactScheduleEntry(type="freeze", start_frame=48, count=11),
+            ),
+        ),
+        "low-light-bw": (10, (352, 288), "12/11", "libx264", ()),
+        "consumer-2002": (30, (640, 480), "1/1", "libx264", ()),
+    }
+
+    for profile_id, (fps, res, sar, codec, schedule) in expected.items():
+        camera = store.load(CameraProfile, profile_id)
+        shot = Shot(
+            shot_id=f"shot-{profile_id}",
+            episode_id="ep1",
+            camera_profile=profile_id,
+            post_profile=profile_id,
+            duration_sec=10.0,
+        )
+        base = compose_post_profile_spec(store, camera, shot=shot)
+        derived = postprofile_spec_from_camera(camera, base)
+        for spec in (base, derived):
+            assert spec.output_fps == fps
+            assert spec.storage_resolution == res
+            assert spec.sample_aspect_ratio == sar
+            assert spec.encode.codec == codec
+            assert spec.artifact_schedule == schedule

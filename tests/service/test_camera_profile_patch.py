@@ -70,12 +70,9 @@ def _setup_approved_shot_with_degraded(
             semver="1.0.0",
             pinned_binaries={"ffmpeg": "ffmpeg version 8.1.1"},
             stages=[PostStage(name="scale", filter="scale", params={"w": 640, "h": 480})],
-            output_fps=12,
-            storage_resolution=(640, 480),
-            sample_aspect_ratio="1/1",
             overlay=None,
             encode=PostProfileEncode(
-                codec="libx264", preset="medium", crf=28, pix_fmt="yuv420p", threads=1
+                preset="medium", crf=28, pix_fmt="yuv420p", threads=1
             ),
             provenance="test fixture",
         ),

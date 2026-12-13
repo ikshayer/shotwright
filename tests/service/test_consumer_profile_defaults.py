@@ -65,11 +65,10 @@ def test_project_seeds_consumer_profile_as_unmeasured_sensor_noise_without_overl
     assert camera.storage_resolution == (640, 480)
     assert camera.display_aspect_ratio == "4:3"
     assert camera.fps == 30.0
+    assert camera.codec == "libx264"
+    assert camera.frame_drop_schedule == []
     assert camera.analog_artifacts.model_dump(exclude_none=True) == {}
     assert camera.block_artifacts == 0.0
-    assert profile.storage_resolution == (640, 480)
-    assert profile.sample_aspect_ratio == "1/1"
-    assert profile.output_fps == 30
     assert profile.overlay is None
     assert not any(stage.filter == "drawtext" for stage in profile.stages)
     noise, = [stage for stage in profile.stages if stage.filter == "noise"]
@@ -78,7 +77,7 @@ def test_project_seeds_consumer_profile_as_unmeasured_sensor_noise_without_overl
     assert not any(stage.filter in {"blockdct", "mpdecimate"} for stage in profile.stages)
     assert "UNMEASURED PLACEHOLDER" in profile.provenance
     assert "alls=24" in profile.provenance
-    assert "output_fps=30" in profile.provenance
+    assert "fps=30.0" in profile.provenance
 
 
 def test_shot_profile_selection_composes_without_clock_or_font(tmp_path):

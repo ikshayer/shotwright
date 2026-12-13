@@ -13,7 +13,6 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, StrEnum
-from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, Protocol
@@ -2081,38 +2080,38 @@ def postprofile_spec_from_camera(camera: CameraProfile, spec: PostProfileSpec) -
     The domain field tags are the authority; this mapping does not maintain a second
     post-only field list.
     """
-    values: dict[str, Any] = {}
+    from orchestrator.service.compose import camera_postprofile_fields
+
     tagged = {
         name for name in CameraProfile.model_fields
         if field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
     }
-    if "fps" in tagged:
-        output_rate = Fraction(str(camera.fps))
-        if output_rate.denominator != 1:
-            raise ProfileValidationError(
-                f"CameraProfile.fps {camera.fps} is not an integer output rate supported by PostProfile"
-            )
-        values["output_fps"] = output_rate.numerator
-    if "storage_resolution" in tagged:
-        values["storage_resolution"] = camera.storage_resolution
-    if "display_aspect_ratio" in tagged or "storage_resolution" in tagged:
-        display = Fraction(camera.display_aspect_ratio.replace(":", "/"))
-        width, height = camera.storage_resolution
-        sample_aspect = display / Fraction(width, height)
-        values["sample_aspect_ratio"] = (
-            f"{sample_aspect.numerator}/{sample_aspect.denominator}"
-        )
-    if "frame_drop_schedule" in tagged:
-        values["artifact_schedule"] = tuple(camera.frame_drop_schedule)
+    values: dict[str, Any] = camera_postprofile_fields(camera)
 
     stage_params: dict[str, dict[str, int | str]] = {}
-    if values.get("storage_resolution", spec.storage_resolution) != spec.storage_resolution:
-        width, height = values["storage_resolution"]
+    target_resolution = values.get("storage_resolution", spec.storage_resolution)
+    if target_resolution != spec.storage_resolution or any(
+        stage.filter == "scale"
+        and (("w" in stage.params or "h" in stage.params)
+             and (stage.params.get("w"), stage.params.get("h")) != target_resolution)
+        for stage in spec.identity.stages
+    ):
+        width, height = target_resolution
         stage_params["scale"] = {"w": width, "h": height}
-    if values.get("output_fps", spec.output_fps) != spec.output_fps:
-        stage_params["fps"] = {"fps": values["output_fps"]}
-    if values.get("sample_aspect_ratio", spec.sample_aspect_ratio) != spec.sample_aspect_ratio:
-        stage_params["setsar"] = {"sar": values["sample_aspect_ratio"]}
+    target_fps = values.get("output_fps", spec.output_fps)
+    if target_fps != spec.output_fps or any(
+        stage.filter == "fps" and "fps" in stage.params
+        and stage.params.get("fps") != target_fps
+        for stage in spec.identity.stages
+    ):
+        stage_params["fps"] = {"fps": target_fps}
+    target_sar = values.get("sample_aspect_ratio", spec.sample_aspect_ratio)
+    if target_sar != spec.sample_aspect_ratio or any(
+        stage.filter == "setsar" and "sar" in stage.params
+        and stage.params.get("sar") != target_sar
+        for stage in spec.identity.stages
+    ):
+        stage_params["setsar"] = {"sar": target_sar}
 
     # The marker is derived from CameraProfile, never persisted in a PostProfile. Strip
     # it first so deriving an already-derived spec is idempotent.

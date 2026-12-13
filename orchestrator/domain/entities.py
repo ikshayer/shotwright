@@ -929,9 +929,8 @@ class PostProfileOverlay(Entity):
 
 
 class PostProfileEncode(Entity):
-    """Persisted encoder settings used to compose the PostProfile adapter request."""
+    """Persisted encoder quality settings used to compose the PostProfile adapter request."""
 
-    codec: str = Field(min_length=1)
     preset: str = "medium"
     crf: StrictInt = Field(ge=0, le=51)
     pix_fmt: str = Field(min_length=1)
@@ -945,12 +944,9 @@ class PostProfile(Entity):
     #: pinned identities of the binaries this profile was authored against
     pinned_binaries: dict[str, str] = Field(default_factory=dict)
     filter_graph_hash: str | None = None
-    #: Adapter configuration is persisted with this ordinary project-local record.
-    #: None means an authored record is incomplete and cannot yet be composed.
-    output_fps: StrictInt | None = Field(None, gt=0)
-    storage_resolution: tuple[StrictInt, StrictInt] | None = None
-    sample_aspect_ratio: str | None = None
-    artifact_schedule: list[ArtifactScheduleEntry] = Field(default_factory=list)
+    #: Encoder quality and overlay configuration persisted with this ordinary project-local
+    #: record; frame rate, resolution, aspect ratio, schedule, and codec live on CameraProfile.
+    #: None means an authored record lacks encode quality settings and cannot yet be composed.
     overlay: PostProfileOverlay | None = None
     encode: PostProfileEncode | None = None
     provenance: str = ""

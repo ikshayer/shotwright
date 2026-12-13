@@ -16,6 +16,8 @@ from orchestrator.domain.entities import (
     Beat,
     CameraProfile,
     Episode,
+    PostProfile,
+    PostProfileEncode,
     Reference,
     Review,
     Script,
@@ -287,3 +289,24 @@ def test_timeline_content_sha256_matches_golden_digest():
         audio_tracks=["audio/bed.wav"],
     )
     assert tl.content_sha256 == "9613610306efb129aa55e0c6d2a0453e31b96c302f726f910fe1cbc9a5dd368a"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("output_fps", 12),
+        ("storage_resolution", (640, 480)),
+        ("sample_aspect_ratio", "1/1"),
+        ("artifact_schedule", []),
+    ],
+)
+def test_post_profile_refuses_removed_camera_look_fields(field_name: str, value: object) -> None:
+    with pytest.raises(ValidationError, match=field_name):
+        PostProfile(name="p", semver="1.0.0", **{field_name: value})
+
+
+def test_post_profile_encode_refuses_removed_codec_field() -> None:
+    with pytest.raises(ValidationError, match="codec"):
+        PostProfileEncode(
+            codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        )

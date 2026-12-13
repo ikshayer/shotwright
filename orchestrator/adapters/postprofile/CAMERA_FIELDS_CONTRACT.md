@@ -1,11 +1,12 @@
 # Camera fields contract (step 3a, 2026-11-22)
 
 Step 3 of `docs/history/GAP_REVIEW.md`'s fix order ("stop silent drops"). `CameraProfile` declares
-fourteen post-only fields (PRD §4.4), but `postprofile_spec_from_camera`
-(`orchestrator/service/runner.py`) maps only `fps`, `storage_resolution`,
-`display_aspect_ratio`, `frame_drop_schedule` and `codec`. These nine are accepted and then
-ignored: `bitrate_kbps`, `decimation_pattern`, `noise_model`, `chroma_smearing`,
-`block_artifacts`, `sharpening`, `grade_white_balance`, `overlay_model`, `analog_artifacts`.
+fourteen post-only fields (PRD §4.4): `compose_post_profile_spec` and `postprofile_spec_from_camera`
+(`orchestrator/service/compose.py` and `orchestrator/service/runner.py`) derive `fps`,
+`storage_resolution`, `display_aspect_ratio`, `frame_drop_schedule` and `codec` directly from
+`CameraProfile` (they no longer live on `PostProfile`). These nine are opt-in camera fields:
+`bitrate_kbps`, `decimation_pattern`, `noise_model`, `chroma_smearing`, `block_artifacts`,
+`sharpening`, `grade_white_balance`, `overlay_model`, `analog_artifacts`.
 
 **Creator decision (2026-11-22): implement them**, every one **opt-in per camera
 profile**, so the agent turns on what the story and the creator ask for. A field at its
@@ -43,8 +44,9 @@ Earlier schema versions (1–3) are no longer read or migrated and are refused e
 
 ## R2 — One derived spec, camera fields win
 
-`postprofile_spec_from_camera` builds the spec actually applied: the stored PostProfile's
-stages plus the active camera fields. When an active camera field and a stored stage of
+`postprofile_spec_from_camera` builds the spec actually applied: the composed spec's
+stages plus the active camera fields (and syncs `scale`/`fps`/`setsar` stage parameters
+with the camera's dimensions, frame rate and SAR). When an active camera field and a stored stage of
 the same family both exist, **the camera field wins**: its stage replaces the stored one
 under the same position, and the replaced stage's name is recorded in the derived spec's
 `provenance` as `{"camera_overrides": [{"field": ..., "replaced_stage": ...}]}`. Families:

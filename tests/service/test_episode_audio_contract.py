@@ -179,9 +179,8 @@ def _real_project(directory: Path) -> tuple[ProjectStore, ProjectRoot, Settings]
         duration_target_sec=6, shot_ids=["s1"],
     ), expected_version=0)
     profile = PostProfile(
-        name="delivery", semver="1.0.0", output_fps=12, storage_resolution=(64, 48),
-        sample_aspect_ratio="1/1",
-        encode=PostProfileEncode(codec="libx264", preset="ultrafast", crf=24,
+        name="delivery", semver="1.0.0",
+        encode=PostProfileEncode(preset="ultrafast", crf=24,
                                  pix_fmt="yuv420p", threads=1),
     )
     store.save(profile, expected_version=0)

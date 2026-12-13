@@ -141,9 +141,6 @@ def _seed_wired_route_records(
             PostProfile(
                 name="dvr-2005",
                 semver="1.0.0",
-                output_fps=12,
-                storage_resolution=(640, 480),
-                sample_aspect_ratio="1/1",
                 overlay=PostProfileOverlay(
                     camera_id="CAM 03",
                     clock_epoch=1131984000,
@@ -151,7 +148,7 @@ def _seed_wired_route_records(
                     font_relative=font_relative,
                 ),
                 encode=PostProfileEncode(
-                    codec="libx264", preset="medium", crf=30,
+                    preset="medium", crf=30,
                     pix_fmt="yuv420p", threads=1,
                 ),
                 provenance="API route fixture",

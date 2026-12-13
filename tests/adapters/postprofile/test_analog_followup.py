@@ -89,8 +89,7 @@ def test_external_stage_marker_is_rejected_in_authored_and_persisted_profiles(tm
         name="tape", semver="1.0.0", stages=[
             PostStage(name="camera_analog_artifacts", filter="camera_analog_artifacts"),
         ],
-        output_fps=12, storage_resolution=(352, 288), sample_aspect_ratio="12/11",
-        encode=PostProfileEncode(codec="libx264", preset="medium", crf=23, pix_fmt="yuv420p", threads=1),
+        encode=PostProfileEncode(preset="medium", crf=23, pix_fmt="yuv420p", threads=1),
     )
 
     with pytest.raises(ValueError, match=r"CameraProfile\.analog_artifacts"):
@@ -101,7 +100,7 @@ def test_external_stage_marker_is_rejected_in_authored_and_persisted_profiles(tm
     # The generic persistence layer can contain records saved before the service guard.
     store.save(profile, expected_version=0)
     with pytest.raises(ValueError, match=r"CameraProfile\.analog_artifacts"):
-        compose_post_profile_spec(store)
+        compose_post_profile_spec(store, CameraProfile(camera_id="cam", profile_name="CCTV"))
 
 
 @analog_cases.needs_ffmpeg
@@ -280,12 +279,11 @@ def test_active_supervised_degrade_journals_cancellation_after_child_teardown(
             **camera.next_version(), "analog_artifacts": tape,
         }), expected_version=camera_token)
         env.store.save(PostProfile(
-            name="dvr-2005", semver="1.0.0", output_fps=12, storage_resolution=(640, 480),
-            sample_aspect_ratio="1/1", stages=analog_cases._stages(
+            name="dvr-2005", semver="1.0.0", stages=analog_cases._stages(
                 640, 480, 12, overlay=False, camera_effects=False,
             ),
             encode=PostProfileEncode(
-                codec="libx264", preset="medium", crf=23, pix_fmt="yuv420p", threads=1,
+                preset="medium", crf=23, pix_fmt="yuv420p", threads=1,
             ),
         ), expected_version=0)
         master_relative = "renders/s1/v0001/fixture/master.mkv"

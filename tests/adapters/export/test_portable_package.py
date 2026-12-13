@@ -152,10 +152,9 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
         storage_resolution=(64, 48), display_aspect_ratio="4:3",
     ))
     store.save(PostProfile(
-        name="dvr-2005", semver="1.0.0", output_fps=12,
-        storage_resolution=(64, 48), sample_aspect_ratio="1/1",
+        name="dvr-2005", semver="1.0.0",
         encode=PostProfileEncode(
-            codec="libx264", preset="fast", crf=30, pix_fmt="yuv420p", threads=1,
+            preset="fast", crf=30, pix_fmt="yuv420p", threads=1,
         ),
     ), expected_version=0)
     location = Location(location_id="room")

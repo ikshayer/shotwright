@@ -125,10 +125,6 @@ def _seed_degrade_inputs(
         PostProfile(
             name="dvr-2005",
             semver="1.0.0",
-            output_fps=12,
-            storage_resolution=(640, 480),
-            sample_aspect_ratio="1/1",
-            artifact_schedule=list(artifact_schedule),
             overlay=PostProfileOverlay(
                 camera_id="CAM 03",
                 clock_epoch=1131984000,
@@ -136,7 +132,7 @@ def _seed_degrade_inputs(
                 font_relative=font_relative,
             ),
             encode=PostProfileEncode(
-                codec="libx264", preset="medium", crf=30,
+                preset="medium", crf=30,
                 pix_fmt="yuv420p", threads=1,
             ),
             provenance="service integration fixture",
@@ -322,13 +318,14 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     shot = _shot(env.store, status=ShotStatus.BUILDING, frame_drop_schedule=(drop,))
     _seed_degrade_inputs(env.store, shot, artifact_schedule=(drop,), with_scene=True)
     profile = env.store.load(PostProfile, "dvr-2005")
+    camera = env.store.load(CameraProfile, shot.camera_profile)
 
-    planned_frames = int(shot.duration_sec * profile.output_fps)
+    planned_frames = int(shot.duration_sec * camera.fps)
     dropped_frames = sum(
-        event.count for event in profile.artifact_schedule if event.type == "drop"
+        event.count for event in camera.frame_drop_schedule if event.type == "drop"
     )
     delivered_frames = planned_frames - dropped_frames
-    assert (shot.duration_sec, profile.output_fps, delivered_frames) == (5.0, 12, 54)
+    assert (shot.duration_sec, int(camera.fps), delivered_frames) == (5.0, 12, 54)
 
     # The fake adapter stands in for PostProfileAdapter's measured result. Compose
     # the actual typed request so the scheduled profile crosses the runner unchanged.
@@ -351,9 +348,9 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         filter_graph_hash="a" * 64,
         postprofile_spec_sha256=postprofile_spec_sha256(derived_spec),
         pinned_binaries={"ffmpeg": "fixture-build"},
-        artifact_schedule=tuple(profile.artifact_schedule),
+        artifact_schedule=tuple(camera.frame_drop_schedule),
         frame_count=delivered_frames,
-        output_fps=profile.output_fps,
+        output_fps=int(camera.fps),
     )
     env.adapter.release.set()
     job = env.runner.submit(

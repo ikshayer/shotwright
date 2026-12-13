@@ -182,9 +182,8 @@ def _populate(
     store.save(PostProfile(
         name="dvr-2005", semver="0.2.0", pinned_binaries={"ffmpeg": _ffmpeg_pin()},
         stages=_stages(width, height, overlay=overlay, indicator=indicator is not None),
-        output_fps=12, storage_resolution=resolution, sample_aspect_ratio="1/1",
         overlay=overlay_record,
-        encode=PostProfileEncode(codec="libx264", preset="medium", crf=30,
+        encode=PostProfileEncode(preset="medium", crf=30,
                                  pix_fmt="yuv420p", threads=1),
         provenance="post-stale contract fixture",
     ), expected_version=0)

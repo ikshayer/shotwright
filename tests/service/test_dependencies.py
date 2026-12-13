@@ -15,7 +15,10 @@ from orchestrator.domain.entities import (
     Shot,
 )
 from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.service import dependencies
 from orchestrator.service.dependencies import (
+    propose_shots,
     revise_camera_profile,
     revise_location,
     revise_script,
@@ -164,6 +167,93 @@ def test_changed_script_beat_stales_only_dependent_approved_shot(tmp_path):
     assert changed == ("dependent",)
     assert store.load(Shot, "dependent", episode_id="ep1").status is ShotStatus.STALE
     assert store.load(Shot, "unrelated", episode_id="ep1").status is ShotStatus.APPROVED
+
+
+def test_propose_shots_rejects_duplicate_shot_ids_before_preflight_or_save(tmp_path, monkeypatch):
+    import pytest
+
+    store = ProjectStore(ProjectRoot(tmp_path))
+    add_episode(store)
+    store.create(CameraProfile(camera_id="cam-320", profile_name="cam-320", storage_resolution=(320, 240)))
+    store.create(CameraProfile(camera_id="cam-640", profile_name="cam-640", storage_resolution=(640, 480)))
+
+    preflight_calls = 0
+
+    def fail_if_preflight(*_args, **_kwargs):
+        nonlocal preflight_calls
+        preflight_calls += 1
+        raise AssertionError("preflight must not run on duplicate shot batch")
+
+    monkeypatch.setattr(dependencies, "_preflight_cut_format_change", fail_if_preflight)
+
+    s1_a = Shot(shot_id="s1", episode_id="ep1", camera_profile="cam-320", duration_sec=2.0)
+    s2 = Shot(shot_id="s2", episode_id="ep1", camera_profile="cam-640", duration_sec=2.0)
+    s1_b = Shot(shot_id="s1", episode_id="ep1", camera_profile="cam-640", duration_sec=2.0)
+
+    with pytest.raises(JobError) as caught:
+        propose_shots(store, [s1_a, s2, s1_b])
+
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "s1" in str(caught.value)
+    assert preflight_calls == 0
+    assert store.ids(Shot, episode_id="ep1") == []
+    assert store.load(Episode, "ep1").shot_ids == []
+
+
+def test_preflight_cut_format_change_skips_reorder_and_checks_only_repointed_shot(tmp_path, monkeypatch):
+    store = ProjectStore(ProjectRoot(tmp_path))
+    add_episode(store)
+    store.create(CameraProfile(
+        camera_id="cam-a", profile_name="cam-a", storage_resolution=(640, 480),
+        display_aspect_ratio="4:3", fps=12.0,
+    ))
+    store.create(CameraProfile(
+        camera_id="cam-b", profile_name="cam-b", storage_resolution=(640, 480),
+        display_aspect_ratio="16:9", fps=24.0,
+    ))
+    propose_shots(store, [
+        Shot(shot_id="s1", episode_id="ep1", camera_profile="cam-a", duration_sec=2.0),
+        Shot(shot_id="s2", episode_id="ep1", camera_profile="cam-b", duration_sec=2.0),
+    ])
+    b1 = Beat(beat_id="b1", target_sec=2.0, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=2.0, subtlety=2)
+    store.create(Script(
+        script_id="sc", episode_id="ep1", logline="s1 first",
+        beats=[b1, b2], beat_to_shot={"b1": "s1", "b2": "s2"},
+    ))
+
+    overlay_check_targets: list[tuple[str, ...] | None] = []
+
+    def spy_check(*_args, **kwargs):
+        shot_ids = kwargs.get("shot_ids")
+        overlay_check_targets.append(tuple(shot_ids) if shot_ids is not None else None)
+        return [], []
+
+    monkeypatch.setattr(dependencies, "check_episode_cut_playback_overlays", spy_check)
+
+    sc, sc_tok = store.load_with_version(Script, "sc", episode_id="ep1")
+    revise_script(
+        store,
+        sc.model_copy(update={**sc.next_version(), "beats": [b2, b1]}),
+        expected_version=sc_tok,
+    )
+    assert overlay_check_targets == []
+
+    s2, s2_tok = store.load_with_version(Shot, "s2", episode_id="ep1")
+    revise_shot(
+        store,
+        s2.model_copy(update={**s2.next_version(), "narrative_beat": "quiet hallway"}),
+        expected_version=s2_tok,
+    )
+    assert overlay_check_targets == []
+
+    s2, s2_tok = store.load_with_version(Shot, "s2", episode_id="ep1")
+    revise_shot(
+        store,
+        s2.model_copy(update={**s2.next_version(), "camera_profile": "cam-a"}),
+        expected_version=s2_tok,
+    )
+    assert overlay_check_targets == [("s2",)]
 
 
 def test_location_change_stales_only_dependent_approved_shot(tmp_path):

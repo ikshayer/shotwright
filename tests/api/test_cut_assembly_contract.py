@@ -134,9 +134,8 @@ def long_clip(tmp_path_factory: pytest.TempPathFactory) -> bytes:
 
 def delivery_profile(fmt: dict[str, Any]) -> PostProfile:
     return PostProfile(
-        name="delivery-test", semver="1.0.0", output_fps=fmt["fps"],
-        storage_resolution=fmt["size"], sample_aspect_ratio="1/1",
-        encode=PostProfileEncode(codec="libx264", preset=fmt["preset"], crf=24,
+        name="delivery-test", semver="1.0.0",
+        encode=PostProfileEncode(preset=fmt["preset"], crf=24,
                                  pix_fmt="yuv420p", threads=1))
 
 

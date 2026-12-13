@@ -1304,20 +1304,27 @@ MAIN_CLOCK_DRAWTEXT = (
 )
 
 
-def _stored_spec_from_project(store: ProjectStore, name: str) -> PostProfileSpec:
-    """The stored PostProfile as an adapter spec, built as service/compose.py builds it."""
+def _stored_spec_from_project(
+    store: ProjectStore, name: str, camera: CameraProfile,
+) -> PostProfileSpec:
+    """The stored PostProfile as an adapter spec, built from the paired CameraProfile."""
+    from orchestrator.service.compose import compose_post_profile_spec
+
     identity = store.load(PostProfile, name)
-    return PostProfileSpec(
-        identity=identity, output_fps=identity.output_fps,
-        storage_resolution=identity.storage_resolution,
-        sample_aspect_ratio=identity.sample_aspect_ratio,
-        artifact_schedule=tuple(identity.artifact_schedule),
+    spec = compose_post_profile_spec(store, camera)
+    return spec if spec.identity.name == identity.name else PostProfileSpec(
+        identity=identity, output_fps=spec.output_fps,
+        storage_resolution=spec.storage_resolution,
+        sample_aspect_ratio=spec.sample_aspect_ratio,
+        artifact_schedule=spec.artifact_schedule,
         overlay=(OverlaySpec.model_validate(identity.overlay.model_dump(
             mode="python", exclude={"schema_version": True, "font_relative": True,
                                     "indicator": {"schema_version"}}))
                  if identity.overlay is not None else None),
         encode=EncodeSpec.model_validate(
-            identity.encode.model_dump(mode="python", exclude={"schema_version"})),
+            identity.encode.model_dump(mode="python", exclude={"schema_version"})
+            | {"codec": camera.codec}
+        ),
     )
 
 
@@ -1326,7 +1333,7 @@ def test_seeded_profiles_with_neutral_camera_fields_build_the_stored_graph_uncha
     store = ProjectStore(ProjectRoot(tmp_path))
     create_project(store, Project(project_id="p1", title="Seeded"))
     camera = store.load(CameraProfile, profile_id)
-    stored = _stored_spec_from_project(store, profile_id)
+    stored = _stored_spec_from_project(store, profile_id, camera)
     derived = postprofile_spec_from_camera(camera, stored)
 
     kwargs = dict(shot_id="S003", degrade_seed=20051114, font_path="font.ttf")
@@ -1349,7 +1356,7 @@ def test_dvr_2005_seeded_clock_overlay_serializes_exactly_as_on_main(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
     create_project(store, Project(project_id="p1", title="Seeded"))
     camera = store.load(CameraProfile, "dvr-2005")
-    stored = _stored_spec_from_project(store, "dvr-2005")
+    stored = _stored_spec_from_project(store, "dvr-2005", camera)
     graph = build_filter_graph(
         validate_profile(stored, camera, master_frames=3600, master_rate=Fraction(60, 1)),
         shot_id="S003", degrade_seed=20051114, font_path="font.ttf")

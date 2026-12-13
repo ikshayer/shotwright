@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -31,6 +32,7 @@ from orchestrator.adapters.postprofile.profile import (
     EncodeSpec,
     OverlaySpec,
     PostProfileSpec,
+    ProfileValidationError,
 )
 from orchestrator.adapters.postprofile.overlay_fit import (
     OverlayFitError,
@@ -292,7 +294,7 @@ def derive_postprofile_spec_for_shot(
     camera = resolve_camera_profile_for_shot(
         store, shot, profile_override=profile_override,
     )
-    profile = compose_post_profile_spec(store, shot=shot)
+    profile = compose_post_profile_spec(store, camera, shot=shot)
     return camera, profile, postprofile_spec_from_camera(camera, profile)
 
 
@@ -628,10 +630,60 @@ def validate_authored_postprofile(identity: PostProfile) -> None:
         )
 
 
+def camera_postprofile_fields(camera: CameraProfile) -> dict[str, Any]:
+    """Derive PostProfileSpec format, cadence, and schedule fields from a CameraProfile.
+
+    The domain field tags are the authority; this helper validates and converts the
+    camera's post-only format fields once for both composition and derivation.
+    """
+    values: dict[str, Any] = {}
+    tagged = {
+        name for name in CameraProfile.model_fields
+        if field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
+    }
+    if "fps" in tagged:
+        output_rate = Fraction(str(camera.fps))
+        if output_rate <= 0 or output_rate.denominator != 1:
+            raise ProfileValidationError(
+                f"CameraProfile.fps {camera.fps} is not an integer output rate supported by PostProfile"
+            )
+        values["output_fps"] = output_rate.numerator
+    if "storage_resolution" in tagged:
+        values["storage_resolution"] = camera.storage_resolution
+    if "display_aspect_ratio" in tagged or "storage_resolution" in tagged:
+        try:
+            display = Fraction(camera.display_aspect_ratio.replace(":", "/"))
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ProfileValidationError(
+                f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
+            ) from exc
+        if display <= 0:
+            raise ProfileValidationError(
+                f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
+            )
+        width, height = camera.storage_resolution
+        sample_aspect = display / Fraction(width, height)
+        values["sample_aspect_ratio"] = (
+            f"{sample_aspect.numerator}/{sample_aspect.denominator}"
+        )
+    if "frame_drop_schedule" in tagged:
+        unsupported_events = sorted({
+            event.type for event in camera.frame_drop_schedule
+            if event.type not in {"drop", "freeze"}
+        })
+        if unsupported_events:
+            raise ProfileValidationError(
+                f"CameraProfile {camera.camera_id!r} uses unsupported artifact schedule type(s): "
+                + ", ".join(unsupported_events)
+            )
+        values["artifact_schedule"] = tuple(camera.frame_drop_schedule)
+    return values
+
+
 def compose_post_profile_spec(
-    store: ProjectStore, *, shot: Shot | None = None,
+    store: ProjectStore, camera: CameraProfile, *, shot: Shot | None = None,
 ) -> PostProfileSpec:
-    """Build the adapter value from a Shot override or ``Project.output_profile``."""
+    """Build the adapter value from a Shot override or ``Project.output_profile`` and a CameraProfile."""
     project = store.load(Project)
     profile_name = (
         shot.post_profile
@@ -651,20 +703,9 @@ def compose_post_profile_spec(
         ) from exc
 
     validate_authored_postprofile(identity)
-    missing = [name for name in ("output_fps", "storage_resolution", "sample_aspect_ratio", "encode")
-               if getattr(identity, name) is None]
-    if missing:
+    if identity.encode is None:
         raise ValueError(
-            f"PostProfile {identity.name!r} cannot be composed; missing persisted fields: "
-            + ", ".join(missing)
-        )
-    unsupported_events = sorted({
-        event.type for event in identity.artifact_schedule if event.type not in {"drop", "freeze"}
-    })
-    if unsupported_events:
-        raise ValueError(
-            f"PostProfile {identity.name!r} uses unsupported artifact schedule type(s): "
-            + ", ".join(unsupported_events)
+            f"PostProfile {identity.name!r} cannot be composed; missing persisted fields: encode"
         )
     if identity.overlay is not None and identity.overlay.placement not in (
         "in_recording", "on_playback"
@@ -674,12 +715,17 @@ def compose_post_profile_spec(
             f"{identity.overlay.placement!r}"
         )
 
+    camera = CameraProfile.model_validate(camera.model_dump(mode="python"))
+    camera_fields = camera_postprofile_fields(camera)
+    encode_payload = identity.encode.model_dump(mode="python", exclude={"schema_version"})
+    encode_payload["codec"] = camera.codec
+
     return PostProfileSpec(
         identity=identity,
-        output_fps=identity.output_fps,
-        storage_resolution=identity.storage_resolution,
-        sample_aspect_ratio=identity.sample_aspect_ratio,
-        artifact_schedule=tuple(identity.artifact_schedule),
+        output_fps=camera_fields["output_fps"],
+        storage_resolution=camera_fields["storage_resolution"],
+        sample_aspect_ratio=camera_fields["sample_aspect_ratio"],
+        artifact_schedule=camera_fields["artifact_schedule"],
         overlay=(OverlaySpec.model_validate(
             # The entity's schema_version (top level and on the nested indicator) is
             # storage metadata; the FFmpeg spec carries its own.
@@ -690,9 +736,7 @@ def compose_post_profile_spec(
             )
         )
                  if identity.overlay is not None else None),
-        encode=EncodeSpec.model_validate(
-            identity.encode.model_dump(mode="python", exclude={"schema_version"})
-        ),
+        encode=EncodeSpec.model_validate(encode_payload),
     )
 
 

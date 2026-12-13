@@ -384,7 +384,11 @@ class OperationContext:
         if operation == "create_episode":
             episode = Episode.model_validate(data["episode"])
             _require_path_match(data, "project_id", episode.project_id)
-            created = create_episode(self._store(data["project_id"]), episode)
+            created = create_episode(
+                self._store(data["project_id"]),
+                episode,
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
             return created.model_dump(mode="json")
         if operation == "create_location":
             location = Location.model_validate(data["location"])
@@ -403,26 +407,42 @@ class OperationContext:
         if operation == "draft_script":
             script = Script.model_validate(data["script"])
             _require_path_match(data, "episode_id", script.episode_id)
-            created = draft_script(self._store(data["project_id"]), script)
+            created = draft_script(
+                self._store(data["project_id"]),
+                script,
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
             return created.model_dump(mode="json")
         if operation == "propose_shots":
             shots = [Shot.model_validate(item) for item in data["shots"]]
             for shot in shots:
                 _require_path_match(data, "episode_id", shot.episode_id)
-            created = propose_shots(self._store(data["project_id"]), shots)
+            created = propose_shots(
+                self._store(data["project_id"]),
+                shots,
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
             return [shot.model_dump(mode="json") for shot in created]
         if operation == "revise_script":
             script = Script.model_validate(data["script"])
             _require_path_match(data, "episode_id", script.episode_id)
-            changed = revise_script(self._store(data["project_id"]), script,
-                                    expected_version=data["expected_version"])
+            changed = revise_script(
+                self._store(data["project_id"]),
+                script,
+                expected_version=data["expected_version"],
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
             return {"script": script.model_dump(mode="json"), "invalidated": list(changed)}
         if operation == "revise_shot":
             shot = Shot.model_validate(data["shot"])
             _require_path_match(data, "shot_id", shot.shot_id)
             _require_path_match(data, "episode_id", shot.episode_id)
-            revised = revise_shot(self._store(data["project_id"]), shot,
-                                  expected_version=data["expected_version"])
+            revised = revise_shot(
+                self._store(data["project_id"]),
+                shot,
+                expected_version=data["expected_version"],
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+            )
             return revised.model_dump(mode="json")
         if operation == "derive_script_scene_plan":
             from orchestrator.service.script_authoring import derive_script_scene_plan
@@ -434,6 +454,7 @@ class OperationContext:
                 expected_episode_version=data["expected_episode_version"],
                 expected_shot_versions=data["expected_shot_versions"],
                 expected_location_versions=data["expected_location_versions"],
+                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
         if operation == "list_episode_credits":
             from orchestrator.service.credits import collect_episode_credits

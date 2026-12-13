@@ -96,11 +96,13 @@ be a lie in the provenance.
 
 ### `PostProfileSpec` (FR-21, for degradation)
 
-`identity` is the `PostProfile` record named by `Project.output_profile`. `output_fps`,
-`storage_resolution`, `artifact_schedule`, `overlay` and `encode` come from that record and
-from the measured profile. FR-21 supports **frame-indexed drop/freeze and `in_recording`
-overlays only** — timestamp-unstable events and `on_playback` are deferred to P1 by creator
-decision, so do not compose either.
+`identity` is the `PostProfile` record named by `Shot.post_profile` or `Project.output_profile`.
+`overlay` and encoder quality (`preset`, `crf`, `pix_fmt`, `threads`) come from that
+`PostProfile` record, while `output_fps`, `storage_resolution`, `sample_aspect_ratio`,
+`artifact_schedule`, and `encode.codec` come directly from the `CameraProfile` passed to
+`compose_post_profile_spec`. FR-21 supports **frame-indexed drop/freeze and `in_recording`
+overlays only** — timestamp-unstable events are deferred to P1 by creator decision (`on_playback`
+overlays were later implemented at cut assembly).
 
 ## Out of scope, and why
 
@@ -168,9 +170,12 @@ Suite after reconciliation: **1323 passed, 33 skipped**, ruff clean.
   run ids, every other field identical.
 - **`PostProfile` was extended in the domain**, with `PostProfileOverlay` and
   `PostProfileEncode`, rather than composition reading the measured spike JSON at call
-  time. The test author found that gap (`PostProfileSpec` needs fps, resolution and encode
-  settings that `PostProfile` had nowhere to put) and the implementer closed it in the right
-  layer, with the spike files' hashes recorded as provenance.
+  time. Under Option B (2026-12-13), `output_fps`, `storage_resolution`,
+  `sample_aspect_ratio`, `artifact_schedule`, and `encode.codec` were removed from
+  `PostProfile`/`PostProfileEncode` so they live solely on `CameraProfile`, while
+  `PostProfile` retains `PostProfileOverlay` and `PostProfileEncode` quality settings
+  (`preset`, `crf`, `pix_fmt`, `threads`) and `compose_post_profile_spec` derives the
+  format/cadence/schedule/codec fields directly from the `CameraProfile`.
 - `compose.py` performs no writes, takes no lock and derives no stage seeds; it supplies the
   base `Shot.degrade_seed` only, leaving `domain/seeds.py` the single source of derivation.
 - The design note states plainly that `synthetic_interior()` is **not** FR-04's "builds a

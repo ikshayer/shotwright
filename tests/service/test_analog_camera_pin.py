@@ -90,9 +90,9 @@ def _existing_project(tmp_path: Path, *, profile_pin: str | None) -> tuple[Proje
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
     store.create(CameraProfile(camera_id="hall", profile_name="Hall"))
     store.save(PostProfile(
-        name="legacy", semver="1.0.0", output_fps=12, storage_resolution=(640, 480),
-        sample_aspect_ratio="1/1", pinned_binaries={"ntsc-pipe": profile_pin} if profile_pin else {},
-        encode=PostProfileEncode(codec="libx264", crf=24, pix_fmt="yuv420p", threads=1),
+        name="legacy", semver="1.0.0",
+        pinned_binaries={"ntsc-pipe": profile_pin} if profile_pin else {},
+        encode=PostProfileEncode(crf=24, pix_fmt="yuv420p", threads=1),
     ), expected_version=0)
     shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="hall")
     store.create(shot)

@@ -6,7 +6,7 @@ import copy
 import hashlib
 import json
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -222,6 +222,358 @@ def _shots(store: ProjectStore, episode_ids: Iterable[str]) -> list[Shot]:
     return result
 
 
+def _resolve_cut_first_camera(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    camera_override: CameraProfile | None = None,
+) -> tuple[str | None, CameraProfile | None]:
+    """Resolve the first shot id and CameraProfile of an episode's default cut."""
+    from orchestrator.service.compose import resolve_camera_profile_for_shot
+    from orchestrator.service.timeline import first_cut_shot_id
+
+    try:
+        first_shot_id = first_cut_shot_id(
+            store,
+            episode_id,
+            episode_override=episode_override,
+            script_override=script_override,
+        )
+    except (JobError, RecordNotFound, ValueError):
+        return None, None
+    if first_shot_id is None:
+        return None, None
+    try:
+        if shot_overrides is not None and first_shot_id in shot_overrides:
+            first_shot = shot_overrides[first_shot_id]
+        else:
+            first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+    except RecordNotFound:
+        return first_shot_id, None
+    override = (
+        camera_override
+        if camera_override is not None and first_shot.camera_profile == camera_override.camera_id
+        else None
+    )
+    try:
+        first_camera = resolve_camera_profile_for_shot(
+            store, first_shot, profile_override=override,
+        )
+    except (RecordNotFound, JobError):
+        return first_shot_id, None
+    return first_shot_id, first_camera
+
+
+def _episode_cut_resolution(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    camera: CameraProfile,
+) -> tuple[int, int] | None:
+    """Resolve an episode's cut resolution from the first shot of its default edit."""
+    _, first_camera = _resolve_cut_first_camera(
+        store, episode_id, camera_override=camera,
+    )
+    return first_camera.storage_resolution if first_camera is not None else None
+
+
+def _check_shot_overlay_fit(
+    store: ProjectStore,
+    shot: Shot,
+    *,
+    camera_override: CameraProfile | None = None,
+    active_overlay_model: bool | None = None,
+    cut_resolution: tuple[int, int] | None = None,
+    cut_resolution_getter: Callable[[], tuple[int, int] | None] | None = None,
+    check_recording: bool = True,
+    check_playback: bool = True,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[bool, list[str]]:
+    """Validate recording and/or playback overlays for a single Shot."""
+    from orchestrator.adapters.postprofile.overlay_fit import (
+        OverlayFitError,
+        has_in_recording_overlays,
+        has_on_playback_overlays,
+        validate_in_recording_overlays,
+        validate_on_playback_overlays,
+    )
+    from orchestrator.service.compose import derive_postprofile_spec_for_shot
+
+    uses_override = (
+        camera_override is not None and shot.camera_profile == camera_override.camera_id
+    )
+    override = camera_override if uses_override else None
+    try:
+        resolved, base, derived = derive_postprofile_spec_for_shot(
+            store, shot, profile_override=override,
+        )
+    except RecordNotFound as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because its "
+            f"{'PostProfile' if uses_override else 'CameraProfile or PostProfile'} "
+            f"cannot be resolved ({exc})"
+        ]
+    if active_overlay_model is not None:
+        shot_has_active_overlay = active_overlay_model
+    elif check_playback and not check_recording:
+        shot_has_active_overlay = resolved.overlay_model.placement == "on_playback"
+    else:
+        shot_has_active_overlay = any(
+            getattr(resolved.overlay_model, name) is not None
+            for name in (
+                "camera_id_text", "clock_epoch", "clock_format", "fontsize", "x", "y", "placement",
+            )
+        )
+    if base.identity.overlay is None:
+        if shot_has_active_overlay:
+            return False, [
+                f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
+                "has no clock overlay"
+            ]
+        return False, []
+    recording_overlay = check_recording and has_in_recording_overlays(derived)
+    playback_overlay = check_playback and has_on_playback_overlays(derived)
+    if not recording_overlay and not playback_overlay:
+        if shot_has_active_overlay:
+            return False, [
+                f"Shot {shot.shot_id!r}: overlay fit undecidable because the derived "
+                "PostProfile has no matching clock overlay stage"
+            ]
+        return False, []
+    font_relative = base.identity.overlay.font_relative
+    if not font_relative:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because the PostProfile "
+            "has no project font path"
+        ]
+    try:
+        font_path = store._root.resolve(font_relative)
+    except ContainmentError as exc:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"PostProfile font path {font_relative!r} is invalid: {exc}",
+            cause=exc,
+        ) from exc
+    try:
+        font_exists = font_path.is_file()
+    except OSError as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
+            f"{font_relative!r} could not be inspected ({exc})"
+        ]
+    if not font_exists:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
+            f"{font_relative!r} is missing"
+        ]
+    try:
+        if recording_overlay:
+            validate_in_recording_overlays(
+                derived,
+                font_path,
+                font_filter_path=font_relative,
+                working_directory=store._root.path,
+                ffmpeg_exe=ffmpeg_exe,
+                duration_sec=shot.duration_sec,
+            )
+        if playback_overlay:
+            resolved_cut_resolution = (
+                cut_resolution_getter() if cut_resolution_getter is not None else cut_resolution
+            )
+            if resolved_cut_resolution is None:
+                return False, [
+                    f"Shot {shot.shot_id!r}: on_playback overlay fit undecidable because "
+                    "the episode's cut resolution cannot be resolved"
+                ]
+            validate_on_playback_overlays(
+                derived,
+                font_path,
+                target_resolution=resolved_cut_resolution,
+                font_filter_path=font_relative,
+                working_directory=store._root.path,
+                ffmpeg_exe=ffmpeg_exe,
+                duration_sec=shot.duration_sec,
+            )
+    except OverlayFitError as exc:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} ({shot.episode_id}): {exc}",
+            shot_id=shot.shot_id,
+            cause=exc,
+        ) from exc
+    except (OSError, ValueError) as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because the project font "
+            f"{font_relative!r} could not be measured ({exc})"
+        ]
+    return True, []
+
+
+def check_episode_cut_playback_overlays(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    camera_override: CameraProfile | None = None,
+    shot_ids: Iterable[str] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[list[str], list[str]]:
+    """Check on_playback overlays in an episode's cut against its cut resolution."""
+    if episode_override is not None:
+        episode = episode_override
+    else:
+        try:
+            episode = store.load(Episode, episode_id)
+        except RecordNotFound:
+            return [], []
+    _first_shot_id, first_camera = _resolve_cut_first_camera(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+        camera_override=camera_override,
+    )
+    cut_resolution = first_camera.storage_resolution if first_camera is not None else None
+    target_ids = set(shot_ids) if shot_ids is not None else None
+    checked: list[str] = []
+    notes: list[str] = []
+    for shot_id in dict.fromkeys(episode.shot_ids):
+        if target_ids is not None and shot_id not in target_ids:
+            continue
+        if shot_overrides is not None and shot_id in shot_overrides:
+            shot = shot_overrides[shot_id]
+        else:
+            try:
+                shot = store.load(Shot, shot_id, episode_id=episode_id)
+            except RecordNotFound:
+                continue
+        shot_checked, shot_notes = _check_shot_overlay_fit(
+            store,
+            shot,
+            camera_override=camera_override,
+            cut_resolution=cut_resolution,
+            check_recording=False,
+            check_playback=True,
+            ffmpeg_exe=ffmpeg_exe,
+        )
+        if shot_checked:
+            checked.append(shot.shot_id)
+        for note in shot_notes:
+            if note not in notes:
+                notes.append(note)
+    return checked, notes
+
+
+def _cut_format_state(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+) -> tuple[str | None, str | None, tuple[int, int] | None]:
+    """Return (first_shot_id, first_camera_id, cut_resolution) for an episode's cut."""
+    first_shot_id, first_camera = _resolve_cut_first_camera(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+    )
+    if first_shot_id is None:
+        return None, None, None
+    if first_camera is not None:
+        return first_shot_id, first_camera.camera_id, first_camera.storage_resolution
+    try:
+        if shot_overrides is not None and first_shot_id in shot_overrides:
+            first_shot = shot_overrides[first_shot_id]
+        else:
+            first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+    except RecordNotFound:
+        return first_shot_id, None, None
+    return first_shot_id, first_shot.camera_profile, None
+
+
+def _preflight_cut_format_change(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> None:
+    """Refuse a mutation that breaks an on_playback overlay against the cut resolution."""
+    _before_shot_id, _before_camera_id, before_resolution = _cut_format_state(
+        store, episode_id,
+    )
+    after_shot_id, _after_camera_id, after_resolution = _cut_format_state(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+    )
+    if after_shot_id is None or after_resolution is None:
+        return
+    if before_resolution != after_resolution:
+        check_episode_cut_playback_overlays(
+            store,
+            episode_id,
+            episode_override=episode_override,
+            script_override=script_override,
+            shot_overrides=shot_overrides,
+            ffmpeg_exe=ffmpeg_exe,
+        )
+        return
+    if episode_override is not None:
+        after_episode = episode_override
+        try:
+            before_shot_ids = set(store.load(Episode, episode_id).shot_ids)
+        except RecordNotFound:
+            before_shot_ids = set()
+    else:
+        try:
+            after_episode = store.load(Episode, episode_id)
+        except RecordNotFound:
+            return
+        before_shot_ids = set(after_episode.shot_ids)
+
+    changed_camera_shot_ids: list[str] = []
+    for shot_id in dict.fromkeys(after_episode.shot_ids):
+        if shot_id not in before_shot_ids:
+            changed_camera_shot_ids.append(shot_id)
+            continue
+        if shot_overrides is None or shot_id not in shot_overrides:
+            continue
+        after_shot = shot_overrides[shot_id]
+        try:
+            before_shot = store.load(Shot, shot_id, episode_id=episode_id)
+        except RecordNotFound:
+            changed_camera_shot_ids.append(shot_id)
+            continue
+        if before_shot.camera_profile != after_shot.camera_profile:
+            changed_camera_shot_ids.append(shot_id)
+
+    if not changed_camera_shot_ids:
+        return
+    check_episode_cut_playback_overlays(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+        shot_ids=changed_camera_shot_ids,
+        ffmpeg_exe=ffmpeg_exe,
+    )
+
+
 def _camera_profile_overlay_fit(
     store: ProjectStore, camera: CameraProfile, *, ffmpeg_exe: Path | str,
 ) -> dict[str, Any]:
@@ -229,14 +581,9 @@ def _camera_profile_overlay_fit(
     from orchestrator.adapters.postprofile.overlay_fit import (
         OverlayFitError,
         has_on_playback_overlays,
-        has_in_recording_overlays,
-        validate_in_recording_overlays,
         validate_on_playback_overlays,
     )
-    from orchestrator.service.compose import (
-        compose_post_profile_spec,
-        derive_postprofile_spec_for_shot,
-    )
+    from orchestrator.service.compose import compose_post_profile_spec
     from orchestrator.service.runner import postprofile_spec_from_camera
 
     notes: list[str] = []
@@ -248,110 +595,86 @@ def _camera_profile_overlay_fit(
         )
     )
     active_playback_overlay = camera.overlay_model.placement == "on_playback"
-    try:
-        default_profile = compose_post_profile_spec(store)
-        cut_resolution = default_profile.storage_resolution
-    except (RecordNotFound, ValueError):
-        default_profile = None
-        cut_resolution = None
+    episode_cut_resolutions: dict[str, tuple[int, int] | None] = {}
     matching_shots = 0
+
+    def append_note(note: str) -> None:
+        if note not in notes:
+            notes.append(note)
+
     for episode_id in store.episode_directories():
+        first_shot_id, _first_camera = _resolve_cut_first_camera(
+            store, episode_id, camera_override=camera,
+        )
+        is_first_shot_camera = False
+        cut_shot_ids: set[str] = set()
+        if first_shot_id is not None:
+            try:
+                first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+                episode = store.load(Episode, episode_id)
+            except RecordNotFound:
+                pass
+            else:
+                is_first_shot_camera = first_shot.camera_profile == camera.camera_id
+                cut_shot_ids = set(episode.shot_ids)
+
+        if is_first_shot_camera:
+            ep_checked, ep_notes = check_episode_cut_playback_overlays(
+                store, episode_id, camera_override=camera, ffmpeg_exe=ffmpeg_exe,
+            )
+            checked.extend(ep_checked)
+            for note in ep_notes:
+                append_note(note)
+
+        def get_cut_resolution(ep_id: str = episode_id) -> tuple[int, int] | None:
+            if ep_id not in episode_cut_resolutions:
+                episode_cut_resolutions[ep_id] = _episode_cut_resolution(
+                    store, ep_id, camera=camera,
+                )
+            return episode_cut_resolutions[ep_id]
+
         for shot_id in store.ids(Shot, episode_id=episode_id):
             shot = store.load(Shot, shot_id, episode_id=episode_id)
             if shot.camera_profile != camera.camera_id:
                 continue
             matching_shots += 1
-            try:
-                _resolved, base, derived = derive_postprofile_spec_for_shot(
-                    store, shot, profile_override=camera,
+            in_checked_cut = is_first_shot_camera and shot_id in cut_shot_ids
+            if in_checked_cut:
+                shot_active = (
+                    active_overlay_model
+                    and camera.overlay_model.placement != "on_playback"
                 )
-            except RecordNotFound as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
-                    f"cannot be resolved ({exc})"
+                shot_checked, shot_notes = _check_shot_overlay_fit(
+                    store,
+                    shot,
+                    camera_override=camera,
+                    active_overlay_model=shot_active,
+                    check_recording=True,
+                    check_playback=False,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
-                continue
-            if base.identity.overlay is None:
-                if active_overlay_model:
-                    notes.append(
-                        f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
-                        "has no clock overlay"
-                    )
-                continue
-            recording_overlay = has_in_recording_overlays(derived)
-            playback_overlay = has_on_playback_overlays(derived)
-            if not recording_overlay and not playback_overlay:
-                if active_overlay_model:
-                    notes.append(
-                        f"Shot {shot.shot_id!r}: overlay fit undecidable because the derived "
-                        "PostProfile has no matching clock overlay stage"
-                    )
-                continue
-            font_relative = base.identity.overlay.font_relative
-            if not font_relative:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because the PostProfile "
-                    "has no project font path"
+            else:
+                shot_checked, shot_notes = _check_shot_overlay_fit(
+                    store,
+                    shot,
+                    camera_override=camera,
+                    active_overlay_model=active_overlay_model,
+                    cut_resolution_getter=get_cut_resolution,
+                    check_recording=True,
+                    check_playback=True,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
-                continue
-            try:
-                font_path = store._root.resolve(font_relative)
-            except ContainmentError as exc:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"PostProfile font path {font_relative!r} is invalid: {exc}",
-                    cause=exc,
-                ) from exc
-            try:
-                font_exists = font_path.is_file()
-            except OSError as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
-                    f"{font_relative!r} could not be inspected ({exc})"
-                )
-                continue
-            if not font_exists:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
-                    f"{font_relative!r} is missing"
-                )
-                continue
-            try:
-                if recording_overlay:
-                    validate_in_recording_overlays(
-                        derived,
-                        font_path,
-                        font_filter_path=font_relative,
-                        working_directory=store._root.path,
-                        ffmpeg_exe=ffmpeg_exe,
-                        duration_sec=shot.duration_sec,
-                    )
-                if playback_overlay:
-                    if cut_resolution is None:
-                        notes.append(
-                            f"Shot {shot.shot_id!r}: on_playback overlay fit undecidable because "
-                            "the project's cut resolution cannot be resolved"
-                        )
-                        continue
-                    validate_on_playback_overlays(
-                        derived,
-                        font_path,
-                        target_resolution=cut_resolution,
-                        font_filter_path=font_relative,
-                        working_directory=store._root.path,
-                        ffmpeg_exe=ffmpeg_exe,
-                        duration_sec=shot.duration_sec,
-                    )
-            except OverlayFitError as exc:
-                raise JobError(JobErrorKind.INVALID_MANIFEST, str(exc), cause=exc) from exc
-            except (OSError, ValueError) as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because the project font "
-                    f"{font_relative!r} could not be measured ({exc})"
-                )
-                continue
-            checked.append(shot.shot_id)
+            if shot_checked:
+                checked.append(shot.shot_id)
+            for note in shot_notes:
+                append_note(note)
     if active_playback_overlay and matching_shots == 0:
+        try:
+            default_profile = compose_post_profile_spec(store, camera)
+            cut_resolution = default_profile.storage_resolution
+        except (RecordNotFound, ValueError):
+            default_profile = None
+            cut_resolution = None
         if default_profile is None:
             notes.append(
                 f"CameraProfile {camera.camera_id!r}: on_playback overlay fit undecidable because "
@@ -657,8 +980,23 @@ def _revise(store: ProjectStore, revised: VersionedEntity, expected_version: int
     return _roll_forward(store, plan)
 
 
-def revise_script(store: ProjectStore, revised: Script, *, expected_version: int) -> tuple[str, ...]:
+def revise_script(
+    store: ProjectStore,
+    revised: Script,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[str, ...]:
     with store.command():
+        _pending_error(store)
+        store.validate_revision(revised, expected_version=expected_version)
+        revised = store.validate_entity_payload(revised)
+        _preflight_cut_format_change(
+            store,
+            revised.episode_id,
+            script_override=revised,
+            ffmpeg_exe=ffmpeg_exe,
+        )
         return _revise(store, revised, expected_version)
 
 
@@ -733,10 +1071,43 @@ def revise_camera_profile_fields(
         )
 
 
-def revise_shot(store: ProjectStore, revised: Shot, *, expected_version: int) -> Shot:
+def _revise_shot_impl(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> Shot:
     with store.command():
+        _pending_error(store)
+        store.validate_revision(revised, expected_version=expected_version)
+        revised = store.validate_entity_payload(revised)
+        if preflight_cut_format:
+            _preflight_cut_format_change(
+                store,
+                revised.episode_id,
+                shot_overrides={revised.shot_id: revised},
+                ffmpeg_exe=ffmpeg_exe,
+            )
         _revise(store, revised, expected_version, [revised.episode_id])
         return revised
+
+
+def revise_shot(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Shot:
+    return _revise_shot_impl(
+        store,
+        revised,
+        expected_version=expected_version,
+        ffmpeg_exe=ffmpeg_exe,
+        preflight_cut_format=True,
+    )
 
 
 def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
@@ -774,7 +1145,9 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
             composite_stage="in_recording" if is_overlay else None,
         ))
 
-    encode = PostProfileEncode.model_validate(measured["encode"])
+    encode = PostProfileEncode.model_validate({
+        key: value for key, value in measured["encode"].items() if key != "codec"
+    })
     profile_digest = hashlib.sha256(profile_bytes).hexdigest()
     results_digest = hashlib.sha256(results_bytes).hexdigest()
     provenance = (
@@ -792,10 +1165,6 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
         stages=stages,
         pinned_binaries={"ffmpeg": normalize_ffmpeg_identity(results["ffmpeg_full_identity"])},
         filter_graph_hash=results["filter_graph_hash"],
-        output_fps=measured["output_fps"],
-        storage_resolution=tuple(measured["storage_resolution"]),
-        sample_aspect_ratio=measured["sample_aspect_ratio"],
-        artifact_schedule=schedule,
         overlay=overlay,
         encode=encode,
         provenance=provenance,
@@ -804,7 +1173,7 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
         camera_id=measured["profile_id"],
         profile_name=measured["profile_id"],
         camera_mode="cctv",
-        codec=encode.codec,
+        codec=measured["encode"]["codec"],
         storage_resolution=tuple(measured["storage_resolution"]),
         display_aspect_ratio=measured["display_aspect_ratio"],
         fps=measured["output_fps"],
@@ -870,40 +1239,36 @@ def _unmeasured_low_light_bw_defaults(*, ffmpeg_identity: str) -> tuple[CameraPr
         PostStage(name="set_sar", filter="setsar", params={"sar": sample_aspect_ratio}),
     ]
     encode = PostProfileEncode(
-        codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
     )
     post_profile = PostProfile(
         name=profile_id,
         semver="0.1.0",
         stages=stages,
         pinned_binaries={"ffmpeg": ffmpeg_identity},
-        output_fps=output_fps,
-        storage_resolution=storage_resolution,
-        sample_aspect_ratio=sample_aspect_ratio,
-        artifact_schedule=[],
         overlay=overlay,
         encode=encode,
         provenance=(
             "Built from PRD §4.2: 352x288 storage, 4:3 display, 8-12 fps, monochrome night, "
             "strong shadow noise, and clipped infrared-like highlights only if justified. "
-            "UNMEASURED PLACEHOLDER values for this profile: fps=10; noise alls=24; "
-            "scale flags=bicubic and noise allf=t+u (inherited from the measured DVR chain "
-            "but unmeasured for this profile); "
-            "profile semver=0.1.0; encode codec=libx264, preset=medium, crf=30, "
-            "pix_fmt=yuv420p, threads=1; overlay camera_id=CAM 03, clock_epoch=1131984000, "
-            "clock fontsize=16 at (8,h-24), and battery/REC fontsize=12 at (8,8), with "
-            "display text 'REC [||||]'. The overlay font path is the existing project-local "
-            "assets/fonts/overlay.ttf convention. Drawtext styling fontcolor=white, box=1, "
-            "boxcolor=black@0.4 is inherited and unmeasured for this profile. The font file "
-            "must be supplied project-locally. Rebuild-triggering optics and practical "
-            "lighting inherit CameraProfile domain defaults and are UNMEASURED PLACEHOLDERS: "
+            "UNMEASURED PLACEHOLDER values: noise alls=24; scale flags=bicubic and noise "
+            "allf=t+u (inherited from the measured DVR chain but unmeasured for this profile); "
+            "profile semver=0.1.0; encode preset=medium, crf=30, pix_fmt=yuv420p, threads=1; "
+            "overlay camera_id=CAM 03, clock_epoch=1131984000, clock fontsize=16 at (8,h-24), "
+            "and battery/REC fontsize=12 at (8,8), with display text 'REC [||||]'. The paired "
+            "CameraProfile carries storage_resolution=(352,288), display_aspect_ratio='4:3' "
+            "(SAR 12/11), fps=10.0, codec='libx264', and empty frame_drop_schedule. "
+            "The overlay font path is the existing project-local assets/fonts/overlay.ttf "
+            "convention. Drawtext styling fontcolor=white, box=1, boxcolor=black@0.4 is "
+            "inherited and unmeasured for this profile. The font file must be supplied "
+            "project-locally. Rebuild-triggering optics and practical lighting inherit "
+            "CameraProfile domain defaults and are UNMEASURED PLACEHOLDERS: "
             "field_of_view_mm=12, barrel_distortion=0, exposure_ev=0, "
-            "practical_light_color_k=3200, practical_light_intensity=1.0; the unused "
-            "CameraProfile bitrate_kbps=800 and its zero/empty post-only defaults are also "
-            "UNMEASURED PLACEHOLDERS and do not override the PostProfile chain. "
-            "No highlight clipping is enabled by default. The FFmpeg executable identity "
-            "is the machine measurement recorded by spike 01; no profile-specific visual "
-            "or encoding result has been measured."
+            "practical_light_color_k=3200, practical_light_intensity=1.0; the CameraProfile "
+            "zero/empty post-only defaults are also UNMEASURED PLACEHOLDERS and do not "
+            "override the PostProfile stage chain. No highlight clipping is enabled by default. "
+            "The FFmpeg executable identity is the machine measurement recorded by spike 01; "
+            "no profile-specific visual or encoding result has been measured."
         ),
     )
     camera_profile = CameraProfile(
@@ -911,7 +1276,7 @@ def _unmeasured_low_light_bw_defaults(*, ffmpeg_identity: str) -> tuple[CameraPr
         profile_name=profile_id,
         camera_mode="cctv",
         monochrome_night=True,
-        codec=encode.codec,
+        codec="libx264",
         storage_resolution=storage_resolution,
         display_aspect_ratio="4:3",
         fps=float(output_fps),
@@ -924,7 +1289,6 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
     profile_id = "consumer-2002"
     output_fps = 30
     storage_resolution = (640, 480)
-    sample_aspect_ratio = "1/1"
     noise_strength = 24
 
     stages = [
@@ -940,17 +1304,13 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
                   seed_source="shot_degrade_seed"),
     ]
     encode = PostProfileEncode(
-        codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
     )
     post_profile = PostProfile(
         name=profile_id,
         semver="0.1.0",
         stages=stages,
         pinned_binaries={"ffmpeg": ffmpeg_identity},
-        output_fps=output_fps,
-        storage_resolution=storage_resolution,
-        sample_aspect_ratio=sample_aspect_ratio,
-        artifact_schedule=[],
         overlay=None,
         encode=encode,
         provenance=(
@@ -958,25 +1318,26 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
             "4:3 display, 15-30 fps, autofocus hunting, rolling movement, and sensor noise; "
             "this profile is rebuild-triggering. The spec supplies the resolution, display "
             "ratio, frame-rate range, intended handheld mode, and no default timestamp. "
-            "UNMEASURED PLACEHOLDER values: output_fps=30 (integer selected from the "
-            "specified range); sensor_noise alls=24 and allf=t+u; scale flags=bicubic; "
-            "semver=0.1.0; encode codec=libx264, preset=medium, crf=30, "
-            "pix_fmt=yuv420p, threads=1. Storage sample aspect ratio 1/1 follows the "
-            "spec's square-pixel 640x480 rule. The profile has no burned-in overlay: "
-            "overlay=None and no drawtext stage. analog_artifacts remains empty/off. "
+            "UNMEASURED PLACEHOLDER values: sensor_noise alls=24 and allf=t+u; scale "
+            "flags=bicubic; semver=0.1.0; encode preset=medium, crf=30, pix_fmt=yuv420p, "
+            "threads=1. The paired CameraProfile carries storage_resolution=(640,480), "
+            "display_aspect_ratio='4:3' (square-pixel SAR 1/1), fps=30.0 (integer selected "
+            "from the specified range), codec='libx264', and empty frame_drop_schedule. "
+            "The profile has no burned-in overlay: overlay=None and no drawtext stage. "
+            "analog_artifacts remains empty/off. "
             "The FFmpeg identity is the machine pin measured by spike 01, not a "
             "Consumer-2002 behavior measurement. CameraProfile's rebuild-triggering "
             "optics and lighting retain unmeasured domain defaults: field_of_view_mm=12, "
             "barrel_distortion=0, exposure_ev=0, practical_light_color_k=3200, "
             "practical_light_intensity=1.0, camera_position=None, depth_of_field=None, "
-            "and monochrome_night=False. Its post-only bitrate_kbps=800, "
+            "and monochrome_night=False. Its post-only bitrate_kbps=None, "
             "noise_model={}, chroma_smearing=0, block_artifacts=0, sharpening=0, "
-            "grade_white_balance={}, overlay_model={}, decimation_pattern=None, and "
-            "frame_drop_schedule=[] are inherited/empty defaults and are also "
-            "UNMEASURED PLACEHOLDERS. camera_mode='non_cctv' enables deterministic, "
-            "profile-derived camera sway; camera_mount='handheld' remains descriptive and "
-            "does not drive motion. Motion bounds: maximum positional drift=0.025 m, "
-            "yaw=±0.35 degrees, pitch=±0.25 degrees, keyframe interval=2.0-4.0 seconds. "
+            "grade_white_balance={}, overlay_model={}, and decimation_pattern=None are "
+            "inherited/empty defaults and are also UNMEASURED PLACEHOLDERS. "
+            "camera_mode='non_cctv' enables deterministic, profile-derived camera sway; "
+            "camera_mount='handheld' remains descriptive and does not drive motion. "
+            "Motion bounds: maximum positional drift=0.025 m, yaw=±0.35 degrees, "
+            "pitch=±0.25 degrees, keyframe interval=2.0-4.0 seconds. "
             "These deliberately small bounds represent a standing operator and have not "
             "been measured against reference footage. "
             "No profile-specific image, motion, noise, or encoding result has been measured."
@@ -987,7 +1348,7 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
         profile_name=profile_id,
         camera_mode="non_cctv",
         camera_mount="handheld",
-        codec=encode.codec,
+        codec="libx264",
         storage_resolution=storage_resolution,
         display_aspect_ratio="4:3",
         fps=float(output_fps),
@@ -1160,28 +1521,102 @@ def create_post_profile(store: ProjectStore, profile: PostProfile) -> PostProfil
         return profile
 
 
-def create_episode(store: ProjectStore, episode: Episode) -> Episode:
+def create_episode(
+    store: ProjectStore,
+    episode: Episode,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Episode:
     """Persist a new Episode under the service command boundary."""
     with store.command():
         episode = store.validate_entity_payload(episode)
         store.load(Project, episode.project_id)
+        try:
+            current, actual = store.load_with_version(Episode, episode.episode_id)
+        except RecordNotFound:
+            pass
+        else:
+            raise VersionConflict(
+                f"episodes/{episode.episode_id}/episode.json", 0, actual, current,
+            )
+        if episode.shot_ids:
+            _preflight_cut_format_change(
+                store,
+                episode.episode_id,
+                episode_override=episode,
+                ffmpeg_exe=ffmpeg_exe,
+            )
         store.save(episode, expected_version=0)
         return episode
 
 
-def draft_script(store: ProjectStore, script: Script) -> Script:
+def draft_script(
+    store: ProjectStore,
+    script: Script,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Script:
     """Persist an agent-authored Script at version 1 without invalidating anything."""
     with store.command():
         script = store.validate_entity_payload(script)
         store.load(Episode, script.episode_id)
+        if script.version != 1 or script.supersedes is not None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "a new record must be version 1 with no `supersedes`",
+            )
+        if script.approval_review_id is not None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "`approval_review_id` may not be set on creation; approval is set only by the approval service",
+            )
+        if store.versions(Script, script.script_id, episode_id=script.episode_id):
+            current, token = store.load_with_version(
+                Script, script.script_id, episode_id=script.episode_id,
+            )
+            raise VersionConflict(
+                f"episodes/{script.episode_id}/scripts/{script.script_id}", 0, token, current,
+            )
+        _preflight_cut_format_change(
+            store,
+            script.episode_id,
+            script_override=script,
+            ffmpeg_exe=ffmpeg_exe,
+        )
         store.create(script)
         return script
 
 
-def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
+def _require_unique_shot_ids(
+    items: Iterable[Shot | tuple[str, str]],
+    *,
+    context: str = "batch",
+) -> None:
+    """Refuse a multi-shot batch that names the same (episode_id, shot_id) more than once."""
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        key = (item.episode_id, item.shot_id) if isinstance(item, Shot) else item
+        if key in seen:
+            episode_id, shot_id = key
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"{context} contains duplicate Shot {shot_id!r} for episode {episode_id!r}",
+                shot_id=shot_id,
+            )
+        seen.add(key)
+
+
+def _propose_shots_impl(
+    store: ProjectStore,
+    shots: list[Shot],
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> tuple[Shot, ...]:
     """Append a set of new draft Shots; report any writes if a set fails partway."""
     with store.command():
         validated = tuple(store.validate_entity_payload(shot) for shot in shots)
+        _require_unique_shot_ids(validated, context="propose_shots")
         episode_ids = {shot.episode_id for shot in validated}
         episodes: dict[str, tuple[Episode, int]] = {}
         for episode_id in sorted(episode_ids):
@@ -1196,6 +1631,28 @@ def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
                 )
                 raise VersionConflict(
                     f"episodes/{shot.episode_id}/shots/{shot.shot_id}", 0, token, current,
+                )
+
+        if preflight_cut_format:
+            by_episode: dict[str, list[Shot]] = {}
+            for shot in validated:
+                by_episode.setdefault(shot.episode_id, []).append(shot)
+            for episode_id, episode_shots in sorted(by_episode.items()):
+                episode, _token = episodes[episode_id]
+                simulated_shot_ids = list(episode.shot_ids)
+                known_ids = set(simulated_shot_ids)
+                for shot in episode_shots:
+                    if shot.shot_id not in known_ids:
+                        simulated_shot_ids.append(shot.shot_id)
+                        known_ids.add(shot.shot_id)
+                episode_override = episode.model_copy(update={"shot_ids": simulated_shot_ids})
+                shot_overrides = {shot.shot_id: shot for shot in episode_shots}
+                _preflight_cut_format_change(
+                    store,
+                    episode_id,
+                    episode_override=episode_override,
+                    shot_overrides=shot_overrides,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
 
         def append_to_episode_manifest(proposed: Iterable[Shot]) -> None:
@@ -1232,3 +1689,18 @@ def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
 
         append_to_episode_manifest(written)
         return tuple(written)
+
+
+def propose_shots(
+    store: ProjectStore,
+    shots: list[Shot],
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[Shot, ...]:
+    """Append a set of new draft Shots; report any writes if a set fails partway."""
+    return _propose_shots_impl(
+        store,
+        shots,
+        ffmpeg_exe=ffmpeg_exe,
+        preflight_cut_format=True,
+    )

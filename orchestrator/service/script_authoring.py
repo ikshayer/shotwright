@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -33,10 +34,12 @@ from orchestrator.service.compose import (
 )
 from orchestrator.service.dependencies import (
     _pending_error,
+    _preflight_cut_format_change,
+    _propose_shots_impl,
+    _require_unique_shot_ids,
+    _revise_shot_impl,
     create_location,
-    propose_shots,
     revise_location,
-    revise_shot,
     validated_cascades,
 )
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
@@ -46,6 +49,7 @@ def derive_script_scene_plan(
     store: ProjectStore, *, episode_id: str, script_id: str,
     expected_version: int, expected_episode_version: int,
     expected_shot_versions: dict[str, int], expected_location_versions: dict[str, int],
+    ffmpeg_exe: Path | str = "ffmpeg",
 ) -> dict[str, Any]:
     """Validate a complete structured Script derivation, then append its versions.
 
@@ -66,8 +70,10 @@ def derive_script_scene_plan(
         if not beats or set(script.beat_to_shot) != set(beats):
             raise _invalid("every Script beat must have exactly one mapped Shot")
         shot_ids = list(script.beat_to_shot.values())
-        if len(shot_ids) != len(set(shot_ids)):
-            raise _invalid("Script beat_to_shot may not map multiple beats to one Shot")
+        _require_unique_shot_ids(
+            ((episode_id, shot_id) for shot_id in shot_ids),
+            context="Script beat_to_shot",
+        )
         if any(getattr(beat, "scene_direction", None) is None for beat in script.beats):
             raise _invalid("every Script beat requires structured scene_direction")
         scenes = list(getattr(script, "scenes", []))
@@ -223,6 +229,33 @@ def derive_script_scene_plan(
             result["timing_summary"] = _timing_summary(script, episode)
             return result
 
+        if revised_shots or proposed_shots:
+            _require_unique_shot_ids(
+                [*proposed_shots, *(shot for shot, _token in revised_shots)],
+                context="Script derivation",
+            )
+            shot_overrides: dict[str, Shot] = {
+                shot.shot_id: shot for shot, _token in revised_shots
+            }
+            for shot in proposed_shots:
+                shot_overrides[shot.shot_id] = shot
+            episode_override: Episode | None = None
+            if proposed_shots:
+                simulated_shot_ids = list(episode.shot_ids)
+                known_ids = set(simulated_shot_ids)
+                for shot in proposed_shots:
+                    if shot.shot_id not in known_ids:
+                        simulated_shot_ids.append(shot.shot_id)
+                        known_ids.add(shot.shot_id)
+                episode_override = episode.model_copy(update={"shot_ids": simulated_shot_ids})
+            _preflight_cut_format_change(
+                store,
+                episode_id,
+                episode_override=episode_override,
+                shot_overrides=shot_overrides,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+
         journal_relative = f"episodes/{episode_id}/scripts/{script_id}/derivations/{uuid.uuid4().hex}.jsonl"
         journal = {
             "event": "started", "script_id": script_id, "script_version": script.version,
@@ -250,11 +283,22 @@ def derive_script_scene_plan(
                 # was checked. The shared RLock proves this is our own cascade's advance.
                 if refreshed_token < initially_checked_token:
                     raise _invalid(f"Shot {shot.shot_id!r} mutation token moved backwards")
-                revise_shot(store, shot, expected_version=refreshed_token)
+                _revise_shot_impl(
+                    store,
+                    shot,
+                    expected_version=refreshed_token,
+                    ffmpeg_exe=ffmpeg_exe,
+                    preflight_cut_format=False,
+                )
                 committed.append(f"shot:{shot.shot_id}:v{shot.version}")
                 _journal_event(store, journal_relative, "committed", committed)
             if proposed_shots:
-                propose_shots(store, proposed_shots)
+                _propose_shots_impl(
+                    store,
+                    proposed_shots,
+                    ffmpeg_exe=ffmpeg_exe,
+                    preflight_cut_format=False,
+                )
                 committed.extend(f"shot:{shot.shot_id}:v{shot.version}" for shot in proposed_shots)
                 # propose_shots performs the one Episode manifest append itself.
                 _journal_event(store, journal_relative, "committed", committed)
