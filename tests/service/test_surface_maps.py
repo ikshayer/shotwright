@@ -41,12 +41,12 @@ from tests.service.test_asset_contract import _project_store, _tiny_glb
 
 _MAP_ROLES = ("diffuse", "normal", "roughness", "specular")
 _MODEL_LICENSE = (
-    "TRELLIS.2-4B GGUF (Aero-Ex, no licence published; upstream believed MIT); "
-    "DINOv3 (Meta DINOv3 licence, unverified); BRIA RMBG "
-    "(unverified, believed non-commercial)"
+    "TRELLIS.2 GGUF and supporting files (Aero-Ex, MIT); "
+    "DINOv3 (Meta DINOv3 License, custom; upstream "
+    "facebook/dinov3-vitl16-pretrain-lvd1689m is gated despite the MIT-tagged mirror); "
+    "BRIA RMBG-2.0 (CC BY-NC 4.0; commercial use requires an agreement with BRIA)"
 )
-_MATFUSE_LICENSE = "MatFuse (gvecchio, unverified); CLIP ViT-B/16 (unverified)"
-
+_MATFUSE_LICENSE = "MatFuse (gvecchio, MIT); CLIP ViT-B/16 (licence not stated by the source)"
 
 def _png(color: tuple[int, int, int]) -> bytes:
     stream = io.BytesIO()
@@ -796,4 +796,3 @@ def test_matfuse_persistence_failure_recovery_survives_reopening(
         saved_asset = reopened.load(Asset, material_id)
         assert saved_asset.type == "material"
         assert root.resolve(saved_asset.file_path).is_file()
-

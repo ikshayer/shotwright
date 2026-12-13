@@ -27,6 +27,7 @@ class PinSpec(_Frozen):
     source: str
     license_id: str
     bytes: int | None = None
+    access: Literal["anonymous", "huggingface_token"] = "anonymous"
 
 
 class ModelProfile(_Frozen):
@@ -47,6 +48,43 @@ class ArtifactPin:
     sha256: str
     bytes: int
     source: str
+    license_id: str = "MIT"
+    access: Literal["anonymous", "huggingface_token"] = "anonymous"
+
+
+@dataclass(frozen=True, slots=True)
+class LicenseTerms:
+    """User-facing licence details and stable non-interactive acceptance id."""
+
+    acceptance_id: str
+    display_name: str
+    summary: str
+
+
+LICENSE_TERMS: Mapping[str, LicenseTerms] = MappingProxyType({
+    "Apache-2.0": LicenseTerms("apache-2.0", "Apache-2.0", "Apache License 2.0."),
+    "Stability AI Community License": LicenseTerms(
+        "stability-ai-community-license",
+        "Stability AI Community License",
+        "Registration is required; commercial use is free below USD 1M annual revenue, and the user owns outputs.",
+    ),
+    "MIT": LicenseTerms("mit", "MIT License", "MIT License."),
+    "Meta DINOv3 License (custom)": LicenseTerms(
+        "dinov3-meta-custom",
+        "Meta DINOv3 License (custom)",
+        "Custom Meta DINOv3 licence applies despite the MIT-tagged mirror; the upstream facebook/dinov3-vitl16-pretrain-lvd1689m repository is gated.",
+    ),
+    "CC BY-NC 4.0": LicenseTerms(
+        "bria-cc-by-nc-4.0",
+        "CC BY-NC 4.0",
+        "Non-commercial use only; commercial use requires an agreement with BRIA.",
+    ),
+    "licence not stated by the source": LicenseTerms(
+        "licence-not-stated",
+        "Licence not stated by the source",
+        "The source does not state a licence for these files.",
+    ),
+})
 
 
 TRELLIS_GGUF_SOURCE = "https://huggingface.co/Aero-Ex/Trellis2-GGUF"
@@ -61,12 +99,16 @@ def _huggingface_pin(
     sha256: str,
     *,
     source_path: str | None = None,
+    license_id: str = "MIT",
+    access: Literal["anonymous", "huggingface_token"] = "anonymous",
 ) -> ArtifactPin:
     return ArtifactPin(
         path=path,
         sha256=sha256,
         bytes=size,
         source=f"https://huggingface.co/{repository}/resolve/{revision}/{source_path or path}",
+        license_id=license_id,
+        access=access,
     )
 
 
@@ -136,6 +178,7 @@ TRELLIS_DINO_PIN = ArtifactPin(
         f"{TRELLIS_GGUF_SOURCE}/resolve/{TRELLIS_GGUF_REVISION}/"
         "Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors"
     ),
+    license_id="Meta DINOv3 License (custom)",
 )
 
 
@@ -149,6 +192,7 @@ def _trellis_dino_metadata_pin(path: str, size: int, sha256: str) -> ArtifactPin
             "https://huggingface.co/Aero-Ex/Dinov3/resolve/main/"
             f"{source_path}"
         ),
+        license_id="Meta DINOv3 License (custom)",
     )
 
 
@@ -210,7 +254,8 @@ TRELLIS_BRIA_PIN = ArtifactPin(
     path="bria-rmbg.onnx",
     sha256="5b486f08200f513f460da46dd701db5fbb47d79b4be4b708a19444bcd4e79958",
     bytes=1_024_331_469,
-    source="spikes/30_at18_found_footage/generate_trellis_sofa.py:BRIA_SHA",
+    source="https://github.com/danielgatis/rembg/releases/download/v0.0.0/bria-rmbg-2.0.onnx",
+    license_id="CC BY-NC 4.0",
 )
 
 TRELLIS_CUSTOM_NODE_NAMES = (
@@ -245,7 +290,9 @@ MATFUSE_REVISION = "5b8131f9559c5f35b52a5d4e49df380fa7cf3fd5"
 
 
 def _matfuse_pin(path: str, size: int, sha256: str) -> ArtifactPin:
-    return _huggingface_pin(MATFUSE_REPOSITORY, MATFUSE_REVISION, path, size, sha256)
+    return _huggingface_pin(
+        MATFUSE_REPOSITORY, MATFUSE_REVISION, path, size, sha256, license_id="MIT"
+    )
 
 
 MATFUSE_PINS: Mapping[str, ArtifactPin] = MappingProxyType({
@@ -303,6 +350,7 @@ def _matfuse_clip_pin(path: str, size: int, sha256: str) -> ArtifactPin:
     return _huggingface_pin(
         MATFUSE_CLIP_REPOSITORY, MATFUSE_CLIP_REVISION, path, size, sha256,
         source_path=f"0_CLIPModel/{path}",
+        license_id="licence not stated by the source",
     )
 
 
@@ -354,6 +402,7 @@ STABLE_AUDIO_PINS = (
             "75aad8836271cb5a5123fb58304fae5d3bb4b0f9/checkpoints/stable_audio_3_medium.safetensors"
         ),
         license_id="Stability AI Community License",
+        access="huggingface_token",
     ),
     PinSpec(
         role="text_encoder",
@@ -366,6 +415,7 @@ STABLE_AUDIO_PINS = (
             "75aad8836271cb5a5123fb58304fae5d3bb4b0f9/text_encoders/t5gemma_b_b_ul2.safetensors"
         ),
         license_id="Stability AI Community License",
+        access="huggingface_token",
     ),
 )
 
@@ -375,18 +425,21 @@ _Z_IMAGE_PINS = (
         role="diffusion", category="diffusion_models",
         file_name="z_image_int8_convrot.safetensors",
         sha256="eb2b470694fbd9778f15efd309000ea0091312c018c10a352c120b1da9bf4279",
+        bytes=6_201_001_296,
         source="https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/diffusion_models/z_image_int8_convrot.safetensors",
         license_id="Apache-2.0",
     ),
     PinSpec(
         role="text_encoder", category="text_encoders", file_name="qwen_3_4b.safetensors",
         sha256="6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a",
+        bytes=8_044_982_048,
         source="https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/text_encoders/qwen_3_4b.safetensors",
         license_id="Apache-2.0",
     ),
     PinSpec(
         role="vae", category="vae", file_name="ae.safetensors",
         sha256="afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
+        bytes=335_304_388,
         source="https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/vae/ae.safetensors",
         license_id="Apache-2.0",
     ),
@@ -413,6 +466,7 @@ PROFILES: Mapping[ProfileName, ModelProfile] = MappingProxyType({
             PinSpec(
                 role="lora", category="loras", file_name="realgen_v2.safetensors",
                 sha256="c50a3437f85592512f92a2f956d699c6fc524e2b05cc77a05dc47a3057133973",
+                bytes=317_598_656,
                 source="https://huggingface.co/nynxz/RealGen-V2/blob/ebf1c59d130a438153a675fb4a7125b2b06e7dcf/realgen_v2.safetensors",
                 license_id="Apache-2.0",
             ),

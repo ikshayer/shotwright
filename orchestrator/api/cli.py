@@ -262,6 +262,7 @@ def _setup_command(
     skip: tuple[str, ...],
     accept_found: bool,
     accept_reference_reservations: tuple[str, ...],
+    accept_licence: tuple[str, ...],
     json_output: bool,
 ) -> None:
     """Configure Shotwright's loopback token, project root, and local pipeline stages."""
@@ -279,6 +280,7 @@ def _setup_command(
             skip_flags=skip,
             accept_found=accept_found,
             accept_reference_reservations=accept_reference_reservations,
+            accept_licences=accept_licence,
             json_output=json_output,
         )
     except Exception as exc:  # noqa: BLE001 - report setup errors cleanly to stderr.
@@ -348,13 +350,18 @@ app.add_command(click.Command(
                      help="Project root directory to create and configure."),
         click.Option(["--settings", "settings_path"], type=click.Path(dir_okay=False, path_type=Path),
                      help="Target settings.toml path to write."),
-        click.Option(["--stage"], multiple=True, help="Configure a stage path as STAGE=PATH (repeatable)."),
+        click.Option(["--stage"], multiple=True, help="Configure STAGE=PATH or request STAGE=install (repeatable)."),
         click.Option(["--skip"], multiple=True, help="Skip a stage by name (repeatable)."),
         click.Option(["--accept-found"], is_flag=True, help="Accept auto-detected stages without prompting."),
         click.Option(
             ["--accept-reference-reservations"],
             multiple=True,
             help="Accept suggested reference-machine admission reservations for STAGE (repeatable).",
+        ),
+        click.Option(
+            ["--accept-licence", "accept_licence"],
+            multiple=True,
+            help="Accept a pinned-weight licence id for a non-interactive install (repeatable).",
         ),
         click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON summary."),
     ],

@@ -54,11 +54,14 @@ _MESH_DETAIL: dict[str, tuple[int, int]] = {
 }
 _MESH_LICENSE = "unverified-generated-output"
 _MESH_MODEL_LICENSE = (
-    "TRELLIS.2-4B GGUF (Aero-Ex, no licence published; upstream believed MIT); "
-    "DINOv3 (Meta DINOv3 licence, unverified); BRIA RMBG "
-    "(unverified, believed non-commercial)"
+    "TRELLIS.2 GGUF and supporting files (Aero-Ex, MIT); "
+    "DINOv3 (Meta DINOv3 License, custom; upstream "
+    "facebook/dinov3-vitl16-pretrain-lvd1689m is gated despite the MIT-tagged mirror); "
+    "BRIA RMBG-2.0 (CC BY-NC 4.0; commercial use requires an agreement with BRIA)"
 )
-_MATFUSE_MODEL_LICENSE = "MatFuse (gvecchio, unverified); CLIP ViT-B/16 (unverified)"
+_MATFUSE_MODEL_LICENSE = (
+    "MatFuse (gvecchio, MIT); CLIP ViT-B/16 (licence not stated by the source)"
+)
 
 
 class PropRequestError(ValueError):
@@ -1177,7 +1180,7 @@ def _reference_model_license(request: PropImageRequest) -> str:
             "vae": "Z-Image VAE",
             "lora": "RealGen LoRA",
         }.get(pin.role, f"Z-Image {pin.role}")
-        components.append(f"{label} (unverified)")
+        components.append(f"{label} ({pin.license_id})")
     return "; ".join(components)
 
 

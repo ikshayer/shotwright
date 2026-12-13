@@ -208,7 +208,9 @@ def test_reference_persistence_writes_asset_before_completed_receipt_and_reopens
     )
     assert asset.file_path == relative
     assert asset.reuse_scope == "project" and asset.checksum == digest
-    assert "unverified" in (asset.model_or_voice_license or "").lower()
+    model_licence = (asset.model_or_voice_license or "").lower()
+    assert "apache-2.0" in model_licence
+    assert "z-image" in model_licence and "realgen" in model_licence
     assert run.status == "completed" and run.output_hashes[relative] == digest
     assert json.loads(run.invocation)["prompt"] == composed_prompt
     assert reopened._root.read_bytes(asset.file_path) == image
@@ -404,7 +406,7 @@ def test_shot_image_request_graph_is_unchanged_after_prop_request_composition(tm
 
 
 def test_reference_and_mesh_rights_are_explicit_fields_with_project_reuse() -> None:
-    """Reference output provenance includes its checkpoint and every unverified component."""
+    """Reference output provenance includes the licence for every pinned image component."""
     fields = set(Asset.model_fields)
     assert {"license", "model_or_voice_license", "reuse_scope", "provider", "generated"} <= fields
     assert "GenerationRun" == GenerationRun.__name__

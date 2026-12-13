@@ -68,19 +68,20 @@ already skip path checks when `enabled = false`.
 ## 3. Stage registry (`orchestrator/platform/setup.py`)
 
 `STAGE_REGISTRY` is the single table-driven source used by both `shotwright setup` and
-`setup_status`. Each entry declares `stage_id`, `label`, `optional`, `installable` (always
-`False` in Phase 1), `has_enabled_flag`, `settings_paths`, `sources` (from pinned sources and
-revisions), candidate detection, validation (reusing `orchestrator/platform/doctor.py`
-per-stage callables), apply/disable transforms, and read-only status inspection.
+`setup_status`. Each entry declares `stage_id`, `label`, `optional`, `installable` (false for
+non-downloadable stages and true for the Phase 2 pinned-weight stages), `has_enabled_flag`,
+`settings_paths`, `sources` (from pinned sources and revisions), candidate detection,
+validation (reusing `orchestrator/platform/doctor.py` per-stage callables), apply/disable
+transforms, and read-only status inspection.
 
-| Stage ID | Optional | Controlling settings | Phase 1 installable |
+| Stage ID | Optional | Controlling settings | Phase 2 installable |
 |---|---|---|---|
 | `blender` | No | `binaries.blender_exe` | `False` |
 | `ffmpeg` | No | `binaries.ffmpeg_exe` | `False` |
-| `comfyui` | No | `binaries.comfyui_root`, `image_models.weights_dir`, `image_models.default_profile` | `False` |
-| `trellis` | Yes | `trellis.*` (`enabled` flag) | `False` |
-| `matfuse` | Yes | `matfuse.*` (`enabled` flag) | `False` |
-| `stable_audio` | Yes | `stable_audio.*` (`enabled` flag) | `False` |
+| `comfyui` | No | `binaries.comfyui_root`, `image_models.weights_dir`, `image_models.default_profile` | `True` |
+| `trellis` | Yes | `trellis.*` (`enabled` flag) | `True` |
+| `matfuse` | Yes | `matfuse.*` (`enabled` flag) | `True` |
+| `stable_audio` | Yes | `stable_audio.*` (`enabled` flag) | `True` |
 | `minimax_h3` | Yes | `minimax_h3.*` (`enabled` flag) | `False` |
 | `indextts2` | Yes | `indextts2.*` (`enabled` flag) | `False` |
 | `qwen_review` | Yes | `qwen_review.*`, `setup.skipped_stages` | `False` |
@@ -102,6 +103,45 @@ per-stage callables), apply/disable transforms, and read-only status inspection.
   matched by filename and exact byte size first; SHA-256 is computed **only** when byte
   size matches (or when a `PinSpec` has no recorded size). `doctor` retains its cheaper
   presence/size check.
+- **Phase 2 install pins:** `comfyui` installs the selected image profile's pins;
+  `stable_audio` installs `STABLE_AUDIO_PINS`; `trellis` installs GGUF, safetensor,
+  configuration, DINOv3, and BRIA pins; `matfuse` installs MatFuse and CLIP pins. Every
+  install pin needs a recorded exact byte size and SHA-256. A future pin with `bytes = None`
+  can still be found by hash, but cannot be installed until its exact size is recorded.
+  Hugging Face page URLs remain the recorded `source`; setup derives a matching `/resolve/`
+  download URL for page URLs at the same repository revision.
+- **Destination paths:** ComfyUI weights go under `image_models.weights_dir` in their
+  pinned category directories. Stable Audio uses its configured checkpoint and encoder
+  paths, or the matching category paths under `image_models.weights_dir` when unset.
+  TRELLIS model files go under
+  `<trellis.comfyui_root or binaries.comfyui_root>/ComfyUI/models/Trellis2`; BRIA uses
+  `trellis.rembg_model_path`, or `bria-rmbg.onnx` in that model directory when unset.
+  MatFuse uses configured `matfuse.model_dir` and `matfuse.clip_dir`, or `matfuse` and
+  `clip-ViT-B-16` directories under `image_models.weights_dir` when unset. Installed paths
+  are applied through each stage's existing settings transform; reservations are never
+  inferred from downloaded files.
+- **Contained, verified downloads:** setup shows each file's pinned size, source, licence, and
+  access requirement, total bytes, and free space on each destination volume before
+  downloading. Before any download, it resolves every full destination path and refuses
+  collisions between two pins (case-insensitive on Windows), naming both pins and the
+  resolved path. It checks available space for every destination volume before the first
+  download. A file already present with matching size and SHA-256 is reused. Other files
+  stream to a temporary file beside the destination, within its configured root, then are
+  checked for exact size and SHA-256 before atomic replacement. After all downloads and
+  reuse, setup verifies the complete stage pin set again by exact size and SHA-256 before
+  recording settings. Any interrupted or failed download removes its partial temporary
+  file; interruption reports the file and confirms cleanup before preserving Click's
+  interrupted exit status. Other failures identify the file and reason. All directory
+  creation and writes use the path-containment helpers.
+- **Licence acceptance and access:** interactive setup asks for one explicit yes/no
+  confirmation per stage after showing the complete file/licence/access and disk-space
+  summary. Non-interactive setup requires acceptance of every distinct licence ID used by
+  that stage; `--accept-found` and existing settings do not accept licences. Stable Audio
+  downloads require `HF_TOKEN` from the environment. The token is sent only as a Bearer
+  header to `huggingface.co` hosts, is stripped on redirects to other hosts, and is never
+  written to settings, reports, logs, errors, or output. Without a token, or on HTTP 401 or
+  403, setup refuses the stage and explains that a Hugging Face token with access to the
+  repository is required and how to request access.
 - **Doctor reuse:** binary/install validation calls the per-stage functions in
   `orchestrator/platform/doctor.py` (`check_blender_binary`, `check_ffmpeg_binary`,
   `check_comfyui_install`, `check_trellis`, `check_matfuse`, `check_stable_audio`,
@@ -114,14 +154,17 @@ per-stage callables), apply/disable transforms, and read-only status inspection.
   in `[setup].skipped_stages`. Setup must never invent admission reservations for stages
   whose settings contract requires operator-chosen reservations (`trellis`, `matfuse`,
   `stable_audio`, `minimax_h3`, `indextts2`): pointing at or detecting `trellis` or
-  `matfuse` without explicit reservations records the validated paths with
-  `enabled = false`, status `"misconfigured"`, and `next_step` naming
-  `required_vram_gb`, `required_ram_gb`, `required_disk_gb`, and `enabled`. The wizard
-  may show reference-machine values for missing reservation fields as a suggestion, filling
-  only missing fields upon explicit interactive confirmation or explicit non-interactive
-  opt-in (answers-file entry or `--accept-reference-reservations`) and never overwriting
-  explicit or existing values. After applying a stage choice, the wizard derives
-  each row's reported status and next action from the resulting settings via that stage's
+  `matfuse` without explicit reservations records the validated paths with `enabled = false`,
+  status "misconfigured", and `next_step` naming `required_vram_gb`,
+  `required_ram_gb`, `required_disk_gb`, and `enabled`. The wizard may show
+  reference-machine values for missing reservation fields as a suggestion, filling only
+  missing fields upon explicit interactive confirmation or explicit non-interactive opt-in
+  (answers-file entry or `--accept-reference-reservations`) and never overwriting explicit
+  or existing values. An install choice uses this same reservation-confirmation path after
+  verified weights are available; accepting licence terms does not accept reservations.
+  Missing runtimes keep installed paths recorded and the stage not-ready, with `reason` and
+  `next_step` naming the runtime still required. After applying a stage choice, the wizard
+  derives each row's status and next action from the resulting settings via that stage's
   `status_fn` so disabled optional stages are never reported `ready`/`pointed` with
   `next_action = "None."`.
 - **Atomic write & backup:** existing `settings.toml` is backed up atomically to a
@@ -134,15 +177,53 @@ per-stage callables), apply/disable transforms, and read-only status inspection.
 re-runnable and idempotent, finishes with non-deep `doctor`, and prints a `.mcp.json` snippet
 referencing the installed `shotwright-mcp` path and `${SHOTWRIGHT_TOKEN}` only.
 
+Interactive choices for installable stages are `found`, `point`, `install`, and `skip`. The
+`install` choice is followed by a per-stage yes/no confirmation after the complete download
+summary is shown. For TRELLIS and MatFuse, the existing reservation helper then asks
+separately whether to accept any suggested reference-machine reservations; a decline keeps
+weights and paths but leaves the stage disabled/not-ready when its settings require those
+reservations. Declining the install confirmation performs no weight download and leaves that
+stage unresolved according to its existing setup rules.
+
 Non-interactive flags: `--non-interactive`, `--answers <file.toml|.json>`, `--project-root`,
-`--settings`, `--stage STAGE=PATH`, `--skip STAGE`, `--accept-found`,
-`--accept-reference-reservations STAGE`, `--json`.
+`--settings`, `--stage STAGE=PATH` (or `--stage STAGE=install` for an installable stage),
+`--skip STAGE`, `--accept-found`, repeatable `--accept-licence ID`,
+`--accept-reference-reservations STAGE`, `--json`. Answers files may use:
+
+```toml
+accept_licences = ["apache-2.0"]
+accept_reference_reservations = ["trellis"]
+
+[stages]
+comfyui = "install"
+trellis = "install"
+```
+
+or:
+
+```json
+{
+  "stages": {"comfyui": "install", "trellis": "install"},
+  "accept_licences": ["apache-2.0"],
+  "accept_reference_reservations": ["trellis"]
+}
+```
+
+Acceptance IDs are `apache-2.0`, `stability-ai-community-license`, `mit`,
+`dinov3-meta-custom`, `bria-cc-by-nc-4.0`, and `licence-not-stated`. They identify Apache-2.0,
+Stability AI Community License (registration required; free commercial use below USD 1M annual
+revenue; the user owns outputs), MIT, Meta's custom DINOv3 License, BRIA's CC BY-NC 4.0
+(non-commercial; commercial use requires a BRIA agreement), and an explicit acknowledgement
+that the CLIP source does not state a licence. Every distinct licence ID used by an install
+must be accepted explicitly; acceptance is never inferred. For example,
+`--stage comfyui=install --accept-licence apache-2.0` requests a ComfyUI image weight install.
+Stable Audio additionally requires `HF_TOKEN` in the process environment.
 
 | Exit code | Meaning |
 |---|---|
 | `0` (`SETUP_EXIT_COMPLETE`) | Valid settings written, token present/stored, project root exists, and every non-optional stage (`blender`, `ffmpeg`, `comfyui`) is `ready` or `pointed`. |
 | `3` (`SETUP_EXIT_INCOMPLETE`) | Valid settings written, token present/stored, project root exists, but one or more non-optional stages were skipped or left unresolved. |
-| `1` (`SETUP_EXIT_FAILED`) | Invalid `--stage` path, invalid `--answers`, token validation/storage failure, or write failure. |
+| `1` (`SETUP_EXIT_FAILED`) | Invalid `--stage` path, invalid `--answers`, token validation/storage failure, write failure, missing licence acceptance for an install, required Hugging Face access unavailable, insufficient disk space at preflight, or download/size/hash verification failure. The diagnostic names the affected file or licence ID, never a token. |
 | `2` (`SETUP_EXIT_USAGE`) | Invalid CLI arguments. |
 
 ## 5. `setup_status` operation
@@ -157,7 +238,7 @@ in MCP, and `shotwright setup-status` in CLI).
   `"misconfigured"` / cannot confirm without creating a `.lock` file), and triggers no
   job reconciliation.
 - Reports per-stage `status` in `{"ready", "skipped", "missing", "misconfigured"}`, `reason`,
-  `settings_path` / `settings_paths`, `next_step`, and `source`:
+  `settings_path` / `settings_paths`, `next_step`, `source`, and `installable`:
   - `ready`: the stage is active (not skipped/disabled) and all required executables,
     directories, pinned weights, and credentials exist and pass static validation.
   - `skipped`: the stage was skipped (`stage_id` in `[setup].skipped_stages`, or
@@ -180,6 +261,14 @@ in MCP, and `shotwright setup-status` in CLI).
   `missing`; an existing but invalid root, such as one without embedded Python, reports it
   as `misconfigured`. Once that runtime check passes, the stage still requires its own
   pinned Stable Audio weights and configured reservations before reporting `ready`.
+- For an installable stage whose only unresolved requirement is absent pinned weights,
+  `next_step` says that `shotwright setup` can install them. `setup_status` does not download
+  or hash weights. Installing weights does not install a runtime: installed paths are recorded
+  while the stage remains not-ready if ComfyUI portable, Stable Audio's shared ComfyUI
+  prerequisite, the TRELLIS ComfyUI/nodes/Python runtime, or MatFuse Python runtime is
+  missing; its reason/`next_step` explicitly names the missing runtime. Missing operator
+  reservations also remain unresolved.
+
 
 ## 6. MCP auto-start ownership (`orchestrator/api/mcp.py`)
 
@@ -222,9 +311,42 @@ reading on every probe:
 
 ## 7. Extension points for Phases 2–4
 
-- **Phase 2 (pinned downloads):** sets `installable = True` on supported `StageSpec` entries,
-  displays download size and licence, and inserts an `"install"` action alongside
-  `"found"`, `"point"`, and `"skip"` without changing the registry shape or `[setup]` schema.
+- **Phase 2 (pinned downloads):** implemented for `comfyui`, `stable_audio`, `trellis`, and
+  `matfuse` by setting their existing `StageSpec.installable` values to `True`; the registry
+  shape and `[setup]` schema are unchanged. Interactive setup adds `install` beside `found`,
+  `point`, and `skip`. It lists every file, size, source, licence, access requirement, stage
+  total, and destination-volume free space before a yes/no confirmation. Each anonymous pin
+  uses its recorded source; Hugging Face `/blob/` page URLs map to `/resolve/` URLs at the
+  same revision. Downloads use the standard library, stream beside the destination in a
+  contained temporary file, check exact size and SHA-256, atomically replace the target, and
+  remove partial files on failure. Verified existing files are reused. Setup preflights free
+  space on every destination volume before downloading any stage file. Setup rejects
+  resolved destination collisions before the first request and verifies every pin in the
+  complete stage again before settings are recorded. Both install paths use the existing
+  reservation confirmation helper; `--accept-reference-reservations STAGE` and the
+  equivalent answers-file entry apply to installs as well as found/point choices. A download
+  interruption removes the partial file, reports its pin, and keeps Click's normal interrupted
+  exit status.
+  - Non-interactive install syntax is `--stage STAGE=install`, a TOML `[stages]` value
+    such as `comfyui = "install"`, or a JSON `stages` mapping value of `"install"`. Every
+    distinct licence used by that stage also needs an explicit `--accept-licence ID` or a
+    top-level `accept_licences = ["ID", ...]` answers-file entry. Supported IDs and terms are
+    listed in §4 above. Missing acceptance refuses the install with exit code 1; it is never
+    implied by `--accept-found` or stored settings. Interactive refusal downloads no bytes.
+    The Stable Audio stage requires `HF_TOKEN` with access to its gated Hugging Face
+    repository. Only Hugging Face hosts receive the Bearer header, and the secret never
+    enters settings, reports, logs, errors, or output. No token, HTTP 401/403, insufficient
+    disk space, or any verification/download failure refuses the stage with a diagnostic
+    naming the access requirement, destination, or failed file.
+  - Destinations follow the configured stage paths: ComfyUI uses `image_models.weights_dir`;
+    Stable Audio uses its explicit pin paths or category subdirectories under that weights
+    root; TRELLIS uses
+    `<trellis.comfyui_root or binaries.comfyui_root>/ComfyUI/models/Trellis2` plus its
+    configured BRIA path; MatFuse uses its model and CLIP directories. Safe defaults for
+    unset weight paths are derived from `image_models.weights_dir`. No operator-chosen
+    reservation is filled in. A stage remains not-ready after installation if its runtime or
+    required reservations are missing, and status names what remains missing. Pins without
+    exact byte sizes are not downloadable until the size is recorded.
 - **Phase 3 (isolated envs & relocations):** updates `minimax_h3`, `qwen_review`,
   `indextts2`, `trellis`, and `matfuse` detection/installers out of `spikes/_work`.
 - **Phase 4 (implemented tool gating):** each `Operation` declares the setup stages it

@@ -383,6 +383,16 @@ def _seed_fake_core_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> di
     ffprobe_exe.write_bytes(b"")
     monkeypatch.setenv("PATH", str(bin_dir))
 
+    stub_weight_bytes = b"stub-weight"
+    image_profile = setup_mod.PROFILES["z_image_realgen"].model_copy(update={
+        "pins": tuple(
+            pin.model_copy(update={"bytes": len(stub_weight_bytes)})
+            for pin in setup_mod.PROFILES["z_image_realgen"].pins
+        ),
+    })
+    patched_profiles = {**setup_mod.PROFILES, "z_image_realgen": image_profile}
+    monkeypatch.setattr(setup_mod, "PROFILES", patched_profiles)
+    monkeypatch.setattr(doctor, "PROFILES", patched_profiles)
     comfy_root = tmp_path / "ComfyUI_portable"
     (comfy_root / "python_embeded").mkdir(parents=True)
     (comfy_root / "python_embeded" / "python.exe").write_bytes(b"")
@@ -390,7 +400,7 @@ def _seed_fake_core_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> di
     for pin in setup_mod.PROFILES["z_image_realgen"].pins:
         target = weights_dir / pin.category / pin.file_name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"stub-weight")
+        target.write_bytes(stub_weight_bytes)
 
     def fake_run_bounded(command: list[str], timeout: float) -> tuple[int, bytes]:
         exe = Path(command[0]).name.lower()
@@ -877,6 +887,16 @@ def test_pinned_weights_require_size_then_sha256_for_comfyui_and_stable_audio(
     monkeypatch.setattr(setup_mod, "_image_pin_specs", lambda _s: [fake_img_pin])
     monkeypatch.setattr(setup_mod, "_stable_audio_pins", lambda: (fake_ckpt_pin, fake_enc_pin))
 
+    stub_weight_bytes = b"stub-weight"
+    image_profile = setup_mod.PROFILES["z_image_realgen"].model_copy(update={
+        "pins": tuple(
+            pin.model_copy(update={"bytes": len(stub_weight_bytes)})
+            for pin in setup_mod.PROFILES["z_image_realgen"].pins
+        ),
+    })
+    patched_profiles = {**setup_mod.PROFILES, "z_image_realgen": image_profile}
+    monkeypatch.setattr(setup_mod, "PROFILES", patched_profiles)
+    monkeypatch.setattr(doctor, "PROFILES", patched_profiles)
     comfy_root = tmp_path / "ComfyUI_portable"
     (comfy_root / "python_embeded").mkdir(parents=True)
     (comfy_root / "python_embeded" / "python.exe").write_bytes(b"")
@@ -1211,6 +1231,11 @@ def test_trellis_and_matfuse_require_explicit_reservations_in_both_modes(
     trellis_py = trellis_root / "python_embeded" / "python.exe"
     trellis_py.parent.mkdir(parents=True)
     trellis_py.write_bytes(b"")
+    trellis_runtime = trellis_root / "ComfyUI"
+    trellis_runtime.mkdir(parents=True)
+    (trellis_runtime / "main.py").write_text("# fixture", encoding="utf-8")
+    for node_name in setup_mod.TRELLIS_CUSTOM_NODE_NAMES:
+        (trellis_runtime / "custom_nodes" / node_name).mkdir(parents=True, exist_ok=True)
     trellis_pin_bytes = b"trellis-pin"
     trellis_pin_sha = hashlib.sha256(trellis_pin_bytes).hexdigest()
     trellis_model_file = trellis_root / "ComfyUI" / "models" / "Trellis2" / "model.gguf"

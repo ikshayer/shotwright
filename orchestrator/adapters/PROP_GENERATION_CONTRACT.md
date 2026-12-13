@@ -121,14 +121,23 @@ settings never hard-code them.
 - **Pitfall:** the 512 MiB VRAM margin trips at model load. Run one image per fresh worker and
   retry; never relax the guard.
 
-### Licences: not verified
+### Recorded component licences and access
 
-- **TRELLIS.2 GGUF:** the repository publishes no licence. Upstream `microsoft/TRELLIS.2-4B` is
-  believed to be MIT.
-- **DINOv3:** Meta's DINOv3 licence. Not recorded.
-- **BRIA RMBG:** BRIA's model licence, believed non-commercial. Not recorded.
-- **MatFuse and CLIP ViT-B/16:** not recorded.
-- **Z-Image INT8 checkpoint:** Apache-2.0. The text encoder, VAE and RealGen LoRA are not recorded.
+- **Z-Image files** (diffusion model, text encoder, and VAE) and the **RealGen V2 LoRA** from
+  `nynxz/RealGen-V2` are Apache-2.0 and anonymously downloadable.
+- **TRELLIS.2 files** from `Aero-Ex/Trellis2-GGUF` (GGUF, safetensor, and configuration files)
+  are MIT and anonymously downloadable. The mirrored DINOv3 file uses Meta's custom DINOv3
+  License, despite the mirror's MIT tag; the upstream
+  `facebook/dinov3-vitl16-pretrain-lvd1689m` repository is gated, while the pinned mirror is
+  anonymous. **BRIA RMBG-2.0** is CC BY-NC 4.0; commercial use requires an agreement with
+  BRIA. Its pinned rembg release is anonymously downloadable.
+- **MatFuse** files from `gvecchio/MatFuse` are MIT. For the pinned
+  `sentence-transformers/clip-ViT-B-16` files, the source does not state a licence. Both
+  sources are anonymously downloadable.
+
+These component facts are recorded with the pins and are shown during setup. Recording a
+component licence does not by itself establish rights in a generated output or clear it for
+publication; §6 retains the output review and publication policy.
 
 ## 2. Operations
 
@@ -233,8 +242,9 @@ unchanged.
 **On success**
 - Save the `GenerationRun` and the `Asset` in one `store.command()`.
 - The Asset has `type="reference"`, `generated=True` and `provider="comfyui-z-image"`.
-- `license` is the checkpoint's recorded licence, Apache-2.0. `model_or_voice_license` lists every
-  pinned component and marks unrecorded ones `"unverified"`.
+- `license` is the checkpoint's recorded licence, Apache-2.0. `model_or_voice_license` lists
+  every pinned component and its recorded licence, including the Apache-2.0 Z-Image files and
+  RealGen V2 LoRA when selected by the profile.
 - `reuse_scope="project"`.
 
 The response carries the asset id, the image path and the image itself as base64. The MCP adapter
@@ -428,14 +438,16 @@ not hash weights (the hashing cost stays in the job, as for Stable Audio).
 
 ## 6. Rights and credits
 
-None of the licences in §1 is verified, so every generated prop output is a **publication
-blocker** until the creator clears it, exactly like Stable Audio takes.
+Component licence metadata is recorded in §1, but that alone does not determine the licence or
+publication rights for generated outputs. Every generated prop output remains a **publication
+blocker** until the creator clears its applicable output and source-rights requirements,
+exactly like Stable Audio takes.
 
 | Output | `license` | `model_or_voice_license` |
 |---|---|---|
-| Reference image | `"Apache-2.0"` (Z-Image checkpoint) | names the text encoder, VAE and LoRA as `"unverified"` |
-| Mesh | `"unverified-generated-output"` | `"TRELLIS.2-4B GGUF (Aero-Ex, no licence published; upstream believed MIT); DINOv3 (Meta DINOv3 licence, unverified); BRIA RMBG (unverified, believed non-commercial)"` |
-| Surface maps | `"unverified-generated-output"` | `"MatFuse (gvecchio, unverified); CLIP ViT-B/16 (unverified)"` |
+| Reference image | `"Apache-2.0"` (Z-Image checkpoint) | `"Z-Image INT8, Qwen 3 4B text encoder, and AE VAE (Comfy-Org, Apache-2.0); RealGen V2 LoRA (nynxz, Apache-2.0)"` |
+| Mesh | `"unverified-generated-output"` | `"TRELLIS.2 GGUF, safetensor, and configuration files (Aero-Ex, MIT); DINOv3 (Meta DINOv3 License, custom); BRIA RMBG-2.0 (CC BY-NC 4.0; commercial use requires a BRIA agreement)"` |
+| Surface maps | `"unverified-generated-output"` | `"MatFuse (gvecchio, MIT); CLIP ViT-B/16 (licence not stated by the source)"` |
 
 - `reuse_scope="project"` on every output.
 - `credits.py` must report each of these as a publication blocker with its reason. Add the

@@ -83,7 +83,7 @@ def _seed_reference(root: ProjectRoot, store: ProjectStore, *, asset_id: str = "
         asset = register_asset_record(
             store, file_path=relative, asset_id=asset_id, asset_type="reference",
             generated=True, provider="comfyui-z-image", license="Apache-2.0",
-            model_or_voice_license="Z-Image text encoder, VAE and RealGen LoRA: unverified",
+            model_or_voice_license="Z-Image text encoder, VAE and RealGen LoRA: Apache-2.0",
             reuse_scope="project", expected_version=0, expected_checksum=checksum,
         )
         store.save(GenerationRun(
