@@ -32,7 +32,8 @@ include = ["orchestrator*"]
 
 [project.optional-dependencies]
 # httpx2 backs starlette.testclient (Starlette 1.x); without it the API tests fail to collect.
-dev = ["pytest>=8", "pytest-cov>=5", "httpx2>=2.0"]
+# pytest-xdist: run the suites in parallel locally with `-n 6`; CI stays serial.
+dev = ["pytest>=8", "pytest-cov>=5", "httpx2>=2.0", "pytest-xdist>=3"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
