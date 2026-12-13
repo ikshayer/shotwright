@@ -85,6 +85,7 @@ class ReferenceResource:
     file: str
     title: str
     description: str
+    include_camera_profile_schema: bool = False
 
 
 REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
@@ -118,6 +119,14 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "preview_review.md",
         "Preview review",
         "Read this before judging a preview, take or edit, or reporting on one.",
+    ),
+    ReferenceResource(
+        "camera-profile-fields",
+        "camera_profile_fields.md",
+        "CameraProfile fields",
+        "Read this before creating or revising a CameraProfile: field semantics, ranges, defaults, "
+        "post-only vs rebuild-triggering split, and live JSON schema.",
+        include_camera_profile_schema=True,
     ),
 )
 
@@ -426,7 +435,8 @@ class McpServer:
                     "Read horror-direction before planning a horror scene or sequence, "
                     "cinematography before framing, moving or lighting a shot, sound-design "
                     "before spotting or mixing sound, and preview-review before judging a "
-                    "preview, take or edit."
+                    "preview, take or edit. "
+                    "Read camera-profile-fields before creating or revising a CameraProfile."
                 ),
             }
         if method == "ping":
@@ -470,6 +480,19 @@ class McpServer:
                     _INTERNAL_ERROR,
                     f"cannot read packaged reference document {resource.file!r}: {error}",
                 ) from error
+            if resource.include_camera_profile_schema:
+                from orchestrator.domain.entities import CameraProfile
+
+                schema_json = json.dumps(
+                    CameraProfile.model_json_schema(),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                text = (
+                    f"{text.rstrip()}\n\n"
+                    "## CameraProfile JSON Schema\n\n"
+                    f"```json\n{schema_json}\n```\n"
+                )
             return {
                 "contents": [
                     {"uri": uri, "mimeType": "text/markdown", "text": text}

@@ -7,6 +7,7 @@ import copy
 import http.server
 import io
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -1500,4 +1501,38 @@ def test_serve_stdio_rejects_non_json_constants_and_continues(server: mcp.McpSer
         assert response["id"] is None
     assert responses[3]["id"] == 4
     assert responses[3]["result"] == {}
+
+
+def test_camera_profile_tools_are_slim_and_omit_camera_profile_defs(server: mcp.McpServer) -> None:
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+    for name in ("pipeline_create_camera_profile", "pipeline_revise_camera_profile"):
+        tool = tools[name]
+        serialized = json.dumps(tool, ensure_ascii=False)
+        assert len(serialized) < 4000, f"{name} is {len(serialized)} chars"
+        assert len(tool["description"]) < 1500, f"{name} description is {len(tool['description'])} chars"
+        assert "shotwright://references/camera-profile-fields" in tool["description"]
+        desc_lowered = tool["description"].lower()
+        assert "resets a nested" not in desc_lowered
+        merge_sentences = [
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", desc_lowered)
+            if "{}" in sentence
+        ]
+        assert merge_sentences, f"{name} description must state the {{}} merge rule"
+        assert any(
+            re.search(r"\bnull\b", sentence)
+            and re.search(r"\banalog_artifacts\b|\bgroups?\b", sentence)
+            for sentence in merge_sentences
+        ), f"{name} merge rule must explain null with analog groups: {merge_sentences}"
+        for sentence in merge_sentences:
+            assert not re.search(
+                r"\balways\b[^.;!?\n]{0,40}(?<![-\w])neutral\b"
+                r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
+                sentence,
+            ), f"{name} merge rule must not make a universal neutral claim: {sentence}"
+        defs = tool["inputSchema"].get("$defs", {})
+        assert "CameraProfile" not in defs
+        assert set(defs) <= {"CameraProfileCreation", "CameraProfileRevision"}
 

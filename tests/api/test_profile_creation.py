@@ -2,8 +2,9 @@
 
 The composition contract names the operations but not their route templates,
 request envelopes, or composition function signatures. These tests assume item
-routes ending in a profile identifier, request envelopes named ``camera_profile``
-and ``post_profile``, and direct composition functions
+routes ending in a profile identifier, ``create_post_profile`` wrapping
+``post_profile``, ``create_camera_profile`` taking ``profile_name`` /
+``based_on`` / ``overrides``, and direct composition functions
 ``compose_render_request(store, *, shot_id, episode_id, run_id, mode)`` and
 ``compose_post_profile_spec(store)``.
 """
@@ -75,13 +76,13 @@ def _path(op: Op, *, project_id: str, profile_id: str) -> str:
 
 def _body(name: str, profile_id: str, *, invalid: bool = False) -> dict[str, Any]:
     if name == "create_camera_profile":
-        profile: dict[str, Any] = {
-            "camera_id": profile_id,
-            "profile_name": "Test DVR profile",
-        }
+        overrides: dict[str, Any] = {}
         if invalid:
-            profile["field_of_view_mm"] = 0
-        return {"camera_profile": profile}
+            overrides["field_of_view_mm"] = 0
+        return {
+            "profile_name": "Test DVR profile",
+            "overrides": overrides,
+        }
     if name == "create_post_profile":
         return {
             "post_profile": {
@@ -93,17 +94,12 @@ def _body(name: str, profile_id: str, *, invalid: bool = False) -> dict[str, Any
     raise AssertionError(name)
 
 
-def _profile_key(name: str, body: dict[str, Any]) -> str:
-    envelope = "camera_profile" if name == "create_camera_profile" else "post_profile"
-    field = "camera_id" if name == "create_camera_profile" else "name"
-    return body[envelope][field]
-
-
 def _store(root: Path, project_id: str = "p1") -> ProjectStore:
     projects = ProjectRoot(root)
     projects.make_dir(project_id)
     store = ProjectStore(ProjectRoot(projects.resolve(project_id)))
     store.save(Project(project_id=project_id, title="Profile test"), expected_version=0)
+    store.create(CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005"))
     return store
 
 
@@ -133,10 +129,13 @@ def test_profile_creation_persists_a_readable_project_local_record(
     response = _post(client, op, body, profile_id="profile-created")
 
     assert response.status_code == 200, f"{op.key}: {response.status_code} {response.text}"
-    created = _load_profile(store, name, _profile_key(name, body))
+    created = _load_profile(store, name, "profile-created")
     assert created.model_dump(mode="json")
     if isinstance(created, CameraProfile):
+        assert created.camera_id == "profile-created"
+        assert created.profile_name == "Test DVR profile"
         assert created.version == 1
+        assert created.supersedes is None
     else:
         assert created.name == "profile-created"
 
@@ -153,11 +152,10 @@ def test_profile_creation_conflicts_without_overwriting_the_original(
     original = _load_profile(store, name, "profile-once")
 
     replacement = json.loads(json.dumps(body))
-    envelope = "camera_profile" if name == "create_camera_profile" else "post_profile"
     if name == "create_camera_profile":
-        replacement[envelope]["profile_name"] = "must not overwrite"
+        replacement["profile_name"] = "must not overwrite"
     else:
-        replacement[envelope]["semver"] = "9.8.7"
+        replacement["post_profile"]["semver"] = "9.8.7"
     second = _post(client, op, replacement, profile_id="profile-once")
 
     assert second.status_code == 409, f"{op.key}: {second.status_code} {second.text}"
@@ -166,18 +164,139 @@ def test_profile_creation_conflicts_without_overwriting_the_original(
     assert after.model_dump(mode="json") == original.model_dump(mode="json")
 
 
-@pytest.mark.parametrize("name", sorted(PROFILE_OPERATION_NAMES))
 def test_profile_creation_rejects_url_body_identifier_mismatch(
-    app: FastAPI, client: TestClient, name: str,
+    app: FastAPI, client: TestClient,
 ) -> None:
     _store(app.state.settings.project_root)
-    op = _profile_operations(app)[name]
-    body = _body(name, "body-profile")
+    op = _profile_operations(app)["create_post_profile"]
+    body = _body("create_post_profile", "body-profile")
 
     response = _post(client, op, body, profile_id="url-profile")
 
     assert response.status_code == 400, response.text
     assert response.json().get("error") == "request_mismatch", response.text
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    ["camera_id", "version", "supersedes", "schema_version", "profile_name"],
+)
+def test_camera_profile_creation_refuses_server_managed_keys_in_overrides(
+    app: FastAPI, client: TestClient, forbidden_key: str,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {
+        "profile_name": "Valid Name",
+        "overrides": {forbidden_key: "bad" if forbidden_key in {"camera_id", "profile_name"} else 2},
+    }
+
+    response = _post(client, op, body, profile_id="cam-bad-override")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert forbidden_key in payload.get("message", ""), payload
+
+
+def test_camera_profile_creation_rejects_unknown_nested_override_with_field_path(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {
+        "profile_name": "Bad Nested",
+        "overrides": {"analog_artifacts": {"vhs": {"nonexistent_flag": True}}},
+    }
+
+    response = _post(client, op, body, profile_id="cam-bad-nested")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert "analog_artifacts.vhs.nonexistent_flag" in payload.get("message", ""), payload
+
+
+def test_camera_profile_creation_missing_based_on_returns_404(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {"profile_name": "Missing Base", "based_on": "no-such-camera"}
+
+    response = _post(client, op, body, profile_id="cam-missing-base")
+
+    assert response.status_code == 404, response.text
+    assert response.json().get("error") == "not_found", response.text
+
+
+@pytest.mark.parametrize(
+    ("based_on", "expected_mode", "expected_res", "expected_fps", "expected_mono"),
+    [
+        ("dvr-2005", "cctv", [640, 480], 12.0, False),
+        ("low-light-bw", "cctv", [352, 288], 10.0, True),
+        ("consumer-2002", "non_cctv", [640, 480], 30.0, False),
+    ],
+)
+def test_camera_profile_creation_from_seeded_and_custom_bases(
+    app: FastAPI,
+    client: TestClient,
+    based_on: str,
+    expected_mode: str,
+    expected_res: list[int],
+    expected_fps: float,
+    expected_mono: bool,
+) -> None:
+    create_proj = next(op for op in operations(app) if op.name == "create_project")
+    proj_resp = client.request(
+        create_proj.method,
+        create_proj.path,
+        json=Project(project_id="p1", title="Seeded bases").model_dump(mode="json"),
+        headers={TOKEN_HEADER: TOKEN},
+    )
+    assert proj_resp.status_code == 200, proj_resp.text
+
+    op = _profile_operations(app)["create_camera_profile"]
+    derived_id = f"from-{based_on}"
+    resp = _post(
+        client,
+        op,
+        {
+            "profile_name": f"Wide {based_on}",
+            "based_on": based_on,
+            "overrides": {"field_of_view_mm": 8.0},
+        },
+        profile_id=derived_id,
+    )
+    assert resp.status_code == 200, resp.text
+    created = resp.json()
+    assert created["camera_id"] == derived_id
+    assert created["profile_name"] == f"Wide {based_on}"
+    assert created["version"] == 1
+    assert created["supersedes"] is None
+    assert created["camera_mode"] == expected_mode
+    assert created["storage_resolution"] == expected_res
+    assert created["fps"] == expected_fps
+    assert created["monochrome_night"] is expected_mono
+    assert created["field_of_view_mm"] == 8.0
+
+    # Also verify creating from a user-made profile inherits its overrides.
+    child = _post(
+        client,
+        op,
+        {
+            "profile_name": f"Child of {derived_id}",
+            "based_on": derived_id,
+            "overrides": {"sharpening": 1.25},
+        },
+        profile_id=f"child-{based_on}",
+    )
+    assert child.status_code == 200, child.text
+    child_data = child.json()
+    assert child_data["camera_id"] == f"child-{based_on}"
+    assert child_data["field_of_view_mm"] == 8.0
+    assert child_data["sharpening"] == 1.25
+    assert child_data["camera_mode"] == expected_mode
 
 
 @pytest.mark.parametrize("name", sorted(PROFILE_OPERATION_NAMES))
@@ -264,8 +383,8 @@ def test_profile_creation_api_and_cli_parity_is_derived_from_the_route_table(
     _store(cli_root)
 
     for name, op in entries.items():
-        body = _body(name, f"parity-{name}")
-        profile_id = _profile_key(name, body)
+        profile_id = f"parity-{name}"
+        body = _body(name, profile_id)
         api_response = _post(client, op, body, profile_id=profile_id)
         assert api_response.status_code == 200, f"API {op.key}: {api_response.text}"
 

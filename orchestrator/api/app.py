@@ -34,7 +34,6 @@ from orchestrator.adapters.freesound.models import (
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
-    CameraProfile,
     Episode,
     Location,
     PostProfile,
@@ -108,7 +107,7 @@ from orchestrator.service.audio_review import (
     with_brief_actor,
 )
 from orchestrator.service.dependencies import (
-    create_camera_profile,
+    create_camera_profile_from_base,
     create_episode,
     create_location,
     create_post_profile,
@@ -117,7 +116,7 @@ from orchestrator.service.dependencies import (
     draft_script,
     propose_shots,
     resume_invalidations,
-    revise_camera_profile,
+    revise_camera_profile_fields,
     revise_location,
     revise_script,
     revise_shot,
@@ -364,10 +363,12 @@ class OperationContext:
         if operation == "install_default_overlay_font":
             return install_default_overlay_font(self._store(data["project_id"]))
         if operation == "create_camera_profile":
-            profile = CameraProfile.model_validate(data["camera_profile"])
-            _require_path_match(data, "camera_id", profile.camera_id)
-            created = create_camera_profile(
-                self._store(data["project_id"]), profile,
+            created = create_camera_profile_from_base(
+                self._store(data["project_id"]),
+                data["camera_id"],
+                profile_name=data["profile_name"],
+                based_on=data.get("based_on", "dvr-2005"),
+                overrides=data.get("overrides", {}),
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
             return created.profile.model_dump(mode="json") | {"overlay_fit": created.overlay_fit}
@@ -577,16 +578,15 @@ class OperationContext:
             resumed = resume_invalidations(self._store(data["project_id"]))
             return {"resumed": list(resumed)}
         if operation == "revise_camera_profile":
-            camera_profile = CameraProfile.model_validate(data["camera_profile"])
-            _require_path_match(data, "camera_id", camera_profile.camera_id)
-            invalidated = revise_camera_profile(
+            invalidated = revise_camera_profile_fields(
                 self._store(data["project_id"]),
-                camera_profile,
+                data["camera_id"],
+                changes=data["changes"],
                 expected_version=data["expected_version"],
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
             return {
-                "camera_profile": camera_profile.model_dump(mode="json"),
+                "camera_profile": invalidated.camera_profile.model_dump(mode="json"),
                 "invalidated": list(invalidated),
                 "overlay_fit": invalidated.overlay_fit,
             }

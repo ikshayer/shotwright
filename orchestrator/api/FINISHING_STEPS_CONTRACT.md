@@ -98,13 +98,18 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 | Operation | Method and path | Body | Returns |
 |---|---|---|---|
 | `resume_invalidations` | `POST /projects/{project_id}/invalidations/resume` | `{}` (extra forbidden) | `{"resumed": [cascade_id, ...]}` |
-| `revise_camera_profile` | `POST /projects/{project_id}/camera-profiles/{camera_id}/revise` | `{camera_profile, expected_version}` (extra forbidden) | `{"camera_profile": ..., "invalidated": [shot_id, ...]}` |
+| `revise_camera_profile` | `POST /projects/{project_id}/camera-profiles/{camera_id}/revise` | `{changes, expected_version}` (extra forbidden; `changes` non-empty) | `{"camera_profile": ..., "invalidated": [shot_id, ...], "overlay_fit": ...}` |
 | `cancel_job` | `POST /projects/{project_id}/jobs/{job_id}/cancel` | `{}` (extra forbidden) | `{"job_id", "state", "cancellation_requested": true}` |
 | `force_recover_job` | `POST /projects/{project_id}/jobs/{job_id}/force-recover` | `{confirm_owner_stopped: true}` (extra forbidden) | `{"job_id", "state", "recovery_status", "receipts_replayed", "error_message"}` on recovery; `{"job_id", "state", "recovery_status": "recovery_failed", "receipts_replayed", "message"}` on recovery failure |
 
-- `revise_camera_profile` requires `camera_profile.camera_id` to equal the path (the
-  existing path-mismatch 400), and calls `service.dependencies.revise_camera_profile`,
-  which scans every episode itself.
+- `revise_camera_profile` identifies the profile from the path `camera_id`, refuses
+  server-managed keys (`camera_id`, `version`, `supersedes`, `schema_version`) in `changes`
+  (while allowing `profile_name`), checks `expected_version` against the head's mutation
+  token (409 on conflict) and merges `changes` onto the head profile (non-empty nested
+  JSON objects merge recursively, `{}` replaces the field with its model defaults (off for
+  the four top-level effect fields, on with defaults for an `analog_artifacts` group), and
+  arrays/scalars/`null` replace (`null` switches a group off)), computes `version`/`supersedes`, and calls
+  `service.dependencies.revise_camera_profile_fields`, which scans every episode itself.
 - `cancel_job` calls `JobRunner.cancel(project_id, job_id)` for any job kind. An unknown
   job is 404. A job already completed, failed or cancelled is returned unchanged with
   `cancellation_requested: false`. For a job pending or active in this runner, cancellation

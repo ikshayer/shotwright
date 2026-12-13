@@ -1008,9 +1008,10 @@ def _camera_world(world: World) -> CameraProfile:
 
 
 def _camera_request(before: CameraProfile, **overrides: Any) -> dict[str, Any]:
-    revised = before.model_copy(update={**before.next_version(), "field_of_view_mm": 16})
-    body: dict[str, Any] = {"camera_profile": revised.model_dump(mode="json"),
-                            "expected_version": 1}
+    body: dict[str, Any] = {
+        "changes": {"field_of_view_mm": 16},
+        "expected_version": before.version,
+    }
     body.update(overrides)
     return body
 
@@ -1026,18 +1027,41 @@ def test_r5_revise_camera_profile_invalidates_shots_across_episodes(
     assert set(body["invalidated"]) == {"hit1", "hit2"}
     assert body["camera_profile"]["camera_id"] == "cam1"
     assert body["camera_profile"]["version"] == 2
+    assert body["camera_profile"]["supersedes"] == 1
     assert world.store.load(CameraProfile, "cam1").field_of_view_mm == 16
     assert world.store.load(Shot, "hit2", episode_id="ep2").status is ShotStatus.STALE
     assert world.store.load(Shot, "miss", episode_id="ep2").status is ShotStatus.APPROVED
 
 
-def test_r5_revise_camera_profile_path_mismatch_is_400(client: TestClient,
-                                                        world: World) -> None:
+def test_r5_revise_camera_profile_missing_camera_is_404(
+    client: TestClient, world: World,
+) -> None:
     before = _camera_world(world)
     snapshot = tree_bytes(world.root)
     response = post(client, f"/projects/{PID}/camera-profiles/other/revise",
                     _camera_request(before))
-    assert response.status_code == 400, response.text
+    assert response.status_code == 404, response.text
+    assert tree_bytes(world.root) == snapshot
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    ["camera_id", "version", "supersedes", "schema_version"],
+)
+def test_r5_revise_camera_profile_refuses_server_managed_keys_in_changes(
+    client: TestClient, world: World, forbidden_key: str,
+) -> None:
+    before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
+    response = post(
+        client,
+        f"/projects/{PID}/camera-profiles/cam1/revise",
+        _camera_request(before, changes={forbidden_key: "other" if forbidden_key == "camera_id" else 2}),
+    )
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert forbidden_key in payload.get("message", ""), payload
     assert tree_bytes(world.root) == snapshot
 
 
@@ -1045,9 +1069,44 @@ def test_r5_revise_camera_profile_stale_expected_version_is_409(
     client: TestClient, world: World,
 ) -> None:
     before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
     response = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
                     _camera_request(before, expected_version=9))
     assert response.status_code == 409, response.text
+    assert tree_bytes(world.root) == snapshot
+
+
+def test_r5_revise_camera_profile_stale_expected_version_against_newer_head_is_409(
+    client: TestClient, world: World,
+) -> None:
+    before = _camera_world(world)
+    first = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={"sharpening": 0.5}))
+    assert first.status_code == 200, first.text
+    snapshot = tree_bytes(world.root)
+    stale = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={"sharpening": 1.0}, expected_version=1))
+    assert stale.status_code == 409, stale.text
+    assert stale.json().get("expected") == 1
+    assert stale.json().get("actual") == 2
+    assert tree_bytes(world.root) == snapshot
+
+
+def test_r5_revise_camera_profile_rejects_empty_changes_and_allows_rename(
+    client: TestClient, world: World,
+) -> None:
+    before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
+    empty = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={}))
+    assert empty.status_code == 422, empty.text
+    assert tree_bytes(world.root) == snapshot
+
+    renamed = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                   _camera_request(before, changes={"profile_name": "Hallway CCTV"}))
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["camera_profile"]["profile_name"] == "Hallway CCTV"
+    assert world.store.load(CameraProfile, "cam1").profile_name == "Hallway CCTV"
 
 
 def test_r5_revise_camera_profile_rejects_extra_fields(client: TestClient,

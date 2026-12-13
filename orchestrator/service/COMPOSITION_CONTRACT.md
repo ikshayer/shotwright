@@ -44,10 +44,11 @@ route at all to fail.
 
 **Binding:**
 
-1. Add `create_camera_profile` and `create_post_profile`, following `create_episode`
-   exactly: persist an agent-authored entity, creation not revision, entering the service
-   boundary under the command lock with no cascade, conflict rather than overwrite, and
-   URL/body identifier matching. Both reachable from HTTP **and** CLI (AT-10), and both
+1. Add `create_camera_profile` and `create_post_profile`, following `create_episode`:
+   persist a domain-validated entity, creation not revision, entering the service boundary
+   under the command lock with no cascade, conflict rather than overwrite (`create_camera_profile`
+   clones `based_on` and merges `overrides` with `camera_id` from the path; `create_post_profile`
+   checks URL/body identifier matching). Both reachable from HTTP **and** CLI (AT-10), and both
    must appear in the operation table and `orchestrator/api/CONTRACT.md`.
 2. **`create_project` materialises the named defaults into the project.** `Project` already
    carries `output_profile: "dvr-2005"`, and the PRD names that profile, so a text-only
@@ -123,8 +124,10 @@ Report it; do not build it. A pinned manifest is its own piece of work.
   `PostProfileSpec` composes from the project's named profile; and composition performs no
   writes.
 - Creation cases for both new operations mirror `create_episode`'s: creates, conflicts
-  rather than overwrites, identifier mismatch is 400, invalid payload is 422 from the
-  entity's own validators, API/CLI parity driven from the route table.
+  rather than overwrites, invalid payload is 422 from the entity's own validators,
+  API/CLI parity driven from the route table (with URL/body identifier mismatch 400 on
+  `create_post_profile`, and `camera_id` taken from the path and refused in `overrides` on
+  `create_camera_profile`).
 - One case must assert `create_project` materialised the defaults, and that a render can be
   composed on a freshly created project **without any profile authoring**.
 

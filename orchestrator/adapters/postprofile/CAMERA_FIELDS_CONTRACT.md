@@ -98,11 +98,13 @@ with every active field.
 
 ## R4 — Agent-facing descriptions
 
-`create_camera_profile` and `revise_camera_profile` (routes) describe each field: its
-type, range, neutral value and what it does. They state that every field is opt-in, that
-camera fields override a PostProfile stage of the same family, and that `analog_artifacts`
-is refused until the ntscrs stage exists. `measure_output` and `contact_sheet` let an agent
-check the result (perception step).
+`create_camera_profile` and `revise_camera_profile` (routes) describe the `based_on`/merge
+semantics, the post-only vs rebuild-triggering split, and point to the
+`shotwright://references/camera-profile-fields` MCP resource. That resource documents each
+field's type, range, neutral value and effect, states that every field is opt-in and
+overrides a PostProfile stage of the same family, and appends the live `CameraProfile`
+JSON schema. `measure_output` and `contact_sheet` let an agent check the result
+(perception step).
 
 ## Amendments from review and the real run (2026-11-22)
 

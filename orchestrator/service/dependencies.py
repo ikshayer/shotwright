@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from orchestrator.domain.base import LEGACY_SCHEMA_VERSION, ShotStatus, Versione
 from orchestrator.domain.entities import (
     ArtifactScheduleEntry,
     CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
+    CAMERA_PROFILE_SCHEMA_VERSION,
     CameraProfile,
     Episode,
     Location,
@@ -58,6 +60,62 @@ def _cascade_entity_payload(cls: type[VersionedEntity], payload: dict[str, Any])
     return cls.model_validate(payload, context=context)
 
 
+class CameraProfileRequestError(ValueError):
+    """Invalid CameraProfile creation override or partial revision patch."""
+
+
+_CAMERA_PROFILE_SERVER_MANAGED_KEYS = frozenset({
+    "camera_id",
+    "version",
+    "supersedes",
+    "schema_version",
+})
+
+
+def _deep_merge_json_objects(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Merge non-empty JSON objects recursively; empty objects, arrays, scalars, and null replace."""
+    merged = dict(base)
+    for key, value in patch.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict) and value:
+            merged[key] = _deep_merge_json_objects(existing, value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def merge_camera_profile_patch(
+    base: CameraProfile,
+    patch: Mapping[str, Any],
+    *,
+    allow_profile_name: bool,
+    fixed_fields: Mapping[str, Any] | None = None,
+) -> CameraProfile:
+    """Merge a partial field patch onto a base CameraProfile and validate the result.
+
+    Non-empty nested JSON objects merge recursively onto the base record; an empty
+    JSON object (``{}``) replaces the field with ``{}``, so it takes that model's
+    defaults (off for the four top-level effect fields, on with defaults for an
+    ``analog_artifacts`` group); arrays, scalars, and ``null`` replace the base
+    value (``null`` switches an ``analog_artifacts`` group off).
+    """
+    if not isinstance(patch, Mapping):
+        raise CameraProfileRequestError("patch must be a JSON object")
+    refused = set(_CAMERA_PROFILE_SERVER_MANAGED_KEYS)
+    if not allow_profile_name:
+        refused.add("profile_name")
+    forbidden_keys = sorted(str(key) for key in patch if key in refused)
+    if forbidden_keys:
+        names = ", ".join(forbidden_keys)
+        raise CameraProfileRequestError(
+            f"server-managed CameraProfile field(s) cannot be set in patch: {names}"
+        )
+    merged = _deep_merge_json_objects(base.model_dump(mode="json"), dict(patch))
+    if fixed_fields:
+        merged.update(fixed_fields)
+    return CameraProfile.model_validate(merged)
+
+
 class ShotProposalWriteFailure(RuntimeError):
     """A multi-Shot append failed after reporting the durable partial result."""
 
@@ -83,10 +141,17 @@ class CameraProfileRevisionResult(tuple):
     """The invalidated Shot ids (a plain tuple, as before) plus the overlay-fit assessment."""
 
     overlay_fit: dict[str, Any]
+    camera_profile: CameraProfile
 
-    def __new__(cls, shot_ids: Iterable[str], overlay_fit: dict[str, Any]):
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        overlay_fit: dict[str, Any],
+        camera_profile: CameraProfile,
+    ):
         result = super().__new__(cls, tuple(shot_ids))
         result.overlay_fit = overlay_fit
+        result.camera_profile = camera_profile
         return result
 
 
@@ -631,19 +696,62 @@ def revise_location(store: ProjectStore, revised: Location, *, expected_version:
         return _revise(store, revised, expected_version, store.episode_directories())
 
 
+def _revise_camera_profile_locked(
+    store: ProjectStore,
+    revised: CameraProfile,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileRevisionResult:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    # validate_revision checks a model_copy payload, but returns only the head and
+    # token. Revalidate into a typed instance before reading nested overlay fields.
+    revised = store.validate_entity_payload(revised)
+    overlay_fit = _camera_profile_overlay_fit(store, revised, ffmpeg_exe=ffmpeg_exe)
+    invalidated = _revise(store, revised, expected_version, store.episode_directories())
+    return CameraProfileRevisionResult(invalidated, overlay_fit, revised)
+
+
 def revise_camera_profile(
     store: ProjectStore, revised: CameraProfile, *, expected_version: int,
     ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileRevisionResult:
     with store.command():
+        return _revise_camera_profile_locked(
+            store, revised, expected_version=expected_version, ffmpeg_exe=ffmpeg_exe,
+        )
+
+
+def revise_camera_profile_fields(
+    store: ProjectStore,
+    camera_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileRevisionResult:
+    """Merge partial field changes onto the head CameraProfile after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise CameraProfileRequestError("changes must be a JSON object")
+    if not changes:
+        raise CameraProfileRequestError("changes must not be empty")
+    with store.command():
         _pending_error(store)
-        store.validate_revision(revised, expected_version=expected_version)
-        # validate_revision checks a model_copy payload, but returns only the head and
-        # token. Revalidate into a typed instance before reading nested overlay fields.
-        revised = store.validate_entity_payload(revised)
-        overlay_fit = _camera_profile_overlay_fit(store, revised, ffmpeg_exe=ffmpeg_exe)
-        invalidated = _revise(store, revised, expected_version, store.episode_directories())
-        return CameraProfileRevisionResult(invalidated, overlay_fit)
+        head, token = store.load_with_version(CameraProfile, camera_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"camera_profiles/{camera_id}", expected_version, token, head,
+            )
+        revised = merge_camera_profile_patch(
+            head,
+            changes,
+            allow_profile_name=True,
+            fixed_fields=head.next_version(),
+        )
+        return _revise_camera_profile_locked(
+            store, revised, expected_version=expected_version, ffmpeg_exe=ffmpeg_exe,
+        )
 
 
 def revise_shot(store: ProjectStore, revised: Shot, *, expected_version: int) -> Shot:
@@ -995,16 +1103,56 @@ def create_project(store: ProjectStore, project: Project) -> Project:
         return project
 
 
+def _create_camera_profile_locked(
+    store: ProjectStore,
+    profile: CameraProfile,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileCreationResult:
+    profile = store.validate_entity_payload(profile)
+    store.load(Project)
+    overlay_fit = _camera_profile_overlay_fit(store, profile, ffmpeg_exe=ffmpeg_exe)
+    store.create(profile)
+    return CameraProfileCreationResult(profile, overlay_fit)
+
+
 def create_camera_profile(
     store: ProjectStore, profile: CameraProfile, *, ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileCreationResult:
     """Persist a CameraProfile after checking any currently decidable overlay fits."""
     with store.command():
-        profile = store.validate_entity_payload(profile)
+        return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)
+
+
+def create_camera_profile_from_base(
+    store: ProjectStore,
+    camera_id: str,
+    *,
+    profile_name: str,
+    based_on: str = "dvr-2005",
+    overrides: Mapping[str, Any] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileCreationResult:
+    """Create a version-1 CameraProfile by cloning based_on and merging overrides."""
+    if not isinstance(profile_name, str) or not profile_name.strip():
+        raise CameraProfileRequestError("profile_name must be a non-empty string")
+    patch: Mapping[str, Any] = {} if overrides is None else overrides
+    with store.command():
         store.load(Project)
-        overlay_fit = _camera_profile_overlay_fit(store, profile, ffmpeg_exe=ffmpeg_exe)
-        store.create(profile)
-        return CameraProfileCreationResult(profile, overlay_fit)
+        base = store.load(CameraProfile, based_on)
+        profile = merge_camera_profile_patch(
+            base,
+            patch,
+            allow_profile_name=False,
+            fixed_fields={
+                "schema_version": CAMERA_PROFILE_SCHEMA_VERSION,
+                "camera_id": camera_id,
+                "profile_name": profile_name,
+                "version": 1,
+                "supersedes": None,
+            },
+        )
+        return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)
 
 
 def create_location(store: ProjectStore, location: Location) -> Location:

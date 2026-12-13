@@ -39,6 +39,7 @@ from orchestrator.adapters.postprofile.profile import (
     validate_profile,
 )
 from orchestrator.adapters.postprofile.runner import DegradeRequest, PostProfileAdapter
+from orchestrator.api.mcp import McpServer, RESOURCE_URI_PREFIX
 from orchestrator.api.routes import OPERATIONS
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
@@ -1009,16 +1010,74 @@ def test_degrade_with_every_field_active_is_byte_identical_and_follows_the_seed(
 # R4: agent-facing descriptions
 # ---------------------------------------------------------------------------------------
 
+def _camera_profile_fields_resource_text() -> str:
+    class _ForbiddenTransport:
+        def request(self, method: str, path: str, **kwargs):  # pragma: no cover
+            raise AssertionError(f"unexpected transport call: {method} {path}")
+
+    server = McpServer(_ForbiddenTransport())
+    response = server.handle({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/read",
+        "params": {"uri": RESOURCE_URI_PREFIX + "camera-profile-fields"},
+    })
+    assert response is not None and "result" in response
+    return response["result"]["contents"][0]["text"]
+
+
+def _assert_merge_rule_passages(
+    passages: list[str],
+    *,
+    checked_for_universal_claim: list[str] | None = None,
+    label: str,
+) -> None:
+    assert passages, f"{label} must state the {{}} merge rule"
+    assert any(
+        re.search(r"\bnull\b", passage)
+        and re.search(r"\banalog_artifacts\b|\bgroups?\b", passage)
+        for passage in passages
+    ), f"{label} merge rule must explain null with analog groups: {passages}"
+    for passage in checked_for_universal_claim or passages:
+        assert not re.search(
+            r"\balways\b[^.;!?\n]{0,40}(?<![-\w])neutral\b"
+            r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
+            passage,
+        ), f"{label} merge rule must not make a universal neutral claim: {passage}"
+
+
 @pytest.mark.parametrize("operation", ["create_camera_profile", "revise_camera_profile"])
 def test_camera_profile_operation_summaries_describe_the_nine_fields(operation):
     summary = next(op.summary for op in OPERATIONS if op.name == operation)
-    lowered = summary.lower()
-    assert re.search(r"opt[- ]in", lowered), "summary must say every field is opt-in"
-    assert "override" in lowered and "family" in lowered, "summary must say camera fields override a stage family"
+    assert RESOURCE_URI_PREFIX + "camera-profile-fields" in summary, (
+        f"{operation} summary must point to camera-profile-fields resource"
+    )
+    summary_lowered = summary.lower()
+    assert "resets a nested" not in summary_lowered
+    summary_merge = [s for s in re.split(r"(?<=[.!?])\s+", summary_lowered) if "{}" in s]
+    _assert_merge_rule_passages(summary_merge, label=f"{operation} summary")
+    assert "analog_artifacts" in summary_lowered
+
+    resource_text = _camera_profile_fields_resource_text()
+    schema_heading = "## CameraProfile JSON Schema"
+    assert schema_heading in resource_text, "CameraProfile JSON Schema heading missing"
+    markdown_part = resource_text.split(schema_heading, 1)[0]
+    lowered = markdown_part.lower()
+    assert re.search(r"opt[- ]in", lowered), "resource must say every field is opt-in"
+    assert "override" in lowered and "family" in lowered, "resource must say camera fields override a stage family"
     assert "ntscrs" in lowered and "analog_artifacts" in lowered
     assert "neutral" in lowered
+    assert "resetting that nested setting to its neutral default" not in lowered
+    assert "resets a nested" not in lowered
+    sections = [section for section in re.split(r"(?m)^##\s+", lowered) if "{}" in section]
+    merge_passages = [section for section in sections if "merge" in section] or sections
+    _assert_merge_rule_passages(
+        merge_passages,
+        checked_for_universal_claim=sections,
+        label="camera-profile-fields resource",
+    )
     for field in NINE_FIELDS:
-        assert field in summary, f"{operation} does not describe {field}"
+        assert field in markdown_part, f"camera-profile-fields resource does not describe {field}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -1610,8 +1669,12 @@ def test_decimation_pattern_matches_uniform_decimation_in_frame_count_durations_
 
 @pytest.mark.parametrize("operation", ["create_camera_profile", "revise_camera_profile"])
 def test_camera_profile_summaries_say_block_artifacts_can_hold_the_bitrate_below_target(operation):
-    summary = next(op.summary for op in OPERATIONS if op.name == operation).lower()
-    assert re.search(r"quanti[sz]er", summary), "summary must mention the quantiser floor"
-    assert "below" in summary, "summary must say the bitrate can fall below bitrate_kbps"
-    sentence = next((s for s in re.split(r"(?<=[.;])\s", summary) if re.search(r"quanti[sz]er", s)), "")
+    summary = next(op.summary for op in OPERATIONS if op.name == operation)
+    assert RESOURCE_URI_PREFIX + "camera-profile-fields" in summary, (
+        f"{operation} summary must point to camera-profile-fields resource"
+    )
+    resource_text = _camera_profile_fields_resource_text().lower()
+    assert re.search(r"quanti[sz]er", resource_text), "resource must mention the quantiser floor"
+    assert "below" in resource_text, "resource must say the bitrate can fall below bitrate_kbps"
+    sentence = next((s for s in re.split(r"(?<=[.;])\s", resource_text) if re.search(r"quanti[sz]er", s)), "")
     assert "block_artifacts" in sentence and "bitrate" in sentence, sentence
