@@ -20,7 +20,8 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
   shots; scene builds and renders; image, sound, speech and footage generation; prop meshes and
   surface materials; licensed asset
   sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
-  because they are derived from it.
+  because they are derived from it. Tools for a stage you have not set up (TRELLIS, Stable Audio, IndexTTS-2
+  and so on) stay hidden until `shotwright setup` makes it ready.
 - **Craft guidance it can read.** Five references are served as MCP resources under
   `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
   preview review. They draw on the filmmaking research in `spikes/32_filmmaking_knowledge`.
