@@ -1835,6 +1835,7 @@ def test_stable_audio_status_reports_missing_and_wrong_size_pins(
 
     settings = _isolated_settings(
         tmp_path,
+        binaries={"comfyui_root": tmp_path / "comfyui"},
         stable_audio={
             "enabled": True,
             "required_vram_gb": 6.0,
@@ -1844,6 +1845,9 @@ def test_stable_audio_status_reports_missing_and_wrong_size_pins(
             "text_encoder_path": enc_path,
         },
     )
+    embedded_python = settings.binaries.comfyui_root / "python_embeded" / "python.exe"
+    embedded_python.parent.mkdir(parents=True)
+    embedded_python.write_bytes(b"fixture embedded python")
 
     ready_row = next(
         row for row in setup_mod.get_setup_status(settings, repo_root=tmp_path)["stages"]

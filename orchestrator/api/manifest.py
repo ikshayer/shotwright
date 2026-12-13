@@ -29,6 +29,23 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         for operation in getattr(app.state, "operations", ())
         if getattr(operation, "creator_only", False)
     }
+    status_provider = getattr(app.state, "setup_status_provider", None)
+    if callable(status_provider):
+        setup_status = status_provider(settings)
+    else:
+        # Apps assembled outside create_app have no server settings source. Fail closed
+        # for stage-dependent tools while leaving stage-independent tools available.
+        setup_status = {"stages": []}
+    stage_rows = {
+        row.get("stage"): row
+        for row in setup_status.get("stages", [])
+        if isinstance(row, dict) and isinstance(row.get("stage"), str)
+    } if isinstance(setup_status, dict) else {}
+    operation_requirements = {
+        operation.name: tuple(getattr(operation, "requires_stages", ()))
+        for operation in getattr(app.state, "operations", ())
+    }
+    hidden_tools: dict[str, list[dict[str, str]]] = {}
     returns_images = {
         operation.name
         for operation in getattr(app.state, "operations", ())
@@ -42,6 +59,24 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         if not isinstance(route, APIRoute) or not route.include_in_schema:
             continue
         if route.name in creator_only and not agent_may_approve:
+            continue
+        blockers: list[dict[str, str]] = []
+        for stage_id in operation_requirements.get(route.name, ()):
+            row = stage_rows.get(stage_id)
+            if row is None:
+                blockers.append({
+                    "stage": stage_id,
+                    "status": "misconfigured",
+                    "reason": "setup status did not report this stage",
+                })
+            elif row.get("status") != "ready":
+                blockers.append({
+                    "stage": stage_id,
+                    "status": str(row.get("status", "misconfigured")),
+                    "reason": str(row.get("reason", "no readiness reason was reported")),
+                })
+        if blockers:
+            hidden_tools[route.name] = blockers
             continue
         path_item = paths.get(route.path, {})
         for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
@@ -111,10 +146,21 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                 },
                 "asynchronous": route.status_code == 202,
             }
+            requirements = operation_requirements.get(route.name, ())
+            if requirements:
+                # Internal metadata for the MCP adapter; tools_from_manifest does not
+                # expose it in the client's tool schema.
+                tool["requires_stages"] = list(requirements)
             if route.name in returns_images:
                 tool["returns_images"] = True
             tools.append(tool)
     # A body schema is a "$ref" into the generated components, so the components travel
     # with the manifest. Without them the references dangle and a tool definition cannot
     # be resolved into a callable shape by whoever reads it.
-    return {"tools": tools, "components": schema.get("components", {})}
+    return {
+        "tools": tools,
+        "components": schema.get("components", {}),
+        # Kept out of MCP tool definitions, but lets direct calls to a hidden tool
+        # explain the current blockers instead of misreporting it as unknown.
+        "hidden_tools": hidden_tools,
+    }

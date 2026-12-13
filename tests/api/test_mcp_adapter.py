@@ -23,9 +23,32 @@ from starlette.testclient import TestClient
 
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
+from orchestrator.api.app import create_app
 from orchestrator.platform.settings import Settings
 
 from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+
+
+def _all_ready_setup_status(settings: Settings) -> dict[str, Any]:
+    del settings
+    from orchestrator.platform.setup import STAGE_REGISTRY
+
+    return {
+        "stages": [
+            {"stage": spec.stage_id, "status": "ready", "reason": "test status override"}
+            for spec in STAGE_REGISTRY
+        ]
+    }
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    """Use the full tool surface in tests that exercise MCP schema behavior."""
+    return create_app(
+        settings=settings,
+        token=TOKEN,
+        setup_status_provider=_all_ready_setup_status,
+    )
 
 
 def _build_manifest(app: FastAPI) -> dict[str, Any]:

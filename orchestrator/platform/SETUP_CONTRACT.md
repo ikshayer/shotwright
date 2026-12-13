@@ -172,6 +172,14 @@ in MCP, and `shotwright setup-status` in CLI).
     `comfyui_root` exists without `python_embeded/python.exe` or valid `weights_dir`, an
     enabled optional stage lacks required sub-paths/reservations/credentials, or
     `stable_audio` paths are set while `enabled = false`).
+- **Stable Audio's ComfyUI prerequisite:** when `stable_audio.enabled = true`, the
+  `stable_audio` stage also checks the shared ComfyUI installation at
+  `binaries.comfyui_root` with `doctor.check_comfyui_install` (portable root plus
+  `python_embeded/python.exe`). It does not require the pinned image weights required by
+  the separate `comfyui` stage. A missing ComfyUI root reports `stable_audio` as
+  `missing`; an existing but invalid root, such as one without embedded Python, reports it
+  as `misconfigured`. Once that runtime check passes, the stage still requires its own
+  pinned Stable Audio weights and configured reservations before reporting `ready`.
 
 ## 6. MCP auto-start ownership (`orchestrator/api/mcp.py`)
 
@@ -219,6 +227,20 @@ reading on every probe:
   `"found"`, `"point"`, and `"skip"` without changing the registry shape or `[setup]` schema.
 - **Phase 3 (isolated envs & relocations):** updates `minimax_h3`, `qwen_review`,
   `indextts2`, `trellis`, and `matfuse` detection/installers out of `spikes/_work`.
-- **Phase 4 (tool gating):** filters `build_manifest` / MCP tool publication against
-  `get_setup_status` / `[setup].skipped_stages` / stage `enabled` flags so agents see only
-  ready stages.
+- **Phase 4 (implemented tool gating):** each `Operation` declares the setup stages it
+  cannot work without in `requires_stages: tuple[str, ...] = ()`. Stage ids are checked
+  against `STAGE_REGISTRY` when the operation table is imported; optional inputs or
+  effects do not make an operation require a stage.
+  - `create_app` injects one status provider into the app and its `setup_status` operation.
+    The default is `get_setup_status(settings)`; tests may inject a controlled provider.
+  - Each `build_manifest` call recomputes setup status from the server's settings and
+    publishes only operations whose declared stages are all `ready`. `/tool-manifest`
+    uses this filtered manifest. MCP `tools/list` fetches it fresh;
+    `capabilities.tools.listChanged` remains `false`, so a client sees newly ready tools
+    after reconnecting or listing again.
+  - The HTTP routes and CLI commands remain registered and available regardless of stage
+    status. Only manifest publication is gated.
+  - The manifest carries blocker status and reason for known hidden operations so
+    `tools/call` can return an `isError` tool result naming the tool and each blocking
+    stage, and directing the caller to `pipeline_setup_status` for enablement steps.
+    Genuinely unknown tool names remain JSON-RPC `-32602`.

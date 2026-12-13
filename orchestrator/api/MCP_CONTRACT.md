@@ -72,6 +72,9 @@ top-level `components`) keep their current meaning. Existing tests must still pa
   neither a tool, a CLI command nor part of the parity tests.
 - It is built **per request** from `app.routes`. Never cache it on `app.state`; see
   `CONTRACT.md` "The manifest is keyed on the route name and never reads a cached schema".
+- Each stage-gated tool includes an internal `requires_stages` list in the manifest. The
+  list is used by the MCP adapter to detect gated calls and is not exposed in the MCP tool
+  definition. Blocked operations appear in `hidden_tools` with their current blockers.
 - It is a read: it passes through the existing middleware (Host, Origin) and needs no
   token, like every other `GET`.
 
@@ -221,10 +224,10 @@ For each manifest tool, in manifest order:
 
 | Message | Response |
 |---|---|
-| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `serverInfo: {"name": "shotwright", "version": <package version>}` |
+| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `instructions` includes: tools for stages that are not ready are hidden; call `pipeline_setup_status` to see their status and how to enable them; `serverInfo: {"name": "shotwright", "version": <package version>}` |
 | any notification (no `id`) | `None` — including `notifications/initialized` and `notifications/cancelled`. An unexpected failure while handling one is written to stderr, never dropped. |
 | `ping` | `result: {}` |
-| `tools/list` | fetch `GET /tool-manifest` **fresh**, answer `{"tools": tools_from_manifest(...)}`, and keep that manifest for routing calls. No pagination. |
+| `tools/list` | fetch `GET /tool-manifest` **fresh**, answer `{"tools": tools_from_manifest(...)}` using only its ready-stage `tools` array, and keep that manifest for routing calls. Hidden blocker metadata is not published as MCP tools. No pagination. |
 | `tools/call` | see below |
 | any other method | error `-32601` |
 | not an object / no `jsonrpc: "2.0"` / no string `method` | error `-32600`, `id` echoed when it is a string or integer, else `null` |
@@ -238,8 +241,19 @@ an empty list would look like a server with no tools.
 
 **`tools/call`.** If no manifest is held yet, fetch one first, as `tools/list` does.
 
-- A name that is not a published tool (not prefixed, unknown, or an excluded upload
-  operation) is JSON-RPC error `-32602`.
+- If the cached manifest contains a callable tool with non-empty `requires_stages`, or its
+  `hidden_tools` metadata identifies the requested operation, refresh `GET /tool-manifest`
+  before deciding whether to dispatch. This refresh evaluates the server's current setup
+  status. If the refresh still hides the operation, return a **tool error** (`isError: true`)
+  naming the tool and each blocking stage, status and reason, and tell the caller to run
+  `pipeline_setup_status`. If the stage is ready now, dispatch using the refreshed tool
+  definition, even if the last `tools/list` hid it. A call that had to fetch its first
+  manifest already has a current status snapshot and does not immediately fetch it again.
+- Operations without required stages use their cached tool definition without a readiness
+  refresh. Thus a cached `tools/list` does not trigger another setup-status evaluation for
+  an ungated call.
+- A name that is neither a published tool nor known hidden (not prefixed, genuinely
+  unknown, or an excluded upload operation) remains JSON-RPC error `-32602`.
 - `arguments` absent or `null` means `{}`; any other non-object is `-32602`. (`null` is
   accepted deliberately, for interoperability with clients that send it for no-argument
   tools.)

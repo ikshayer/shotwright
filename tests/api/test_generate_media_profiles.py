@@ -28,6 +28,7 @@ from orchestrator.platform.settings import Settings
 from orchestrator.service.runner import AdapterKind, AdapterRequest
 from orchestrator.store.json_store import ProjectStore
 from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+from tests.api.test_mcp_adapter import _all_ready_setup_status
 
 PATH = "/projects/p1/media/generate"
 DEGRADE_SEED = 777
@@ -72,7 +73,10 @@ def build_env(tmp_path: Path, **image_models: Any) -> Iterator[Env]:
     settings = Settings.model_validate({
         "project_root": parent, "image_models": {"weights_dir": weights, **image_models}})
     runner = CaptureRunner()
-    app = create_app(settings=settings, token=TOKEN, job_runner=runner)
+    app = create_app(
+        settings=settings, token=TOKEN, job_runner=runner,
+        setup_status_provider=_all_ready_setup_status,
+    )
     store = ProjectStore(ProjectRoot(parent / "p1"))
     store.save(Project(project_id="p1", title="A4"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),

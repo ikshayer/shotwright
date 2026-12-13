@@ -21,6 +21,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore
 from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, operations
+from tests.api.test_mcp_adapter import _all_ready_setup_status
 from tests.api.test_parity import _manifest
 
 
@@ -55,7 +56,10 @@ def tts_api(tmp_path: Path):
         "indextts2": {"enabled": True, **INDEX_RESERVATIONS},
     })
     runner = CaptureRunner()
-    app = create_app(settings=settings, token=TOKEN, job_runner=runner)
+    app = create_app(
+        settings=settings, token=TOKEN, job_runner=runner,
+        setup_status_provider=_all_ready_setup_status,
+    )
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
     store.save(Project(project_id="p1", title="TTS contract"), expected_version=0)

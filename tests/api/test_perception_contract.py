@@ -36,6 +36,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageStat
 
 from orchestrator.api import cli as cli_module
+from orchestrator.api.app import create_app
 from orchestrator.api import mcp
 from orchestrator.domain.entities import (
     Asset,
@@ -53,8 +54,8 @@ from orchestrator.platform.settings import Settings
 from orchestrator.service import perception
 from orchestrator.store.json_store import ProjectStore
 
-from .conftest import TOKEN, TOKEN_HEADER
-from .test_mcp_adapter import AppTransport, _rpc, _tool_result
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+from .test_mcp_adapter import AppTransport, _all_ready_setup_status, _rpc, _tool_result
 
 PID = "p1"
 EP = "ep1"
@@ -98,6 +99,13 @@ class World:
     @property
     def root(self) -> Path:
         return self.settings.project_root
+
+
+@pytest.fixture
+def app(settings: Settings):
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
 
 
 @pytest.fixture

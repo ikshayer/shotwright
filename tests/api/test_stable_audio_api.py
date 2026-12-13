@@ -38,6 +38,7 @@ from tests.adapters.comfyui.test_stable_audio_contract import (
     audio_harness,  # noqa: F401  (fixture)
 )
 from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, operations
+from tests.api.test_mcp_adapter import _all_ready_setup_status
 from tests.api.test_parity import _cli, _manifest, _runner_and_command
 
 INSPECT_PATH = "/models/stable-audio"
@@ -79,7 +80,10 @@ def capture_api(tmp_path: Path):
         parent = tmp_path / "projects"
         (parent / "p1").mkdir(parents=True, exist_ok=True)
         runner = CaptureRunner()
-        app = create_app(settings=settings, token=TOKEN, job_runner=runner)
+        app = create_app(
+            settings=settings, token=TOKEN, job_runner=runner,
+            setup_status_provider=_all_ready_setup_status,
+        )
         root = ProjectRoot(parent / "p1")
         store = ProjectStore(root)
         store.save(Project(project_id="p1", title="Stable Audio contract"), expected_version=0)

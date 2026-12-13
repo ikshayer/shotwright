@@ -10,7 +10,7 @@ import html
 import math
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -243,8 +243,12 @@ class OperationContext:
         job_runner: JobRunner | None = None,
         actor: Literal["creator", "agent"] = "agent",
         instance_id: str | None = None,
+        setup_status_provider: Callable[[Settings], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
+        self.setup_status_provider = (
+            get_setup_status if setup_status_provider is None else setup_status_provider
+        )
         self.root = root
         self.actor = actor
         self.instance_id = instance_id
@@ -330,7 +334,7 @@ class OperationContext:
         if operation == "doctor":
             return run_doctor(self.settings, deep=data.get("deep", False))
         if operation == "setup_status":
-            return get_setup_status(self.settings)
+            return self.setup_status_provider(self.settings)
         if operation == "generate_episode_sound":
             store = self._store(data["project_id"])
             store.load(Project)
@@ -1530,6 +1534,7 @@ def create_app(
     job_queues: dict[str, JobQueue] | None = None,
     job_runner: JobRunner | None = None,
     instance_id: str | None = None,
+    setup_status_provider: Callable[[Settings], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Create an app; invalid/non-loopback settings fail immediately at startup."""
     configured = settings
@@ -1547,9 +1552,14 @@ def create_app(
             queue_for=runtime, adapters=runtime.registry,
         )
     runner = job_runner
+    status_provider = (
+        get_setup_status if setup_status_provider is None else setup_status_provider
+    )
+    if not callable(status_provider):
+        raise TypeError("setup_status_provider must be callable")
     context = OperationContext(
         configured, root, job_queues=job_queues, job_runner=runner, actor="agent",
-        instance_id=instance_id,
+        instance_id=instance_id, setup_status_provider=status_provider,
     )
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -1574,6 +1584,7 @@ def create_app(
     app.state.instance_id = instance_id
     app.state.context = context
     app.state.operations = OPERATIONS
+    app.state.setup_status_provider = status_provider
 
     # All three checks live in one middleware so their order is explicit in the code
     # rather than implied by registration order, which Starlette inverts.

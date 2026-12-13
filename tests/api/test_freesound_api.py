@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
+from orchestrator.api.app import create_app
 from orchestrator.domain.entities import Asset, Project
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -36,7 +37,7 @@ from tests.adapters.freesound._support import (
 )
 
 from .conftest import TOKEN, TOKEN_HEADER, operations
-from .test_mcp_adapter import AppTransport, _rpc
+from .test_mcp_adapter import AppTransport, _all_ready_setup_status, _rpc
 from .test_parity import _cli, _command_names
 
 SEARCH = "search_freesound"
@@ -46,6 +47,13 @@ ACQUIRE = "acquire_freesound_sound"
 @pytest.fixture
 def settings(project_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     return make_env(tmp_path, monkeypatch).settings
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
 
 
 def _op(app: FastAPI, name: str):

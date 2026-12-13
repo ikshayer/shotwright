@@ -1313,6 +1313,26 @@ def _status_stable_audio(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "skipped", "Stable Audio is disabled (optional stage).",
             next_step="Download pinned Stable Audio weights and configure [stable_audio].",
         )
+    comfyui_install = doctor.check_comfyui_install(settings.binaries.comfyui_root)
+    if comfyui_install["status"] != "ok":
+        install_status = (
+            "missing"
+            if not settings.binaries.comfyui_root.exists()
+            else "misconfigured"
+        )
+        if install_status == "missing":
+            next_step = (
+                "Install ComfyUI 0.44.0 with embedded Python under "
+                "binaries.comfyui_root, or configure that setting to the install root."
+            )
+        else:
+            next_step = (
+                "Fix binaries.comfyui_root so it points to a ComfyUI portable root "
+                "containing python_embeded/python.exe."
+            )
+        return _stage_status(
+            spec, install_status, comfyui_install["message"], next_step=next_step,
+        )
     check = doctor.check_stable_audio(settings)
     if check["status"] == "ok":
         return _stage_status(spec, "ready", check["message"], next_step="None.")

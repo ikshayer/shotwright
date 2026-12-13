@@ -1,8 +1,20 @@
 """Registry/security H3 checks authored independently from the contract."""
 import pytest
+from fastapi import FastAPI
 
-from .conftest import operations
+from orchestrator.api.app import create_app
+from orchestrator.platform.settings import Settings
+
+from .conftest import TOKEN, operations
+from .test_mcp_adapter import _all_ready_setup_status
 from .test_parity import _cli, _command_names, _manifest, _runner_and_command
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
 
 BASE = '/projects/p1/episodes/ep1/shots/s1/h3-candidates'
 EXPECTED = {'generate_h3_candidate', 'list_h3_candidates',

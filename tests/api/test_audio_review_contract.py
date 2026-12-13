@@ -76,6 +76,7 @@ from orchestrator.store.json_store import ProjectStore
 from tests.adapters.qwen.test_managed_contract import ManagedFakeBackend, failure
 
 from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, find_key
+from .test_mcp_adapter import _all_ready_setup_status
 
 # orchestrator.api re-exports the CLI as `app`, shadowing the module attribute.
 app_module = importlib.import_module("orchestrator.api.app")
@@ -254,7 +255,9 @@ class Env:
         self.store.save(Episode(episode_id=EP, project_id=PID, number=1, duration_target_sec=30),
                         expected_version=0)
         self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=4))
-        self.app = create_app(self.settings, TOKEN)
+        self.app = create_app(
+            self.settings, TOKEN, setup_status_provider=_all_ready_setup_status,
+        )
         self.client = TestClient(self.app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
         self.client.__enter__()
         self.runner: JobRunner = self.app.state.context.job_runner

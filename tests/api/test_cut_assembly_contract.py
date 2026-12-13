@@ -42,12 +42,14 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.api.app import create_app
 from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import derive_postprofile_spec_for_shot, postprofile_spec_sha256
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
 
-from .conftest import TOKEN, TOKEN_HEADER, make_app
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app
+from .test_mcp_adapter import _all_ready_setup_status
 
 PID = "p1"
 EP = "ep1"
@@ -822,11 +824,20 @@ def test_assemble_cut_is_an_async_adapter_operation() -> None:
     assert "assemble_cut" in ASYNC_ADAPTER_OPERATIONS
 
 
+@pytest.fixture
+def all_ready_client(settings: Settings) -> Iterator[TestClient]:
+    app = create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
+    with TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False) as client:
+        yield client
+
+
 def test_assemble_cut_is_in_the_manifest_without_the_creator_setting(
-    client: TestClient,
+    all_ready_client: TestClient,
 ) -> None:
     """Not creator-only: it is discoverable with ``agent_may_approve`` off."""
-    response = client.get("/tool-manifest")
+    response = all_ready_client.get("/tool-manifest")
     assert response.status_code == 200
     tools = {tool["name"]: tool for tool in response.json()["tools"]}
     assert "assemble_cut" in tools

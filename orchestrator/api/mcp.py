@@ -294,6 +294,31 @@ def _callable_tools(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [tool for tool in manifest["tools"] if tool["http"].get("body") != "multipart"]
 
 
+def _find_tool(manifest: dict[str, Any], name: str) -> dict[str, Any] | None:
+    return next(
+        (item for item in _callable_tools(manifest) if TOOL_PREFIX + item["name"] == name),
+        None,
+    )
+
+
+def _hidden_tool_error(name: str, hidden: Any) -> dict[str, Any] | None:
+    if not isinstance(hidden, list) or not hidden:
+        return None
+    blockers = "; ".join(
+        f"{row.get('stage', 'unknown stage')} is "
+        f"{row.get('status', 'misconfigured')}: "
+        f"{row.get('reason', 'no readiness reason was reported')}"
+        for row in hidden if isinstance(row, dict)
+    )
+    if not blockers:
+        return None
+    return _tool_error(
+        f"Tool {name!r} is hidden because its required stage(s) are not ready: "
+        f"{blockers}. Run pipeline_setup_status to see the current status "
+        "and how to enable each stage."
+    )
+
+
 def _require_routable(tool: Any) -> None:
     """Fail discovery, rather than the later call, when a tool cannot be routed."""
     http = tool.get("http") if isinstance(tool, dict) else None
@@ -312,6 +337,14 @@ def _require_routable(tool: Any) -> None:
         raise ValueError(
             f"manifest tool {name!r} lacks a name or a complete http routing block "
             "(method, path, path_params, query_params, body)"
+        )
+    if "requires_stages" in tool and (
+        not isinstance(tool["requires_stages"], list)
+        or any(not isinstance(stage, str) for stage in tool["requires_stages"])
+    ):
+        raise ValueError(
+            f"manifest tool {tool['name']!r} has invalid requires_stages metadata "
+            "(expected a list of stage names)"
         )
 
 
@@ -455,7 +488,9 @@ class McpServer:
                     "preview, take or edit. "
                     "Read camera-profile-fields before creating or revising a CameraProfile. "
                     "Read script-fields before drafting or revising a Script, and shot-fields "
-                    "before proposing or revising a Shot."
+                    "before proposing or revising a Shot. "
+                    "Tools for stages that are not ready are hidden; call "
+                    "pipeline_setup_status to see their status and how to enable them."
                 ),
             }
         if method == "ping":
@@ -555,14 +590,40 @@ class McpServer:
             arguments = {}
         if not isinstance(arguments, dict):
             raise _RpcError(_INVALID_PARAMS, "'arguments' must be an object")
-        if self._manifest is None:
+        manifest_fetched_for_call = self._manifest is None
+        if manifest_fetched_for_call:
             self._refresh_manifest()
         assert self._manifest is not None
-        tool = next(
-            (item for item in _callable_tools(self._manifest) if TOOL_PREFIX + item["name"] == name),
-            None,
+        operation_name = name[len(TOOL_PREFIX):] if name.startswith(TOOL_PREFIX) else None
+        tool = _find_tool(self._manifest, name)
+        hidden_tools = self._manifest.get("hidden_tools", {})
+        hidden = (
+            hidden_tools.get(operation_name)
+            if operation_name is not None and isinstance(hidden_tools, dict)
+            else None
         )
+        requirements = tool.get("requires_stages") if tool is not None else None
+        stage_gated = (
+            isinstance(requirements, list) and bool(requirements)
+        ) or (isinstance(hidden, list) and bool(hidden))
+
+        # A discovery manifest is a snapshot. Refresh only operations identified as
+        # stage-gated, so a cached list can neither dispatch an operation whose stage has
+        # become unavailable nor keep blocking one whose stage has become ready.
+        if stage_gated and not manifest_fetched_for_call:
+            self._refresh_manifest()
+            assert self._manifest is not None
+            tool = _find_tool(self._manifest, name)
+            hidden_tools = self._manifest.get("hidden_tools", {})
+            hidden = (
+                hidden_tools.get(operation_name)
+                if operation_name is not None and isinstance(hidden_tools, dict)
+                else None
+            )
         if tool is None:
+            hidden_error = _hidden_tool_error(name, hidden)
+            if hidden_error is not None:
+                return hidden_error
             raise _RpcError(_INVALID_PARAMS, f"unknown tool: {name}")
         try:
             method, path, query, body = _route(tool["http"], arguments)

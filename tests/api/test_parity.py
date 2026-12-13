@@ -13,10 +13,35 @@ import importlib
 import re
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from .conftest import TOKEN, TOKEN_HEADER, Op, operations
+
+
+def _all_ready_setup_status(settings: Any) -> dict[str, Any]:
+    del settings
+    from orchestrator.platform.setup import STAGE_REGISTRY
+
+    return {
+        "stages": [
+            {"stage": spec.stage_id, "status": "ready", "reason": "test status override"}
+            for spec in STAGE_REGISTRY
+        ]
+    }
+
+
+@pytest.fixture
+def app(settings: Any) -> FastAPI:
+    """Keep parity assertions over the full route table independent of machine setup."""
+    module = importlib.import_module("orchestrator.api.app")
+    return module.create_app(
+        settings=settings,
+        token=TOKEN,
+        setup_status_provider=_all_ready_setup_status,
+    )
+
 
 # Contract operation tables, every row. A sanity check that the route table is complete
 # against the contracts; the parity tests themselves iterate the route table, not this.
