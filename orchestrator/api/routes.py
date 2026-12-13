@@ -30,7 +30,6 @@ from orchestrator.domain.entities import (
     Project,
     Reference,
     ReviewTargetKind,
-    RubricScores,
     Script,
     Shot,
     ShotOutputKind,
@@ -215,10 +214,6 @@ class ShotProposal(BaseModel):
     shots: list[Shot]
 
 
-class RubricRequest(BaseModel):
-    scores: RubricScores
-
-
 class ReviewRecording(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -228,8 +223,6 @@ class ReviewRecording(BaseModel):
     episode_id: str | None = None
     approval_state: Literal["approved", "rejected"]
     comment: str = ""
-    rubric_scores: list[RubricScores] = Field(default_factory=list)
-    waiver_text: str | None = None
 
 
 class ReviewListQuery(BaseModel):
@@ -431,19 +424,6 @@ class AudioReviewListQuery(BaseModel):
         return self
 
 
-class RubricEvaluationEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    index: int = Field(ge=0, strict=True)
-    scores: RubricScores
-
-
-class RubricEvaluationRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    scores: list[RubricEvaluationEntry]
-
-
 class ProjectExportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -630,8 +610,7 @@ OPERATIONS = (
     Operation("apply_performance_edit", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/edit", "Widen a take's own pauses, add procedural breaths, a gain contour and a false start on the CPU, leaving speech samples bit-identical; the result is a new voice Asset with the source take's rights", True, "service.perfedit", PerformanceEditBody, _call("apply_performance_edit")),
     Operation("report_jobs", "GET", "/projects/{project_id}/jobs", "List every job record in the project, sorted by job_id, with its state (no filtering). Poll this after an asynchronous tool answers 202 with a job_id.", False, "jobs.queue", None, _call("report_jobs")),
     Operation("apply_typed_feedback", "POST", "/projects/{project_id}/feedback", "Not implemented yet: always answers 501 missing_adapter. Do not call it; revise the script, shot or location directly instead.", True, "service.apply_typed_feedback", OpenRequest, _call("apply_typed_feedback")),
-    Operation("score_rubric", "POST", "/projects/{project_id}/rubric/score", "Score one sample against the five yes/no realism criteria and report whether it passes; nothing is stored. payload {scores: {mount_inferable, plausible_place, no_unmotivated_movement, stable_light_and_geometry, integrated_anomaly}}, all booleans. passed is true when at least 4 of 5 hold and no_unmotivated_movement is one of them.", True, "domain.entities.RubricScores", RubricRequest, _call("score_rubric")),
-    Operation("record_review", "POST", "/projects/{project_id}/reviews", "Record an immutable creator or agent opinion about an existing target version. Send target_kind, target_id, target_version, optional episode_id, approval_state, comment, rubric_scores and waiver_text; the target version must already exist. Returns the dated Review and never changes approval state.", True, "service.approval.record_review", ReviewRecording, _call("record_review")),
+    Operation("record_review", "POST", "/projects/{project_id}/reviews", "Record an immutable creator or agent opinion about an existing target version. Send target_kind, target_id, target_version, optional episode_id, approval_state and comment; the target version must already exist. Returns the dated Review and never changes approval state.", True, "service.approval.record_review", ReviewRecording, _call("record_review")),
     Operation("list_reviews", "GET", "/projects/{project_id}/reviews", "List dated Reviews in a project, including legacy unscoped records. Query target_kind, target_id and episode_id as exact-match filters; the project must exist. Returns matching Review records in creation order.", False, "store", ReviewListQuery, _call("list_reviews")),
     Operation("approve_framing", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/framing/approve", "Creator-only: approve pending framing for a Shot after its preview exists. Send expected_version and optional review_id/comment; framing must be pending and have a current preview. Without review_id, an approving Review is recorded first. Returns the updated Shot. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_framing", ApprovalRequest, _call("approve_framing"), creator_only=True),
     Operation("approve_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/approve", "Creator-only: approve a Shot after its dependencies are current and framing is approved or not required. Send expected_version and optional review_id/comment; the Shot and its exact Review must exist. Without review_id, an approving Review is recorded first. Returns the updated Shot. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_shot", ApprovalRequest, _call("approve_shot"), creator_only=True),
@@ -644,11 +623,9 @@ OPERATIONS = (
     Operation("list_shot_outputs", "GET", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs", "List verified output receipts for a Shot across its versions. Query optional record_version and kind filters; the Episode must exist. Returns matching ShotOutput records in append order.", False, "store", ShotOutputsQuery, _call("list_shot_outputs")),
     Operation("list_cuts", "GET", "/projects/{project_id}/episodes/{episode_id}/cuts", "List verified rendered cut receipts for an Episode. The Episode must exist. Returns its EpisodeOutput records in append order.", False, "store", None, _call("list_cuts")),
     Operation("inspect_output", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/frame", "Inspect one hash-verified output frame. Query at_sec (finite and non-negative; images ignore it); the output id must exist in the Episode. Preview, still, generated images, masters, degraded videos, generated videos and cuts return a PNG; scene outputs require render_preview.", False, "service.inspect.inspect_output", InspectOutputQuery, _call("inspect_output")),
-    Operation("contact_sheet", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/contact-sheet", "Return a labelled PNG contact sheet from a hash-verified video output. Send frames (2–16), optional ascending times (2–16 seconds values), and mode=frames or difference; the output receipt must exist and identify a supported video. For rubric review, first call rubric_sample, then pass its sample times here (or inspect_output for each sample); evaluate with evaluate_rubric and record the opinion with record_review.", False, "service.perception.contact_sheet", ContactSheetQuery, _call("contact_sheet")),
-    Operation("rubric_sample", "GET", "/projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-sample", "Return the deterministic FR-22 sample plan for one verified cut, using its pinned Timeline and Shot versions where available. The cut must exist in list_cuts. Use contact_sheet with the returned times (or inspect_output per sample), submit scores to evaluate_rubric, then record the result with record_review.", False, "service.perception.rubric_sample", None, _call("rubric_sample")),
-    Operation("evaluate_rubric", "POST", "/projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-evaluate", "Evaluate one RubricScores object for every index in rubric_sample's plan; extra fields are forbidden and missing or extra indices answer 422. The verified cut must still exist. Returns the pass verdict and per-sample results without storing them; record the outcome with record_review (target_kind=episode_cut, rubric_scores, and creator waiver_text for a failing cut).", True, "service.perception.evaluate_rubric", RubricEvaluationRequest, _call("evaluate_rubric")),
-    Operation("measure_output", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics", "Measure a hash-verified output's container, sampled luma and flicker, saturation, edge energy, active image area, scene changes, and audio loudness (LUFS), range and true peak, or image luma metrics. Send samples (1–60) for video; the output receipt must exist. Returns the metrics. For rubric review, use rubric_sample, then contact_sheet or inspect_output, evaluate_rubric and record_review.", False, "service.perception.measure_output", OutputMetricsQuery, _call("measure_output")),
-    Operation("measure_asset", "GET", "/projects/{project_id}/assets/{asset_id}/metrics", "Measure loudness (LUFS), loudness range, true peak and silence intervals for a registered local audio Asset after verifying its checksum. The Asset must be an audio or voice type with a supported local file. Returns container and audio metrics; use them with rubric_sample, contact_sheet or inspect_output, evaluate_rubric and record_review when reviewing a cut.", False, "service.perception.measure_asset", None, _call("measure_asset")),
+    Operation("contact_sheet", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/contact-sheet", "Return a labelled PNG contact sheet from a hash-verified video output. Send frames (2–16), optional ascending times (2–16 seconds values), and mode=frames or difference; the output receipt must exist and identify a supported video. Use with inspect_output to inspect specific times, and record the opinion with record_review.", False, "service.perception.contact_sheet", ContactSheetQuery, _call("contact_sheet")),
+    Operation("measure_output", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics", "Measure a hash-verified output's container, sampled luma and flicker, saturation, edge energy, active image area, scene changes, and audio loudness (LUFS), range and true peak, or image luma metrics. Send samples (1–60) for video; the output receipt must exist. Returns the metrics; use them alongside contact_sheet or inspect_output before recording an opinion with record_review.", False, "service.perception.measure_output", OutputMetricsQuery, _call("measure_output")),
+    Operation("measure_asset", "GET", "/projects/{project_id}/assets/{asset_id}/metrics", "Measure loudness (LUFS), loudness range, true peak and silence intervals for a registered local audio Asset after verifying its checksum. The Asset must be an audio or voice type with a supported local file. Returns container and audio metrics; use them alongside contact_sheet or inspect_output and record_review when reviewing a cut.", False, "service.perception.measure_asset", None, _call("measure_asset")),
     Operation("review_audio", "POST", "/projects/{project_id}/audio-reviews", "After measure_asset or measure_output for the numbers, submit a required intent brief for advisory Qwen audio or joint audio/video review. The request is validated and then queued behind GPU work under the production lease; it takes minutes (about 2 minutes for 8 seconds, about 5 minutes for 35 seconds). Wait for the job, then call get_audio_review and form your own opinion with record_review. The result is unverified model output and never an approval.", True, "service.audio_review", AudioReviewRequest, _call("review_audio")),
     Operation("get_audio_review", "GET", "/projects/{project_id}/audio-reviews/{audio_review_id}", "After measure_asset or measure_output for numbers, submit review_audio with an intent brief and wait for its GPU queued job (about 2 minutes for 8 seconds or 5 minutes for 35 seconds). Read this bounded report, check its unverified responses against the measurements and your own listening, then record your own record_review opinion. It never approves a target.", False, "service.audio_review", None, _call("get_audio_review")),
     Operation("list_audio_reviews", "GET", "/projects/{project_id}/audio-reviews", "After measure_asset or measure_output for numbers, submit review_audio with an intent brief and wait for its job, which queues behind GPU work and takes minutes (about 2 minutes for 8 seconds or 5 minutes for 35 seconds). List reports newest first, optionally filter by target_kind=output or asset and target_id (target_id requires target_kind), then use get_audio_review to check unverified responses against the measurements and your own listening before recording your own record_review opinion. It never approves a target.", False, "service.audio_review", AudioReviewListQuery, _call("list_audio_reviews")),

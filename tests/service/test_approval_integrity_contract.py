@@ -34,7 +34,6 @@ from orchestrator.domain.entities import (
     Project,
     Review,
     ReviewTargetKind,
-    RubricScores,
     Shot,
     ShotOutput,
     ShotOutputKind,
@@ -600,23 +599,6 @@ def test_r3_defaults_are_a_uuid4_hex_id_and_a_utc_timestamp(store: ProjectStore)
     assert review.created_at.tzinfo is not None
     assert before <= review.created_at <= after
     assert _record(store).review_id != review.review_id
-
-
-def test_r3_passes_rubric_scores_and_waiver_text_through(store: ProjectStore) -> None:
-    add_episode(store)
-    shot_in_review(store)
-    scores = [
-        RubricScores(mount_inferable=True, plausible_place=True, no_unmotivated_movement=True,
-                     stable_light_and_geometry=False, integrated_anomaly=True),
-        RubricScores(mount_inferable=False, plausible_place=True, no_unmotivated_movement=False,
-                     stable_light_and_geometry=True, integrated_anomaly=True),
-    ]
-    review = _record(store, waiver_text="accepted despite flicker", review_id="w",
-                     rubric_scores=scores)
-    stored = store.load(Review, "w")
-    assert stored.waiver_text == "accepted despite flicker"
-    assert stored.rubric_scores == scores
-    assert review.rubric_scores == scores
 
 
 def test_r3_agent_actor_is_recorded_even_while_agents_may_not_approve(

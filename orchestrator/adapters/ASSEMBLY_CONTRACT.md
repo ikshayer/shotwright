@@ -74,7 +74,7 @@ to either.
 
 ## Out of scope
 
-Retention or deletion of the frame intermediates, the rubric scorer, animation and FR-20
+Retention or deletion of the frame intermediates, animation and FR-20
 (another agent owns those files), any new API operation, and the texture-projection work.
 
 ## Test rules

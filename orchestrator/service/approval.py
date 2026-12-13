@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -16,7 +15,6 @@ from orchestrator.domain.entities import (
     Location,
     Review,
     ReviewTargetKind,
-    RubricScores,
     Shot,
     ShotOutputKind,
     StyleBible,
@@ -90,8 +88,6 @@ def record_review(
     actor: Literal["creator", "agent"],
     approval_state: ShotStatus,
     comment: str = "",
-    rubric_scores: Sequence[RubricScores] = (),
-    waiver_text: str | None = None,
     review_id: str | None = None,
     now: datetime | None = None,
 ) -> Review:
@@ -107,8 +103,6 @@ def record_review(
             created_at=now if now is not None else datetime.now(timezone.utc),
             comment=comment,
             approval_state=approval_state,
-            rubric_scores=list(rubric_scores),
-            waiver_text=waiver_text,
         )
 
         def missing_target() -> JobError:

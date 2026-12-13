@@ -107,7 +107,6 @@ def record_review(
     store: ProjectStore, *, target_kind: ReviewTargetKind, target_id: str,
     target_version: int, episode_id: str | None, actor: Literal["creator", "agent"],
     approval_state: ShotStatus, comment: str = "",
-    rubric_scores: Sequence[RubricScores] = (), waiver_text: str | None = None,
     review_id: str | None = None, now: datetime | None = None,
 ) -> Review
 ```

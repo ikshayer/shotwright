@@ -83,7 +83,7 @@ Requirements:
 
 ## Out of scope
 
-Audio; the review UI; FR-15 location reuse; the rubric scorer; `Location`; static cards
+Audio; the review UI; FR-15 location reuse; `Location`; static cards
 beyond a minimal black-card-with-text, if you implement them at all — say which you did.
 
 ## Test rules

@@ -182,7 +182,7 @@ install-tree database default; the adapter overrides it explicitly.
   cache containment audit was run. Retry/lease-retention branches use independent fakes.
 - Installed onnxruntime still prints the known _ARRAY_API/kornia startup defect. It did
   not block this core-only FLUX.2 path; no preprocessor repair/provider acceptance is claimed.
-- No img2img, generated-video, continuity, byte-identical image replay or creative rubric
+- No img2img, generated-video, continuity, byte-identical image replay or creative
   acceptance was tested. Phase0's old ControlNet exit still conflicts with spike04/8.2;
   the parent reported it and did not rewrite the PRD.
 - API generate_media and Blender routes remain their existing 501 contract. Existing

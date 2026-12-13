@@ -1633,46 +1633,6 @@ class H3Candidate(Entity):
         return value
 
 
-class RubricScores(Entity):
-    """4.3's five binary criteria, scored per sample.
-
-    The names are 4.3's verbatim, in its order. They are not interchangeable
-    with similar-sounding ones: criterion 2 is about the *place* reading as
-    real, 4 is about stability *across the sequence*, and 5 is about the
-    anomaly sitting inside the recording rather than over it.
-    """
-
-    #: 1 - a reviewer can state where the camera is mounted
-    mount_inferable: bool
-    #: 2 - the room reads as an everyday real location, not a set
-    plausible_place: bool
-    #: 3 - no dolly, rack focus, shake or zoom the profile does not explain
-    no_unmotivated_movement: bool
-    #: 4 - no flicker, swimming surfaces or warping across the sequence
-    stable_light_and_geometry: bool
-    #: 5 - the horror element sits inside the recording, not pasted over it
-    integrated_anomaly: bool
-
-    def passed(self) -> bool:
-        """One sample passes at >=4 of 5, with criterion 3 mandatory (4.3).
-
-        This is the per-sample half of the rule. The cut-level rule - >=80% of
-        sampled frames passing - is aggregation and belongs to FR-22's scorer,
-        which consumes these.
-        """
-        if not self.no_unmotivated_movement:
-            return False
-        return sum(
-            (
-                self.mount_inferable,
-                self.plausible_place,
-                self.no_unmotivated_movement,
-                self.stable_light_and_geometry,
-                self.integrated_anomaly,
-            )
-        ) >= 4
-
-
 ReviewTargetKind = Literal["shot", "framing", "episode_cut", "style_bible", "h3_candidate", "location"]
 
 
@@ -1688,8 +1648,6 @@ class Review(Entity):
     created_at: datetime
     comment: str = ""
     approval_state: ShotStatus
-    rubric_scores: list[RubricScores] = Field(default_factory=list)
-    waiver_text: str | None = None
     created_revision: int | None = Field(None, ge=1)
 
     @model_validator(mode="after")
@@ -1783,7 +1741,6 @@ __all__ = [
     "Project",
     "Reference",
     "Review",
-    "RubricScores",
     "Script",
     "Shot",
     "ShotOutput",

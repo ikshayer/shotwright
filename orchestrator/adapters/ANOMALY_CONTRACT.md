@@ -16,9 +16,7 @@ with `keyframe_insert(data_path="location", frame=...)`. So the adapter can anim
 scene description and the composer never ask it to.
 
 FR-20 — *Figure staging and anomaly primitives* — is **P0** and annotated in the PRD as
-"the horror itself". In code it is a single empty `Shot.figure_params` dict. It blocks
-§4.3 rubric criterion 5 (*integrated anomaly*) and makes one of the two mandatory rubric
-samples, "the first anomaly beat", impossible to locate.
+"the horror itself". In code it is a single empty `Shot.figure_params` dict.
 
 ## Decision 1 — the scene description gains time
 
@@ -72,7 +70,7 @@ second representation of the same time.
 
 ## Out of scope
 
-Degradation composition, sequence-to-video assembly, the rubric scorer, the texture
+Degradation composition, sequence-to-video assembly, the texture
 projection experiment, and any new render operation. Do not touch `orchestrator/api/**`.
 
 ## Test rules

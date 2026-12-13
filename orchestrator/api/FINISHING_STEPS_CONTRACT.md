@@ -60,8 +60,7 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 
 `ReviewRecording` (extra fields forbidden): `target_kind: ReviewTargetKind`,
 `target_id: str`, `target_version: int (>=1)`, `episode_id: str | None = None`,
-`approval_state: Literal["approved", "rejected"]`, `comment: str = ""`,
-`rubric_scores: list[RubricScores] = []`, `waiver_text: str | None = None`.
+`approval_state: Literal["approved", "rejected"]`, `comment: str = ""`.
 
 - `record_review` calls `service.approval.record_review` with `actor=context.actor`.
   There is no `actor` field in the body.

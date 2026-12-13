@@ -18,7 +18,6 @@ from orchestrator.domain.entities import (
     Episode,
     Reference,
     Review,
-    RubricScores,
     Script,
     Shot,
     ShotOutput,
@@ -203,42 +202,6 @@ def test_review_binds_to_a_version():
     with pytest.raises(ValidationError):
         Review(review_id="r", target_id="S1", target_version=0,
                created_at=NOW, approval_state=ShotStatus.APPROVED)
-
-
-# ---- Rubric (4.3) -------------------------------------------------------
-
-CRITERIA = (
-    "mount_inferable", "plausible_place", "no_unmotivated_movement",
-    "stable_light_and_geometry", "integrated_anomaly",
-)
-MANDATORY = "no_unmotivated_movement"  # criterion 3
-
-
-def scores(**overrides) -> RubricScores:
-    return RubricScores(**{c: overrides.get(c, True) for c in CRITERIA})
-
-
-def test_all_five_pass():
-    assert scores().passed()
-
-
-@pytest.mark.parametrize("failing", [c for c in CRITERIA if c != MANDATORY])
-def test_four_of_five_passes_when_criterion_three_holds(failing):
-    assert scores(**{failing: False}).passed()
-
-
-def test_four_of_five_failing_criterion_three_does_not_pass():
-    assert not scores(**{MANDATORY: False}).passed()
-
-
-@pytest.mark.parametrize("failing", [c for c in CRITERIA if c != MANDATORY])
-def test_three_of_five_fails_even_with_criterion_three(failing):
-    other = next(c for c in CRITERIA if c not in (failing, MANDATORY))
-    assert not scores(**{failing: False, other: False}).passed()
-
-
-def test_none_pass():
-    assert not RubricScores(**{c: False for c in CRITERIA}).passed()
 
 
 # ---- CameraProfile tags (4.4) ------------------------------------------

@@ -79,7 +79,7 @@ Amplitude values are yours to choose and **must be flagged UNMEASURED PLACEHOLDE
 ## Out of scope
 
 FR-09 episode assembly; the `failing-dvr` profile; the box-proxy figure; FR-17/FR-18
-reference ingestion; the rubric scorer; `Location`.
+reference ingestion; `Location`.
 
 ## Test rules
 

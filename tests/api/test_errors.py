@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from orchestrator.domain.base import ShotStatus
-from orchestrator.domain.entities import RubricScores
+from orchestrator.domain.entities import Beat
 from orchestrator.domain.state import ReviewApprovalError, TransitionError
 from orchestrator.platform.containment import ContainmentError, UploadRejected
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -22,12 +22,10 @@ from orchestrator.store.json_store import RecordNotFound, VersionConflict
 
 from .conftest import LOOPBACK_BASE, TEST_ROUTE_PREFIX, TOKEN, add_raising_routes, find_key
 
-_HEAD = RubricScores(
-    mount_inferable=True,
-    plausible_place=True,
-    no_unmotivated_movement=True,
-    stable_light_and_geometry=True,
-    integrated_anomaly=False,
+_HEAD = Beat(
+    beat_id="b1",
+    target_sec=2.0,
+    subtlety=3,
 )
 _STATUSES = list(ShotStatus)
 _REFUSAL = "shot has no approved render for this exact version"
@@ -85,7 +83,7 @@ def test_version_conflict_carries_expected_actual_and_head(raising_client: TestC
     assert 3 in find_key(body, lambda k: "expected" in k.lower())
     assert 5 in find_key(body, lambda k: "actual" in k.lower())
     heads = find_key(body, lambda k: "current" in k.lower() or "head" in k.lower())
-    assert any(isinstance(h, dict) and h.get("integrated_anomaly") is False for h in heads), body
+    assert any(isinstance(h, dict) and h.get("beat_id") == "b1" for h in heads), body
 
 
 def test_record_not_found_names_the_record(raising_client: TestClient) -> None:

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -31,6 +32,7 @@ from orchestrator.api import cli as cli_module
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
 from orchestrator.api.app import OperationContext
+from orchestrator.api.routes import OPERATIONS as ROUTE_OPERATIONS
 from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import (
     CameraProfile,
@@ -56,7 +58,7 @@ from tests.service.conftest import bind_cut_receipt
 from tests.service.test_h3_promotion import RUN as H3_RUN
 from tests.service.test_h3_promotion import _setup as _h3_setup
 
-from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app, operations
 from .test_mcp_adapter import AppTransport, _rpc, _tool_result
 
 PID = "p1"
@@ -596,17 +598,15 @@ def test_r3_record_review_stores_each_kind(
 ) -> None:
     response = post(client, REVIEWS_URL, review_body(
         target_kind=kind, target_id=target, target_version=version, episode_id=episode,
-        approval_state="rejected", comment="needs work", waiver_text="because"))
+        approval_state="rejected", comment="needs work"))
     assert response.status_code in (200, 201), response.text
     body = response.json()
     assert (body["target_kind"], body["target_id"], body["target_version"],
             body["episode_id"]) == (kind, target, version, episode)
     assert body["approval_state"] == "rejected"
     assert body["comment"] == "needs work"
-    assert body["waiver_text"] == "because"
     stored = targets.store.load(Review, body["review_id"])
     assert stored.actor == "agent"
-    assert stored.rubric_scores == []
     # Recording an opinion never changes approval state.
     assert targets.store.load(Shot, "s1", episode_id=EP).status is ShotStatus.DRAFT
 
@@ -1749,3 +1749,25 @@ def test_hardening_openapi_declares_image_png_for_inspect_output(app: Any) -> No
     method, path = OPERATIONS["inspect_output"]
     ok = app.openapi()["paths"][path][method]["responses"]["200"]
     assert "image/png" in ok["content"]
+
+
+def test_rubric_operations_and_review_fields_are_removed(
+    app: FastAPI, client: TestClient, targets: World,
+) -> None:
+    removed = {"score_rubric", "rubric_sample", "evaluate_rubric"}
+    assert {op.name for op in ROUTE_OPERATIONS}.isdisjoint(removed)
+    assert {op.name for op in operations(app)}.isdisjoint(removed)
+
+    manifest_response = client.get("/tool-manifest")
+    assert manifest_response.status_code == 200, manifest_response.text
+    assert {tool["name"] for tool in manifest_response.json()["tools"]}.isdisjoint(removed)
+
+    listing = mcp.McpServer(AppTransport(client)).handle(_rpc("tools/list"))
+    assert listing is not None
+    mcp_names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert mcp_names.isdisjoint(removed | {f"{mcp.TOOL_PREFIX}{name}" for name in removed})
+
+    for field, value in (("rubric_scores", []), ("waiver_text", "waived")):
+        response = post(client, REVIEWS_URL, review_body(**{field: value}))
+        assert response.status_code == 422, f"{field}: {response.text}"
+        assert field in response.text

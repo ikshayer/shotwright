@@ -39,7 +39,6 @@ from orchestrator.domain.entities import (
     PostProfile,
     Project,
     Reference,
-    RubricScores,
     Script,
     Shot,
     StyleBible,
@@ -95,10 +94,8 @@ from orchestrator.service.inspect import FrameUnavailable, inspect_output as ins
 from orchestrator.service.perception import (
     PerceptionInvalid,
     contact_sheet as build_contact_sheet,
-    evaluate_rubric as evaluate_cut_rubric,
     measure_asset as measure_audio_asset,
     measure_output as measure_project_output,
-    rubric_sample as build_rubric_sample,
 )
 from orchestrator.service.audio_review import (
     get_audio_review as read_audio_review,
@@ -446,9 +443,6 @@ class OperationContext:
             return collect_episode_credits(
                 self._store(data["project_id"]), episode_id=data["episode_id"]
             )
-        if operation == "score_rubric":
-            scores = RubricScores.model_validate(data.get("scores", data))
-            return {"scores": scores.model_dump(mode="json"), "passed": scores.passed()}
         if operation == "record_review":
             review = record_review(
                 self._store(data["project_id"]),
@@ -459,8 +453,6 @@ class OperationContext:
                 actor=self.actor,
                 approval_state=ShotStatus(data["approval_state"]),
                 comment=data.get("comment", ""),
-                rubric_scores=data.get("rubric_scores", ()),
-                waiver_text=data.get("waiver_text"),
             )
             return review.model_dump(mode="json")
         if operation == "list_reviews":
@@ -665,25 +657,6 @@ class OperationContext:
                     frames=data.get("frames", 9),
                     times=data.get("times"),
                     mode=data.get("mode", "frames"),
-                )
-            except PerceptionInvalid as exc:
-                raise OutputInspectionInvalid(str(exc)) from exc
-        if operation == "rubric_sample":
-            try:
-                return build_rubric_sample(
-                    self._store(data["project_id"]),
-                    episode_id=data["episode_id"],
-                    output_id=data["output_id"],
-                )
-            except PerceptionInvalid as exc:
-                raise OutputInspectionInvalid(str(exc)) from exc
-        if operation == "evaluate_rubric":
-            try:
-                return evaluate_cut_rubric(
-                    self._store(data["project_id"]),
-                    episode_id=data["episode_id"],
-                    output_id=data["output_id"],
-                    scores=data["scores"],
                 )
             except PerceptionInvalid as exc:
                 raise OutputInspectionInvalid(str(exc)) from exc

@@ -87,7 +87,7 @@ rest:
 
 ## Out of scope
 
-The FR-10 review surface; natural-language nudges; `Location`; the rubric scorer; new API
+The FR-10 review surface; natural-language nudges; `Location`; new API
 operations (another agent is adding those); `failing-dvr`.
 
 ## Test rules
