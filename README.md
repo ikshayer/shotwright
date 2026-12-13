@@ -16,7 +16,7 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
 
 ## What your AI gets
 
-- **85 tools, generated from the API's route table.** They cover projects, scripts, locations and
+- **79 tools, generated from the API's route table.** They cover projects, scripts, locations and
   shots; scene builds and renders; image, sound, speech and footage generation; prop meshes and
   surface materials; licensed asset
   sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
@@ -24,6 +24,7 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
 - **Craft guidance it can read.** Five references are served as MCP resources under
   `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
   preview review. They draw on the filmmaking research in `spikes/32_filmmaking_knowledge`.
+  Field guides for camera profiles, scripts and shots sit beside them, each with its JSON schema.
 - **Guard rails.** A job starts only when the GPU, RAM and disk it needs are free. Sound is
   licence-checked before it downloads. Approvals stay with you.
 
@@ -41,7 +42,7 @@ flowchart LR
     Queue --> Comfy["ComfyUI<br/>images, TRELLIS.2 meshes,<br/>Stable Audio 3"]
     Queue --> MatFuse["MatFuse<br/>surface materials"]
     Queue --> H3["MiniMax H3<br/>audiovisual generation"]
-    Queue --> TTS["Speech<br/>Piper, IndexTTS-2"]
+    Queue --> TTS["Speech<br/>IndexTTS-2"]
     Queue --> Post["FFmpeg<br/>analog degrade, cut assembly"]
     Queue --> Qwen["Qwen2.5-Omni<br/>advisory review"]
     Services --> Store[("Project store<br/>versioned records, receipts")]
