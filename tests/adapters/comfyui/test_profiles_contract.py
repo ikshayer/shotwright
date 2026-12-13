@@ -200,13 +200,13 @@ def test_composed_requests_build_the_matching_graph(tmp_path: Path) -> None:
 def test_settings_defaults_for_image_models_and_comfyui_root() -> None:
     settings = Settings()
     expected = (
-        Path(r"D:\Work\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
+        Path(r"E:\AI\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
     )
     assert settings.image_models.weights_dir == expected
     assert settings.image_models.weights_dir.is_absolute()
     assert settings.image_models.default_profile == "z_image_realgen"
     assert settings.image_models.default_profile == DEFAULT_PROFILE
-    assert settings.binaries.comfyui_root == Path(r"D:\ComfyUI_0.44.0\ComfyUI_windows_portable")
+    assert settings.binaries.comfyui_root == Path(r"E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable")
 
 
 def test_settings_image_models_overrides_and_validation(tmp_path: Path) -> None:

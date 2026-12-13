@@ -94,11 +94,11 @@ _POSIX_FFMPEG_FALLBACKS: tuple[Path, ...] = (
     Path("/usr/local/bin/ffmpeg"),
 )
 _WINDOWS_COMFYUI_FALLBACKS: tuple[Path, ...] = (
-    Path(r"D:\ComfyUI_0.44.0\ComfyUI_windows_portable"),
+    Path(r"E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable"),
     Path(r"C:\ComfyUI_windows_portable"),
 )
 _POSIX_COMFYUI_FALLBACKS: tuple[Path, ...] = ()
-_WINDOWS_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path(r"D:\Work\pipeline-models"),)
+_WINDOWS_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path(r"E:\AI\pipeline-models"),)
 _POSIX_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path.home() / "pipeline-models",)
 
 

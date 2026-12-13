@@ -237,7 +237,7 @@ the base contract and Amendments 1-3 that this amendment does not change still b
   readiness, endpoint ownership and post-completion `/system_stats`). Hold it in ONE
   module constant; no second literal.
 - `Settings.binaries.comfyui_root` default becomes
-  `D:\ComfyUI_0.44.0\ComfyUI_windows_portable` (official v0.44.0
+  `E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable` (official v0.44.0
   `ComfyUI_windows_portable_nvidia.7z`, SHA-256 `7170c2db49c182a81adcc051e80234f99dd891656fb200737f87797876348f96`).
   It is a portable layout, so `build_command` is unchanged apart from what A4.4 adds.
   The old 0.21.1 tree is left in place and untouched.
@@ -346,7 +346,7 @@ changed files as MISSING_MODEL_ARTIFACT/CORRUPT_ARTIFACT). Unknown profile -> Va
 ### A4.6 Settings
 
 New section `[image_models]` -> `ImageModelSettings(_Section)` on `Settings` as
-`image_models`: `weights_dir: Path = D:\Work\pipeline-models` on Windows, else
+`image_models`: `weights_dir: Path = E:\AI\pipeline-models` on Windows, else
 `~/pipeline-models`; absolute either way, so `Settings()` builds on every platform, and
 `default_profile: ProfileName = "z_image_realgen"`. Follow the existing sections' style
 (descriptions, extra-forbid). `verify_paths` reports a missing `weights_dir` like the
@@ -381,7 +381,7 @@ required. Do not change `mcp.py`.
 
 Before dispatch the parent extracted the verified portable, confirmed every launch flag
 against the 0.44.0 CLI, and linked the pinned files into
-`D:\Work\pipeline-models\{diffusion_models,text_encoders,vae,loras}`. After review
+`E:\AI\pipeline-models\{diffusion_models,text_encoders,vae,loras}`. After review
 the parent runs one real Z-Image + RealGen generation through `ComfyAdapter` on 0.44.0,
 records pre-progress time, VRAM peak and release, replaces the 161 s derived bound with
 the measurement, and updates `AGENTS.md`'s machine facts. Anything not run is reported
@@ -415,15 +415,19 @@ as not run.
 
 ### A4.9 Pre-dispatch evidence (parent, 2026-11-20)
 
-- Portable v0.44.0 NVIDIA: archive SHA-256 matched GitHub's published digest; extracted
-  to `D:\ComfyUI_0.44.0\ComfyUI_windows_portable`. Embedded Python 3.13.14, torch
-  2.14.1+cu130 (sm_120 present). No install-local `extra_model_paths.yaml`.
+- Portable v0.44.0 NVIDIA: its archive SHA-256 matched GitHub's published digest; it was
+  extracted before the 2026-12-12 drive move. The 2026-11-20 inspection found embedded
+  Python 3.13.14, torch 2.14.1+cu130 (sm_120 present), and no install-local
+  `extra_model_paths.yaml`. After the 2026-12-12 drive move, its current path was
+  rechecked as `E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable`.
 - Every launch flag of the base contract and Amendments 1-2 exists in the 0.44.0 CLI.
   `--disable-api-nodes` is deprecated there ("behaves like --offline") but still
   accepted; keep it unchanged in this scope. 0.44.0 defaults `--database-url` to the
   user directory; Amendment 1's explicit `sqlite:///:memory:` still applies.
   `/system_stats.system.argv` is still returned (Amendment 2 holds).
-- All pinned files in `D:\Work\pipeline-models` hashed locally and match A4.5.
+- All pinned files hashed locally on 2026-11-20 matched A4.5. After the 2026-12-12
+  drive move, the copies at `E:\AI\pipeline-models` were rechecked against their
+  pinned SHA-256 hashes.
 - 0.44.0 enables pinned host memory (~12.7 GB logged) and DynamicVRAM by default. Host
   RAM admission is therefore unmeasured for 0.44.0; no claim is made.
 

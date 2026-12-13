@@ -19,7 +19,7 @@ stand in full. Nothing here relaxes them.
 - `spikes/22_minimax_h3_workflows/**` is **pinned and read-only**. `local_h3.py`'s SHA-256
   is recorded in every run's provenance receipt (`provenance.helper`). Editing it silently
   changes that receipt. **Do not modify one byte of it.**
-- `D:\ComfyUI_3` is immutable and is not involved. The pinned runtime is ComfyUI **0.44.0**
+- `E:\AI\ComfyUI_3` is immutable and is not involved. The pinned runtime is ComfyUI **0.44.0**
   at source commit `2c75dc1b379a59e0880619d029607af5169a62ef`, under
   `spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI`.
 

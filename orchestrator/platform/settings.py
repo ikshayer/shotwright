@@ -58,7 +58,7 @@ class BinariesSettings(_Section):
         ),
     )
     comfyui_root: Path = Field(
-        Path(r"D:\ComfyUI_0.44.0\ComfyUI_windows_portable"), description="ComfyUI portable install directory."
+        Path(r"E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable"), description="ComfyUI portable install directory."
     )
     comfyui_port: int = Field(8188, ge=1, le=65535, description="Port the orchestrator launches ComfyUI on.")
 
@@ -75,10 +75,10 @@ class ModelsSettings(_Section):
 ProfileName = Literal["z_image_realgen", "z_image"]
 
 
-#: The reference machine keeps its weights on D:. Off Windows that path is not absolute, and
+#: The reference machine keeps its weights on E:. Off Windows that path is not absolute, and
 #: the validator below would then refuse the default and Settings() could not be built at all.
 DEFAULT_WEIGHTS_DIR = (
-    Path(r"D:\Work\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
+    Path(r"E:\AI\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
 )
 
 

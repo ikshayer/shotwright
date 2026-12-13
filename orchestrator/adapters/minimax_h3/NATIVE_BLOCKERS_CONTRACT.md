@@ -322,7 +322,7 @@ Real hash verification, no model load, no GPU. All four pinned models verified:
 on this card by arithmetic. Seven provenance receipts resolved (catalog, controller,
 helper, plugin, source, easy-stage, model). Pinned ComfyUI is **0.44.0** at source commit
 `2c75dc1b379a59e0880619d029607af5169a62ef`, living under
-`spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI` — **`D:\ComfyUI_3` was
+`spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI` — **`E:\AI\ComfyUI_3` was
 never touched**, as required.
 
 ## A3.2 — BLOCKING DEFECT: `_validate_live_schema` cannot see dynamic-combo sub-inputs

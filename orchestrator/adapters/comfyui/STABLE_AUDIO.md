@@ -35,8 +35,8 @@ required_disk_gb = 1
 startup_allowance_seconds = 220
 execution_timeout_seconds = 600
 max_seconds = 30
-checkpoint_path = "D:/Work/pipeline-models/stable-audio/stable_audio_3_medium.safetensors"
-text_encoder_path = "D:/Work/pipeline-models/stable-audio/t5gemma_b_b_ul2.safetensors"
+checkpoint_path = "E:/AI/pipeline-models/stable-audio/stable_audio_3_medium.safetensors"
+text_encoder_path = "E:/AI/pipeline-models/stable-audio/t5gemma_b_b_ul2.safetensors"
 ```
 
 `startup_allowance_seconds` defaults to 220 seconds. Every take hashes the pinned weights
