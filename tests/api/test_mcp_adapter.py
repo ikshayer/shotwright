@@ -175,6 +175,32 @@ def test_tool_manifest_is_a_read_and_needs_no_token(client: TestClient) -> None:
     assert response.status_code == 200
 
 
+def test_force_recovery_operation_is_absent_from_mcp(
+    server: mcp.McpServer, app_transport: AppTransport,
+) -> None:
+    listing = server.handle(_rpc("tools/list"))
+    assert listing is not None
+    names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert "pipeline_force_recover_job" not in names
+
+    app_transport.calls.clear()
+    response = server.handle(_rpc(
+        "tools/call",
+        params={
+            "name": "pipeline_force_recover_job",
+            "arguments": {
+                "project_id": "p1",
+                "job_id": "legacy",
+                "confirm_owner_stopped": True,
+            },
+        },
+    ))
+    assert response is not None
+    error = _rpc_error(response, -32602)
+    assert error["message"] == "unknown tool: pipeline_force_recover_job"
+    assert app_transport.calls == []
+
+
 def test_manifest_publishes_query_parameters_for_all_asset_reads(app: FastAPI) -> None:
     manifest = _build_manifest(app)
     tools = _tool_map(manifest)

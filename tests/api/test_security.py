@@ -91,7 +91,6 @@ def test_mutation_with_correct_token_passes_auth(client: TestClient, app, op: Op
     # permission decision with its own error code, never an auth failure.
     creator_only = {
         "approve_framing", "approve_shot", "approve_cut", "approve_style_bible",
-        "force_recover_job",
     }
     if resp.status_code == 403:
         assert op.name in creator_only, f"{op.key} answered 403 with a valid token"

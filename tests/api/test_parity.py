@@ -14,8 +14,9 @@ import re
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from .conftest import Op, operations
+from .conftest import TOKEN, TOKEN_HEADER, Op, operations
 
 # Contract operation tables, every row. A sanity check that the route table is complete
 # against the contracts; the parity tests themselves iterate the route table, not this.
@@ -171,12 +172,29 @@ def test_manifest_is_derived_from_the_route_table(app: FastAPI, op: Op) -> None:
     # creator-only (and so hiding it from MCP) fails here.
     creator_only = {
         "approve_framing", "approve_shot", "approve_cut", "approve_style_bible",
-        "force_recover_job",
     }
     expected = op.name not in creator_only or app.state.settings.approvals.agent_may_approve
     assert (op.name.lower() in names) is expected, (
         f"{op.key} manifest presence should be {expected}; tools are {sorted(names)}"
     )
+
+
+def test_force_recovery_operation_is_absent_from_http_and_cli(
+    app: FastAPI, client: TestClient,
+) -> None:
+    path = "/projects/{project_id}/jobs/{job_id}/force-recover"
+    assert all(op.name != "force_recover_job" for op in operations(app))
+    assert path not in app.openapi()["paths"]
+
+    response = client.post(
+        path.format(project_id="p1", job_id="legacy"),
+        headers={TOKEN_HEADER: TOKEN},
+        json={"confirm_owner_stopped": True},
+    )
+    assert response.status_code == 404, response.text
+
+    command_names = _command_names(_cli())
+    assert not command_names.intersection({"force_recover_job", "force-recover-job"})
 
 
 def test_manifest_gains_a_new_route_without_a_second_edit(app: FastAPI) -> None:

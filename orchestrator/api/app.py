@@ -319,7 +319,7 @@ class OperationContext:
             and self.actor == "agent"
             and not self.settings.approvals.agent_may_approve
         ):
-            raise CreatorOnly(operation=operation)
+            raise CreatorOnly()
         self.ensure_project_reconciled(operation, data)
         if operation == "health":
             return (
@@ -627,14 +627,6 @@ class OperationContext:
                 "state": job.state,
                 "cancellation_requested": requested,
             }
-        if operation == "force_recover_job":
-            if self.job_runner is None:
-                raise RuntimeError("default JobRunner was not configured")
-            return self.job_runner.force_recover_job(
-                data["project_id"],
-                data["job_id"],
-                confirm_owner_stopped=data["confirm_owner_stopped"],
-            )
         if operation == "list_shot_outputs":
             outputs = self._store(data["project_id"]).list_shot_outputs(
                 data["shot_id"],
@@ -1704,7 +1696,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
                               "acquire_freesound_sound",
-                              "reconcile_jobs", "force_recover_job"} or operation.returns_images or (
+                              "reconcile_jobs"} or operation.returns_images or (
                                   operation.name == "health" and data.get("detailed")
                               ):
             # Media and environment probes must leave the API event loop responsive.

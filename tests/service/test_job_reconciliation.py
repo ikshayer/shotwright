@@ -478,7 +478,7 @@ def test_cancel_refuses_nonterminal_job_owned_by_another_process(
             assert "reconcile_jobs" in message
         elif owner_status == "ambiguous":
             assert "recorded owner identity" in message
-            assert "force_recover_job is limited" in message
+            assert "force_recover_job" not in message
             assert "cancel through the owning process or wait" in message
         else:
             assert "cancel through the process that owns the job" in message
@@ -869,7 +869,7 @@ def test_shutdown_bounds_queued_cancel_lock_wait_and_leaves_job_recoverable(
         env.runner.close()
 
 
-def test_force_recovery_refuses_recorded_ambiguous_owner_without_writing(
+def test_reconcile_protects_recorded_ambiguous_owner_without_writing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -892,17 +892,15 @@ def test_force_recovery_refuses_recorded_ambiguous_owner_without_writing(
         lambda _pid, _created: "ambiguous",
     )
     try:
-        with pytest.raises(VersionConflict, match="recorded owner identity"):
-            env.runner.force_recover_job(
-                "p1", job.job_id, confirm_owner_stopped=True,
-            )
-        assert journal_path.read_bytes() == before
-        assert read_job(env.root, job.job_id)["state"] == "running"
         report = env.runner.reconcile_project("p1", store=env.store)
-        hint = report["protected_jobs"][0]["recovery_hint"]
-        assert "force_recover_job" in hint
-        assert "recorded owner identity" in hint
-        assert "Cancel through the owning process or wait" in hint
+        current = read_job(env.root, job.job_id)
+        assert current is not None and current["state"] == "running"
+        assert report["failed_jobs"] == []
+        protected = report["protected_jobs"][0]
+        assert protected["job_id"] == job.job_id
+        assert "recorded owner identity" in protected["recovery_hint"]
+        assert "Cancel through the owning process or wait" in protected["recovery_hint"]
+        assert "force_recover_job" not in protected["recovery_hint"]
         assert journal_path.read_bytes() == before
     finally:
         env.runner.close()
@@ -932,46 +930,6 @@ def test_cancel_reports_untracked_self_recovery_failure(
     try:
         with pytest.raises(VersionConflict, match="temporary terminal receipt write failure"):
             env.runner.cancel("p1", job.job_id)
-        assert read_job(env.root, job.job_id)["state"] == "running"
-    finally:
-        env.runner.close()
-
-
-def test_force_recovery_returns_recovery_failure_message_separately(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    env = _environment(tmp_path)
-    job = Job(
-        job_id="legacy-force-recovery-failure",
-        type=AdapterKind.SCENE.value,
-        shot_id="missing-shot",
-        episode_id="missing-episode",
-        run_id="legacy-scene-run",
-        state="running",
-    )
-    record = job.model_dump(mode="json")
-    record.pop("owner_pid")
-    record.pop("owner_create_time")
-    env.root.append_line(
-        f"state/jobs/{job.job_id}.jsonl",
-        json.dumps(record, sort_keys=True),
-    )
-    _write_recovery_request(env.root, job.job_id, _scene_request())
-
-    def fail_recovery(*_args, **_kwargs) -> None:
-        raise OSError("temporary terminal receipt write failure")
-
-    monkeypatch.setattr(env.runner, "_persist_recovered_terminal", fail_recovery)
-    try:
-        result = env.runner.force_recover_job(
-            "p1", job.job_id, confirm_owner_stopped=True,
-        )
-        assert result["recovery_status"] == "recovery_failed"
-        assert result["message"] == (
-            "terminal recovery hook failed: OSError: temporary terminal receipt write failure"
-        )
-        assert "error_message" not in result
         assert read_job(env.root, job.job_id)["state"] == "running"
     finally:
         env.runner.close()
@@ -1310,159 +1268,6 @@ def test_submission_reservation_closes_journal_to_enqueue_reconciliation_window(
         env.runner.close()
 
 
-def test_force_recovery_fails_legacy_job_without_inventing_receipts(tmp_path: Path) -> None:
-    env = _environment(tmp_path)
-    job = Job(
-        job_id="legacy-force-recover",
-        type=AdapterKind.SCENE.value,
-        shot_id="missing-shot",
-        episode_id="missing-episode",
-        run_id="legacy-scene-run",
-        state="running",
-        attempts=1,
-    )
-    record = job.model_dump(mode="json")
-    record.pop("owner_pid")
-    record.pop("owner_create_time")
-    env.root.make_dir("state/jobs")
-    env.root.append_line(
-        f"state/jobs/{job.job_id}.jsonl",
-        json.dumps(record, sort_keys=True),
-    )
-    try:
-        result = env.runner.force_recover_job(
-            "p1", job.job_id, confirm_owner_stopped=True,
-        )
-        recovered = read_job(env.root, job.job_id)
-        assert recovered is not None and recovered["state"] == "failed"
-        assert "force-recovered by the operator" in recovered["error_message"]
-        assert "no receipts could be replayed" in recovered["error_message"]
-        assert result["receipts_replayed"] is False
-        assert result["state"] == "failed"
-        assert result["error_message"] == recovered["error_message"]
-        assert "message" not in result
-        assert not env.root.resolve("audio_reviews").exists()
-        assert not env.root.resolve("generations").exists()
-    finally:
-        env.runner.close()
-
-
-def test_force_recovery_refuses_a_provably_alive_owner_without_writing(tmp_path: Path) -> None:
-    env = _environment(tmp_path)
-    job = Job(
-        job_id="live-force-owner",
-        type=AdapterKind.SCENE.value,
-        owner_pid=env.runner.owner_pid,
-        owner_create_time=env.runner.owner_create_time,
-        shot_id="s1",
-        episode_id="ep1",
-        state="running",
-    )
-    _journal_job(env.root, job)
-    before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
-    try:
-        with pytest.raises(VersionConflict, match="recorded owner identity that is alive"):
-            env.runner.force_recover_job(
-                "p1", job.job_id, confirm_owner_stopped=True,
-            )
-        assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
-    finally:
-        env.runner.close()
-
-
-@pytest.mark.parametrize("tracking_state", ["pending", "active", "finalizing", "submitting"])
-def test_force_recovery_refuses_jobs_tracked_by_this_runner(
-    tmp_path: Path,
-    tracking_state: str,
-) -> None:
-    env = _environment(tmp_path)
-    job = Job(
-        job_id=f"tracked-force-{tracking_state}",
-        type=AdapterKind.SCENE.value,
-        shot_id="s1",
-        episode_id="ep1",
-        state="queued" if tracking_state == "pending" else "running",
-    )
-    _journal_job(env.root, job)
-    before = env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes()
-    key = ("p1", job.job_id)
-    with env.runner._condition:
-        if tracking_state == "pending":
-            env.runner._pending.append(("p1", _scene_request(), job))
-        elif tracking_state == "active":
-            env.runner._active[key] = _scene_request()
-        elif tracking_state == "finalizing":
-            env.runner._finalizing.add(key)
-        else:
-            env.runner._submitting.add(key)
-    try:
-        with pytest.raises(VersionConflict, match="pending, active|being submitted"):
-            env.runner.force_recover_job(
-                "p1", job.job_id, confirm_owner_stopped=True,
-            )
-        assert env.root.resolve(f"state/jobs/{job.job_id}.jsonl").read_bytes() == before
-    finally:
-        with env.runner._condition:
-            env.runner._pending.clear()
-            env.runner._active.pop(key, None)
-            env.runner._finalizing.discard(key)
-            env.runner._submitting.discard(key)
-        env.runner.close()
-
-
-def test_force_recovery_refuses_a_held_job_lock_without_writing(tmp_path: Path) -> None:
-    env = _environment(tmp_path)
-    job = Job(
-        job_id="locked-force-recovery",
-        type=AdapterKind.SCENE.value,
-        shot_id="s1",
-        episode_id="ep1",
-        state="queued",
-    )
-    record = job.model_dump(mode="json")
-    record.pop("owner_pid")
-    record.pop("owner_create_time")
-    env.root.make_dir("state/jobs")
-    env.root.append_line(
-        f"state/jobs/{job.job_id}.jsonl",
-        json.dumps(record, sort_keys=True),
-    )
-    journal = env.root.resolve(f"state/jobs/{job.job_id}.jsonl")
-    before = journal.read_bytes()
-    lock_path = env.root.resolve(f"state/jobs/{job.job_id}.lock")
-    script = (
-        "import sys, time\n"
-        "from pathlib import Path\n"
-        "from orchestrator.jobs.lease import _ProcessLock\n"
-        "lock = _ProcessLock(Path(sys.argv[1]))\n"
-        "lock.__enter__()\n"
-        "print('locked', flush=True)\n"
-        "time.sleep(60)\n"
-    )
-    process = subprocess.Popen(
-        [sys.executable, "-c", script, str(lock_path)],
-        cwd=Path(__file__).parents[2],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    try:
-        assert process.stdout is not None
-        assert process.stdout.readline().strip() == "locked"
-        with pytest.raises(VersionConflict, match="journal write is in progress"):
-            env.runner.force_recover_job(
-                "p1", job.job_id, confirm_owner_stopped=True,
-            )
-        assert journal.read_bytes() == before
-    finally:
-        process.terminate()
-        process.wait(timeout=10)
-        if process.stdout is not None:
-            process.stdout.close()
-        env.runner.close()
-
-
 def test_pending_audio_review_report_failure_is_journalled_and_logged(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1600,7 +1405,10 @@ def test_dead_stable_audio_job_persists_failed_audio_receipt(tmp_path: Path) -> 
         env.runner.close()
 
 
-def test_old_journal_without_owner_identity_loads_but_remains_ambiguous(tmp_path: Path) -> None:
+def test_old_journal_without_owner_identity_stays_protected_and_unrecovered(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     env = _environment(tmp_path)
     old_job = Job(
         job_id="old-job",
@@ -1621,13 +1429,38 @@ def test_old_journal_without_owner_identity_loads_but_remains_ambiguous(tmp_path
     try:
         loaded = read_job(env.root, old_job.job_id)
         assert loaded is not None
-        assert Job.model_validate(loaded).owner_pid is None
+        loaded_job = Job.model_validate(loaded)
+        assert loaded_job.owner_pid is None
+        assert loaded_job.owner_create_time is None
+
         report = env.runner.reconcile_project("p1", store=env.store)
         current = read_job(env.root, old_job.job_id)
         assert current is not None and current["state"] == "queued"
-        assert report["protected_jobs"][0]["reason"] == "owner identity is missing or cannot be verified"
-        assert "force_recover_job" in report["protected_jobs"][0]["recovery_hint"]
         assert report["failed_jobs"] == []
+        assert not report.get("errors", [])
+        assert any(
+            record.name == "orchestrator.service.runner"
+            and record.getMessage()
+            == "leaving job old-job queued during reconciliation: "
+            "owner identity is missing or cannot be verified"
+            for record in caplog.records
+        )
+        protected = report["protected_jobs"]
+        assert len(protected) == 1
+        assert {
+            key: protected[0][key]
+            for key in ("job_id", "state", "owner_pid", "owner_create_time", "reason")
+        } == {
+            "job_id": old_job.job_id,
+            "state": "queued",
+            "owner_pid": None,
+            "owner_create_time": None,
+            "reason": "owner identity is missing or cannot be verified",
+        }
+        hint = protected[0]["recovery_hint"]
+        assert "cannot be recovered automatically" in hint
+        assert "owner identity was never recorded" in hint
+        assert "force_recover_job" not in hint
     finally:
         env.runner.close()
 

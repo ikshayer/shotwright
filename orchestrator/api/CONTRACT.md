@@ -38,7 +38,6 @@ Every operation below must be reachable from **both** the HTTP API and the CLI.
 | report jobs | `jobs.queue` |
 | reconcile jobs | `service.runner.JobRunner.reconcile_project` |
 | cancel job | `service.runner.JobRunner.cancel` |
-| creator-only force-recover one legacy job without a complete owner identity | `service.runner.JobRunner.force_recover_job` |
 | apply typed feedback | `service` |
 | export | *adapter absent* |
 
