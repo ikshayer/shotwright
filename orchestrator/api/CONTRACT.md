@@ -49,8 +49,8 @@ the missing adapter. They are NOT omitted: AT-10 requires the enumeration to be 
 and the UI is built against it.
 
 `create_camera_profile` accepts `{profile_name, based_on, overrides}` at
-`POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` defaults to
-`"dvr-2005"`, `overrides` defaults to `{}`, `camera_id` comes from the path, non-empty
+`POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` is required
+with `min_length=1`, `overrides` defaults to `{}`, `camera_id` comes from the path, non-empty
 nested JSON objects merge recursively while `{}` replaces the field with its model
 defaults (off for the four top-level effect fields, on with defaults for an
 `analog_artifacts` group) and arrays/scalars/`null` replace (`null` switches a group off),

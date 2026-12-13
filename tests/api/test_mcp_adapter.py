@@ -1536,3 +1536,58 @@ def test_camera_profile_tools_are_slim_and_omit_camera_profile_defs(server: mcp.
         assert "CameraProfile" not in defs
         assert set(defs) <= {"CameraProfileCreation", "CameraProfileRevision"}
 
+
+def test_camera_profile_tool_descriptions_list_all_settable_fields(server: mcp.McpServer) -> None:
+    from orchestrator.domain.base import Invalidation
+    from orchestrator.domain.entities import CameraProfile
+    from orchestrator.domain.invalidation import field_invalidation
+
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    server_managed = {"camera_id", "version", "supersedes", "schema_version"}
+    expected_rebuild = {
+        name for name in CameraProfile.model_fields
+        if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+    }
+    expected_post_only = {
+        name for name in CameraProfile.model_fields
+        if field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
+    }
+    assert expected_rebuild | expected_post_only == (
+        set(CameraProfile.model_fields) - server_managed - {"profile_name"}
+    )
+
+    for tool_name, expect_profile_name in (
+        ("pipeline_create_camera_profile", False),
+        ("pipeline_revise_camera_profile", True),
+    ):
+        tool = tools[tool_name]
+        assert len(json.dumps(tool, ensure_ascii=False)) < 4000
+        desc = tool["description"]
+        match = re.search(r"Settable fields — ([^.]+)\.", desc)
+        assert match is not None, f"{tool_name} description missing Settable fields list: {desc}"
+        field_clause = match.group(1)
+
+        rebuild_match = re.search(r"rebuild-triggering \(re-render\):\s*([^;]+)", field_clause)
+        post_match = re.search(r"post-only \(reprocess\):\s*([^;]+)", field_clause)
+        assert rebuild_match is not None, field_clause
+        assert post_match is not None, field_clause
+        listed_rebuild = {item.strip() for item in rebuild_match.group(1).split(",") if item.strip()}
+        listed_post = {item.strip() for item in post_match.group(1).split(",") if item.strip()}
+        assert listed_rebuild == expected_rebuild
+        assert listed_post == expected_post_only
+
+        listed_all = set(re.findall(r"[a-z][a-z0-9_]*", field_clause))
+        for name in server_managed:
+            assert name not in listed_all, f"{tool_name} field list leaked {name}: {field_clause}"
+        if expect_profile_name:
+            assert "profile_name" in listed_all
+        else:
+            assert "profile_name" not in listed_all
+
+    create_schema = tools["pipeline_create_camera_profile"]["inputSchema"]["$defs"]["CameraProfileCreation"]
+    assert "based_on" in create_schema.get("required", [])
+    assert "default" not in create_schema["properties"]["based_on"]
+

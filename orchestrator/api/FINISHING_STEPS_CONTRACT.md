@@ -104,7 +104,7 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
 
 - `revise_camera_profile` identifies the profile from the path `camera_id`, refuses
   server-managed keys (`camera_id`, `version`, `supersedes`, `schema_version`) in `changes`
-  (while allowing `profile_name`), checks `expected_version` against the head's mutation
+  (while allowing `profile_name`, a pure label that invalidates nothing), checks `expected_version` against the head's mutation
   token (409 on conflict) and merges `changes` onto the head profile (non-empty nested
   JSON objects merge recursively, `{}` replaces the field with its model defaults (off for
   the four top-level effect fields, on with defaults for an `analog_artifacts` group), and

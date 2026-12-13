@@ -81,6 +81,7 @@ def _body(name: str, profile_id: str, *, invalid: bool = False) -> dict[str, Any
             overrides["field_of_view_mm"] = 0
         return {
             "profile_name": "Test DVR profile",
+            "based_on": "dvr-2005",
             "overrides": overrides,
         }
     if name == "create_post_profile":
@@ -188,6 +189,7 @@ def test_camera_profile_creation_refuses_server_managed_keys_in_overrides(
     op = _profile_operations(app)["create_camera_profile"]
     body = {
         "profile_name": "Valid Name",
+        "based_on": "dvr-2005",
         "overrides": {forbidden_key: "bad" if forbidden_key in {"camera_id", "profile_name"} else 2},
     }
 
@@ -206,6 +208,7 @@ def test_camera_profile_creation_rejects_unknown_nested_override_with_field_path
     op = _profile_operations(app)["create_camera_profile"]
     body = {
         "profile_name": "Bad Nested",
+        "based_on": "dvr-2005",
         "overrides": {"analog_artifacts": {"vhs": {"nonexistent_flag": True}}},
     }
 
@@ -228,6 +231,22 @@ def test_camera_profile_creation_missing_based_on_returns_404(
 
     assert response.status_code == 404, response.text
     assert response.json().get("error") == "not_found", response.text
+
+
+def test_camera_profile_creation_without_based_on_is_refused_and_writes_nothing(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    before = _tree_snapshot(app.state.settings.project_root)
+
+    response = _post(client, op, {"profile_name": "No Base"}, profile_id="cam-no-base")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert "based_on" in payload.get("message", ""), payload
+    assert _tree_snapshot(app.state.settings.project_root) == before
 
 
 @pytest.mark.parametrize(

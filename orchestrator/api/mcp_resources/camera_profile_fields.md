@@ -1,6 +1,6 @@
 # CameraProfile Fields, Ranges, Defaults, and Merge Rules
 
-Reference for `pipeline_create_camera_profile` (`based_on` + `overrides`) and
+Reference for `pipeline_create_camera_profile` (required `based_on` + `overrides`) and
 `pipeline_revise_camera_profile` (`changes` + `expected_version`).
 
 ## Seeded Project Profiles
@@ -17,7 +17,7 @@ Every project is seeded with three base profiles:
 - An empty JSON object (`{}`) replaces the field with `{}`, so it takes that model's defaults: for the four top-level effect fields (`noise_model`, `grade_white_balance`, `overlay_model`, `analog_artifacts`) that means neutral/off, whereas an `analog_artifacts` group (`head_switching`, `tracking_noise`, `vhs`, `signal`, `noise`, `ringing`) set to `{}` is switched on with its non-neutral defaults (for example, `{"analog_artifacts": {"vhs": {}}}` enables LP tape processing with edge wave 0.5, and `{"analog_artifacts": {"head_switching": {}}}` enables head switching at height 8, shift 72).
 - Arrays, scalars, and `null` replace the base value (`null` switches an `analog_artifacts` group or nullable field off).
 - Server-managed keys refused in `overrides` and `changes`: `camera_id`, `version`, `supersedes`, `schema_version`.
-- `profile_name` is supplied as its own top-level field on creation (refused in `overrides`) and is allowed in `changes` for renaming (note: `profile_name` carries no post-only tag, so changing it triggers rebuild invalidation).
+- `profile_name` is supplied as its own top-level field on creation (refused in `overrides`) and is allowed in `changes` for renaming (pure label: changing it invalidates no shots and revokes no cut approvals).
 
 ## Post-Only vs Rebuild-Triggering Split
 

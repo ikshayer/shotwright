@@ -102,6 +102,37 @@ def test_version_bump_alone_is_not_a_change():
     assert diff_camera_profile(profile(), after).changed == ()
 
 
+def test_profile_name_change_only_diffs_to_nothing_and_invalidates_nothing():
+    d = diff_camera_profile(profile(), profile().model_copy(update={"profile_name": "Renamed Camera"}))
+    assert d.changed == ()
+    assert not d.requires_rebuild
+    r = shots_invalidated_by_profile(d, [shot("A")])
+    assert r.shot_ids == ()
+    assert not r.revokes_cut_approval
+
+
+def test_profile_name_with_post_only_change_classifies_only_post_only():
+    d = diff_camera_profile(
+        profile(),
+        profile(codec="mpeg4").model_copy(update={"profile_name": "Renamed"}),
+    )
+    assert d.post_only == ("codec",)
+    assert d.rebuild == ()
+    assert d.untagged == ()
+    assert not d.requires_rebuild
+
+
+def test_profile_name_with_rebuild_change_classifies_only_rebuild():
+    d = diff_camera_profile(
+        profile(),
+        profile(exposure_ev=1.0).model_copy(update={"profile_name": "Renamed"}),
+    )
+    assert d.post_only == ()
+    assert d.rebuild == ("exposure_ev",)
+    assert d.untagged == ()
+    assert d.requires_rebuild
+
+
 def test_diffing_different_cameras_is_refused():
     other = CameraProfile(camera_id="CAM-2", profile_name="dvr-2005")
     with pytest.raises(ValueError):

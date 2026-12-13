@@ -305,7 +305,7 @@ def test_revise_camera_profile_fields_post_only_marks_post_stale_and_rebuild_mar
 
 def test_revise_camera_profile_fields_stale_version_writes_nothing(tmp_path: Path) -> None:
     _, store = _make_seeded_store(tmp_path)
-    create_camera_profile_from_base(store, "cam-stale", profile_name="Initial")
+    create_camera_profile_from_base(store, "cam-stale", profile_name="Initial", based_on="dvr-2005")
     revise_camera_profile_fields(
         store, "cam-stale", changes={"sharpening": 0.5}, expected_version=1
     )
@@ -322,14 +322,14 @@ def test_revise_camera_profile_fields_stale_version_writes_nothing(tmp_path: Pat
 
 def test_revise_camera_profile_fields_rejects_empty_changes(tmp_path: Path) -> None:
     _, store = _make_seeded_store(tmp_path)
-    create_camera_profile_from_base(store, "cam-empty", profile_name="Initial")
+    create_camera_profile_from_base(store, "cam-empty", profile_name="Initial", based_on="dvr-2005")
     with pytest.raises(CameraProfileRequestError, match="empty"):
         revise_camera_profile_fields(store, "cam-empty", changes={}, expected_version=1)
 
 
 def test_revise_camera_profile_fields_concurrency_single_winner(tmp_path: Path) -> None:
     root, store = _make_seeded_store(tmp_path)
-    create_camera_profile_from_base(store, "cam-race", profile_name="Race")
+    create_camera_profile_from_base(store, "cam-race", profile_name="Race", based_on="dvr-2005")
 
     barrier = threading.Barrier(2)
     results: list[str] = []
@@ -539,3 +539,92 @@ def test_empty_object_resets_legacy_flat_analog_artifacts_and_triggers_post_stal
     assert cleared.schema_version == CAMERA_PROFILE_SCHEMA_VERSION
     assert cleared.analog_artifacts == AnalogArtifacts()
     assert cleared.analog_artifacts.legacy_flat_values is None
+
+
+def _approve_episode_cut(store: ProjectStore) -> None:
+    store.save(
+        Review(
+            review_id="cut-rev-1",
+            target_kind="episode_cut",
+            target_id="ep1",
+            target_version=1,
+            episode_id="ep1",
+            actor="creator",
+            created_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            approval_state=ShotStatus.APPROVED,
+        ),
+        expected_version=0,
+    )
+    ep, token = store.load_with_version(Episode, "ep1")
+    store.save(
+        ep.model_copy(update={
+            "approved_cut_version": 1,
+            "approved_cut_output_id": "cut-1",
+            "approval_review_id": "cut-rev-1",
+        }),
+        expected_version=token,
+    )
+
+
+def test_revise_camera_profile_rename_only_preserves_shots_and_cut_approval(
+    tmp_path: Path,
+) -> None:
+    root, store = _make_seeded_store(tmp_path)
+    _setup_approved_shot_with_degraded(root, store, camera_id="cam-patch")
+    _approve_episode_cut(store)
+
+    renamed = revise_camera_profile_fields(
+        store,
+        "cam-patch",
+        changes={"profile_name": "Hallway Camera"},
+        expected_version=1,
+    )
+    assert list(renamed) == []
+    assert renamed.camera_profile.version == 2
+    assert renamed.camera_profile.supersedes == 1
+    assert renamed.camera_profile.profile_name == "Hallway Camera"
+    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.APPROVED
+    episode = store.load(Episode, "ep1")
+    assert episode.approved_cut_version == 1
+    assert episode.approved_cut_output_id == "cut-1"
+    assert episode.approval_review_id == "cut-rev-1"
+
+
+def test_revise_camera_profile_rename_plus_post_only_is_post_only_invalidation(
+    tmp_path: Path,
+) -> None:
+    root, store = _make_seeded_store(tmp_path)
+    _setup_approved_shot_with_degraded(root, store, camera_id="cam-patch")
+    _approve_episode_cut(store)
+
+    post_res = revise_camera_profile_fields(
+        store,
+        "cam-patch",
+        changes={"profile_name": "Sharp Camera", "sharpening": 1.5},
+        expected_version=1,
+    )
+    assert list(post_res) == ["s1"]
+    assert post_res.camera_profile.version == 2
+    assert post_res.camera_profile.profile_name == "Sharp Camera"
+    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.POST_STALE
+    assert store.load(Episode, "ep1").approved_cut_output_id is None
+
+
+def test_revise_camera_profile_rename_plus_rebuild_is_rebuild_invalidation(
+    tmp_path: Path,
+) -> None:
+    root, store = _make_seeded_store(tmp_path)
+    _setup_approved_shot_with_degraded(root, store, camera_id="cam-patch")
+    _approve_episode_cut(store)
+
+    rebuild_res = revise_camera_profile_fields(
+        store,
+        "cam-patch",
+        changes={"profile_name": "Wide Camera", "field_of_view_mm": 24.0},
+        expected_version=1,
+    )
+    assert list(rebuild_res) == ["s1"]
+    assert rebuild_res.camera_profile.version == 2
+    assert rebuild_res.camera_profile.profile_name == "Wide Camera"
+    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
+    assert store.load(Episode, "ep1").approved_cut_output_id is None

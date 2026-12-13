@@ -1129,7 +1129,7 @@ def create_camera_profile_from_base(
     camera_id: str,
     *,
     profile_name: str,
-    based_on: str = "dvr-2005",
+    based_on: str,
     overrides: Mapping[str, Any] | None = None,
     ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileCreationResult:

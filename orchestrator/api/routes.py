@@ -21,7 +21,9 @@ from orchestrator.adapters.freesound.models import (
     FreesoundAcquireRequest,
     FreesoundSearchRequest,
 )
+from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
+    CameraProfile,
     Episode,
     Location,
     PostProfile,
@@ -35,6 +37,7 @@ from orchestrator.domain.entities import (
     StyleBible,
     VoiceConsent,
 )
+from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.service.audiopost import AudioPostApplyBody, AudioPostProfileCreation
 from orchestrator.service.episode_sound import EpisodeSoundRequest
@@ -101,6 +104,74 @@ _PLAYBACK_OVERLAY_GUIDANCE = (
 )
 
 _CAMERA_PROFILE_FIELDS_RESOURCE_URI = "shotwright://references/camera-profile-fields"
+_CAMERA_PROFILE_SERVER_MANAGED_FIELDS = frozenset({
+    "camera_id",
+    "version",
+    "supersedes",
+    "schema_version",
+})
+
+
+def _camera_profile_field_summary(*, include_profile_name: bool) -> str:
+    rebuild: list[str] = []
+    post_only: list[str] = []
+    other: list[str] = []
+    for name in CameraProfile.model_fields:
+        if name in _CAMERA_PROFILE_SERVER_MANAGED_FIELDS:
+            continue
+        if name == "profile_name":
+            if include_profile_name:
+                other.append(name)
+            continue
+        tag = field_invalidation(CameraProfile, name)
+        if tag is Invalidation.REBUILD:
+            rebuild.append(name)
+        elif tag is Invalidation.POST_ONLY:
+            post_only.append(name)
+        else:
+            other.append(name)
+    parts = [
+        f"rebuild-triggering (re-render): {', '.join(rebuild)}",
+        f"post-only (reprocess): {', '.join(post_only)}",
+    ]
+    if other:
+        parts.append(f"rename (no invalidation): {', '.join(other)}")
+    return "Settable fields — " + "; ".join(parts) + "."
+
+
+_CREATE_CAMERA_PROFILE_SUMMARY = (
+    "Create a CameraProfile (version 1) for camera_id from required `based_on` "
+    "(404 if missing, 409 if camera_id exists). Seeded bases: `dvr-2005` "
+    "(color CCTV DVR, 640x480, 12 fps); `low-light-bw` (night mono CCTV, 352x288, "
+    "10 fps, 'CAM 03'); `consumer-2002` (handheld non-CCTV, 640x480, 30 fps). "
+    "Non-empty objects in `overrides` merge recursively; `{}` takes model defaults "
+    "(off for the four top-level effect fields, on with defaults for an "
+    "`analog_artifacts` group), while arrays, scalars and `null` replace (`null` "
+    "switches a group off); server-managed keys and `profile_name` are refused in "
+    "`overrides`. "
+    + _camera_profile_field_summary(include_profile_name=False)
+    + " Checks overlay fit and returns the profile with `overlay_fit`; "
+    "`overlay_model.clock_format` works for `in_recording` and `on_playback`. Read "
+    + _CAMERA_PROFILE_FIELDS_RESOURCE_URI
+    + " for types, ranges and defaults."
+)
+
+_REVISE_CAMERA_PROFILE_SUMMARY = (
+    "Revise a CameraProfile by merging non-empty `changes` onto the head "
+    "(`expected_version` CAS token; 409 on conflict). "
+    "Non-empty objects merge recursively; `{}` takes model defaults (off for the four "
+    "top-level effect fields, on with defaults for an `analog_artifacts` group), while "
+    "arrays, scalars and `null` replace (`null` switches a group off); server-managed "
+    "keys are refused (`profile_name` is allowed). "
+    + _camera_profile_field_summary(include_profile_name=True)
+    + " Post-only edits mark review/approved Shots `post_stale` when derived spec "
+    "changes; rebuild edits mark approved Shots `stale` (mixed edits rebuild); both "
+    "revoke affected cut approvals; renaming `profile_name` invalidates nothing. "
+    "Returns profile, `invalidated` and `overlay_fit`; `clock_format` works for "
+    "`in_recording` and `on_playback`. Read "
+    + _CAMERA_PROFILE_FIELDS_RESOURCE_URI
+    + " for types, ranges and defaults."
+)
 
 
 class CameraProfileCreation(BaseModel):
@@ -111,9 +182,8 @@ class CameraProfileCreation(BaseModel):
         description="Human-readable name for the new CameraProfile.",
     )
     based_on: str = Field(
-        default="dvr-2005",
         min_length=1,
-        description="Existing project CameraProfile camera_id whose head version is cloned as the base.",
+        description="Required existing project CameraProfile camera_id whose head version is cloned as the base.",
     )
     overrides: dict[str, Any] = Field(
         default_factory=dict,
@@ -497,7 +567,7 @@ OPERATIONS = (
     Operation("doctor", "GET", "/doctor", "Check local pipeline binaries, ComfyUI availability and machine resources. Set deep=true for additional diagnostics.", False, "platform.doctor", DoctorQuery, _call("doctor")),
     Operation("setup_status", "GET", "/setup-status", "Inspect per-stage setup readiness (ready, skipped, missing, misconfigured), controlling settings paths, and next steps without starting workers or writing files.", False, "platform.setup", None, _call("setup_status")),
     Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name) and title are required; story_brief, style_defaults, default_duration_sec (default 180) and output_profile (default dvr-2005) are optional. Seeds the dvr-2005, low-light-bw and consumer-2002 camera and post profiles, and installs the pinned DejaVu Sans Mono font and licence. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
-    Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", "Create a CameraProfile (version 1) for camera_id from an existing profile (`based_on`, default `dvr-2005`; missing answers 404, existing camera_id answers 409). Seeded bases: `dvr-2005` (color CCTV DVR, 640x480, 12 fps); `low-light-bw` (night monochrome CCTV, 352x288, 10 fps, 'CAM 03' overlay); `consumer-2002` (handheld consumer camcorder, 640x480, 30 fps, no overlay). Non-empty nested JSON objects in `overrides` merge recursively; `{}` takes model defaults (off for the four top-level effect fields, on with defaults for an `analog_artifacts` group), while arrays, scalars and `null` replace (`null` switches a group off); server-managed keys (`camera_id`, `version`, `supersedes`, `schema_version`, `profile_name`) are refused. Fields split into post-only (reprocess the existing render) and rebuild-triggering (require a re-render). Checks overlay fit against existing Shots when the font exists and returns the profile with `overlay_fit`. Read " + _CAMERA_PROFILE_FIELDS_RESOURCE_URI + " for every field, range and default." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_camera_profile_from_base", CameraProfileCreation, _call("create_camera_profile")),
+    Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", _CREATE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.create_camera_profile_from_base", CameraProfileCreation, _call("create_camera_profile")),
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned CCTV video degradation chain (FFmpeg stages, pinned binaries, output fps and resolution, overlay, encode). payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
     Operation("create_audio_post_profile", "POST", "/projects/{project_id}/audio-post-profiles/{profile_name}", "Create an audio post profile: a versioned, seeded voice degradation chain, pinned to the installed FFmpeg", True, "service.audiopost", AudioPostProfileCreation, _call("create_audio_post_profile")),
     Operation("create_episode", "POST", "/projects/{project_id}/episodes", "Create an episode in an existing project. payload {episode: Episode}: episode_id, project_id (must match the path), number (1 or more) and duration_target_sec (the authoritative runtime). Shots are added later by propose_shots or derive_script_scene_plan. An existing episode_id answers 409.", True, "service.dependencies.create_episode", EpisodeCreation, _call("create_episode")),
@@ -567,7 +637,7 @@ OPERATIONS = (
     Operation("approve_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/approve", "Creator-only: approve a Shot after its dependencies are current and framing is approved or not required. Send expected_version and optional review_id/comment; the Shot and its exact Review must exist. Without review_id, an approving Review is recorded first. Returns the updated Shot. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_shot", ApprovalRequest, _call("approve_shot"), creator_only=True),
     Operation("approve_cut", "POST", "/projects/{project_id}/episodes/{episode_id}/cut/approve", "Creator-only: approve one exact cut from list_cuts after its Timeline is current, its receipt binds the SHA-256 of its Shot-input sidecar, and every Shot in that cut has a current DEGRADED output and is in an approvable state. A cut that predates output binding cannot be approved; reassemble it with assemble_cut. Send expected_version, cut_output_id and optional review_id/comment; without review_id, an approving Review is recorded first. Returns the updated Episode. Export can ship only this exact cut. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_episode", CutApprovalRequest, _call("approve_cut"), creator_only=True),
     Operation("resume_invalidations", "POST", "/projects/{project_id}/invalidations/resume", "Resume pending dependency invalidation cascades after a partial upstream revision. Send an empty object; pending cascade plans must be valid. Returns the cascade ids resumed (or an empty list when none are pending).", True, "service.dependencies.resume_invalidations", EmptyRequest, _call("resume_invalidations")),
-    Operation("revise_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}/revise", "Revise a CameraProfile by merging non-empty `changes` onto the current head (`expected_version` is the CAS mutation token; stale token answers 409; server advances `version` and `supersedes`). Non-empty nested JSON objects merge recursively; `{}` takes model defaults (off for the four top-level effect fields, on with defaults for an `analog_artifacts` group), while arrays, scalars and `null` replace (`null` switches a group off); `camera_id`, `version`, `supersedes` and `schema_version` are refused (`profile_name` is allowed). Fields split into post-only (mark review/approved Shots `post_stale` for re-derivation without re-rendering when the derived spec changes) and rebuild-triggering (mark approved Shots `stale` for re-render; mixed edits rebuild); both revoke affected cut approvals. Checks every episode and returns the revised profile, `invalidated` shot_ids and `overlay_fit`. Read " + _CAMERA_PROFILE_FIELDS_RESOURCE_URI + " for every field, range and default." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.revise_camera_profile_fields", CameraProfileRevision, _call("revise_camera_profile")),
+    Operation("revise_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}/revise", _REVISE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.revise_camera_profile_fields", CameraProfileRevision, _call("revise_camera_profile")),
     Operation("cancel_job", "POST", "/projects/{project_id}/jobs/{job_id}/cancel", "Request cancellation of a job pending or active in this JobRunner. Send an empty object; the JobRunner must know the job id. Returns job_id, its current state, and whether cancellation was requested. An active job may remain queued or running until its worker stops and persists terminal receipts; terminal jobs return cancellation_requested=false. A self-owned job this runner lost is recovered from its saved request and returned failed; a recovery failure returns HTTP 409 with its message and leaves the job nonterminal for retry. A dead recorded owner requires reconcile_jobs. A live or ambiguous recorded owner requires cancellation through that process or waiting. A job without a complete owner identity can use creator-only force_recover_job after creator confirmation; that confirmation is the only evidence.", True, "service.runner.JobRunner.cancel", EmptyRequest, _call("cancel_job")),
     Operation("force_recover_job", "POST", "/projects/{project_id}/jobs/{job_id}/force-recover", "Creator-only: recover one nonterminal legacy job whose owner_pid or owner_create_time is missing. Send {confirm_owner_stopped: true}; the creator's confirmation is the only evidence that its owner stopped. Jobs with a recorded owner identity are refused with HTTP 409: dead owners require reconcile_jobs, while live or ambiguous owners require cancellation through that process or waiting. Jobs tracked by this runner are refused; a held per-job lock only indicates a journal write in progress and does not establish owner liveness. Saved recovery hooks replay before the job is failed; a legacy job without a saved request is failed with no receipts invented. Recovery failures return recovery_status=recovery_failed with a separate message and leave the job nonterminal. Agent access to creator-only operations requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.runner.JobRunner.force_recover_job", ForceRecoveryRequest, _call("force_recover_job"), creator_only=True),
     Operation("reconcile_jobs", "POST", "/projects/{project_id}/jobs/reconcile", "Reconcile jobs and adapter runtime directories whose recorded owners are provably dead. Jobs with live or unverifiable owners are left unchanged and listed as protected; the response also reports runtime cleanup and stale GPU lease handling. Send an empty object.", True, "service.runner.JobRunner.reconcile_project", EmptyRequest, _call("reconcile_jobs")),

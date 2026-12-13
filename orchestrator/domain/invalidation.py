@@ -54,7 +54,9 @@ def diff_camera_profile(before: CameraProfile, after: CameraProfile) -> ProfileD
             f"cannot diff different cameras: {before.camera_id!r} vs {after.camera_id!r}"
         )
     post, rebuild, untagged = [], [], []
-    ignore = {"version", "supersedes", "schema_version"}
+    # profile_name is a pure label that never reaches any render, post-process,
+    # overlay, or receipt output; keep the untagged fail-safe for any other field.
+    ignore = {"version", "supersedes", "schema_version", "profile_name"}
     for name in CameraProfile.model_fields:
         if name in ignore:
             continue

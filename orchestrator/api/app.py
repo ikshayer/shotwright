@@ -367,7 +367,7 @@ class OperationContext:
                 self._store(data["project_id"]),
                 data["camera_id"],
                 profile_name=data["profile_name"],
-                based_on=data.get("based_on", "dvr-2005"),
+                based_on=data["based_on"],
                 overrides=data.get("overrides", {}),
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )

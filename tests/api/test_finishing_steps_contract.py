@@ -1106,7 +1106,11 @@ def test_r5_revise_camera_profile_rejects_empty_changes_and_allows_rename(
                    _camera_request(before, changes={"profile_name": "Hallway CCTV"}))
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["camera_profile"]["profile_name"] == "Hallway CCTV"
+    assert renamed.json()["camera_profile"]["version"] == 2
+    assert renamed.json()["invalidated"] == []
     assert world.store.load(CameraProfile, "cam1").profile_name == "Hallway CCTV"
+    assert world.store.load(Shot, "hit1", episode_id="ep1").status is ShotStatus.APPROVED
+    assert world.store.load(Shot, "hit2", episode_id="ep2").status is ShotStatus.APPROVED
 
 
 def test_r5_revise_camera_profile_rejects_extra_fields(client: TestClient,
