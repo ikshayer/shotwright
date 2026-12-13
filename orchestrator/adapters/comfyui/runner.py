@@ -36,20 +36,16 @@ from .workflow import ImageRequest, PropImageRequest, build_prop_workflow, build
 #: pinned multi-GB safetensors file, launches and awaits ComfyUI, fetches /object_info,
 #: builds the graph and submits the prompt. Progress only reaches 0.1 after submission.
 #:
-#: So §8.4's 33.5 s clean-boot figure is NOT the right bound, and using it would kill
-#: healthy jobs with a terminal BUDGET_EXCEEDED. The pre-progress cost has never been
-#: measured on its own. What IS recorded, from FR-06's retained hardware probe, is a
-#: 189.391 s total adapter run containing 60.95 s of prompt execution, so pre-progress
-#: work cannot have exceeded their difference. That upper bound is used here.
+#: Pre-progress cost has not been replaced with a separate standalone measurement.
+#: Historically, the FR-06 hardware probe on the superseded 11.94 GB still-image pin
+#: set recorded a 189.391 s total adapter run containing 60.95 s of prompt execution,
+#: yielding a 128.4 s upper bound. Z-Image's 161 s allowance is a DERIVED UPPER BOUND
+#: scaled by pin bytes from that historical bound: 128.4 x 14.90 / 11.94 rounded up
+#: for the measured 14.90 GB Z-Image + RealGen pin set.
 #:
-#: This is a DERIVED UPPER BOUND, not a measurement, and it is deliberately generous:
-#: an over-long allowance only delays stall detection, while a short one fails working
-#: jobs. Replace it with a direct measurement of pre-progress cost when one exists.
-COMFYUI_STARTUP_ALLOWANCE_SECONDS = 128.4
-
-# DERIVED UPPER BOUND for Z-Image's pre-progress pin hashing: 128.4 x 14.90 / 11.94
-# rounds up to 161 s for the measured 14.90 GB pin set (including RealGen), scaled
-# from FLUX's 11.94 GB bound. This is not a measurement; A4.8 replaces it.
+#: This is deliberately generous: an over-long allowance only delays stall detection,
+#: while a short one fails working jobs. Replace it with a direct measurement when one
+#: is adopted.
 COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS = 161
 
 
@@ -125,9 +121,7 @@ class ComfyAdapter:
                 queue.clock,
                 queue.clock() + self.settings.budget.per_shot_wall_clock_seconds,
             )
-            startup_allowance = (COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
-                                 if request.family == "z_image"
-                                 else COMFYUI_STARTUP_ALLOWANCE_SECONDS)
+            startup_allowance = COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
             return queue.run(
                 job,
                 lambda active: self.generate_managed(
@@ -494,7 +488,7 @@ class ComfyAdapter:
                 settings={"steps": request.steps, "precision": request.precision,
                           "sampler": family_sampler(request.family), "memory_mode": request.memory_mode,
                           "family": request.family,
-                          "cfg": 1.0 if request.family == "flux2_klein" else 4.0,
+                          "cfg": 4.0,
                           **({"lora_strength": request.lora_strength}
                              if request.lora_strength is not None else {}),
                           "workflow_sha256": metadata["workflow_sha256"],

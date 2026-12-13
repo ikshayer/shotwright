@@ -14,7 +14,7 @@ import pytest
 from PIL import Image
 
 from orchestrator.adapters.comfyui.runner import (
-    COMFYUI_STARTUP_ALLOWANCE_SECONDS,
+    COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS,
     ComfyAdapter,
 )
 from orchestrator.adapters.comfyui.workflow import ImageRequest, ModelPin
@@ -153,7 +153,7 @@ class FakeTransport:
             self.submitted.set()
             self.active_prompt_id = f"prompt-{self.prompt_count}"
             if self.mode == "mutate_model":
-                self.root.write_bytes("weights/diffusion/flux-2-klein-4b.safetensors",
+                self.root.write_bytes("weights/diffusion/z_image_int8_convrot.safetensors",
                                       b"changed after pre-submit hashing")
             self.image_relative = f"{Path(prefix).as_posix()}_00001_.png"
             output_path = self.popen.output_dir / Path(self.image_relative)
@@ -211,9 +211,9 @@ def setup(tmp_path: Path, *, mode: str = "success", port: int = 8188,
     root.write_bytes("fake-comfy/python_embeded/python.exe", b"python shim")
     root.write_bytes("fake-comfy/ComfyUI/main.py", b"entry point")
     models: list[ModelPin] = []
-    for role, filename in (("diffusion", "flux-2-klein-4b.safetensors"),
+    for role, filename in (("diffusion", "z_image_int8_convrot.safetensors"),
                             ("text_encoder", "qwen_3_4b.safetensors"),
-                            ("vae", "flux2-vae.safetensors")):
+                            ("vae", "ae.safetensors")):
         relative = f"weights/{role}/{filename}"
         data = (role + " fixture weight bytes").encode()
         model_path = root.write_bytes(relative, data)
@@ -258,7 +258,7 @@ def test_positive_floor_forwards_measured_startup_allowance(tmp_path: Path) -> N
     assert len(popen.calls) == 1
     # Asserts the wiring, not the number: the allowance is a derived upper bound that
     # changes when the pre-progress cost is finally measured directly.
-    assert forwarded == [COMFYUI_STARTUP_ALLOWANCE_SECONDS]
+    assert forwarded == [COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS]
 
 
 def test_success_retains_reopenable_png_graph_provenance_and_generation_run(tmp_path: Path) -> None:

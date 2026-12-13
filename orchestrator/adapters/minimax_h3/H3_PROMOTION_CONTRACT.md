@@ -8,7 +8,7 @@ usefully.
 
 The creator's intended production flow is:
 
-> FLUX -> TRELLIS + Blender (generate the scene, establish the vision, get consistent
+> Z-Image -> TRELLIS + Blender (generate the scene, establish the vision, get consistent
 > outputs) -> **pass the clip to H3 to improve the video and add audio**.
 
 So H3 is the **final production stage**, and the Blender master plus the degraded clip are

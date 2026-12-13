@@ -22,18 +22,12 @@ from orchestrator.adapters.comfyui.workflow import (
 )
 from orchestrator.domain.seeds import derive_seed
 from orchestrator.platform.errors import JobError, JobErrorKind
-from tests.adapters.comfyui.test_workflow_contract import object_info as flux_only_object_info
 from tests.adapters.comfyui.zimage_fixtures import (
-    FLUX_DIFFUSION,
-    FLUX_TEXT_ENCODER_FP4,
-    FLUX_VAE,
     Z_DIFFUSION,
     Z_LORA,
     Z_TEXT_ENCODER,
     Z_VAE,
     combined_object_info,
-    flux_pins,
-    flux_request,
     pin,
     z_pins,
     z_request,
@@ -50,17 +44,19 @@ def jsonable(graph: dict[str, object]) -> dict[str, object]:
 # --------------------------------------------------------------------------- A4.2 validation
 
 
-def test_family_defaults_to_flux2_klein_and_flux_requests_stay_valid() -> None:
-    req = flux_request()
-    assert req.family == "flux2_klein"
+def test_family_defaults_to_z_image_and_z_image_requests_stay_valid() -> None:
+    req = ImageRequest(
+        shot_id="shot-1", shot_version=2, run_id="run-1", prompt="A quiet corridor",
+        degrade_seed=41, models=z_pins(),
+    )
+    assert req.family == "z_image"
+    assert req.steps == 25
     assert (req.width, req.height, req.precision, req.memory_mode, req.gpu_device) == (
         1280, 960, "default", "normal", 0)
     assert req.lora_strength is None
 
 
 def test_unknown_family_is_rejected() -> None:
-    with pytest.raises(ValidationError):
-        flux_request(family="flux1_schnell")
     with pytest.raises(ValidationError):
         z_request(family="sdxl")
 
@@ -86,42 +82,6 @@ def test_model_pin_role_lora_is_valid_with_the_same_pin_rules() -> None:
                  source="https://a.invalid/x", license_id="ok")
 
 
-def test_default_family_with_z_image_files_is_a_cross_family_mix() -> None:
-    # No family given -> flux2_klein, whose measured names Z-Image files do not satisfy.
-    with pytest.raises(ValidationError):
-        ImageRequest(shot_id="s", shot_version=1, run_id="r", prompt="p", degrade_seed=1,
-                     models=z_pins())
-
-
-@pytest.mark.parametrize("swap", [
-    ("diffusion", FLUX_DIFFUSION), ("text_encoder", FLUX_TEXT_ENCODER_FP4), ("vae", FLUX_VAE),
-])
-def test_z_image_rejects_a_flux_file_name_in_any_role(swap: tuple[str, str]) -> None:
-    role, name = swap
-    pins = tuple(pin(role, name) if p.role == role else p for p in z_pins())
-    with pytest.raises(ValidationError):
-        z_request(models=pins)
-
-
-@pytest.mark.parametrize("swap", [
-    ("diffusion", Z_DIFFUSION), ("vae", Z_VAE),
-])
-def test_flux_rejects_a_z_image_file_name(swap: tuple[str, str]) -> None:
-    role, name = swap
-    pins = tuple(pin(role, name) if p.role == role else p for p in flux_pins())
-    with pytest.raises(ValidationError):
-        flux_request(models=pins)
-
-
-def test_flux_accepts_both_measured_text_encoders_and_z_image_only_the_plain_one() -> None:
-    flux_request(models=(pin("diffusion", FLUX_DIFFUSION), pin("text_encoder", Z_TEXT_ENCODER),
-                         pin("vae", FLUX_VAE)))
-    flux_request()  # fp4 flux2 encoder
-    with pytest.raises(ValidationError):
-        z_request(models=(pin("diffusion", Z_DIFFUSION),
-                          pin("text_encoder", FLUX_TEXT_ENCODER_FP4), pin("vae", Z_VAE)))
-
-
 @pytest.mark.parametrize("role,name", [
     ("diffusion", "z_image_turbo.safetensors"), ("text_encoder", "qwen_3_8b.safetensors"),
     ("vae", "ae2.safetensors"), ("lora", "other_lora.safetensors"),
@@ -131,13 +91,6 @@ def test_z_image_rejects_unmeasured_file_names(role: str, name: str) -> None:
     pins = [pin(role, name) if p.role == role else p for p in pins]
     with pytest.raises(ValidationError):
         z_request(models=tuple(pins), lora_strength=0.6)
-
-
-def test_flux_with_a_lora_pin_is_invalid() -> None:
-    with pytest.raises(ValidationError):
-        flux_request(models=(*flux_pins(), pin("lora", Z_LORA)), lora_strength=0.6)
-    with pytest.raises(ValidationError):
-        flux_request(models=(*flux_pins(), pin("lora", Z_LORA)))
 
 
 def test_z_image_requires_exactly_one_pin_per_required_role_and_at_most_one_lora() -> None:
@@ -154,13 +107,12 @@ def test_z_image_requires_exactly_one_pin_per_required_role_and_at_most_one_lora
 
 
 @pytest.mark.parametrize("precision", ["fp8_e4m3fn", "fp8_e5m2"])
-def test_z_image_requires_default_precision_but_flux_keeps_fp8(precision: str) -> None:
+def test_z_image_requires_default_precision(precision: str) -> None:
     with pytest.raises(ValidationError):
         z_request(precision=precision)
     with pytest.raises(ValidationError):
         z_request(lora=True, precision=precision)
     assert z_request(precision="default").precision == "default"
-    assert flux_request(precision=precision).precision == precision
 
 
 @pytest.mark.parametrize("strength", [0.0, -0.1, 2.0001, 3, math.nan, math.inf, -math.inf])
@@ -181,34 +133,24 @@ def test_lora_strength_is_required_with_a_lora_pin_and_forbidden_without() -> No
         z_request(models=z_pins(lora=True), lora_strength=None)
     with pytest.raises(ValidationError):
         z_request(lora_strength=0.6)  # strength, no lora pin
-    with pytest.raises(ValidationError):
-        flux_request(lora_strength=0.6)
     assert z_request().lora_strength is None
-    assert flux_request().lora_strength is None
 
 
-@pytest.mark.parametrize("family,expected", [("flux2_klein", 4), ("z_image", 25)])
-def test_steps_none_resolves_to_the_family_default_and_is_always_an_int(
-        family: str, expected: int) -> None:
-    req = flux_request() if family == "flux2_klein" else z_request()
-    assert req.steps == expected and type(req.steps) is int
-    explicit_none = (flux_request(steps=None) if family == "flux2_klein"
-                     else z_request(steps=None))
-    assert explicit_none.steps == expected and type(explicit_none.steps) is int
-    assert req.model_dump()["steps"] == expected
-    assert (family == "z_image") == (req.steps == 25)
+def test_steps_none_resolves_to_z_image_default_and_is_always_an_int() -> None:
+    req = z_request()
+    assert req.steps == 25 and type(req.steps) is int
+    explicit_none = z_request(steps=None)
+    assert explicit_none.steps == 25 and type(explicit_none.steps) is int
+    assert req.model_dump()["steps"] == 25
 
 
 def test_explicit_steps_are_kept_and_range_is_one_to_one_hundred() -> None:
-    assert flux_request(steps=10).steps == 10
     assert z_request(steps=10).steps == 10
     assert z_request(lora=True, steps=100).steps == 100
     assert z_request(steps=1).steps == 1
     for bad in (0, 101, -3):
         with pytest.raises(ValidationError):
             z_request(steps=bad)
-        with pytest.raises(ValidationError):
-            flux_request(steps=bad)
 
 
 def test_the_resolved_request_stays_frozen_and_strict() -> None:
@@ -279,10 +221,9 @@ def test_z_image_graph_follows_request_steps_size_strength_and_prompt() -> None:
     assert graph == expected
 
 
-def test_z_image_graph_default_steps_come_from_the_family_not_flux() -> None:
+def test_z_image_graph_default_steps_are_twenty_five() -> None:
     graph = build_workflow(z_request(), combined_object_info(), output_prefix="safe")
     assert graph["9"]["inputs"]["steps"] == 25
-    assert graph["9"]["inputs"]["steps"] != flux_request().steps
 
 
 def test_z_image_graph_seed_derivation_is_the_family_independent_one() -> None:
@@ -292,64 +233,20 @@ def test_z_image_graph_seed_derivation_is_the_family_independent_one() -> None:
     assert "noise_seed" not in graph["9"]["inputs"]
 
 
-def test_z_image_graph_has_no_flux_nodes_and_flux_graph_has_no_z_image_nodes() -> None:
+def test_z_image_graph_has_expected_z_image_nodes() -> None:
     z_classes = {n["class_type"] for n in build_workflow(
         z_request(lora=True), combined_object_info(), output_prefix="safe").values()}
-    flux_classes = {n["class_type"] for n in build_workflow(
-        flux_request(), combined_object_info(), output_prefix="safe").values()}
-    flux_only = {"CFGGuider", "Flux2Scheduler", "KSamplerSelect", "RandomNoise",
-                 "EmptyFlux2LatentImage", "SamplerCustomAdvanced"}
     z_only = {"KSampler", "ModelSamplingAuraFlow", "EmptySD3LatentImage", "LoraLoaderModelOnly"}
-    assert not (z_classes & (flux_only | {"ConditioningZeroOut"}))
     assert z_only <= z_classes
-    assert not (flux_classes & z_only)
-    assert flux_only <= flux_classes  # FLUX keeps its sampler stack
-
-
-def test_flux_graph_is_unchanged_and_independent_of_the_extra_object_info_nodes() -> None:
-    req = flux_request(models=(pin("diffusion", FLUX_DIFFUSION),
-                               pin("text_encoder", Z_TEXT_ENCODER), pin("vae", FLUX_VAE)))
-    legacy = build_workflow(req, flux_only_object_info(), output_prefix="attempt-0001/image")
-    extended = build_workflow(req, combined_object_info(), output_prefix="attempt-0001/image")
-    assert legacy == extended
-    assert set(legacy) == {str(i) for i in range(1, 14)}
-    assert legacy["10"]["class_type"] == "EmptyFlux2LatentImage"
-    assert legacy["12"]["class_type"] == "VAEDecodeTiled"
-    assert (legacy["12"]["inputs"]["tile_size"], legacy["12"]["inputs"]["overlap"]) == (512, 64)
-    assert legacy["7"]["class_type"] == "Flux2Scheduler" and legacy["7"]["inputs"]["steps"] == 4
-    assert legacy["6"]["inputs"]["cfg"] == 1.0
-    assert legacy["8"]["inputs"]["sampler_name"] == "euler"
-    assert legacy["9"]["inputs"]["noise_seed"] == SEED
-    assert legacy["13"]["inputs"]["filename_prefix"] == "attempt-0001/image"
-    clip = next(n for n in legacy.values() if n["class_type"] == "CLIPLoader")
-    assert clip["inputs"]["type"] == "flux2"
-    unet = next(n for n in legacy.values() if n["class_type"] == "UNETLoader")
-    assert unet["inputs"]["unet_name"] == FLUX_DIFFUSION
-
-
-def test_flux_graph_with_default_pins_uses_the_fp4_encoder_and_flux_vae() -> None:
-    graph = build_workflow(flux_request(), combined_object_info(), output_prefix="safe")
-    clip = next(n for n in graph.values() if n["class_type"] == "CLIPLoader")
-    vae = next(n for n in graph.values() if n["class_type"] == "VAELoader")
-    assert clip["inputs"]["clip_name"] == FLUX_TEXT_ENCODER_FP4
-    assert vae["inputs"]["vae_name"] == FLUX_VAE
-    assert graph["7"]["inputs"]["steps"] == 4
-
-
-def test_flux_explicit_steps_reach_the_flux_scheduler() -> None:
-    graph = build_workflow(flux_request(steps=9), combined_object_info(), output_prefix="safe")
-    assert graph["7"]["inputs"]["steps"] == 9
 
 
 # ------------------------------------------------------------- graph_seed / family_sampler
 
 
-def test_graph_seed_reads_the_family_specific_input() -> None:
+def test_graph_seed_reads_the_sampler_seed_input() -> None:
     info = combined_object_info()
-    flux = build_workflow(flux_request(), info, output_prefix="safe")
     z = build_workflow(z_request(), info, output_prefix="safe")
     z_lora = build_workflow(z_request(lora=True), info, output_prefix="safe")
-    assert graph_seed(flux) == SEED == flux["9"]["inputs"]["noise_seed"]
     assert graph_seed(z) == SEED == z["9"]["inputs"]["seed"]
     assert graph_seed(z_lora) == SEED
     other = build_workflow(z_request(degrade_seed=42), info, output_prefix="safe")
@@ -361,17 +258,11 @@ def test_graph_seed_follows_the_graph_not_a_family_guess() -> None:
     z = build_workflow(z_request(), combined_object_info(), output_prefix="safe")
     z["9"]["inputs"]["seed"] = 123456789
     assert graph_seed(z) == 123456789
-    flux = build_workflow(flux_request(), combined_object_info(), output_prefix="safe")
-    flux["9"]["inputs"]["noise_seed"] = 987654321
-    assert graph_seed(flux) == 987654321
 
 
 def test_family_sampler_names() -> None:
-    assert family_sampler("flux2_klein") == "euler"
     assert family_sampler("z_image") == "res_multistep"
     info = combined_object_info()
-    assert build_workflow(flux_request(), info, output_prefix="s")["8"]["inputs"][
-        "sampler_name"] == family_sampler("flux2_klein")
     assert build_workflow(z_request(), info, output_prefix="s")["9"]["inputs"][
         "sampler_name"] == family_sampler("z_image")
 
@@ -425,7 +316,7 @@ def test_z_image_missing_lora_node_is_invalid_manifest_only_when_the_lora_is_use
 
 def test_z_image_rejects_unsupported_combo_values_and_unknown_inputs() -> None:
     info = combined_object_info()
-    info["CLIPLoader"]["input"]["required"]["type"] = [["flux2"]]  # no lumina2
+    info["CLIPLoader"]["input"]["required"]["type"] = [["sd3"]]  # no lumina2
     with pytest.raises(JobError) as no_lumina:
         build_workflow(z_request(), info, output_prefix="safe")
     assert no_lumina.value.kind is JobErrorKind.INVALID_MANIFEST

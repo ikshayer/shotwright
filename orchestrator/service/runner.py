@@ -1488,18 +1488,10 @@ class JobRunner:
                            request: AdapterRequest | None = None) -> float:
         if kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
             from orchestrator.adapters.comfyui.runner import (
-                COMFYUI_STARTUP_ALLOWANCE_SECONDS,
                 COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS,
             )
 
-            body = _payload_body(request.payload) if request is not None else None
-            image_request = (_payload_value(body, "image_request")
-                             if kind is AdapterKind.PROP_REFERENCE else body)
-            family = _payload_value(image_request, "family")
-            if family == "z_image":
-                return COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
-            if family == "flux2_klein":
-                return COMFYUI_STARTUP_ALLOWANCE_SECONDS
+            return COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
         if kind is AdapterKind.TTS_INDEXTTS2:
             return self.settings.indextts2.startup_allowance_seconds
         if kind is AdapterKind.AUDIO_REVIEW:

@@ -29,23 +29,6 @@ from tests.adapters.comfyui.zimage_fixtures import combined_object_info
 Z_REV = "eaf9ea44e47ed9778f02d8c92efdc398b6cccea3"
 Z_BASE = f"https://huggingface.co/Comfy-Org/Z-Image/blob/{Z_REV}/split_files"
 
-FLUX_PINS = {
-    "diffusion": PinSpec(
-        role="diffusion", category="diffusion_models", file_name="flux-2-klein-4b.safetensors",
-        sha256="ec3d4e733a771f61c052fb4856c48b336c55eaf2c65487c2a1faeb9bbda7a343",
-        source="https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/blob/main/flux-2-klein-4b.safetensors",
-        license_id="Apache-2.0"),
-    "text_encoder": PinSpec(
-        role="text_encoder", category="text_encoders", file_name="qwen_3_4b_fp4_flux2.safetensors",
-        sha256="3eab03a77adb0ee5304a4e677d5c10ac22f9049c1d7c894adca4f8bb39206ca8",
-        source="https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/1f52fa6a526ff84b01520be049b63f7835fe059f/split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors",
-        license_id="Apache-2.0"),
-    "vae": PinSpec(
-        role="vae", category="vae", file_name="flux2-vae.safetensors",
-        sha256="868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
-        source="https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/a9e4ca87c16db4c4e1a16406a9ddb300ab0ae246/split_files/vae/flux2-vae.safetensors",
-        license_id="Apache-2.0"),
-}
 Z_PINS = {
     "diffusion": PinSpec(
         role="diffusion", category="diffusion_models", file_name="z_image_int8_convrot.safetensors",
@@ -67,8 +50,6 @@ LORA_PIN = PinSpec(
     license_id="Apache-2.0")
 
 EXPECTED = {
-    "flux2_klein": dict(family="flux2_klein", steps=4, lora_strength=None, required_vram_gb=0.0,
-                        pins=FLUX_PINS),
     "z_image": dict(family="z_image", steps=25, lora_strength=None, required_vram_gb=7.5,
                     pins=Z_PINS),
     "z_image_realgen": dict(family="z_image", steps=25, lora_strength=0.6, required_vram_gb=7.5,
@@ -86,7 +67,7 @@ def pins_by_role(profile: ModelProfile) -> dict[str, PinSpec]:
 
 
 def test_profile_names_and_default() -> None:
-    assert set(typing.get_args(ProfileName)) == {"z_image_realgen", "z_image", "flux2_klein"}
+    assert set(typing.get_args(ProfileName)) == {"z_image_realgen", "z_image"}
     assert DEFAULT_PROFILE == "z_image_realgen"
     assert set(PROFILES) == set(EXPECTED)
     assert DEFAULT_PROFILE in PROFILES
@@ -117,7 +98,6 @@ def test_z_image_realgen_is_the_z_image_pins_plus_the_lora_at_point_six() -> Non
     assert set(realgen) - set(base) == {"lora"}
     assert PROFILES["z_image_realgen"].lora_strength == 0.6
     assert PROFILES["z_image"].lora_strength is None
-    assert PROFILES["flux2_klein"].lora_strength is None
 
 
 def test_every_hash_is_64_lowercase_hex_and_every_source_is_https() -> None:
@@ -184,7 +164,7 @@ def test_compose_width_and_height_default_when_none_and_override_when_given(tmp_
     assert (default.width, default.height) == (1280, 960)
     custom = compose("z_image_realgen", tmp_path, width=1024, height=768)
     assert (custom.width, custom.height) == (1024, 768)
-    only_width = compose("flux2_klein", tmp_path, width=640)
+    only_width = compose("z_image", tmp_path, width=640)
     assert (only_width.width, only_width.height) == (640, 960)
 
 
@@ -194,7 +174,7 @@ def test_compose_realgen_differs_from_plain_z_image(tmp_path: Path) -> None:
     assert realgen.lora_strength == 0.6 and plain.lora_strength is None
 
 
-@pytest.mark.parametrize("bad", ["", "z_image_turbo", "flux1_schnell", "Z_IMAGE", "default"])
+@pytest.mark.parametrize("bad", ["", "z_image_turbo", "sdxl", "Z_IMAGE", "default"])
 def test_compose_unknown_profile_is_value_error(bad: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         compose(bad, tmp_path)
@@ -212,13 +192,6 @@ def test_composed_requests_build_the_matching_graph(tmp_path: Path) -> None:
     plain = build_workflow(compose("z_image", tmp_path), info, output_prefix="p/q")
     assert "6" not in plain and plain["7"]["inputs"]["model"] == ["1", 0]
     assert plain["1"]["inputs"]["unet_name"] == "z_image_int8_convrot.safetensors"
-
-    flux = build_workflow(compose("flux2_klein", tmp_path), info, output_prefix="p/q")
-    assert flux["7"]["class_type"] == "Flux2Scheduler" and flux["7"]["inputs"]["steps"] == 4
-    assert flux["9"]["class_type"] == "RandomNoise"
-    clip = next(n for n in flux.values() if n["class_type"] == "CLIPLoader")
-    assert clip["inputs"]["clip_name"] == "qwen_3_4b_fp4_flux2.safetensors"
-    assert clip["inputs"]["type"] == "flux2"
 
 
 # ------------------------------------------------------------------------------- settings
@@ -239,9 +212,9 @@ def test_settings_defaults_for_image_models_and_comfyui_root() -> None:
 def test_settings_image_models_overrides_and_validation(tmp_path: Path) -> None:
     weights = tmp_path / "models"
     settings = parse_settings({"image_models": {"weights_dir": str(weights),
-                                                "default_profile": "flux2_klein"}})
+                                                "default_profile": "z_image"}})
     assert settings.image_models.weights_dir == weights
-    assert settings.image_models.default_profile == "flux2_klein"
+    assert settings.image_models.default_profile == "z_image"
     with pytest.raises(ValidationError):
         Settings.model_validate({"image_models": {"default_profile": "z_image_turbo"}})
     with pytest.raises(ValidationError):

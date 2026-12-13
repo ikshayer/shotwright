@@ -33,7 +33,7 @@ PATH = "/projects/p1/media/generate"
 DEGRADE_SEED = 777
 CATEGORY = {"diffusion": "diffusion_models", "text_encoder": "text_encoders",
             "vae": "vae", "lora": "loras"}
-VALID_PROFILES = ("z_image_realgen", "z_image", "flux2_klein")
+VALID_PROFILES = ("z_image_realgen", "z_image")
 
 
 class CaptureRunner:
@@ -157,13 +157,6 @@ def test_explicit_profile_overrides_the_configured_default(
         assert_composed(env, explicit)
 
 
-def test_flux_profile_yields_a_flux_request_without_lora(env: Env) -> None:
-    assert env.compose(profile="flux2_klein").status_code == 202
-    request = assert_composed(env, "flux2_klein")
-    assert request.family == "flux2_klein" and request.steps == 4 and request.lora_strength is None
-    assert "lora" not in {p.role for p in request.models}
-
-
 def test_width_and_height_are_taken_from_the_request(env: Env) -> None:
     assert env.compose({"prompt": "p", "width": 1024, "height": 768}).status_code == 202
     request = image_request(env.last())
@@ -228,7 +221,7 @@ def test_unknown_profile_is_refused_naming_the_valid_profiles(env: Env) -> None:
     assert env.runner.submissions == []
 
 
-@pytest.mark.parametrize("profile", ["Z_IMAGE", "flux1_schnell", "default"])
+@pytest.mark.parametrize("profile", ["Z_IMAGE", "z_image_turbo", "default"])
 def test_other_unknown_profile_spellings_are_refused(env: Env, profile: str) -> None:
     assert env.compose(profile=profile).status_code == 422
     assert env.runner.submissions == []
@@ -236,11 +229,11 @@ def test_other_unknown_profile_spellings_are_refused(env: Env, profile: str) -> 
 
 def explicit_models(env: Env) -> list[dict[str, str]]:
     base = env.weights
-    return [{"role": "diffusion", "path": str(base / "flux-2-klein-4b.safetensors"),
-             "sha256": "a" * 64, "source": "https://models.example.invalid/f", "license_id": "x"},
+    return [{"role": "diffusion", "path": str(base / "z_image_int8_convrot.safetensors"),
+             "sha256": "a" * 64, "source": "https://models.example.invalid/z", "license_id": "x"},
             {"role": "text_encoder", "path": str(base / "qwen_3_4b.safetensors"),
              "sha256": "b" * 64, "source": "https://models.example.invalid/q", "license_id": "x"},
-            {"role": "vae", "path": str(base / "flux2-vae.safetensors"),
+            {"role": "vae", "path": str(base / "ae.safetensors"),
              "sha256": "c" * 64, "source": "https://models.example.invalid/v", "license_id": "x"}]
 
 
@@ -280,7 +273,7 @@ def test_explicit_models_are_passed_through_unchanged_with_no_profile_defaults(e
     response = env.compose(request)
     assert response.status_code == 202, response.text
     submitted = env.last()
-    assert image_request(submitted).family == "flux2_klein"
+    assert image_request(submitted).family == "z_image"
     sent = payload_mapping(submitted)
     for key in ("shot_id", "shot_version", "run_id", "prompt", "degrade_seed", "steps"):
         assert sent[key] == request[key], key
@@ -304,8 +297,7 @@ def test_explicit_models_keep_the_caller_run_id_even_when_it_differs_from_the_sh
 # ------------------------------------------------------------------- required_vram_gb
 
 
-@pytest.mark.parametrize("profile,expected", [("z_image_realgen", 7.5), ("z_image", 7.5),
-                                              ("flux2_klein", 0.0)])
+@pytest.mark.parametrize("profile,expected", [("z_image_realgen", 7.5), ("z_image", 7.5)])
 def test_composed_request_defaults_required_vram_to_the_profile(
         env: Env, profile: str, expected: float) -> None:
     assert env.compose(profile=profile).status_code == 202
@@ -366,15 +358,37 @@ def assert_describes_a4(text: str) -> None:
     assert "models" in text and "prompt" in text and "profile" in text
     assert "RealGen" in text and "0.6" in text
     assert "Z-Image" in text
-    assert "FLUX.2 klein" in text and "4B" in text
     default_pos = text.index("z_image_realgen")
     assert "default" in text[max(0, default_pos - 200): default_pos + 200].lower()
 
 
-def test_route_summary_names_the_default_and_the_three_profiles(env: Env) -> None:
+def test_route_summary_names_the_default_and_the_z_image_profiles(env: Env) -> None:
     assert_describes_a4(generate_media_summary(env))
 
 
 def test_mcp_tool_description_carries_the_same_text(env: Env) -> None:
     tools = {t["name"]: t for t in manifest_module.build_manifest(env.app)["tools"]}
     assert_describes_a4(tools["generate_media"]["description"])
+
+
+def test_flux_profile_removed_and_z_image_is_sole_image_model(env: Env) -> None:
+    from pydantic import ValidationError
+
+    from orchestrator.platform.settings import ProfileName
+    from tests.adapters.comfyui.zimage_fixtures import z_pins
+
+    assert "flux2_klein" not in ProfileName.__args__  # type: ignore[attr-defined]
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"image_models": {"default_profile": "flux2_klein"}})
+    response = env.compose(profile="flux2_klein")
+    assert response.status_code == 422, response.text
+    assert env.runner.submissions == []
+
+    assert set(PROFILES) == {"z_image_realgen", "z_image"}
+    assert all(p.family == "z_image" for p in PROFILES.values())
+
+    req = ImageRequest(
+        shot_id="s1", shot_version=2, run_id="r1", prompt="A dim stairwell",
+        degrade_seed=DEGRADE_SEED, models=z_pins(),
+    )
+    assert req.family == "z_image" and req.steps == 25

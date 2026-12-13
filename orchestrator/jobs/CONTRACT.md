@@ -4,8 +4,8 @@ This file is the agreement between the implementation and its tests. They are wr
 by **different agents, in parallel, from this document** — not from each other. Where
 they disagree, this file decides, and the disagreement is reported rather than patched.
 
-Everything here is derived from measurement (`spikes/03_flux_fit/FINDINGS.md`,
-`spikes/05_voice/FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
+Everything here is derived from Phase 0 ComfyUI fit and voice measurements
+(`spikes/05_voice/FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
 
 ## Why the previous attempt was rejected
 

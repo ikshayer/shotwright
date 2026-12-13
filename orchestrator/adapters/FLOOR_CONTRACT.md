@@ -16,10 +16,11 @@ findings without fixes.
   Keep the existing render deadline, cancellation,
   supervision, progress reporting, token fencing, artifact retention and lease behavior.
 - `ComfyAdapter.generate(request, job, *, queue, cancel=None)` must accept a configured
-  positive floor. Remove its zero-only refusal and pass `COMFYUI_STARTUP_ALLOWANCE_SECONDS` as the per-run
-  startup allowance, from PRD §8.4 and spike 03's measured clean ComfyUI boot with the
-  adapter's enforced disabled custom-node launch. The 150.5 s ambient-node boot is not
-  applicable because that node set is disabled. Keep the whole-generate hard deadline,
+  positive floor. Remove its zero-only refusal and pass
+  `COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS` (**161 s**) as the per-run startup
+  allowance. This is a derived upper bound (scaled by pin bytes from the historical
+  128.4 s pre-progress bound to the 14.90 GB Z-Image + RealGen pin set), not a
+  standalone measurement. Keep the whole-generate hard deadline,
   cancellation/interrupt/delete behavior, callback fencing, child ownership, cleanup,
   artifact retention and lease behavior.
 - These are watchdog startup allowances, not hard deadlines, throughput targets, or

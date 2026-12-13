@@ -31,7 +31,7 @@ class PinSpec(_Frozen):
 
 class ModelProfile(_Frozen):
     name: ProfileName
-    family: Literal["flux2_klein", "z_image"]
+    family: Literal["z_image"]
     pins: tuple[PinSpec, ...]
     steps: int
     lora_strength: float | None
@@ -393,36 +393,6 @@ _Z_IMAGE_PINS = (
 )
 
 PROFILES: Mapping[ProfileName, ModelProfile] = MappingProxyType({
-    "flux2_klein": ModelProfile(
-        name="flux2_klein",
-        family="flux2_klein",
-        steps=4,
-        lora_strength=None,
-        required_vram_gb=0.0,
-        summary="FLUX.2 klein 4B, 4 steps.",
-        pins=(
-            PinSpec(
-                role="diffusion", category="diffusion_models",
-                file_name="flux-2-klein-4b.safetensors",
-                sha256="ec3d4e733a771f61c052fb4856c48b336c55eaf2c65487c2a1faeb9bbda7a343",
-                source="https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/blob/main/flux-2-klein-4b.safetensors",
-                license_id="Apache-2.0",
-            ),
-            PinSpec(
-                role="text_encoder", category="text_encoders",
-                file_name="qwen_3_4b_fp4_flux2.safetensors",
-                sha256="3eab03a77adb0ee5304a4e677d5c10ac22f9049c1d7c894adca4f8bb39206ca8",
-                source="https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/1f52fa6a526ff84b01520be049b63f7835fe059f/split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors",
-                license_id="Apache-2.0",
-            ),
-            PinSpec(
-                role="vae", category="vae", file_name="flux2-vae.safetensors",
-                sha256="868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
-                source="https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/a9e4ca87c16db4c4e1a16406a9ddb300ab0ae246/split_files/vae/flux2-vae.safetensors",
-                license_id="Apache-2.0",
-            ),
-        ),
-    ),
     "z_image": ModelProfile(
         name="z_image",
         family="z_image",

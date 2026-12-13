@@ -86,7 +86,7 @@ def _image_result(root: ProjectRoot, adapter_request: Any) -> Any:
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 2**31},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": True},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": "12"},
-        {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "profile": "flux2_klein"},
+        {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "profile": "z_image_turbo"},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "width": 500},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "height": 1088},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "width": 768, "height": True},

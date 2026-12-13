@@ -86,7 +86,7 @@ def _prop_image_request(
         prompt="Documentary photograph of an old kettle",
         seed=17,
         models=models,
-        family="flux2_klein",
+        family="z_image",
         width=768,
         height=768,
     )

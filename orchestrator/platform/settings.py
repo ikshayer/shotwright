@@ -72,7 +72,7 @@ class ModelsSettings(_Section):
 
 #: Names of the pinned still-image model profiles. The profile contents live with the
 #: adapter (`orchestrator.adapters.comfyui.profiles`); only the names belong to settings.
-ProfileName = Literal["z_image_realgen", "z_image", "flux2_klein"]
+ProfileName = Literal["z_image_realgen", "z_image"]
 
 
 #: The reference machine keeps its weights on D:. Off Windows that path is not absolute, and
