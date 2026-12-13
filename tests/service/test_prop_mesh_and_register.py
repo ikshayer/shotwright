@@ -343,7 +343,8 @@ def test_legacy_asset_location_and_job_load_without_amendment_fields_and_new_rec
     }
     root.write_text("locations/legacy-location/v0001.json", json.dumps(location_data))
     legacy_job = Job(job_id="legacy-job", type="render", state="queued").model_dump(mode="json")
-    root.write_text("state/jobs/legacy-job.json", json.dumps(legacy_job))
+    legacy_job.pop("target_id", None)
+    root.write_text("state/jobs/legacy-job.jsonl", json.dumps(legacy_job) + "\n")
 
     legacy_asset = store.load(Asset, "legacy-asset")
     legacy_location = store.load(Location, "legacy-location")

@@ -222,22 +222,6 @@ def test_failed_or_rejected_write_does_not_consume_token(project, monkeypatch):
     assert token(store, Shot, "s1", "ep1") == 2
 
 
-def test_legacy_versioned_and_unversioned_tokens(project):
-    root, store = project
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, version=3, supersedes=2)
-    root.write_text("episodes/ep1/shots/s1/v0003.json", shot.model_dump_json())
-    episode = Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30)
-    root.write_text("episodes/ep1/episode.json", episode.model_dump_json())
-    assert store.load_with_version(Shot, "s1", episode_id="ep1") == (shot, 3)
-    assert store.load_with_version(Episode, "ep1") == (episode, 1)
-    store.update(shot, expected_version=3)
-    assert token(ProjectStore(root), Shot, "s1", "ep1") == 4
-    assert store.save(episode, expected_version=1) == 2
-    assert store.save(episode, expected_version=2) == 3
-    with pytest.raises(VersionConflict):
-        store.save(episode, expected_version=2)
-
-
 @pytest.mark.parametrize("bad", [0, -1, True, "1", None])
 def test_malformed_mutation_metadata_fails_closed(project, bad):
     root, store = project

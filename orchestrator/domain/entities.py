@@ -31,13 +31,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    PrivateAttr,
     StrictBool,
     StrictFloat,
     StrictInt,
-    TypeAdapter,
     ValidationError,
-    ValidationInfo,
     field_serializer,
     field_validator,
     model_serializer,
@@ -64,7 +61,6 @@ from .base import (
 # one is added, use a separate mount/motion attribute rather than redefining this mode.
 CameraMode = Literal["cctv", "non_cctv"]
 CAMERA_MOTION_MODEL_SEMVER = "0.1.0"
-CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION = 3
 CAMERA_PROFILE_SCHEMA_VERSION = 4
 
 
@@ -289,27 +285,6 @@ class AnalogArtifacts(_AnalogArtifactsModel):
         return any(getattr(self, name) is not None for name in (
             "head_switching", "tracking_noise", "vhs", "signal", "noise", "ringing",
         ))
-
-    @property
-    def legacy_flat_values(self) -> dict[str, float] | None:
-        """Return preserved schema-3 controls, if this is a historical payload."""
-        return None
-
-
-class _LegacyAnalogArtifacts(AnalogArtifacts):
-    """Schema-3 flat settings retained until a caller replaces them explicitly."""
-
-    _flat_values: dict[str, float] = PrivateAttr(default_factory=dict)
-
-    @classmethod
-    def from_flat_values(cls, values: dict[str, float]) -> _LegacyAnalogArtifacts:
-        result = cls()
-        result.__pydantic_private__["_flat_values"] = dict(values)
-        return result
-
-    @property
-    def legacy_flat_values(self) -> dict[str, float] | None:
-        return dict(self._flat_values)
 
 # --------------------------------------------------------------------------
 # narrative
@@ -866,16 +841,13 @@ class CameraProfile(VersionedEntity):
     )
     frame_drop_schedule: list[ArtifactScheduleEntry] = post_only(default_factory=list)
 
-    # The legacy bitrate_kbps migration (pre-v3 records read as None) lives in the store's
-    # record read, not here: a request that merely carries an old schema_version must keep
-    # the bitrate it explicitly asks for.
     @field_validator("schema_version", mode="before")
     @classmethod
     def _migrate_schema_version(cls, value: Any) -> int:
-        if type(value) is not int or value not in {
-            1, 2, CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION, CAMERA_PROFILE_SCHEMA_VERSION,
-        }:
-            raise ValueError(f"CameraProfile schema_version {value!r} has no migration to {CAMERA_PROFILE_SCHEMA_VERSION}")
+        if type(value) is not int or value != CAMERA_PROFILE_SCHEMA_VERSION:
+            raise ValueError(
+                f"CameraProfile schema_version {value!r} is not supported (expected {CAMERA_PROFILE_SCHEMA_VERSION})"
+            )
         return CAMERA_PROFILE_SCHEMA_VERSION
 
     @field_validator("decimation_pattern")
@@ -890,48 +862,16 @@ class CameraProfile(VersionedEntity):
 
     @field_validator("analog_artifacts", mode="before")
     @classmethod
-    def _parse_legacy_analog_artifacts(
-        cls, value: Any, info: ValidationInfo,
-    ) -> Any:
-        # Only persisted schema-3 records and their journals may use the former
-        # arbitrary flat dict. Current API payloads must use the typed groups.
-        legacy_schema = (
-            info.context.get("legacy_camera_profile_schema")
-            if isinstance(info.context, dict) else None
-        )
-        if isinstance(value, _LegacyAnalogArtifacts):
-            if legacy_schema != CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-                raise ValueError("legacy analog_artifacts are valid only in schema-3 history")
-            return value
-        if isinstance(value, dict) and value:
-            if legacy_schema == CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-                try:
-                    flat_values = TypeAdapter(dict[str, float]).validate_python(value)
-                except ValidationError as exc:
-                    raise ValueError(
-                        "schema-3 analog_artifacts must retain the historical flat numeric shape"
-                    ) from exc
-                return _LegacyAnalogArtifacts.from_flat_values(flat_values)
-            if any(
-                name != "ntsc_pipe_sha256" and item is not None and not isinstance(item, dict)
-                for name, item in value.items()
-            ):
-                raise ValueError(
-                    "non-empty legacy analog_artifacts dictionaries cannot be used in current payloads; "
-                    "replace them with typed head_switching, tracking_noise, vhs, signal, noise or ringing groups"
-                )
+    def _reject_flat_analog_artifacts(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value and any(
+            name != "ntsc_pipe_sha256" and item is not None and not isinstance(item, dict)
+            for name, item in value.items()
+        ):
+            raise ValueError(
+                "non-empty legacy analog_artifacts dictionaries cannot be used in current payloads; "
+                "replace them with typed head_switching, tracking_noise, vhs, signal, noise or ringing groups"
+            )
         return value
-
-    @model_serializer(mode="wrap")
-    def _serialize_camera_schema(self, handler: Any) -> dict[str, Any]:
-        data = handler(self)
-        legacy_values = self.analog_artifacts.legacy_flat_values
-        if legacy_values is not None:
-            # Keep the old entity in the schema it was written in until its
-            # analog_artifacts field is explicitly replaced with typed settings.
-            data["schema_version"] = CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION
-            data["analog_artifacts"] = legacy_values
-        return data
 
 
 
@@ -1503,7 +1443,6 @@ class Job(Entity):
     type: str
     #: The orchestrator process that submitted this job.  The creation time prevents a
     #: recycled PID from being mistaken for the original owner during restart recovery.
-    #: Optional for schema compatibility with project-local journals written by older builds.
     owner_pid: int | None = None
     owner_create_time: float | None = None
     required_vram_gb: float = Field(0.0, ge=0)
@@ -1642,30 +1581,30 @@ class Review(Entity):
     review_id: str
     target_id: str
     target_version: int = Field(ge=1)
-    target_kind: ReviewTargetKind | None = None
+    target_kind: ReviewTargetKind
     episode_id: str | None = Field(None, min_length=1)
-    actor: Literal["creator", "agent"] | None = None
+    actor: Literal["creator", "agent"]
     created_at: datetime
     comment: str = ""
     approval_state: ShotStatus
     created_revision: int | None = Field(None, ge=1)
 
+    @field_validator("created_at")
+    @classmethod
+    def _require_aware_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Review.created_at must be timezone-aware")
+        return value
+
     @model_validator(mode="after")
     def _only_terminal_opinions(self) -> Review:
-        scoped = self.target_kind is not None and self.actor is not None
-        legacy = self.target_kind is None and self.actor is None and self.episode_id is None
-        if not scoped and not legacy:
-            raise ValueError(
-                "a Review must be fully scoped with target_kind and actor, or be a legacy record"
-            )
-        if scoped:
-            if self.target_kind in {"shot", "framing", "episode_cut", "h3_candidate"}:
-                if self.episode_id is None:
-                    raise ValueError(f"a {self.target_kind} Review requires episode_id")
-            elif self.target_kind in {"style_bible", "location"} and self.episode_id is not None:
-                raise ValueError(f"a {self.target_kind} Review must not have episode_id")
-            if self.target_kind == "episode_cut" and self.episode_id != self.target_id:
-                raise ValueError("an episode_cut Review requires episode_id to equal target_id")
+        if self.target_kind in {"shot", "framing", "episode_cut", "h3_candidate"}:
+            if self.episode_id is None:
+                raise ValueError(f"a {self.target_kind} Review requires episode_id")
+        elif self.target_kind in {"style_bible", "location"} and self.episode_id is not None:
+            raise ValueError(f"a {self.target_kind} Review must not have episode_id")
+        if self.target_kind == "episode_cut" and self.episode_id != self.target_id:
+            raise ValueError("an episode_cut Review requires episode_id to equal target_id")
         allowed = {ShotStatus.APPROVED, ShotStatus.REJECTED}
         if self.approval_state not in allowed:
             raise ValueError(

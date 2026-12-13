@@ -26,7 +26,6 @@ from pydantic import (
 from orchestrator.domain.entities import (
     AnalogArtifacts,
     ArtifactScheduleEntry,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
     CameraProfile,
     PostProfile,
     PostStage,
@@ -610,24 +609,13 @@ def validate_profile(
     """Validate profile fields against a probed 60 fps master and its schedule."""
     try:
         profile = PostProfileSpec.model_validate(profile.model_dump(mode="python"))
-        camera_context = None
-        if camera.analog_artifacts.legacy_flat_values is not None:
-            camera_context = {
-                "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-            }
-        camera = CameraProfile.model_validate(
-            camera.model_dump(mode="python"), context=camera_context,
-        )
+        camera = CameraProfile.model_validate(camera.model_dump(mode="python"))
     except (ValidationError, AttributeError, TypeError) as exc:
         raise ProfileValidationError(f"invalid profile or camera profile: {exc}") from exc
     if not _SEMVER.fullmatch(profile.identity.semver):
         raise ProfileValidationError("profile semver must be MAJOR.MINOR.PATCH")
     if not isinstance(master_frames, int) or isinstance(master_frames, bool) or master_frames < 1:
         raise ProfileValidationError("master_frames must be a positive integer")
-    if camera.analog_artifacts.legacy_flat_values is not None:
-        raise ProfileValidationError(
-            "legacy schema-3 analog_artifacts cannot be processed; replace them with typed settings"
-        )
     camera_analog = camera.analog_artifacts
     camera_effects = camera_analog.model_copy(update={"ntsc_pipe_sha256": None})
     if profile.analog_artifacts != camera_effects:

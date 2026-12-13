@@ -669,7 +669,7 @@ def test_r3_a_missing_target_is_refused_and_named(
 
 
 def _seed_reviews(world: World) -> None:
-    """Three scoped Reviews recorded out of order, plus one legacy Review."""
+    """Three scoped Reviews recorded out of order."""
     store = world.store
     add_shot(store, "s1")
     add_shot(store, "s2")
@@ -685,9 +685,6 @@ def _seed_reviews(world: World) -> None:
     record_review(store, target_kind="framing", target_id="s1", target_version=1,
                   episode_id="ep2", actor="agent", approval_state=ShotStatus.APPROVED,
                   review_id="z", now=base + timedelta(hours=1))
-    store.save(Review(review_id="legacy", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 1, 1, tzinfo=UTC),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
 
 
 def _listed(client: TestClient, **params: str) -> list[str]:
@@ -708,24 +705,13 @@ def test_r3_list_reviews_orders_by_created_at_then_review_id(
     client: TestClient, world: World,
 ) -> None:
     _seed_reviews(world)
-    assert _listed(client) == ["legacy", "z", "a", "b"]
-
-
-def test_r3_list_reviews_lists_legacy_reviews_unchanged(
-    client: TestClient, world: World,
-) -> None:
-    _seed_reviews(world)
-    legacy = next(r for r in get(client, REVIEWS_URL).json() if r["review_id"] == "legacy")
-    assert legacy["target_kind"] is None
-    assert legacy["actor"] is None
-    assert legacy["episode_id"] is None
-    assert legacy["target_id"] == "s1"
+    assert _listed(client) == ["z", "a", "b"]
 
 
 @pytest.mark.parametrize(("params", "expected"), [
     ({"target_kind": "shot"}, ["a", "b"]),
     ({"target_kind": "framing"}, ["z"]),
-    ({"target_id": "s1"}, ["legacy", "z", "b"]),
+    ({"target_id": "s1"}, ["z", "b"]),
     ({"target_id": "s2"}, ["a"]),
     ({"episode_id": EP}, ["a", "b"]),
     ({"episode_id": "ep2"}, ["z"]),
@@ -996,6 +982,7 @@ def _camera_world(world: World) -> CameraProfile:
             shot = shot.model_copy(update=update)
             world.store.update(shot, expected_version=shot_token(world.store, shot_id, episode_id))
         world.store.save(Review(review_id=f"r-{shot_id}", target_id=shot_id, target_version=1,
+                                target_kind="shot", episode_id=episode_id, actor="creator",
                                 created_at=NOW, approval_state=ShotStatus.APPROVED),
                          expected_version=0)
         shot = world.store.load(Shot, shot_id, episode_id=episode_id)
@@ -1726,23 +1713,6 @@ def test_hardening_a_1080p_video_frame_keeps_its_aspect_within_a_pixel(
     width, height = decode(get(client, frame_url("hd"))).size
     assert max(width, height) <= 1024
     assert abs(height - round(width * 1080 / 1920)) <= 1
-
-
-def test_hardening_list_reviews_reads_a_naive_created_at_as_utc(
-    client: TestClient, world: World,
-) -> None:
-    store = world.store
-    add_shot(store)
-    store.save(Review(review_id="naive-early", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 11, 21, 11, 0),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
-    store.save(Review(review_id="naive-late", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 11, 21, 13, 0),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
-    record_review(store, target_kind="shot", target_id="s1", target_version=1, episode_id=EP,
-                  actor="agent", approval_state=ShotStatus.APPROVED, review_id="aware",
-                  now=NOW)
-    assert _listed(client) == ["naive-early", "aware", "naive-late"]
 
 
 def test_hardening_openapi_declares_image_png_for_inspect_output(app: Any) -> None:

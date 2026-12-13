@@ -142,10 +142,6 @@ def check_review_approval(
 
     The guard is pure and shared by all approval callers.
     """
-    if review.target_kind is None:
-        raise ReviewApprovalError(
-            f"unscoped legacy Review {review.review_id!r}; record a new Review"
-        )
     if review.target_kind != target_kind:
         raise ReviewApprovalError(
             f"Review {review.review_id!r} targets kind {review.target_kind!r}, "

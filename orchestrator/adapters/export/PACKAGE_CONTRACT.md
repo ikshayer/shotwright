@@ -39,7 +39,7 @@ framing-panel media and reference-only optional provenance paths, and fail expli
 if a required artifact would violate exclusions. Reject path aliases and escapes.
 Do not follow cloud URLs. Fail on bad/missing required artifacts. Administrative
 journal records and runtime environments are outside the editable package.
-Keep source manifests exact, including their historical schema and approval metadata.
+Keep source manifests exact, including their schema and approval metadata.
 
 ## Packaging and delivered media
 orchestrator/adapters/export/package.py implements
@@ -66,17 +66,16 @@ it preserves the source's cut, AR, timing and audio.
 
 ## Schema
 Register the native Export layout exports/<id>/export.json and validate output_path.
-Introduce schema 2 with explicit v1-to-v2 load migration of project-native entity
-manifests, including ledger rows; v1 is the repository's actual predecessor.
-Apply migration in memory so historical/approved bytes remain untouched; normal
-writes produce v2. Leave independent Blender plan/metadata schema versions alone.
-Keep the Timeline digest canonicalization compatible with existing schema-1
-receipts; a migration alone cannot invalidate a cut hash. Preserve mutation and
-predecessor tokens. Refuse unknown older and newer schemas explicitly.
+Project-native entity manifests use schema 2 (`CameraProfile` uses schema 4); older and
+newer schema versions (including schema 1 entities and schemas 1-3 CameraProfile) are
+refused explicitly. Leave independent Blender plan/metadata schema versions alone.
+Keep the Timeline digest canonicalization (`Timeline.content_sha256` rendering its
+schema-1 canonical payload) compatible with existing receipts; cut digests stay
+byte-identical. Preserve mutation and predecessor tokens.
 
 ## Verification
 Independent tests cover the normal API and CLI route, a relocated package opened
 with fresh ProjectStore with no SQLite or source dependency, historical approval/
-receipt preservation, migration and old Timeline digest stability, reference media
+receipt preservation, Timeline digest stability and unsupported-schema refusal, reference media
 and SQLite exclusions, missing/tampered files, version conflict and atomic failure,
 plus a real FFmpeg H.264/AAC receipt and re-probe after relocation.

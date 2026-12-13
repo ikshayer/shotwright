@@ -66,7 +66,7 @@ operation here becomes an HTTP route, a CLI command and (unless R2 hides it) an 
   There is no `actor` field in the body.
 - `list_reviews` needs `ProjectStore.list_reviews() -> list[Review]`: every
   `reviews/*.json`, read through `ProjectRoot`, sorted by `(created_at, review_id)`.
-  Legacy (unscoped) Reviews are listed too, unchanged.
+  Unscoped Reviews and naive `created_at` timestamps are refused on load.
 - Neither is creator-only: agents record opinions this way.
 
 ## R4 — Approvals

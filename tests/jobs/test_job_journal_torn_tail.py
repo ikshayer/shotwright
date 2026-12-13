@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from orchestrator.domain.entities import Job
-from orchestrator.jobs.journal import append_job, read_job
+from orchestrator.jobs.journal import JobJournalError, append_job, read_job
 from orchestrator.platform.containment import ProjectRoot
 
 
@@ -114,39 +114,14 @@ def test_reader_skips_unparseable_interior_line_and_resolves_remaining_entries(
     )
 
 
-def test_incomplete_journal_falls_back_to_legacy_record_without_rewriting_it(
-    tmp_path: Path,
-) -> None:
-    root = ProjectRoot(tmp_path)
-    legacy_path = root.resolve("state/jobs/legacy-fallback.json")
-    legacy_path.parent.mkdir(parents=True, exist_ok=True)
-    legacy_bytes = (
-        json.dumps(_job("legacy-fallback", "running").model_dump(mode="json"), indent=2) + "\n"
-    ).encode("utf-8")
-    legacy_path.write_bytes(legacy_bytes)
-    journal_path = root.resolve("state/jobs/legacy-fallback.jsonl")
-    journal_path.write_bytes(b'{"job_id":"legacy-fallback","state":')
-
-    resolved = read_job(root, "legacy-fallback")
-
-    assert resolved is not None, "incomplete journal hid an available legacy snapshot"
-    assert resolved["state"] == "running", (
-        f"fallback returned state {resolved.get('state')!r}, expected legacy state 'running'"
-    )
-    assert legacy_path.read_bytes() == legacy_bytes, "legacy fallback rewrote the source JSON bytes"
-
-
-def test_incomplete_journal_without_legacy_record_fails_loudly(tmp_path: Path) -> None:
+def test_incomplete_journal_fails_loudly(tmp_path: Path) -> None:
     root = ProjectRoot(tmp_path)
     journal_path = root.resolve("state/jobs/damaged.jsonl")
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal_path.write_bytes(b'{"job_id":"damaged","state":')
 
-    try:
-        result = read_job(root, "damaged")
-    except Exception:  # noqa: BLE001 - the contract requires a loud failure, not a named type
-        return
-    pytest.fail(f"damaged journal without a legacy fallback returned silently: {result!r}")
+    with pytest.raises(JobJournalError, match="damaged"):
+        read_job(root, "damaged")
 
 
 @pytest.mark.parametrize("text", ["first\nsecond", "trailing-newline\n", "carriage-return\r"])

@@ -62,13 +62,13 @@ retained** (append-only; nothing is deleted) but do not change the reported stat
 The vocabulary is `queued`, `running`, `completed`, `failed`, `cancelled`, as
 `JobQueue._transition` already uses. Do not invent a sixth.
 
-### Legacy records
+### Unsupported old `.json` job records
 
-Existing projects contain `state/jobs/<job_id>.json`. A reader that finds no `.jsonl` must
-fall back to reading that file, and **must not rewrite its bytes** — the same rule the
-store already follows for schema-1 JSON. Note `glob("*.json")` does not match `*.jsonl`,
-so the two cannot be confused; `report_jobs` must enumerate both and must not report a job
-twice.
+Old `state/jobs/<job_id>.json` records are no longer read. Discovery (`report_jobs`,
+`reconcile_project`, and shot-protection scans) enumerates top-level `state/jobs/*.json`
+alongside `state/jobs/*.jsonl` (excluding `state/jobs/requests/*.json`), and `read_job`
+raises `JobJournalError` when a `<job_id>.json` record exists without a `.jsonl` journal,
+naming the file and stating that the old format is no longer supported.
 
 ## What to change
 
@@ -105,8 +105,9 @@ worked around quietly.
   the race is deterministic rather than schedule-dependent.
 - Required cases: a partial final line is ignored rather than failing a read; first
   terminal state wins over a later terminal entry; a later non-terminal entry does not
-  resurrect a terminal job; a legacy `.json` record is still readable and its bytes are
-  unchanged; `report_jobs` lists a legacy and a journal job without duplication; a path
+  resurrect a terminal job; an old `<job_id>.json` record is refused with
+  `JobJournalError` through both `read_job` and discovery (`report_jobs` and
+  `reconcile_project`), while `state/jobs/requests/*.json` keeps working; a path
   escaping the root is refused by `append_line` exactly as the write methods refuse it.
 - Assert the journal is **append-only**: an earlier entry is still present and byte-identical
   after later ones are appended.
@@ -180,14 +181,12 @@ deal with it.
   not a reason to fail the read. A skipped line must be **surfaced**, not swallowed: the
   reader reports that it happened, because invariant "never swallow an error" still applies
   and a damaged journal is something an operator should learn about.
-- If `.jsonl` exists but contains **no complete snapshot**, fall back to a legacy `.json` if
-  one is present; with neither, the record is damaged and that is a loud failure. The
-  literal "fall back only when `.jsonl` is absent" rule was too narrow.
+- If `.jsonl` exists but contains **no complete snapshot**, `read_job` fails loudly with
+  `JobJournalError` (there is no fallback to a legacy `.json` record).
 
-This requirement is implemented: `ProjectRoot.append_line` seals an unterminated tail,
-`read_job` logs and skips malformed lines, and it falls back to the legacy `.json` record
-when a journal contains no complete snapshot. The torn-tail tests in `tests/jobs` cover
-these cases.
+This requirement is implemented: `ProjectRoot.append_line` seals an unterminated tail, and
+`read_job` logs and skips malformed lines and raises `JobJournalError` when a journal
+contains no complete snapshot. The torn-tail tests in `tests/jobs` cover these cases.
 
 ### Two concurrent terminal appends: the race is real and that is correct
 
@@ -202,9 +201,10 @@ test author pinned by forcing both orders explicitly.
 
 - `orchestrator/jobs/journal.py` owns serialisation, reading and resolution, and the
   precedence rule has exactly one implementation.
-- Legacy `.json` is read without rewriting its bytes; `report_jobs` enumerates both
-  suffixes, prefers `.jsonl`, and de-duplicates using the host's path-case rules — which
-  correctly accounts for Windows case-insensitivity.
+- Old `<job_id>.json` records are no longer read; discovery enumerates top-level `*.jsonl`
+  and `*.json` (de-duplicated using the host's path-case rules, which correctly accounts
+  for Windows case-insensitivity) so an unsupported `<job_id>.json` without a `.jsonl`
+  journal surfaces as `JobJournalError` instead of being silently skipped.
 - `append_line` must **reject text containing a newline**, as the test author asked: a
   literal newline would silently break the one-line-per-record invariant.
 

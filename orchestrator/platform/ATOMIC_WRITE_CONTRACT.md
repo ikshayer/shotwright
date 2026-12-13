@@ -80,8 +80,9 @@ This pass changes **how** bytes land, not **where** they are allowed to land.
 7. **A failed write leaves no debris and no corruption.** If anything fails, the target is
    untouched and the temp artifact is removed. A leftover temp must never be mistaken for a
    record.
-8. **Legacy readability is preserved.** Schema-1 JSON without metadata stays readable
-   without rewriting its bytes; this pass must not touch existing file contents.
+8. **Existing valid records are untouched on read.** Reads must not rewrite existing
+   file contents (schema-1 and metadata-free JSON are no longer accepted by the store,
+   while valid records remain untouched on read).
 9. **Text writes keep `encoding="utf-8"` and `newline="\n"`.** The current `write_text`
    pins both and the repository depends on LF endings.
 

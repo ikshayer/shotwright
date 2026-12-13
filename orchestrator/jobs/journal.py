@@ -59,11 +59,17 @@ def _append_job(root: ProjectRoot, job: Job) -> None:
 
 
 def read_job(root: ProjectRoot, job_id: str) -> dict[str, Any] | None:
-    """Read a journal or untouched legacy JSON record and apply state precedence."""
+    """Read a job journal and apply state precedence."""
     journal_relative = f"{JOB_DIRECTORY}/{job_id}.jsonl"
     journal_path = root.resolve(journal_relative)
     if not journal_path.exists():
-        return _read_legacy(root, job_id)
+        legacy_relative = f"{JOB_DIRECTORY}/{job_id}.json"
+        if root.resolve(legacy_relative).exists():
+            raise JobJournalError(
+                f"legacy job record {legacy_relative!r} is no longer supported; "
+                f"expected {journal_relative!r}"
+            )
+        return None
 
     data = journal_path.read_bytes()
     lines = data.splitlines(keepends=True)
@@ -84,7 +90,9 @@ def read_job(root: ProjectRoot, job_id: str) -> dict[str, Any] | None:
             continue
         snapshots.append(parsed)
     if not snapshots:
-        return _read_legacy(root, job_id, damaged_journal=True)
+        raise JobJournalError(
+            f"job journal for {job_id!r} ({journal_relative}) contains no complete snapshot"
+        )
 
     resolved_snapshot: dict[str, Any] | None = None
     for snapshot in snapshots:
@@ -140,23 +148,27 @@ def _resolve_recorded_failure(
     return failure
 
 
-def _read_legacy(
-    root: ProjectRoot, job_id: str, *, damaged_journal: bool = False
-) -> dict[str, Any] | None:
-    legacy = root.resolve(f"{JOB_DIRECTORY}/{job_id}.json")
-    if not legacy.exists():
-        if damaged_journal:
-            raise JobJournalError(
-                f"job journal for {job_id!r} contains no complete snapshot and no legacy record exists"
-            )
-        return None
-    record = json.loads(legacy.read_text(encoding="utf-8"))
-    _validate_record(record)
-    return record
+def discover_job_ids(root: ProjectRoot) -> list[str]:
+    """Return sorted job IDs from top-level files under ``state/jobs/``.
+
+    Enumerates both ``*.jsonl`` journals and unsupported old ``*.json`` records so
+    discovery surfaces old records through ``read_job`` instead of skipping them.
+    Subdirectories such as ``state/jobs/requests/`` are ignored.
+    """
+    jobs_path = root.resolve(JOB_DIRECTORY)
+    if not jobs_path.is_dir():
+        return []
+    job_ids = {
+        path.stem
+        for pattern in ("*.jsonl", "*.json")
+        for path in jobs_path.glob(pattern)
+        if path.is_file()
+    }
+    return sorted(job_ids)
 
 
 def read_job_records(root: ProjectRoot, job_ids: list[str]) -> list[dict[str, Any]]:
-    """Read each requested job once, preferring its journal over a legacy file."""
+    """Read each requested job journal once."""
     records = []
     canonical_ids: dict[str, str] = {}
     for job_id in sorted(set(job_ids)):

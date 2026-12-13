@@ -13,6 +13,7 @@ import pytest
 
 from orchestrator.api.app import OperationContext
 from orchestrator.domain.entities import Job
+from orchestrator.jobs.journal import JobJournalError, read_job
 from orchestrator.jobs.lease import current_process_identity
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
@@ -256,21 +257,6 @@ def test_process_shared_job_lock_preserves_appends_from_two_cli_processes(tmp_pa
     assert all(json.loads(line)["state"] == "running" for line in lines)
 
 
-def test_legacy_record_is_read_without_rewriting_and_reported_with_journal_once(tmp_path: Path) -> None:
-    root = ProjectRoot(tmp_path)
-    legacy_bytes = (json.dumps(_snapshot("legacy", "completed"), indent=2) + "\n").encode("utf-8")
-    legacy_path = root.resolve("state/jobs/legacy.json")
-    legacy_path.parent.mkdir(parents=True)
-    legacy_path.write_bytes(legacy_bytes)
-    _append(root, "journal", "running")
-
-    reports = _reports(root)
-    ids = [item.get("job_id") for item in reports]
-    assert sorted(ids) == ["journal", "legacy"], f"expected legacy and journal jobs once each, got {ids!r}"
-    assert legacy_path.read_bytes() == legacy_bytes, "reading the legacy record rewrote its original bytes"
-    assert _by_id(root, "legacy")["state"] == "completed"
-
-
 @pytest.mark.parametrize(
     "relative",
     [
@@ -323,3 +309,39 @@ def test_contended_job_lock_waits_and_then_acquires(tmp_path: Path) -> None:
         worker.start()
         assert not acquired.wait(0.3), "a held lock was acquired twice"
     assert acquired.wait(10), "the waiting contender never acquired the released lock"
+
+
+def test_legacy_json_job_record_is_refused_clearly(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
+    legacy_path = root.resolve("state/jobs/old-job.json")
+    legacy_path.parent.mkdir(parents=True)
+    legacy_path.write_text(json.dumps(_snapshot("old-job", "completed")), encoding="utf-8")
+
+    with pytest.raises(JobJournalError) as caught:
+        read_job(root, "old-job")
+    message = str(caught.value)
+    assert "state/jobs/old-job.json" in message
+    assert "no longer supported" in message
+
+
+def test_report_jobs_discovery_refuses_old_json_job_record(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
+    _append(root, "current-job", "completed")
+    root.write_text("state/jobs/requests/current-job.json", json.dumps({"kind": "generate"}))
+    root.write_text("state/jobs/old-job.json", json.dumps(_snapshot("old-job", "completed")))
+
+    with pytest.raises(JobJournalError) as caught:
+        _reports(root)
+    message = str(caught.value)
+    assert "state/jobs/old-job.json" in message
+    assert "no longer supported" in message
+
+
+def test_report_jobs_discovery_ignores_request_payload_json(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
+    _append(root, "current-job", "completed")
+    root.write_text("state/jobs/requests/current-job.json", json.dumps({"kind": "generate"}))
+    root.write_text("state/jobs/requests/orphan-req.json", json.dumps({"kind": "generate"}))
+
+    reports = _reports(root)
+    assert [item["job_id"] for item in reports] == ["current-job"]

@@ -1760,3 +1760,49 @@ def test_kill_on_close_inference_never_removes_a_runtime_whose_worker_is_alive(
     finally:
         worker.terminate()
         worker.wait(timeout=10)
+
+
+def test_reconcile_project_discovery_refuses_old_json_job_record(tmp_path: Path) -> None:
+    from orchestrator.api.app import create_app
+    from orchestrator.jobs.journal import JobJournalError
+
+    env = _environment(tmp_path)
+    env.root.make_dir("state/jobs/requests")
+    env.root.write_text("state/jobs/requests/req-1.json", json.dumps({"kind": "render"}))
+    legacy_snapshot = Job(
+        job_id="old-job",
+        type=AdapterKind.SCENE.value,
+        state="completed",
+    ).model_dump(mode="json")
+    env.root.write_text("state/jobs/old-job.json", json.dumps(legacy_snapshot))
+
+    # Server startup must not fail when an unsupported old job record sits on disk.
+    app = create_app(Settings(project_root=tmp_path), token="test-token", job_runner=env.runner)
+    assert app is not None
+
+    try:
+        with pytest.raises(JobJournalError) as caught:
+            env.runner.reconcile_project("p1", store=env.store)
+        message = str(caught.value)
+        assert "state/jobs/old-job.json" in message
+        assert "no longer supported" in message
+    finally:
+        env.runner.close()
+
+
+def test_reconcile_project_allows_request_payload_json(tmp_path: Path) -> None:
+    env = _environment(tmp_path)
+    env.root.make_dir("state/jobs/requests")
+    env.root.write_text("state/jobs/requests/req-only.json", json.dumps({"kind": "render"}))
+    job = Job(
+        job_id="valid-job",
+        type=AdapterKind.SCENE.value,
+        state="completed",
+    )
+    _journal_job(env.root, job)
+    try:
+        report = env.runner.reconcile_project("p1", store=env.store)
+        assert report["errors"] == []
+        assert report["failed_jobs"] == []
+    finally:
+        env.runner.close()

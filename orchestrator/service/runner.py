@@ -44,6 +44,7 @@ from orchestrator.domain.state import (
 from orchestrator.jobs.journal import (
     JOB_DIRECTORY,
     append_job,
+    discover_job_ids,
     job_record_lock,
     read_job,
     read_job_records,
@@ -499,11 +500,9 @@ class JobRunner:
             "stale_gpu_lease_released": False,
             "errors": [],
         }
-        jobs_path = root.resolve(JOB_DIRECTORY)
-        if jobs_path.is_dir():
-            job_ids = {path.stem for path in jobs_path.glob("*.json")}
-            job_ids.update(path.stem for path in jobs_path.glob("*.jsonl"))
-            snapshots = read_job_records(root, sorted(job_ids))
+        job_ids = discover_job_ids(root)
+        if job_ids:
+            snapshots = read_job_records(root, job_ids)
             for record in snapshots:
                 try:
                     job = Job.model_validate(record)
@@ -2082,10 +2081,6 @@ def postprofile_spec_from_camera(camera: CameraProfile, spec: PostProfileSpec) -
     The domain field tags are the authority; this mapping does not maintain a second
     post-only field list.
     """
-    if camera.analog_artifacts.legacy_flat_values is not None:
-        raise ValueError(
-            "legacy schema-3 analog_artifacts cannot be processed; replace them with typed settings"
-        )
     values: dict[str, Any] = {}
     tagged = {
         name for name in CameraProfile.model_fields
@@ -2582,13 +2577,11 @@ def _other_jobs_protecting_shot(
     """
     if request.binding != "shot" or request.episode_id is None:
         return []
-    jobs_path = root.resolve(JOB_DIRECTORY)
-    if not jobs_path.is_dir():
+    job_ids = discover_job_ids(root)
+    if not job_ids:
         return []
-    job_ids = {path.stem for path in jobs_path.glob("*.json")}
-    job_ids.update(path.stem for path in jobs_path.glob("*.jsonl"))
     protected: list[dict[str, Any]] = []
-    for record in read_job_records(root, sorted(job_ids)):
+    for record in read_job_records(root, job_ids):
         if record.get("job_id") == recovering_job.job_id:
             continue
         try:

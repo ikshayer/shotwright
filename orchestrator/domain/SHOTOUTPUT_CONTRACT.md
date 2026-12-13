@@ -107,7 +107,7 @@ corrupt and fails with `JobError(INVALID_MANIFEST)`.
 - Reject duplicate `output_id` and any occupied destination without overwriting.
 - On listing, fail on malformed JSON/entity, filename/token mismatch, token gap,
   missing artifact, artifact hash mismatch, and containment escape.
-- Preserve existing schema-1 legacy entity reads without rewriting their bytes.
+- Require current schema versions (`SCHEMA_VERSION = 2`) and refuse schema-1 entity reads explicitly.
 - Retain and return multiple outputs for the same `(episode_id, shot_id,
   record_version, kind)` in deterministic append order.
 

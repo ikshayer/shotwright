@@ -29,9 +29,7 @@ gate-C revocation, and verifying an approval_review_id names a real approving Re
 from __future__ import annotations
 
 import hashlib
-from decimal import Decimal, InvalidOperation
 import json
-import math
 import os
 import re
 import threading
@@ -40,14 +38,12 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, Literal, TypeVar
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from orchestrator.domain.base import (
-    LEGACY_SCHEMA_VERSION,
     SCHEMA_VERSION,
     Entity,
     FramingStatus,
@@ -59,7 +55,6 @@ from orchestrator.domain.entities import (
     Asset,
     AudioPostProfile,
     CameraProfile,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
     CAMERA_PROFILE_SCHEMA_VERSION,
     Episode,
     EpisodeOutput,
@@ -95,15 +90,6 @@ _ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _VERSION_FILE = re.compile(r"^v(\d{4,})\.json$")
 _LIFECYCLE_FILE = re.compile(r"^v(\d{4,})\.lifecycle\.(\d{8,})\.json$")
 _SHOT_OUTPUT_FILE = re.compile(r"^o(\d{8,})-([A-Za-z0-9_-]+)\.json$")
-# The types main (CameraProfile schema 2) read these post-only fields with; a pre-v3
-# record must satisfy them before the v3 migration normalises it.
-_LEGACY_CAMERA_FIELD_TYPES: dict[str, TypeAdapter[Any]] = {
-    # null never occurred on main, but it maps to the same inactive value below.
-    "bitrate_kbps": TypeAdapter(Annotated[int, Field(gt=0)] | None),
-    "noise_model": TypeAdapter(dict[str, float]),
-    "grade_white_balance": TypeAdapter(dict[str, float]),
-    "overlay_model": TypeAdapter(dict[str, str | int | float]),
-}
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.02
 _LIFECYCLE_FIELDS = frozenset({
@@ -309,7 +295,7 @@ class ProjectStore:
             return self._read_version_snapshot(cls, place, selected)
 
     def load_timeline_at(self, episode_id: str, store_version: int) -> Timeline:
-        """Load one immutable Timeline snapshot, with a legacy-head fallback."""
+        """Load one immutable Timeline snapshot."""
         if type(store_version) is not int or store_version < 1:
             raise RecordNotFound(
                 f"Timeline for Episode {episode_id!r} store version {store_version!r} does not exist"
@@ -328,12 +314,9 @@ class ProjectStore:
             if store_version == current_version:
                 if current.episode_id != episode_id:
                     raise _invalid(f"episodes/{episode_id}/edits/timeline.json Episode identity does not match its path")
-                # The head's own snapshot (absent for a legacy head) must agree with it,
-                # or history and head would describe different cuts at the same version.
-                if self._resolve(relative).exists():
-                    snapshot, found_version = self._read_record(Timeline, relative)
-                    if found_version != store_version or snapshot != current:
-                        raise _invalid(f"{relative} disagrees with the Timeline head at the same version")
+                snapshot, found_version = self._read_record(Timeline, relative)
+                if found_version != store_version or snapshot != current:
+                    raise _invalid(f"{relative} disagrees with the Timeline head at the same version")
                 return current
             try:
                 timeline, found_version = self._read_record(Timeline, relative)
@@ -406,7 +389,7 @@ class ProjectStore:
                 raise JobError.from_exception(exc) from exc
 
     def list_reviews(self) -> list[Review]:
-        """Read every project Review, including legacy unscoped opinions."""
+        """Read every project Review in creation order."""
         with self._lock:
             directory = self._resolve("reviews")
             try:
@@ -423,14 +406,7 @@ class ProjectStore:
                 if entry.suffix == ".json"
             ]
             reviews = [self._read_record(Review, relative)[0] for relative in relatives]
-
-            def created_utc(review: Review) -> datetime:
-                # Legacy Reviews may carry naive timestamps; new ones are UTC-aware.
-                # Read a naive value as UTC so mixed projects still sort.
-                stamp = review.created_at
-                return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
-
-            return sorted(reviews, key=lambda review: (created_utc(review), review.review_id))
+            return sorted(reviews, key=lambda review: (review.created_at, review.review_id))
 
     def find_output(self, episode_id: str, output_id: str) -> ShotOutput | EpisodeOutput:
         """Find one Shot or cut output receipt by id, verifying only that receipt.
@@ -636,7 +612,7 @@ class ProjectStore:
 
         Use expected_version=0 to create. The returned token increments on each
         save and is persisted as `_store_version`, separate from domain fields.
-        Read it with load_with_version(). Legacy files without metadata have token 1.
+        Read it with load_with_version().
         """
         layout = _layout_for(type(entity))
         if layout.versioned:
@@ -669,16 +645,6 @@ class ProjectStore:
             next_version = actual + 1
             if isinstance(entity, Timeline):
                 history = f"episodes/{entity.episode_id}/edits/timelines"
-                if actual:
-                    # A head saved before history existed has no snapshot of its own.
-                    # Preserve its exact bytes before replacing it, so earlier cut
-                    # receipts keep their source edit.
-                    current_snapshot = f"{history}/{actual:06d}.json"
-                    if not self._resolve(current_snapshot).exists():
-                        self._atomic_write(
-                            current_snapshot,
-                            self._root.read_bytes(relative).decode("utf-8"),
-                        )
                 # Snapshot first, then head. Snapshots at or below the head token are
                 # never written here, so they are immutable; one at next_version can only
                 # be an orphan from a save whose head write failed, and is replaced.
@@ -738,15 +704,7 @@ class ProjectStore:
         """Revalidate a model instance and its declared paths without writing."""
         with self._lock:
             try:
-                context = None
-                if (isinstance(entity, CameraProfile)
-                        and entity.analog_artifacts.legacy_flat_values is not None):
-                    context = {
-                        "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-                    }
-                validated = type(entity).model_validate(
-                    entity.model_dump(mode="python"), context=context,
-                )
+                validated = type(entity).model_validate(entity.model_dump(mode="python"))
             except (ValidationError, TypeError, ValueError) as exc:
                 raise _invalid(f"{type(entity).__name__} payload is invalid: {exc}", cause=exc) from exc
             self._check_path_fields(validated.model_dump(mode="json"), type(validated))
@@ -1277,10 +1235,7 @@ class ProjectStore:
                 raw_base = json.loads(self._read_text(base_relative))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise _invalid(f"cannot read content record {base_relative}: {exc}", cause=exc) from exc
-            tracked_base = "_mutation_token" in raw_base
-            expected_predecessor = (
-                raw_base.get("_predecessor_token") if tracked_base else version - 1
-            )
+            expected_predecessor = raw_base.get("_predecessor_token")
             if (expected_predecessor != previous_token
                     or base_token != previous_token + 1):
                 raise _invalid(f"{base_relative} mutation token does not continue prior content history")
@@ -1288,14 +1243,10 @@ class ProjectStore:
                 raise _invalid(f"{base_relative} changes entity identity across content versions")
             if base.supersedes != previous.version:
                 raise _invalid(f"{base_relative} supersedes does not name the preceding content version")
-            # Legacy stores replaced the base record with its latest lifecycle state,
-            # so those records need structural chain validation without birth-only
-            # revision guards (for example, a draft-state guard on a successor).
-            if tracked_base:
-                try:
-                    check_revision(previous, base)
-                except RevisionError as exc:
-                    raise _invalid(f"{base_relative} has inconsistent successor metadata: {exc}", cause=exc) from exc
+            try:
+                check_revision(previous, base)
+            except RevisionError as exc:
+                raise _invalid(f"{base_relative} has inconsistent successor metadata: {exc}", cause=exc) from exc
         token = base_token
         snapshot = base
         for candidate_token, relative in self._lifecycle_files(directory, version):
@@ -1372,125 +1323,21 @@ class ProjectStore:
         except json.JSONDecodeError as exc:
             raise _invalid(f"{relative} is not valid JSON: {exc}", cause=exc) from exc
         self._require_readable_schema(relative, data, entity_type=cls)
-        if cls is CameraProfile and data["schema_version"] < CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-            # A pre-v3 record is first held to the types main read it with, so the
-            # migration neither revives a record main refused nor refuses one it loaded.
-            for field, adapter in _LEGACY_CAMERA_FIELD_TYPES.items():
-                if field in data:
-                    value = data[field]
-                    if isinstance(value, dict):
-                        # main's dicts could not hold null; a null key is the neutral value.
-                        value = {key: item for key, item in value.items() if item is not None}
-                    try:
-                        data[field] = adapter.validate_python(value)
-                    except ValidationError as exc:
-                        raise _invalid(
-                            f"{relative} legacy CameraProfile.{field} is invalid: {exc.errors()[0]['msg']}",
-                            cause=exc,
-                        ) from exc
-            # bitrate_kbps was formerly a stored default with no encoder effect.
-            # Treat every pre-v3 value as inactive so loading old projects cannot
-            # silently change their output under the newly wired encoder option.
-            data["bitrate_kbps"] = None
-            legacy_dict_fields = {
-                "noise_model": (
-                    {"luma", "chroma"},
-                    {"luma", "chroma", "temporal", "uniform"},
-                    {"temporal", "uniform"},
-                ),
-                "grade_white_balance": (
-                    {"temperature_k"},
-                    {"temperature_k", "red_gain", "green_gain", "blue_gain",
-                     "brightness", "contrast", "saturation"},
-                    set(),
-                ),
-                "overlay_model": (
-                    {"clock_epoch", "fontsize", "x", "y"},
-                    {"camera_id_text", "clock_epoch", "clock_format", "fontsize",
-                     "x", "y", "placement"},
-                    set(),
-                ),
-            }
-            for field, (integer_keys, allowed_keys, boolean_keys) in legacy_dict_fields.items():
-                nested_value = data.get(field)
-                if not isinstance(nested_value, dict):
-                    continue  # The typed model below reports the field's type error.
-                unknown = set(nested_value) - allowed_keys
-                if unknown:
-                    names = ", ".join(sorted(repr(name) for name in unknown))
-                    raise _invalid(
-                        f"{relative} has unknown legacy CameraProfile.{field} key(s): {names}"
-                    )
-                normalized = dict(nested_value)
-                for key in boolean_keys & normalized.keys():
-                    value = normalized[key]
-                    if isinstance(value, bool):
-                        continue
-                    if (
-                        type(value) in (int, float)
-                        and value in (0, 1)
-                        and math.isfinite(value)
-                    ):
-                        normalized[key] = bool(value)
-                    else:
-                        raise _invalid(
-                            f"{relative} legacy CameraProfile.{field}.{key} must be boolean or exactly 0 or 1"
-                        )
-                for key in integer_keys & normalized.keys():
-                    number = normalized[key]
-                    if type(number) is str:  # main's overlay_model kept numeric strings as str
-                        # Decimal, not float: "16.0000000000000001" must stay fractional.
-                        try:
-                            exact = Decimal(number.strip())
-                        except InvalidOperation:
-                            exact = Decimal("NaN")
-                        if not exact.is_finite() or exact != exact.to_integral_value():
-                            raise _invalid(
-                                f"{relative} legacy CameraProfile.{field}.{key} must be an integral finite number"
-                            )
-                        number = int(exact)
-                    if type(number) in (int, float):
-                        if isinstance(number, float) and (
-                            not math.isfinite(number) or not number.is_integer()
-                        ):
-                            raise _invalid(
-                                f"{relative} legacy CameraProfile.{field}.{key} must be an integral finite number"
-                            )
-                        normalized[key] = int(number)
-                if field == "overlay_model":
-                    # main stored overlay_model as dict[str, str|int|float] and never read it,
-                    # so a numeric camera id such as 123 loaded there; keep it loading as text.
-                    text = normalized.get("camera_id_text")
-                    if type(text) in (int, float):
-                        normalized["camera_id_text"] = str(text)
-                data[field] = normalized
         # Also on load: a project folder can be hand-edited or arrive from an
         # export, so a stored path is untrusted input until containment says so.
         self._check_path_fields(data, cls)
         versioned = _layout_for(cls).versioned
         metadata_name = "_mutation_token" if versioned else "_store_version"
-        legacy_default = None
-        if versioned:
-            match = _VERSION_FILE.match(Path(relative).name)
-            legacy_default = int(match.group(1)) if match else None
-        explicit_metadata = metadata_name in data
-        metadata = data.pop(metadata_name, legacy_default if versioned else 1)
+        metadata = data.pop(metadata_name, None)
         predecessor = data.pop("_predecessor_token", None) if versioned else None
         if type(metadata) is not int or metadata < 1:
             raise _invalid(f"{relative} has no positive integer {metadata_name}")
-        if versioned and explicit_metadata and (
+        if versioned and (
             type(predecessor) is not int or predecessor < 0 or predecessor >= metadata
         ):
             raise _invalid(f"{relative} has malformed _predecessor_token")
-        if versioned and not explicit_metadata and predecessor is not None:
-            raise _invalid(f"{relative} has predecessor metadata without a mutation token")
-        context = None
-        if cls is CameraProfile and data["schema_version"] <= CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-            context = {
-                "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-            }
         try:
-            entity = cls.model_validate(data, context=context)
+            entity = cls.model_validate(data)
         except ValidationError as exc:
             raise _invalid(f"{relative} does not match {cls.__name__}: {exc}", cause=exc) from exc
         return entity, metadata
@@ -1504,15 +1351,7 @@ class ProjectStore:
             raise _invalid(f"{relative} has no integer schema_version")
         camera_profile = entity_type is CameraProfile
         current = CAMERA_PROFILE_SCHEMA_VERSION if camera_profile else SCHEMA_VERSION
-        allowed = (
-            {
-                LEGACY_SCHEMA_VERSION,
-                SCHEMA_VERSION,
-                CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-                CAMERA_PROFILE_SCHEMA_VERSION,
-            }
-            if camera_profile else {LEGACY_SCHEMA_VERSION, SCHEMA_VERSION}
-        )
+        allowed = {CAMERA_PROFILE_SCHEMA_VERSION} if camera_profile else {SCHEMA_VERSION}
         if stored > current:
             raise JobError(
                 JobErrorKind.SCHEMA_VERSION_MISMATCH,

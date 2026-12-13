@@ -40,21 +40,20 @@ Add three fields to `Review` (`orchestrator/domain/entities.py`):
 ```python
 ReviewTargetKind = Literal["shot", "framing", "episode_cut", "style_bible", "h3_candidate", "location"]
 
-target_kind: ReviewTargetKind | None = None
+target_kind: ReviewTargetKind
 episode_id: str | None = Field(None, min_length=1)
-actor: Literal["creator", "agent"] | None = None
+actor: Literal["creator", "agent"]
 ```
 
 Model validation:
 
-- **Scoped record:** `target_kind` and `actor` are both set. **Legacy record:** both are
-  `None` and `episode_id` is `None`. Any other combination is invalid.
+- **Scoped record required:** `target_kind` and `actor` are both required, and
+  `created_at` must be timezone-aware. Unscoped Reviews are invalid.
 - For `target_kind` in `{"shot", "framing", "episode_cut", "h3_candidate"}`,
   `episode_id` is required. For `"episode_cut"`, `episode_id == target_id`.
 - For `"style_bible"` and `"location"`, `episode_id` must be `None`.
-- `schema_version` does not change: the new fields are optional, so every existing
-  Review file still loads. Existing validators (`approval_state` is approved or
-  rejected) are unchanged.
+- Unscoped Reviews are no longer readable; existing validators (`approval_state` is
+  approved or rejected) remain enforced.
 
 Export `ReviewTargetKind` from `orchestrator.domain.entities`.
 
@@ -71,8 +70,8 @@ def check_review_approval(
 
 It raises `ReviewApprovalError` (message names the Review id and the mismatch) when:
 
-1. the Review is a legacy record (`target_kind is None`): "unscoped legacy Review …;
-   record a new Review" — legacy Reviews never approve anything (fail closed);
+1. unscoped Reviews are already refused when `Review` is validated or loaded (`target_kind`
+   and `actor` are required), so `check_review_approval` only sees scoped Reviews;
 2. `target_kind`, `target_id`, `target_version` or `episode_id` differ from the request;
 3. `approval_state` is not `approved`;
 4. `actor == "agent"` and `agent_may_approve` is false: the message must say that agent
@@ -163,9 +162,11 @@ the same entity JSON at `episodes/{episode_id}/edits/timelines/{token:06d}.json`
 
 Add `ProjectStore.load_timeline_at(episode_id: str, store_version: int) -> Timeline`:
 
-- returns the snapshot when it exists;
-- otherwise, if `store_version` equals the head token, returns the head (a legacy head
-  saved before this change has no snapshot);
+- returns the committed snapshot at `edits/timelines/{store_version:06d}.json` when
+  `store_version < head_token` (and raises `RecordNotFound` if that snapshot is missing);
+- when `store_version == head_token`, verifies the snapshot at
+  `edits/timelines/{store_version:06d}.json` agrees with the head and returns the head
+  (snapshot-less heads are no longer supported and fail with `RecordNotFound`);
 - otherwise raises `RecordNotFound`.
 
 `adapters/export/snapshot.py` captures every `edits/timelines/*.json` file of each
@@ -184,10 +185,9 @@ let a Review bind to an orphan and so approve a cut nobody reviewed. R6 now also
   `store_version` above the head token, even when a snapshot file exists, and returns
   the head itself for the head token. Consequently `record_review` cannot target an
   orphan, and a later save that replaces the orphan cannot change what a Review approved.
-- **R6b — Legacy heads are preserved.** When a save replaces a head that has no snapshot
-  of its own token (a head written before this change), the store first copies the
-  head's exact bytes to `edits/timelines/{head_token:06d}.json`, then writes the new
-  snapshot, then the head. Earlier cut receipts therefore keep their source edit.
+- **R6b — Every head has a snapshot.** Every `Timeline` save writes its committed
+  `edits/timelines/{token:06d}.json` snapshot first and then the head `edits/timeline.json`
+  (snapshot-less legacy heads are no longer preserved or accepted).
 - **R6c — Export packages the committed history.** The export snapshot captures every
   committed history file (token at or below the head) and the audio its
   `audio_tracks` reference, skips orphans above the head, and refuses a history file

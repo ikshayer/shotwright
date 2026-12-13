@@ -16,7 +16,6 @@ from orchestrator.domain.entities import (
     AnalogArtifacts,
     AnalogVhs,
     ArtifactScheduleEntry,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
     CAMERA_PROFILE_SCHEMA_VERSION,
     CameraNoiseModel,
     CameraOverlayModel,
@@ -498,7 +497,7 @@ def test_revise_analog_artifacts_vhs_null_switches_group_and_stage_off(tmp_path:
     assert switched_off.analog_artifacts.active is False
 
 
-def test_empty_object_resets_legacy_flat_analog_artifacts_and_triggers_post_stale(
+def test_empty_object_resets_white_balance_and_triggers_post_stale(
     tmp_path: Path,
 ) -> None:
     root, store = _make_seeded_store(tmp_path)
@@ -518,27 +517,6 @@ def test_empty_object_resets_legacy_flat_analog_artifacts_and_triggers_post_stal
     assert list(reset_res) == ["s1"]
     assert reset_res.camera_profile.grade_white_balance == CameraWhiteBalance()
     assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.POST_STALE
-
-    # Legacy schema-3 flat analog_artifacts can also be cleared to neutral via {}.
-    legacy = CameraProfile.model_validate(
-        {
-            "schema_version": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-            "camera_id": "cam-legacy-flat",
-            "profile_name": "Legacy Flat",
-            "analog_artifacts": {"vhs_noise": 0.4},
-        },
-        context={"legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION},
-    )
-    store.create(legacy)
-    cleared = revise_camera_profile_fields(
-        store,
-        "cam-legacy-flat",
-        changes={"analog_artifacts": {}},
-        expected_version=1,
-    ).camera_profile
-    assert cleared.schema_version == CAMERA_PROFILE_SCHEMA_VERSION
-    assert cleared.analog_artifacts == AnalogArtifacts()
-    assert cleared.analog_artifacts.legacy_flat_values is None
 
 
 def _approve_episode_cut(store: ProjectStore) -> None:

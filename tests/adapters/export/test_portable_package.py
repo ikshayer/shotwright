@@ -78,10 +78,6 @@ def _read_files(root: ProjectRoot) -> dict[str, bytes]:
     return {path: root.read_bytes(path) for path in relative_paths}
 
 
-def _legacy_json(root: ProjectRoot, relative: str, payload: dict) -> None:
-    root.write_text(relative, json.dumps({**payload, "schema_version": 1}, indent=4) + "\n")
-
-
 def _offline_media(root: ProjectRoot, relative: str, *, audio: bool) -> bytes:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None or shutil.which("ffprobe") is None:
@@ -147,7 +143,6 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     store.save(Project(
         project_id=_PROJECT, title="AT-09 portable episode", output_profile="dvr-2005",
     ), expected_version=0)
-    _legacy_json(root, "project.json", json.loads(root.read_text("project.json")))
     store.save(Episode(
         episode_id=_EPISODE, project_id=_PROJECT, number=1, duration_target_sec=1,
         shot_ids=list(_SHOTS),
@@ -195,10 +190,8 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
         )
         store.create(shot)
         _approve_fixture_shot(store, shot)
-        version_path = f"episodes/{_EPISODE}/shots/{shot_id}/v0001.json"
-        _legacy_json(root, version_path, json.loads(root.read_text(version_path)))
 
-        # One legacy worker run per Shot, with no GenerationRun available to name its sources.
+        # One worker run per Shot, with no GenerationRun available to name its sources.
         producer = f"renders/{shot_id}/v0001/run-legacy/attempt-0001"
         master = f"{producer}/master.mkv"
         root.write_bytes(master, cut_bytes)
@@ -236,8 +229,10 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     legacy_digest = _digest(json.dumps(
         legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode())
-    timeline_token = 3
-    _legacy_json(root, _TIMELINE, {**legacy, "_store_version": timeline_token})
+    timeline_token = 0
+    for _ in range(3):
+        timeline_token = store.save(timeline, expected_version=timeline_token)
+    assert timeline_token == 3
     assert store.load(Timeline, _EPISODE).content_sha256 == legacy_digest
 
     root.write_bytes(_CUT, cut_bytes)
@@ -249,7 +244,6 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     )
     cut = bind_cut_receipt(store, cut)
     store.append_episode_output(cut, expected_version=0)
-    _legacy_json(root, _CUT_LEDGER, json.loads(root.read_text(_CUT_LEDGER)))
     store.save(Review(
         review_id="gate-c", target_id=_EPISODE, target_version=timeline_token,
         target_kind="episode_cut", episode_id=_EPISODE, actor="creator",
@@ -333,7 +327,7 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
     package_files = _read_files(moved)
 
     assert package_files["project.json"] == source_files["project.json"]
-    assert json.loads(package_files["project.json"])["schema_version"] == 1
+    assert json.loads(package_files["project.json"])["schema_version"] == 2
     assert reopened.load(Project).schema_version == 2
     assert package_files[_TIMELINE] == source_files[_TIMELINE]
     assert package_files[_CUT_LEDGER] == source_files[_CUT_LEDGER]
@@ -394,10 +388,8 @@ def test_export_rejects_inconsistent_requests_without_a_bundle(tmp_path: Path, f
     elif failure == "cut-bytes":
         fixture.root.write_bytes(_CUT, b"cut bytes changed after approval")
     elif failure == "timeline-hash":
-        _legacy_json(fixture.root, _CUT_LEDGER, {
-            **json.loads(fixture.root.read_text(_CUT_LEDGER)),
-            "timeline_sha256": "a" * 64,
-        })
+        updated = json.loads(fixture.root.read_text(_CUT_LEDGER)) | {"timeline_sha256": "a" * 64}
+        fixture.root.write_text(_CUT_LEDGER, json.dumps(updated, indent=4) + "\n")
     before = _read_files(fixture.root)
     response = fixture.export(**edits)
     if failure == "token":
@@ -470,7 +462,7 @@ def test_cli_exports_a_silent_cut_with_an_explicit_aac_track(tmp_path: Path, cap
     assert "silent" in receipt.lower() or "silence" in receipt.lower()
 
 
-@pytest.mark.parametrize("unknown", [0, 3])
+@pytest.mark.parametrize("unknown", [0, 1, 3])
 def test_store_refuses_schema_versions_without_a_migration(tmp_path: Path, unknown: int) -> None:
     root = ProjectRoot(tmp_path)
     root.write_text("project.json", json.dumps({

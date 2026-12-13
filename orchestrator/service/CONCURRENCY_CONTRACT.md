@@ -16,9 +16,10 @@ Content version (`entity.version`, `supersedes`) advances only on revision; a
 Review still approves exactly (target ID, content version). The independent positive
 integer mutation token advances on EVERY successful write (including lifecycle and
 no-op writes). `expected_version` always means this token. There is NO compatibility
-fallback accepting content version as a token. Creation implies expected 0. Legacy
-versioned JSON without metadata starts with token equal to its content version;
-unversioned legacy JSON starts at 1. Malformed metadata fails explicitly.
+fallback accepting content version as a token. Creation implies expected 0. Versioned
+records require explicit positive `_mutation_token` and valid `_predecessor_token`
+metadata, and unversioned records require positive `_store_version` metadata; missing or
+malformed metadata fails explicitly with `JobError(INVALID_MANIFEST)`.
 
 Versioned content files and lifecycle snapshots must be append-only. A permitted
 lifecycle update appends an immutable snapshot for that SAME content version; it
@@ -217,8 +218,8 @@ these boundaries independently; implementers must not read the test author's cod
 
 Token continuity includes cross-content revisions: when predecessor history exists,
 the new base token must be exactly previous head token + 1, predecessor must equal
-that previous token, and payload version must match filename. Legacy isolated
-content files remain readable using the documented legacy rule. A malformed new
+that previous token, and payload version must match filename. Every persisted base record
+requires explicit tracked metadata (metadata-free records are refused). A malformed new
 history cannot regress the CAS token and revive an old snapshot.
 
 Service must validate ALL journal domain payloads, including COMPLETED plans, before
@@ -236,17 +237,17 @@ The test author's broadening of dependency-evidence rejection from JobError to
 adjudicated contract requires re-running domain freshness and INVALID_MANIFEST.
 Restore the precise assertion; true target-token races still require VersionConflict.
 
-### Legacy continuity clarification
+### Store metadata and schema requirement (legacy readers removed)
 
-The legacy rule applies to multi-version histories as well as isolated files.
-Records lacking mutation/predecessor metadata use their content version as token;
-an older legacy base may already contain its last lifecycle state (including
-approval), because baseline storage updated it in place. These schema-1 histories
-must reopen without rewriting history. For legacy adjacent versions the synthetic
-predecessor is version-1, provided previous actual head token agrees; do not let a
-metadata-free successor regress a newer persisted lifecycle token. New explicitly
-tracked base records still require exact persisted predecessor continuity and birth
-revision policy. Content identity/version/supersedes remain validated for both.
+All persisted records require explicit store metadata (`_mutation_token` and
+`_predecessor_token` on versioned records; `_store_version` on unversioned records) and
+current schema versions (`SCHEMA_VERSION = 2` for entities,
+`CAMERA_PROFILE_SCHEMA_VERSION = 4` for `CameraProfile`). Records lacking metadata or
+carrying older schema versions (such as schema 1 entities or schemas 1-3 CameraProfile)
+are refused explicitly with `JobError(INVALID_MANIFEST)` or
+`JobError(SCHEMA_VERSION_MISMATCH)`. Every persisted base record requires explicit
+tracked predecessor continuity and birth revision policy, alongside validated content
+identity, version, and `supersedes`.
 
 ### Lifecycle payload integrity adjudication
 

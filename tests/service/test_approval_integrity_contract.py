@@ -2,10 +2,6 @@
 
 Authored from ``orchestrator/service/APPROVAL_INTEGRITY_CONTRACT.md`` alone. R6's store
 behaviour lives in ``tests/store/test_timeline_history_contract.py``.
-
-Fixtures that are not about Review semantics deliberately use *legacy* (unscoped) Review
-records: the contract guarantees every existing Review file still loads, and a legacy
-record is enough to carry ``approval_review_id`` on a shot that is merely "approved".
 """
 
 from __future__ import annotations
@@ -90,13 +86,6 @@ def scoped(
     )
 
 
-def legacy(review_id: str = "r1", *, target: str = "s1", version: int = 1) -> Review:
-    return Review(
-        review_id=review_id, target_id=target, target_version=version,
-        created_at=_NOW, approval_state=ShotStatus.APPROVED,
-    )
-
-
 def add_episode(store: ProjectStore, episode_id: str = "ep1", *, approved_cut_version=None,
                 approval_review_id=None) -> int:
     """Create an Episode; approval fields cannot be set on creation, so they follow it."""
@@ -160,11 +149,11 @@ def approve(store: ProjectStore, review_id: str = "r1", shot_id: str = "s1",
 
 def approved_shot(store: ProjectStore, shot_id: str, *, episode_id: str = "ep1",
                   dependencies: tuple[str, ...] = (), camera_id: str = "cam1") -> None:
-    """An approved shot, built without exercising Review semantics (legacy Review)."""
+    """An approved shot fixture backed by a scoped Review."""
     shot_in_review(store, shot_id, episode_id, dependencies=list(dependencies),
                    camera_id=camera_id)
     review_id = f"review-{episode_id}-{shot_id}"
-    store.save(legacy(review_id, target=shot_id), expected_version=0)
+    store.save(scoped(review_id, target=shot_id, episode=episode_id), expected_version=0)
     shot = store.load(Shot, shot_id, episode_id=episode_id)
     store.update(
         shot.model_copy(update={"status": ShotStatus.APPROVED, "approval_review_id": review_id}),
@@ -210,22 +199,6 @@ def test_r1_valid_scoped_records_are_accepted(kind, target, episode) -> None:
     assert (review.target_kind, review.episode_id, review.actor) == (kind, episode, "creator")
 
 
-def test_r1_legacy_record_has_all_three_new_fields_none() -> None:
-    review = legacy()
-    assert (review.target_kind, review.episode_id, review.actor) == (None, None, None)
-
-
-def test_r1_every_existing_review_file_still_loads(store: ProjectStore) -> None:
-    store.save(legacy("old"), expected_version=0)
-    path = store._root.resolve("reviews/old.json")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    for name in ("target_kind", "episode_id", "actor"):
-        payload.pop(name, None)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    loaded = store.load(Review, "old")
-    assert loaded.target_kind is None and loaded.actor is None and loaded.episode_id is None
-
-
 def _base(**extra) -> dict:
     return {"review_id": "r", "target_id": "s1", "target_version": 1, "created_at": _NOW,
             "approval_state": ShotStatus.APPROVED, **extra}
@@ -234,7 +207,7 @@ def _base(**extra) -> dict:
 @pytest.mark.parametrize("extra", [
     {"target_kind": "shot", "episode_id": "ep1"},                   # kind without actor
     {"actor": "creator"},                                            # actor without kind
-    {"episode_id": "ep1"},                                           # episode on a legacy record
+    {"episode_id": "ep1"},                                           # missing target_kind and actor
     {"target_kind": "shot", "actor": "creator"},                     # shot needs episode
     {"target_kind": "framing", "actor": "creator"},
     {"target_kind": "h3_candidate", "actor": "creator"},
@@ -278,14 +251,6 @@ def test_r2_matching_creator_review_passes() -> None:
     _check(scoped())
 
 
-def test_r2_legacy_review_never_approves_even_if_ids_match() -> None:
-    with pytest.raises(ReviewApprovalError, match="legacy") as error:
-        _check(legacy("old-1"))
-    assert "old-1" in str(error.value)
-    with pytest.raises(ReviewApprovalError, match="legacy"):
-        _check(legacy("old-1"), agent_may_approve=True)
-
-
 @pytest.mark.parametrize("override", [
     {"target_kind": "framing"}, {"target_id": "s2"}, {"target_version": 2},
     {"episode_id": "ep2"}, {"episode_id": None},
@@ -311,7 +276,7 @@ def test_r2_agent_review_is_an_opinion_unless_the_setting_is_on() -> None:
     _check(scoped("rev-a", actor="agent"), agent_may_approve=True)
 
 
-def test_r2_checks_run_in_order_legacy_then_mismatch_then_state_then_agent() -> None:
+def test_r2_checks_run_in_order_mismatch_then_state_then_agent() -> None:
     # A mismatching agent review reports the mismatch, not the agent rule.
     with pytest.raises(ReviewApprovalError) as mismatch:
         _check(scoped(actor="agent"), target_id="other")
@@ -331,16 +296,6 @@ def test_r2_approve_shot_accepts_scoped_creator_review(store: ProjectStore) -> N
     store.save(scoped(), expected_version=0)
     result = approve(store)
     assert result.status is ShotStatus.APPROVED and result.approval_review_id == "r1"
-
-
-def test_r2_approve_shot_refuses_legacy_review(store: ProjectStore) -> None:
-    add_episode(store)
-    shot_in_review(store)
-    store.save(legacy(), expected_version=0)
-    with pytest.raises(JobError) as error:
-        approve(store)
-    assert error.value.kind is JobErrorKind.INVALID_MANIFEST
-    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.REVIEW
 
 
 @pytest.mark.parametrize("make_review", [
@@ -409,13 +364,12 @@ def test_r2_approve_episode_binds_episode_cut_kind_id_version_and_episode(
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("gate", target="ep1", version=3),
     lambda: scoped("gate", kind="shot", target="ep1", version=3, episode="ep1"),   # id collision
     lambda: scoped("gate", kind="episode_cut", target="ep1", version=2, episode="ep1"),
     lambda: scoped("gate", kind="episode_cut", target="ep1", version=3, episode="ep1",
            actor="agent"),
 ])
-def test_r2_approve_episode_refuses_wrong_or_legacy_or_agent_reviews(
+def test_r2_approve_episode_refuses_wrong_or_agent_reviews(
     store: ProjectStore, make_review,
 ) -> None:
     add_episode(store)
@@ -446,13 +400,12 @@ def test_r2_approve_style_bible_binds_kind_id_and_version(store: ProjectStore) -
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("style", target="p1"),
     lambda: scoped("style", kind="location", target="p1", episode=None),
     lambda: scoped("style", kind="style_bible", target="other", episode=None),
     lambda: scoped("style", kind="style_bible", target="p1", version=2, episode=None),
     lambda: scoped("style", kind="style_bible", target="p1", episode=None, actor="agent"),
 ])
-def test_r2_approve_style_bible_refuses_mismatched_legacy_or_agent_reviews(
+def test_r2_approve_style_bible_refuses_mismatched_or_agent_reviews(
     store: ProjectStore, make_review,
 ) -> None:
     store.create(StyleBible(project_id="p1"))
@@ -488,13 +441,12 @@ def test_r2_h3_promotion_accepts_a_scoped_candidate_review(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("h3r", target=H3_RUN),
     lambda: _h3_review(kind="shot"),
     lambda: _h3_review(episode="ep2"),
     lambda: _h3_review(version=2),
     lambda: _h3_review(actor="agent"),
 ])
-def test_r2_h3_promotion_refuses_legacy_mismatched_and_agent_reviews(
+def test_r2_h3_promotion_refuses_mismatched_and_agent_reviews(
     tmp_path: Path, make_review,
 ) -> None:
     store, _root, _candidate = _h3_setup(tmp_path)
@@ -531,11 +483,14 @@ def _cut_review(review_id: str, fixture, **overrides) -> Review:
     return scoped(review_id, **{**fields, **overrides})
 
 
-def test_r2_export_refuses_a_legacy_cut_review(tmp_path: Path) -> None:
+def test_r2_export_refuses_a_mismatched_cut_review(tmp_path: Path) -> None:
     fixture = _export_setup(tmp_path, b"registered local cut fixture")
     episode = fixture.store.load(Episode, "ep1")
-    _reapprove_cut_with(fixture, legacy("old-gate", target="ep1",
-                                        version=episode.approved_cut_version))
+    _reapprove_cut_with(
+        fixture,
+        scoped("wrong-kind", kind="shot", target="ep1", episode="ep1",
+               version=episode.approved_cut_version),
+    )
     response = fixture.export()
     assert response.status_code in {400, 409, 422}, response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
@@ -861,7 +816,6 @@ def test_r5_approve_framing_without_a_review_is_refused(store: ProjectStore) -> 
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("f1"),
     lambda: scoped("f1", kind="shot"),                          # a shot Review is not a framing Review
     lambda: scoped("f1", kind="framing", target="other"),
     lambda: scoped("f1", kind="framing", version=2),

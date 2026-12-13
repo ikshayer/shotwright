@@ -27,10 +27,10 @@ Lifecycle reads reuse the existing lifecycle-only change/transition guard, rejec
 content/artifact corruption and illegal edges. Update payloads are Pydantic-validated
 after CAS before append. Rejected writes leave bytes and tokens unchanged.
 
-Legacy schema-1 bases without metadata remain readable, including multi-version
-histories whose final lifecycle state was stored in place. Their synthetic token is
-the content version. New tracked successors must continue that token, and a legacy
-file cannot regress a newer persisted lifecycle token. Reads never rewrite history.
+Records require current schema versions (`SCHEMA_VERSION = 2` for entities,
+`CAMERA_PROFILE_SCHEMA_VERSION = 4` for `CameraProfile`) and explicit store metadata
+(`_mutation_token` and `_predecessor_token` on versioned records; `_store_version` on
+unversioned records). Schema-1 and metadata-free legacy records are refused explicitly.
 
 _journal/cascades contains immutable plans and completion markers. Completed plans
 remain dependency-freshness evidence and are validated by the service before use.

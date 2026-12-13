@@ -6,7 +6,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -523,13 +523,6 @@ def test_save_missing_record_with_nonzero_expectation_is_not_found(store):
         store.save(Project(project_id="p1", title="t"), expected_version=1)
 
 
-def test_save_legacy_record_starts_at_version_one(store, root):
-    project = Project(project_id="p1", title="legacy")
-    (root.path / "project.json").write_text(project.model_dump_json(), encoding="utf-8")
-    assert store.save(project, expected_version=1) == 2
-    assert store.load(Project) == project
-
-
 def test_saved_snapshot_token_prevents_overwriting_an_intervening_save(store, root):
     store.save(Project(project_id="p1", title="initial"), expected_version=0)
     project, token = store.load_with_version(Project)
@@ -752,3 +745,141 @@ class TestPathFieldContainment:
         with pytest.raises(JobError) as caught:
             store.load(Location, "L-edit")
         assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+
+
+# -- removed legacy-format refusals --------------------------------------------------------
+
+
+def test_stored_schema_version_one_entity_is_refused(store, root):
+    payload = Project(project_id="p1", title="old").model_dump(mode="json")
+    payload["schema_version"] = 1
+    payload["_store_version"] = 1
+    root.write_text("project.json", json.dumps(payload))
+
+    with pytest.raises(JobError) as caught:
+        store.load(Project)
+    assert caught.value.kind is JobErrorKind.SCHEMA_VERSION_MISMATCH
+    message = str(caught.value)
+    assert "project.json" in message
+    assert "schema_version 1" in message
+
+
+def test_stored_camera_profile_schema_3_is_refused(store, root):
+    payload = CameraProfile(camera_id="cam-v3", profile_name="Old").model_dump(mode="json")
+    payload["schema_version"] = 3
+    payload["analog_artifacts"] = {"roll": 0.1}
+    payload["_mutation_token"] = 1
+    payload["_predecessor_token"] = 0
+    root.write_text("camera_profiles/cam-v3/v0001.json", json.dumps(payload))
+
+    with pytest.raises(JobError) as caught:
+        store.load(CameraProfile, "cam-v3")
+    assert caught.value.kind is JobErrorKind.SCHEMA_VERSION_MISMATCH
+    message = str(caught.value)
+    assert "camera_profiles/cam-v3/v0001.json" in message
+    assert "schema_version 3" in message
+
+
+def test_record_without_store_metadata_is_refused(store, root):
+    project_payload = Project(project_id="p1", title="no-token").model_dump(mode="json")
+    root.write_text("project.json", json.dumps(project_payload))
+    with pytest.raises(JobError) as caught:
+        store.load(Project)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "project.json" in str(caught.value)
+    assert "_store_version" in str(caught.value)
+
+    shot_payload = make_shot().model_dump(mode="json")
+    root.write_text("episodes/ep01/shots/EP01-S03/v0001.json", json.dumps(shot_payload))
+    with pytest.raises(JobError) as caught:
+        store.load(Shot, "EP01-S03", episode_id="ep01")
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "episodes/ep01/shots/EP01-S03/v0001.json" in str(caught.value)
+    assert "_mutation_token" in str(caught.value)
+
+
+def test_unscoped_review_record_is_refused(store, root):
+    review_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "review_id": "unscoped",
+        "target_id": "s1",
+        "target_version": 1,
+        "created_at": datetime(2026, 11, 4, tzinfo=UTC).isoformat(),
+        "approval_state": ShotStatus.APPROVED.value,
+        "_store_version": 1,
+    }
+    root.write_text("reviews/unscoped.json", json.dumps(review_payload))
+
+    with pytest.raises(JobError) as caught:
+        store.load(Review, "unscoped")
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "reviews/unscoped.json" in message
+    assert "target_kind" in message and "actor" in message
+
+
+def test_list_reviews_sorts_mixed_timezone_offsets_by_instant(store, root):
+    # 13:00+02:00 == 11:00Z, 07:00-05:00 == 12:00Z, 11:30Z == 11:30Z
+    plus_two = timezone(timedelta(hours=2))
+    minus_five = timezone(timedelta(hours=-5))
+    samples = [
+        ("r-utc-late", datetime(2026, 11, 4, 12, 0, tzinfo=UTC)),
+        ("r-plus2-early", datetime(2026, 11, 4, 13, 0, tzinfo=plus_two)),
+        ("r-minus5-tie-b", datetime(2026, 11, 4, 7, 0, tzinfo=minus_five)),
+        ("r-utc-mid", datetime(2026, 11, 4, 11, 30, tzinfo=UTC)),
+    ]
+    for review_id, timestamp in samples:
+        store.save(
+            Review(
+                review_id=review_id,
+                target_id="s1",
+                target_version=1,
+                target_kind="shot",
+                episode_id="ep1",
+                actor="creator",
+                created_at=timestamp,
+                approval_state=ShotStatus.APPROVED,
+            ),
+            expected_version=0,
+        )
+
+    ordered = [item.review_id for item in store.list_reviews()]
+    assert ordered == ["r-plus2-early", "r-utc-mid", "r-minus5-tie-b", "r-utc-late"]
+
+
+def test_record_review_refuses_naive_now_and_stored_naive_review_is_refused(store, root):
+    from orchestrator.service.approval import record_review
+    from pydantic import ValidationError
+
+    store.create(make_shot())
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        record_review(
+            store,
+            target_kind="shot",
+            target_id="EP01-S03",
+            target_version=1,
+            episode_id="ep01",
+            actor="creator",
+            approval_state=ShotStatus.APPROVED,
+            now=datetime(2026, 11, 4, 12, 0, 0),
+        )
+
+    payload = Review(
+        review_id="naive-on-disk",
+        target_id="EP01-S03",
+        target_version=1,
+        target_kind="shot",
+        episode_id="ep01",
+        actor="creator",
+        created_at=datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC),
+        approval_state=ShotStatus.APPROVED,
+    ).model_dump(mode="json")
+    payload["created_at"] = "2026-11-04T12:00:00"
+    payload["_store_version"] = 1
+    root.write_text("reviews/naive-on-disk.json", json.dumps(payload))
+
+    with pytest.raises(JobError) as caught:
+        store.list_reviews()
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "reviews/naive-on-disk.json" in str(caught.value)
+    assert "timezone-aware" in str(caught.value)

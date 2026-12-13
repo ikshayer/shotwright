@@ -246,16 +246,3 @@ def test_listing_fails_on_token_gap(project):
     }))
     with pytest.raises(JobError):
         store.list_shot_outputs("shot-1", episode_id="episode-1")
-
-
-def test_legacy_schema_one_shot_without_metadata_reads_without_rewrite(project):
-    root, store = project
-    relative = "episodes/episode-1/shots/shot-1/v0001.json"
-    data = json.loads(root.resolve(relative).read_text(encoding="utf-8"))
-    data.pop("_mutation_token", None)
-    data.pop("_predecessor_token", None)
-    legacy_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
-    root.write_bytes(relative, legacy_bytes)
-
-    assert store.load(Shot, "shot-1", episode_id="episode-1").version == 1
-    assert root.resolve(relative).read_bytes() == legacy_bytes

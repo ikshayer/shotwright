@@ -1,6 +1,6 @@
 """10.1 entity invariants."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -27,7 +27,7 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.domain.invalidation import field_invalidation
 
-NOW = datetime(2026, 11, 4, 12, 0, 0)
+NOW = datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC)
 
 
 def make_shot(**kw) -> Shot:
@@ -201,7 +201,29 @@ def test_review_cannot_record_any_other_state(state):
 def test_review_binds_to_a_version():
     with pytest.raises(ValidationError):
         Review(review_id="r", target_id="S1", target_version=0,
+               target_kind="shot", episode_id="ep1", actor="creator",
                created_at=NOW, approval_state=ShotStatus.APPROVED)
+
+
+@pytest.mark.parametrize(
+    "naive_timestamp",
+    [
+        datetime(2026, 11, 4, 12, 0, 0),
+        "2026-11-04T12:00:00",
+    ],
+)
+def test_review_refuses_naive_created_at(naive_timestamp):
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        Review(
+            review_id="r",
+            target_id="S1",
+            target_version=1,
+            target_kind="shot",
+            episode_id="ep1",
+            actor="creator",
+            created_at=naive_timestamp,
+            approval_state=ShotStatus.APPROVED,
+        )
 
 
 # ---- CameraProfile tags (4.4) ------------------------------------------
@@ -253,3 +275,15 @@ def test_timeline_total_reflects_a_late_starting_entry():
         TimelineEntry(type="card", start_sec=30, duration_sec=3),
     ])
     assert tl.total_duration_sec == 33.0
+
+
+def test_timeline_content_sha256_matches_golden_digest():
+    tl = Timeline(
+        episode_id="ep01",
+        entries=[
+            TimelineEntry(type="card", ref="title", start_sec=0.0, duration_sec=2.5),
+            TimelineEntry(type="shot", ref="s1", start_sec=2.5, duration_sec=6.0),
+        ],
+        audio_tracks=["audio/bed.wav"],
+    )
+    assert tl.content_sha256 == "9613610306efb129aa55e0c6d2a0453e31b96c302f726f910fe1cbc9a5dd368a"

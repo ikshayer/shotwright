@@ -11,10 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from orchestrator.domain.base import LEGACY_SCHEMA_VERSION, ShotStatus, VersionedEntity
+from orchestrator.domain.base import ShotStatus, VersionedEntity
 from orchestrator.domain.entities import (
     ArtifactScheduleEntry,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
     CAMERA_PROFILE_SCHEMA_VERSION,
     CameraProfile,
     Episode,
@@ -47,17 +46,6 @@ DEFAULT_OVERLAY_FONT_RELATIVE = "assets/fonts/overlay.ttf"
 DEFAULT_OVERLAY_FONT_PROJECT_LICENSE = "assets/fonts/LICENSE-DejaVu.txt"
 
 _ENTITY_TYPES = {"Script": Script, "Location": Location, "CameraProfile": CameraProfile, "Shot": Shot}
-_LEGACY_CAMERA_CASCADE_SCHEMAS = (LEGACY_SCHEMA_VERSION, CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION)
-
-
-def _cascade_entity_payload(cls: type[VersionedEntity], payload: dict[str, Any]) -> VersionedEntity:
-    """Validate a journal entity using its written schema."""
-    context = None
-    if cls is CameraProfile and payload.get("schema_version") in _LEGACY_CAMERA_CASCADE_SCHEMAS:
-        context = {
-            "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-        }
-    return cls.model_validate(payload, context=context)
 
 
 class CameraProfileRequestError(ValueError):
@@ -167,8 +155,8 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 f"cascade {plan['cascade_id']} has unknown entity type {entity_type!r}",
             )
         try:
-            before = store.validate_entity_payload(_cascade_entity_payload(cls, plan["before"]))
-            after = store.validate_entity_payload(_cascade_entity_payload(cls, plan["after"]))
+            before = store.validate_entity_payload(cls.model_validate(plan["before"]))
+            after = store.validate_entity_payload(cls.model_validate(plan["after"]))
             check_revision(before, after)
             record_id = _record_id(before)
             episode_id = getattr(before, "episode_id", None)
@@ -523,16 +511,7 @@ def _derived_postprofile_sha256(
 
 
 def _same(entity: VersionedEntity, payload: dict[str, Any]) -> bool:
-    # Compare the full stored value in the journal's schema without changing its bytes.
-    schema_version = payload.get("schema_version")
-    stored = (entity.schema_v1_payload() if schema_version == LEGACY_SCHEMA_VERSION
-              else entity.model_dump(mode="json"))
-    if isinstance(entity, CameraProfile) and schema_version in _LEGACY_CAMERA_CASCADE_SCHEMAS:
-        if entity.analog_artifacts.active:
-            return False  # Active typed settings first appeared in schema 4.
-        # The serializer preserves flat values, and neutral settings serialize as {}.
-        stored["schema_version"] = schema_version
-    return stored == payload
+    return entity.model_dump(mode="json") == payload
 
 
 def _revoke_gates(store: ProjectStore, plan: dict[str, Any], revoked: list[str]) -> None:
@@ -552,8 +531,8 @@ def _revoke_gates(store: ProjectStore, plan: dict[str, Any], revoked: list[str])
 
 def _commit_upstream(store: ProjectStore, plan: dict[str, Any]) -> bool:
     cls = _ENTITY_TYPES[plan["entity_type"]]
-    after = _cascade_entity_payload(cls, plan["after"])
-    before = _cascade_entity_payload(cls, plan["before"])
+    after = cls.model_validate(plan["after"])
+    before = cls.model_validate(plan["before"])
     record_id = _record_id(after)
     episode_id = getattr(after, "episode_id", None)
     current, token = store.load_with_version(cls, record_id, episode_id=episode_id)

@@ -45,7 +45,7 @@ from orchestrator.domain.entities import (
     Timeline,
 )
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot
-from orchestrator.jobs.journal import TERMINAL_STATES, read_job as read_job_record, read_job_records
+from orchestrator.jobs.journal import TERMINAL_STATES, discover_job_ids, read_job as read_job_record, read_job_records
 from orchestrator.jobs.lease import GpuLease, LazyNvmlProbe, PynvmlProbe
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
 from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, validate_upload
@@ -1377,12 +1377,7 @@ class OperationContext:
         self, project_id: str, *, root: ProjectRoot | None = None
     ) -> list[dict[str, Any]]:
         project_root = root or self._project_root(project_id)
-        jobs_path = project_root.resolve("state/jobs")
-        if not jobs_path.is_dir():
-            return []
-        job_ids = {path.stem for path in jobs_path.glob("*.json")}
-        job_ids.update(path.stem for path in jobs_path.glob("*.jsonl"))
-        return read_job_records(project_root, list(job_ids))
+        return read_job_records(project_root, discover_job_ids(project_root))
 
 
 def _require_path_match(data: dict[str, Any], field: str, body_value: str) -> None:
