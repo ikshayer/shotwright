@@ -16,12 +16,15 @@ stand in full. Nothing here relaxes them.
   load, an install, or a download — with the single exception of the `/object_info`
   capture in "Prerequisite", which is explicitly bounded and loads no model.
 - `prog-combined` stays at `f0e741a`. Work happens on a branch off `h3-blockers-verify`.
-- `spikes/22_minimax_h3_workflows/**` is **pinned and read-only**. `local_h3.py`'s SHA-256
-  is recorded in every run's provenance receipt (`provenance.helper`). Editing it silently
-  changes that receipt. **Do not modify one byte of it.**
-- `E:\AI\ComfyUI_3` is immutable and is not involved. The pinned runtime is ComfyUI **0.44.0**
+- At the time this historical contract was written, `spikes/22_minimax_h3_workflows/**`
+  was pinned and read-only and `local_h3.py`'s SHA-256 was recorded in run receipts. Setup
+  phase 3 has since relocated the tracked helper and catalogs into the adapter package.
+  Stored helper hashes are provenance snapshots; readers do not compare them with today's
+  helper code. Existing model/runtime receipts remain verified by their pinned bytes.
+- `E:\AI\ComfyUI_3` is immutable and is not involved. At that time, the pinned runtime was ComfyUI **0.44.0**
   at source commit `2c75dc1b379a59e0880619d029607af5169a62ef`, under
-  `spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI`.
+  `spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI`; phase 3 now resolves
+  this layout beneath `[minimax_h3].runtime_dir`.
 
 ## The defect
 

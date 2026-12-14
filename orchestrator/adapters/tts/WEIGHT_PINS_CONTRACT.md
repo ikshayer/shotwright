@@ -74,7 +74,7 @@ existing TTS tests only where they pin the old identity string or `_verify_runti
 file list. **Test author:** only a new `tests/adapters/tts/test_weight_pins_contract.py`
 (no real 8.9 GB hashing in tests — use a temporary checkpoint tree with small files and an
 injected pin table; plus one test that the real table has the R1 published values).
-**Do not touch:** `spikes/**`, the weights themselves.
+**Do not modify:** retained historical reports, the existing runtime environment, or the weights themselves.
 
 ## Verified (2026-11-22)
 

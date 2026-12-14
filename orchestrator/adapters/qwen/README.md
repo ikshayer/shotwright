@@ -2,13 +2,18 @@
 
 This package provides a standalone, local Qwen analysis helper for reference-media notes and generated-audio review. Its output is advisory text: a creator must review it, and it never grants approval or updates project entities.
 
-The helper uses the repository's existing pinned Qwen model and isolated runtime under `spikes/23_joint_av_analyzer/_work`. It does not install packages or modify that runtime. It does not stop applications or take over their GPU memory.
+The analyzer ships in the `orchestrator.adapters.qwen` package. The pinned Qwen model and isolated environment stay in their existing location and are selected with `[qwen_review].runtime_dir`; the directory contains `env/` and `model/`. The setting is optional. When unset, Shotwright checks `%LOCALAPPDATA%/Shotwright/runtimes/qwen_review` on Windows (or `~/AppData/Local/Shotwright/runtimes/qwen_review` if `LOCALAPPDATA` is unset), then the legacy local runtime, and reports the default user-runtime path if neither exists. On other platforms it checks `$XDG_DATA_HOME/shotwright/runtimes/qwen_review` (or `~/.local/share/shotwright/runtimes/qwen_review`), then the legacy runtime. An explicit `runtime_dir` is authoritative. It does not install packages or modify the runtime. It does not stop applications or take over their GPU memory.
+
+```toml
+[qwen_review]
+runtime_dir = "D:/models/shotwright/runtimes/qwen_review" # optional; root containing env/ and model/
+```
 
 There are two ways in. The standalone CLI described below is unchanged. Since 2026-11-21 the same code also runs as the production `qwen_audio_review` GPU job (see [Queued review](#queued-review-production) and `orchestrator/api/AUDIO_REVIEW_CONTRACT.md`).
 
 ## Requirements and paths
 
-Run from the repository root. The default project root is the repository containing this adapter and the existing spike/runtime. Media and brief-file arguments must be existing project-relative paths inside that root; URLs, absolute paths, and paths escaping the root are rejected. Adapter reports, temporary files, prepared media, logs, and caches are written under `_work/qwen_helper/` through the project's containment helper. The existing model worker retains its own contained cache/temp directories under `spikes/23_joint_av_analyzer/_work`. Each invocation gets a unique report directory; reports are retained.
+Run from the repository root. The default project root is the repository containing this adapter. Use `--settings <path>` to resolve an explicit settings file and `--project-root <path>` to select another contained project directory. Media and brief-file arguments must be existing project-relative paths inside that root; URLs, absolute paths, and paths escaping the root are rejected. Adapter reports, temporary files, prepared media, and logs are written under `_work/qwen_helper/` through the project's containment helper. Model-worker caches and temporary files are written through a containment root at the configured runtime directory. Each invocation gets a unique report directory; reports are retained.
 
 Use the repository's orchestrator environment, not ComfyUI's embedded Python:
 
@@ -19,7 +24,7 @@ Use the repository's orchestrator environment, not ComfyUI's embedded Python:
 .venv/Scripts/python.exe -B -m orchestrator.adapters.qwen review --media references/generated_take.wav --mode audio --brief "Intent: restrained, distant security-room speech. Evaluate whether the voice and recording feel appropriately degraded; hiss and distortion may be intentional."
 ```
 
-`inspect` reports the pinned model revision and whether the existing analyzer, isolated Python, and model files are present. It does not load CUDA or the model. `--dry-run` probes the media, validates the requested interval, plans windows, and writes a planned report without preparing clips or running inference.
+`inspect` reports the pinned model revision, package analyzer, resolved runtime directory, and whether its isolated Python and model files are present. It does not load CUDA or the model. `--dry-run` probes the media, validates the requested interval, plans windows, and writes a planned report without preparing clips or running inference.
 
 `analyze` creates reference notes and accepts an optional brief. `review` is for generated-audio review and requires a nonempty intent brief, supplied with `--brief` or `--brief-file` (mutually exclusive). The brief is preserved as the creator's intent and shown separately from Qwen's observations. For audio review, describe what the take is meant to sound like, including whether hiss, distortion, narrow bandwidth, or other degradation is desired. Qwen should judge fit to that intent rather than assume clean studio fidelity; its suggestions remain recommendations.
 

@@ -216,16 +216,10 @@ def _native_case(
     repository = ProjectRoot(root.resolve("repository"))
     project.make_dir("renders")
     project.write_bytes("renders/master.mp4", b"controlled bound source bytes")
-    repository.make_dir("spikes/22_minimax_h3_workflows")
-    source_repository = Path(__file__).resolve().parents[3]
-    repository.write_bytes(
-        "spikes/22_minimax_h3_workflows/direct_comfy.py",
-        source_repository.joinpath("spikes/22_minimax_h3_workflows/direct_comfy.py").read_bytes(),
-    )
-    repository.write_bytes(
-        "spikes/22_minimax_h3_workflows/local_h3.py",
-        source_repository.joinpath("spikes/22_minimax_h3_workflows/local_h3.py").read_bytes(),
-    )
+    repository.make_dir("h3-runtime")
+    source_repository = Path(__file__).resolve().parents[3] / "orchestrator" / "adapters" / "minimax_h3"
+    controller_path = source_repository / "direct_comfy.py"
+    helper_path = source_repository / "local_h3.py"
     settings = Settings.model_validate({
         "project_root": project.path,
         "minimax_h3": {
@@ -234,6 +228,7 @@ def _native_case(
             "required_ram_gb": required_ram_gb,
             "required_disk_gb": 1.0,
             "throughput_floor_per_second": 0.001,
+            "runtime_dir": repository.resolve("h3-runtime"),
             "startup_allowance_seconds": 3,
             "execution_timeout_seconds": 20,
             "wall_clock_seconds": 30,
@@ -299,7 +294,7 @@ def _native_case(
         if "--session" not in argv:
             raise AssertionError(f"supervisor argv lacked the documented --session option: {argv!r}")
         session_rel = str(argv[argv.index("--session") + 1])
-        session_path = repository.resolve(session_rel)
+        session_path = project.resolve(session_rel)
         if not session_path.is_dir():
             raise AssertionError(f"adapter did not contain its runtime session before launch: {session_rel}")
         state.session_rel = session_rel
@@ -374,8 +369,8 @@ def _native_case(
         return {
             "models": dict(MODELS), "provenance": {"fixture_only_no_model_identity": True},
             "runtime_python": sys.executable, "comfy_root": str(repository.path),
-            "controller_path": str(repository.resolve("spikes/22_minimax_h3_workflows/direct_comfy.py")),
-            "helper_path": str(repository.resolve("spikes/22_minimax_h3_workflows/local_h3.py")),
+            "controller_path": str(controller_path),
+            "helper_path": str(helper_path),
         }
 
     def prepare_video(req: H3Request, *, run_rel: str, cancel: Callable[[], bool] | None = None) -> dict[str, Any]:

@@ -26,25 +26,27 @@ _CATALOG: dict | None = None
 
 
 def _context():
-    here = Path(__file__).resolve()
-    root = here.parents[4]
-    if str(root) not in __import__("sys").path:
-        __import__("sys").path.insert(0, str(root))
+    package_root = Path(__file__).resolve().parents[4]
+    if str(package_root) not in __import__("sys").path:
+        __import__("sys").path.insert(0, str(package_root))
     from orchestrator.platform.containment import ProjectRoot
-    project = ProjectRoot(root)
+    runtime_value = os.environ.get("CCTV_H3_RUNTIME_ROOT", "")
+    if not runtime_value:
+        raise ValueError("CCTV_H3_RUNTIME_ROOT is required for staged H3 execution")
+    runtime_root = Path(runtime_value).expanduser().resolve(strict=False)
+    project = ProjectRoot(runtime_root)
     run_rel = os.environ.get("CCTV_H3_RUN_REL", "")
-    prefix = "spikes/22_minimax_h3_workflows/_work/local_runs/"
-    if not run_rel.startswith(prefix) or ".." in Path(run_rel).parts or "\\" in run_rel:
+    if not run_rel.startswith("local_runs/") or ".." in Path(run_rel).parts or "\\" in run_rel:
         raise ValueError("CCTV_H3_RUN_REL is outside the allowed current-run directory")
     project.resolve(run_rel)
-    return root, project, run_rel
+    return package_root, project, run_rel
 
 
 def _catalog():
     global _CATALOG
     if _CATALOG is None:
-        _, project, _ = _context()
-        _CATALOG = json.loads(project.read_text("spikes/22_minimax_h3_workflows/LOCAL_MODEL_CATALOG.json"))
+        catalog_path = Path(__file__).resolve().parents[1] / "LOCAL_MODEL_CATALOG.json"
+        _CATALOG = json.loads(catalog_path.read_text(encoding="utf-8"))
     return {item["role"]: Path(item["model_relative_path"]).name for item in _CATALOG["components"]}
 
 
@@ -482,7 +484,7 @@ class CCTVH3AudioDiagnostic:
         project.write_bytes(archive_rel, save(tensors))
         raw_wav = _write_audio_wav(project, audio_dir + "/raw_decoded_audio.wav", raw_copy, rate, run_rel, "raw_decoded_audio")
         post_wav = _write_audio_wav(project, audio_dir + "/post_native_audio.wav", post_copy, rate, run_rel, "post_native_audio")
-        source_rel = "spikes/22_minimax_h3_workflows/_work/local_runtime/source/ComfyUI/comfy_extras/nodes_audio.py"
+        source_rel = "local_runtime/source/ComfyUI/comfy_extras/nodes_audio.py"
         requested = (rate * 192 + 23) // 24
         retained = min(int(post_copy.shape[2]), requested)
         raw_crop = raw_copy[:, :, :retained]

@@ -83,7 +83,7 @@ SHA-256 verified at this point, the demuxer, the brief, `brief_actor`, mode and 
   `file,pipe` protocol restriction). This closes, for this path, the demuxer-allowlist gap
   the helper's `VALIDATION.md` records. The Backend protocol gains a keyword-only
   `input_format: str | None = None` on `probe` and `prepare`; existing callers keep working.
-- **Cancellation.** `spikes/23_joint_av_analyzer/analyze.py:run_supervised` gains a keyword
+- **Cancellation.** `orchestrator/adapters/qwen/analyze.py:run_supervised` gains a keyword
   `should_stop: Callable[[], bool] | None = None`. The supervisor loop checks it at least
   every 0.25 s (resource sampling stays at its 5 s cadence). When it returns true the loop
   stops the owned tree exactly as its existing RAM/900 s stops do and returns a failure
@@ -221,7 +221,7 @@ new `orchestrator/adapters/qwen/job.py`, new `orchestrator/service/audio_review.
 resolution, validation, report persistence and projection), `orchestrator/service/runner.py`,
 `orchestrator/platform/settings.py`, `orchestrator/api/routes.py`, `orchestrator/api/app.py`,
 `orchestrator/api/cli.py`, and the single `should_stop` edit in
-`spikes/23_joint_av_analyzer/analyze.py`. `orchestrator/service/perception.py` only to expose
+`orchestrator/adapters/qwen/analyze.py`. `orchestrator/service/perception.py` only to expose
 existing probe helpers for reuse, without behaviour change. Existing tests only for
 operation lists (`tests/api/test_parity.py`, `tests/api/test_entry_path.py`,
 `tests/api/test_adapters.py`) and, if an existing Qwen test pins the Backend signature,

@@ -17,20 +17,21 @@ resampling, attaching takes to a Shot (the agent does that with the existing
 `revise_shot`, by adding the asset id to `audio_refs`). `emo_audio_prompt` was out of scope
 here until the 2026-11-16 amendment in 3.3 added it as emotion mode `reference`.
 
-## 1. Runtime layout (fixed, repository-relative, like H3)
+## 1. Runtime layout (settings-driven)
 
-The runtime lives under the gitignored `spikes/05_voice/_work/`. Paths are resolved from
-the repository root, exactly as `orchestrator/adapters/minimax_h3/native.py` does, and are
-not settings.
+`[indextts2].runtime_dir` is an optional absolute path to the IndexTTS-2 checkout. The
+shared runtime resolver uses that path when set. When unset, it checks the user runtime
+location, then the existing legacy checkout; if neither exists it reports the user runtime
+location as missing. Its Windows root is `%LOCALAPPDATA%/Shotwright/runtimes/indextts2`
+(with an `AppData/Local` fallback); elsewhere it is `$XDG_DATA_HOME/shotwright/runtimes/indextts2`
+(with `~/.local/share` fallback). The existing creator machine needs no settings file.
 
-| Item | Path |
-|---|---|
-| IndexTTS-2 repo | `spikes/05_voice/_work/index-tts` (git commit `d9e41aac89fd00b3d71497fddb287b7f24613712`) |
-| IndexTTS-2 interpreter | `spikes/05_voice/_work/index-tts/.venv/Scripts/python.exe` |
-| IndexTTS-2 checkpoints | `spikes/05_voice/_work/index-tts/checkpoints` (`config.yaml` SHA-256 `ea9c2815ecc3874577c7ac158b97248c027250e5b05972fbbb1216b6d6539081`) |
-
-The adapter must never install, download, or modify anything in this tree. A take IndexTTS-2
-clones from a reference inherits that reference's `reuse_scope`.
+The runtime directory is the checkout root. Inside it, the repository is `.`, the Windows
+interpreter is `.venv/Scripts/python.exe` (POSIX uses `.venv/bin/python`), and checkpoints
+are in `checkpoints/`. The existing Windows environment stays in its current location,
+since its paths are absolute. The adapter never installs, downloads, copies, moves, or
+modifies the runtime or weights. A take IndexTTS-2 clones from a reference inherits that
+reference's `reuse_scope`.
 
 ## 2. Settings
 
@@ -40,6 +41,7 @@ keys are rejected), **disabled by default**:
 ```toml
 [indextts2]
 enabled = false
+runtime_dir = "/absolute/path/to/index-tts"  # optional; checkout root
 required_vram_gb = 8.0           # required when enabled; strict finite positive numbers
 required_ram_gb = 12.0
 required_disk_gb = 1.0
@@ -48,6 +50,9 @@ execution_timeout_seconds = 900.0  # > 0
 use_fp16 = true
 ```
 
+- `runtime_dir`, when set, must be absolute. When unset, the shared runtime resolver checks
+  the default user runtime directory and then the legacy checkout; setup status, inspect, and
+  the adapter use the same resolved path.
 - `[indextts2]` follows `MinimaxH3Settings` exactly: when `enabled`, every reservation must
   be set; reservations reject booleans, strings, non-finite and non-positive values.
 - The numbers above are **example operator policy, not measured minima**. No VRAM figure

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from importlib.resources import files
 import json
 import types
 import uuid
@@ -1399,12 +1400,10 @@ def revise_shot_fields(
 
 
 def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
-    """Materialize the spike's measured DVR profile without rebuilding its values."""
-    repository = Path(__file__).resolve().parents[2]
-    profile_path = repository / "spikes" / "01_postprofile_determinism" / "post_profile.json"
-    results_path = repository / "spikes" / "01_postprofile_determinism" / "results_dvr-2005.json"
-    profile_bytes = profile_path.read_bytes()
-    results_bytes = results_path.read_bytes()
+    """Materialize the packaged measured DVR profile without rebuilding its values."""
+    measured_data = files("orchestrator.service").joinpath("data")
+    profile_bytes = measured_data.joinpath("post_profile.json").read_bytes()
+    results_bytes = measured_data.joinpath("results_dvr-2005.json").read_bytes()
     measured = json.loads(profile_bytes)
     results = json.loads(results_bytes)
     if measured.get("profile_id") != "dvr-2005":

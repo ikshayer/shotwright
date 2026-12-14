@@ -78,13 +78,20 @@ class IndexTts2SpeechBody(_SpeechBody):
 
 
 def inspect_tts(settings: Settings, repository: ProjectRoot | None = None) -> dict[str, Any]:
-    """Model-free: file presence only. No process, no torch/onnxruntime import, no hashing."""
-    repo = repository or repository_root()
+    """Model-free: inspect the resolved checkout without starting a worker or hashing weights."""
+    from orchestrator.platform.runtime_locations import resolve_runtime_directory
+
+    runtime_dir = resolve_runtime_directory(
+        "indextts2",
+        settings.indextts2.runtime_dir,
+        repo_root=repository.path if repository is not None else None,
+    )
     return {
         "indextts2": {
             "enabled": settings.indextts2.enabled,
-            "runtime_present": repo.resolve(INDEXTTS2_PYTHON).is_file(),
-            "checkpoints_present": repo.resolve(INDEXTTS2_CONFIG).is_file(),
+            "runtime_dir": str(runtime_dir),
+            "runtime_present": (runtime_dir / INDEXTTS2_PYTHON).is_file(),
+            "checkpoints_present": (runtime_dir / INDEXTTS2_CONFIG).is_file(),
         },
         "limitations": [
             "synthesis only: no mixing, loudness normalisation, resampling or PerformanceEdit",

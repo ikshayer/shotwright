@@ -829,37 +829,8 @@ class OperationContext:
             )
             return asset.model_dump(mode="json")
         if operation == "inspect_h3":
-            import json
-            from pathlib import Path
-            policy = self.settings.minimax_h3
-            repository = ProjectRoot(Path(__file__).resolve().parents[2])
-            base = "spikes/22_minimax_h3_workflows"
-            runtime_rel = base + "/_work/local_runtime"
-            catalog_rel = base + "/LOCAL_MODEL_CATALOG.json"
-            required = [
-                base + "/direct_comfy.py",
-                base + "/local_h3.py",
-                runtime_rel + "/env/Scripts/python.exe",
-                runtime_rel + "/source/ComfyUI/main.py",
-                runtime_rel + "/source/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Easy/__init__.py",
-            ]
-            try:
-                catalog = json.loads(repository.read_text(catalog_rel, encoding="utf-8"))
-                model_root = catalog["model_root"]
-                required.extend(
-                    model_root + "/" + row["model_relative_path"]
-                    for row in catalog["components"]
-                )
-                runtime_present = (
-                    repository.resolve(runtime_rel).is_dir()
-                    and all(repository.resolve(relative).is_file() for relative in required)
-                )
-            except (OSError, KeyError, TypeError, ValueError):
-                runtime_present = False
-            return {"enabled": policy.enabled, "configured_runtime_present": runtime_present,
-                    "tested_defaults": {"duration_seconds": 8, "width": 384, "height": 288, "fps": 24, "steps": 20},
-                    "limitations": ["video and prompt only", "experimental settings require explicit opt-in",
-                                    "reservations are admission policy, not measured model minima"]}
+            from orchestrator.adapters.minimax_h3.native import inspect_minimax_h3_runtime
+            return inspect_minimax_h3_runtime(self.settings)
         if operation == "list_h3_candidates":
             store = self._store(data["project_id"])
             shot = store.load(Shot, data["shot_id"], episode_id=data["episode_id"])

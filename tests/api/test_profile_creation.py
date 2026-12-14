@@ -468,7 +468,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     low_light_camera = store.load(CameraProfile, "low-light-bw")
     low_light_post = store.load(PostProfile, "low-light-bw")
     measured = json.loads(
-        (Path(__file__).parents[2] / "spikes" / "01_postprofile_determinism" / "post_profile.json")
+        (Path(__file__).resolve().parents[2] / "orchestrator" / "service" / "data" / "post_profile.json")
         .read_text(encoding="utf-8")
     )
 

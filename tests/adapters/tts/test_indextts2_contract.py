@@ -334,7 +334,7 @@ def test_indextts2_is_one_offline_subprocess_with_ordered_emotion_vector(indextt
     assert isinstance(argv, list)
     assert all(isinstance(item, str) for item in argv)
     assert argv[1] == "-B" and argv[2] == "-I"
-    assert Path(argv[0]).as_posix().endswith("index-tts/.venv/Scripts/python.exe")
+    assert Path(argv[0]).resolve() == (index_repo / ".venv" / "Scripts" / "python.exe").resolve()
     assert Path(argv[3]).name == "indextts2_worker.py"
     assert Path(argv[4]).name.endswith(".json")
     assert Path(process.kwargs["cwd"]).resolve() == index_repo.resolve()

@@ -1,4 +1,4 @@
-﻿"""MiniMax H3 adapter boundary and native runtime integration."""
+"""MiniMax H3 adapter boundary and native runtime integration."""
 from __future__ import annotations
 
 import hashlib
@@ -23,9 +23,10 @@ from typing import Any
 from orchestrator.domain.entities import Job
 from orchestrator.domain.seeds import derive_seed
 from orchestrator.jobs.queue import JobQueue
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.runtime_locations import LEGACY_RUNTIME_PATHS, resolve_runtime_directory
 
 from .core import H3Request, H3Result, H3SetupError, build_api_graph
 from .schema import DYNAMIC_COMBO, dynamic_combo_option_keys, resolve_node_inputs
@@ -44,18 +45,96 @@ class _ListenerOwnershipError(H3SetupError):
     """The loopback listener could not be positively tied to the owned process tree."""
 
 
+def inspect_minimax_h3_runtime(settings: Settings, *, repo_root: Path | None = None) -> dict[str, Any]:
+    """Inspect the configured H3 directories without starting a process or loading a model."""
+    policy = settings.minimax_h3
+    runtime = resolve_runtime_directory("minimax_h3", policy.runtime_dir, repo_root=repo_root)
+    missing = minimax_h3_runtime_issues(runtime)
+    runtime_present = not missing
+    return {
+        "enabled": policy.enabled,
+        "configured_runtime_present": runtime_present,
+        "runtime_present": runtime_present,
+        "runtime_dir": str(runtime),
+        "missing": missing,
+        "tested_defaults": {"duration_seconds": 8, "width": 384, "height": 288, "fps": 24, "steps": 20},
+        "limitations": ["video and prompt only", "experimental settings require explicit opt-in",
+                        "reservations are admission policy, not measured model minima"],
+    }
+
+
+def minimax_h3_runtime_issues(runtime_dir: Path) -> list[str]:
+    """Return missing H3 runtime entries without starting ComfyUI or hashing weights."""
+    runtime = runtime_dir.expanduser().resolve(strict=False)
+    if not runtime.is_dir():
+        return [f"runtime directory is missing: {runtime}"]
+    required = (
+        "local_runtime/source/ComfyUI/main.py",
+        "local_runtime/source/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Easy/__init__.py",
+    )
+    runtime_root = ProjectRoot(runtime)
+    issues = []
+    try:
+        from .local_h3 import resolve_h3_interpreter
+        resolve_h3_interpreter(runtime)
+    except (OSError, ValueError, RuntimeError) as exc:
+        issues.append(f"pinned runtime Python is unavailable: {exc}")
+    for relative in required:
+        try:
+            path = runtime_root.resolve(relative)
+        except ContainmentError:
+            issues.append(f"runtime path is not contained: {relative}")
+            continue
+        if not path.is_file():
+            issues.append(f"missing {path}")
+    catalog_path = Path(__file__).with_name("LOCAL_MODEL_CATALOG.json")
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        components = catalog["components"]
+        if not isinstance(components, list) or not components:
+            raise ValueError("catalog components must be a nonempty list")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        return [*issues, f"pinned model catalog is unavailable or invalid: {exc}"]
+    for component in components:
+        role = component.get("role") if isinstance(component, dict) else None
+        relative = component.get("model_relative_path") if isinstance(component, dict) else None
+        if not isinstance(relative, str) or not relative:
+            issues.append(f"pinned model catalog has an invalid path for {role or 'unknown component'}")
+            continue
+        normalized = relative.replace("\\", "/")
+        parts = tuple(part for part in normalized.split("/") if part)
+        if (normalized.startswith("/") or ntpath.isabs(normalized)
+                or ntpath.splitdrive(normalized)[0] or any(part in (".", "..") for part in parts)):
+            issues.append(f"pinned model catalog path is not contained for {role or 'unknown component'}")
+            continue
+        relative_path = "local_models/" + "/".join(parts)
+        try:
+            path = runtime_root.resolve(relative_path)
+        except ContainmentError:
+            issues.append(f"catalog model path is not contained: {relative_path}")
+            continue
+        if not path.is_file():
+            issues.append(f"missing catalog model {path}")
+    return issues
+
+
 class NativeBackend:
     """Native resource verifier and execution backend.
 
-    Repository-owned runtime assets are resolved against ``repository_root``; durable
-    candidate data is always written through the injected project ``root``.
+    Packaged helpers and pinned data are separated from the configured runtime directory;
+    durable candidate and per-session data are written through the injected project ``root``.
     """
 
     def __init__(self, root: ProjectRoot, settings: Settings, *, popen: Callable[..., Any] | None = None,
                  http: Any = None, resources: Any = None,
                  repository_root: ProjectRoot | None = None) -> None:
         self.root, self.settings = root, settings
-        self.repository_root = repository_root or ProjectRoot(Path(__file__).resolve().parents[3])
+        configured_runtime = getattr(settings.minimax_h3, "runtime_dir", None)
+        legacy_root = repository_root.path if repository_root is not None else None
+        self.repo_root = legacy_root
+        self.runtime_directory = resolve_runtime_directory(
+            "minimax_h3", configured_runtime, repo_root=legacy_root,
+        )
         self._popen = popen or subprocess.Popen
         self._http = http
         self._resources = resources
@@ -86,51 +165,41 @@ class NativeBackend:
         self._attempt_seed: int | None = None
 
     def inspect(self) -> dict[str, Any]:
-        cfg = getattr(self.settings, "minimax_h3", None)
-        enabled = bool(getattr(cfg, "enabled", False)) if cfg is not None else False
-        spike = self.repository_root.resolve("spikes/22_minimax_h3_workflows")
-        runtime = self.repository_root.resolve("spikes/22_minimax_h3_workflows/_work/local_runtime")
-        catalog = self.repository_root.resolve("spikes/22_minimax_h3_workflows/LOCAL_MODEL_CATALOG.json")
-        return {"enabled": enabled, "runtime_present": spike.is_dir() and runtime.is_dir() and catalog.is_file(),
-                "port": 8298, "tested_defaults": {"duration_seconds": 8, "width": 384,
-                "height": 288, "fps": 24, "steps": 20},
-                "limitations": ["video plus prompt only", "explicitly experimental settings are opt-in",
-                                "capacity remains operator-configured and unmeasured"]}
+        """Model-free runtime presence check using the stage's resolved location."""
+        return inspect_minimax_h3_runtime(self.settings, repo_root=self.repo_root)
 
     def verify_runtime(self, cancel: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Check pinned runtime, helper, plugin and all four model files without loading them."""
         if cancel is None:
             cancel = self._verify_cancel
-        h3 = _load_helper(self.repository_root)
+        runtime_root = ProjectRoot(self.runtime_directory)
+        h3 = _load_helper(self.runtime_directory)
         try:
-            receipt = _verify_models_pinned(self.repository_root, h3, cancel)
+            receipt = _verify_models_pinned(runtime_root, h3, cancel)
             source_receipt = _verify_receipt_files(
-                self.repository_root,
-                "spikes/22_minimax_h3_workflows/_work/local_runtime/receipts/source_receipt.json",
-                cancel,
+                runtime_root, "local_runtime/receipts/source_receipt.json", cancel,
             )
-            stage_receipt = _verify_easy_stage(self.repository_root, cancel)
+            stage_receipt = _verify_easy_stage(runtime_root, cancel)
         except Exception as exc:
             if isinstance(exc, (JobError, H3SetupError)):
                 raise
             raise H3SetupError(f"MiniMax H3 pinned runtime verification failed: {exc}") from exc
-        catalog = json.loads(self.repository_root.read_text("spikes/22_minimax_h3_workflows/LOCAL_MODEL_CATALOG.json"))
-        runtime_rel = "spikes/22_minimax_h3_workflows/_work/local_runtime"
-        runtime = self.repository_root.resolve(runtime_rel)
+        catalog_path = Path(__file__).with_name("LOCAL_MODEL_CATALOG.json")
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        runtime = runtime_root.resolve("local_runtime")
         source = runtime / "source" / "ComfyUI"
         plugin = source / "custom_nodes" / "ComfyUI-MiniMaxH3-Easy"
-        python = runtime / "env" / "Scripts" / "python.exe"
-        for label, path in (("ComfyUI source", source / "main.py"), ("Easy plugin", plugin),
-                            ("pinned runtime Python", python)):
+        python = h3.resolve_h3_interpreter(self.runtime_directory)
+        for label, path in (("ComfyUI source", source / "main.py"), ("Easy plugin", plugin)):
             if not path.exists():
                 raise H3SetupError(f"MiniMax H3 {label} is missing: {path}")
         names = {row["role"]: Path(row["model_relative_path"]).name for row in catalog["components"]}
-        controller = self.repository_root.resolve("spikes/22_minimax_h3_workflows/direct_comfy.py")
-        helper = self.repository_root.resolve("spikes/22_minimax_h3_workflows/local_h3.py")
+        controller = Path(__file__).with_name("direct_comfy.py").resolve()
+        helper = Path(__file__).with_name("local_h3.py").resolve()
         provenance = {"model_receipt": receipt,
-                      "catalog": _identity(self.repository_root, "spikes/22_minimax_h3_workflows/LOCAL_MODEL_CATALOG.json"),
-                      "controller": _identity(self.repository_root, "spikes/22_minimax_h3_workflows/direct_comfy.py"),
-                      "helper": _identity(self.repository_root, "spikes/22_minimax_h3_workflows/local_h3.py"),
+                      "catalog": _identity_path(catalog_path),
+                      "controller": _identity_path(controller),
+                      "helper": _identity_path(helper),
                       "source_receipt": source_receipt, "easy_stage_receipt": stage_receipt,
                       "plugin": _identity_path(plugin / "__init__.py")}
         return {"models": names, "provenance": provenance, "runtime_python": str(python),
@@ -271,7 +340,7 @@ class NativeBackend:
         existing = self._children.get(id(process))
         if existing is not None and existing[1] is not None:
             return existing[1]
-        helper = _load_helper(self.repository_root)
+        helper = _load_helper(self.runtime_directory)
         tree = helper.OwnedProcessTree(process)
         tree.refresh()
         self._children[id(process)] = (process, tree)
@@ -334,7 +403,7 @@ class NativeBackend:
         if self._resources is not None:
             sample = self._resources()
         else:
-            helper = _load_helper(self.repository_root)
+            helper = _load_helper(self.runtime_directory)
             sample = helper.resources(helper.PynvmlProbe(device_index=0), self._tree)
         try:
             if not isinstance(sample, dict):
@@ -606,8 +675,8 @@ class NativeBackend:
         proxy = self.prepare_video(request, run_rel=run_rel, cancel=cancel)
         progress(0.1)
 
-        repo = self.repository_root
-        base = "spikes/22_minimax_h3_workflows/_work/direct_comfy"
+        repo = root
+        base = "_work/direct_comfy"
         session_rel = base + "/managed_" + uuid.uuid4().hex[:12]
         self._session_rel = session_rel
         for leaf in ("input", "output", "temp", "user/default/workflows", "previews", "database"):
@@ -623,10 +692,8 @@ class NativeBackend:
         workflow_rel = session_rel + "/workflow.json"
         _write_json(repo, graph_rel, graph)
         _write_json(repo, workflow_rel, graph)
-        code_rel = "spikes/22_minimax_h3_workflows/direct_comfy.py"
-        helper_rel = "spikes/22_minimax_h3_workflows/local_h3.py"
-        controller_path = Path(runtime.get("controller_path", str(repo.resolve(code_rel))))
-        helper_path = Path(runtime.get("helper_path", str(repo.resolve(helper_rel))))
+        controller_path = Path(runtime["controller_path"])
+        helper_path = Path(runtime["helper_path"])
         prepared = {"session": session_rel, "url": "http://127.0.0.1:8298",
                     "code": _identity_from_root(repo, controller_path), "helper": _identity_from_root(repo, helper_path),
                     "workflow": _identity(repo, workflow_rel), "api_graph": _identity(repo, graph_rel),
@@ -637,12 +704,13 @@ class NativeBackend:
         self._check_admission_resources()
         with log_path.open("xb") as log:
             controller = controller_path
-            command = [sys.executable, "-B", str(controller), "serve", "--session", session_rel]
+            command = [sys.executable, "-B", str(controller), "serve", "--session", session_rel,
+                       "--runtime-dir", str(self.runtime_directory), "--project-root", str(root.path)]
             self._check_resources(force=True)
             with self._launch_lock:
                 if self._resource_stop.is_set() or self._closed:
                     raise JobError(JobErrorKind.CANCELLED, "H3 supervisor launch blocked by stop or close")
-                process = self._launch_popen(command, cwd=repo.path, stdin=subprocess.DEVNULL, stdout=log,
+                process = self._launch_popen(command, cwd=root.path, stdin=subprocess.DEVNULL, stdout=log,
                                              stderr=subprocess.STDOUT, shell=False,
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 self._active = process
@@ -1065,7 +1133,7 @@ class NativeBackend:
             active, session_rel, server_tree = self._active, self._session_rel, self._tree
         safe = not self._unsafe_cleanup
         if active is not None and session_rel is not None:
-            cleanup = self._stop_server(self.repository_root, session_rel, active, server_tree)
+            cleanup = self._stop_server(self.root, session_rel, active, server_tree)
             safe = _process_cleanup_verified(cleanup)
             if safe:
                 self._forget_process(active)
@@ -1091,17 +1159,19 @@ class NativeBackend:
             raise RuntimeError("MiniMax H3 native process cleanup could not be verified")
 
 
-def _load_helper(root: ProjectRoot) -> Any:
-    import importlib.util
-    helper = root.resolve("spikes/22_minimax_h3_workflows/local_h3.py")
-    if not helper.is_file():
-        helper = Path(__file__).resolve().parents[3] / "spikes" / "22_minimax_h3_workflows" / "local_h3.py"
-    spec = importlib.util.spec_from_file_location("_pipeline_local_h3", helper)
-    if spec is None or spec.loader is None:
-        raise H3SetupError("Pinned local H3 process helper is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _load_helper(runtime_dir: Path | str | ProjectRoot | None = None) -> Any:
+    """Load the packaged helper and bind it to the configured runtime directory."""
+    from . import local_h3
+
+    if isinstance(runtime_dir, ProjectRoot):
+        selected = runtime_dir.path
+    else:
+        selected = runtime_dir
+    try:
+        local_h3.configure(selected)
+    except (OSError, ValueError) as exc:
+        raise H3SetupError(f"Configured MiniMax H3 runtime directory is unavailable: {exc}") from exc
+    return local_h3
 
 
 def _identity_path(path: Path) -> dict[str, Any]:
@@ -1151,18 +1221,45 @@ def _verify_one(root: ProjectRoot, relative: str, expected_bytes: int,
     return {"path": relative, "bytes": actual_bytes, "sha256": actual_hash}
 
 
+def _runtime_receipt_relative(recorded: str, marker: str) -> str:
+    """Rebase an immutable receipt path beneath the configured H3 runtime root."""
+    normalized = str(recorded).replace("\\", "/")
+    if marker == "local_models":
+        legacy_prefix = LEGACY_RUNTIME_PATHS["minimax_h3"].replace("\\", "/").rstrip("/") + "/local_models/"
+        runtime_prefix = "local_models/"
+        if normalized.startswith(legacy_prefix):
+            suffix = normalized[len(legacy_prefix):]
+        elif normalized.startswith(runtime_prefix):
+            suffix = normalized[len(runtime_prefix):]
+        else:
+            if normalized.startswith("/") or ntpath.isabs(normalized) or ntpath.splitdrive(normalized)[0]:
+                raise H3SetupError("MiniMax H3 model receipt path must be relative to the models directory")
+            suffix = normalized
+        suffix_parts = tuple(part for part in suffix.split("/") if part)
+        if not suffix_parts or any(part in (".", "..") for part in suffix_parts):
+            raise H3SetupError("MiniMax H3 receipt contains an unsafe models-relative path")
+        return "local_models/" + "/".join(suffix_parts)
+    parts = tuple(part for part in normalized.split("/") if part)
+    if any(part in (".", "..") for part in parts):
+        raise H3SetupError("MiniMax H3 receipt contains an unsafe relative path")
+    try:
+        index = parts.index(marker)
+    except ValueError as exc:
+        raise H3SetupError(f"MiniMax H3 receipt path is not beneath its {marker} directory") from exc
+    return "/".join(parts[index:])
+
+
 def _verify_models_pinned(root: ProjectRoot, helper: Any,
                           cancel: Callable[[], bool] | None) -> dict[str, Any]:
-    spike = "spikes/22_minimax_h3_workflows"
-    catalog_rel = spike + "/LOCAL_MODEL_CATALOG.json"
-    docs_rel = spike + "/LOCAL_MODEL_DOCUMENTATION.json"
-    receipt_rel = spike + "/_work/local_models/acquisition_receipt.json"
-    catalog = _json_record(root, catalog_rel)
-    docs_catalog = _json_record(root, docs_rel)
+    catalog_path = Path(__file__).with_name("LOCAL_MODEL_CATALOG.json")
+    docs_path = Path(__file__).with_name("LOCAL_MODEL_DOCUMENTATION.json")
+    receipt_rel = "local_models/acquisition_receipt.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    docs_catalog = json.loads(docs_path.read_text(encoding="utf-8"))
     receipt = _json_record(root, receipt_rel)
     if receipt.get("status") != "all_components_verified":
         raise H3SetupError("All four pinned MiniMax H3 model components must retain verified acquisition receipts")
-    catalog_id = _identity(root, catalog_rel)
+    catalog_id = _identity_path(catalog_path)
     if catalog_id["sha256"] != _CATALOG_SHA256 or receipt.get("catalog", {}).get("sha256") != catalog_id["sha256"]:
         raise H3SetupError("MiniMax H3 model catalog no longer matches its acquisition receipt")
     models: list[dict[str, Any]] = []
@@ -1174,14 +1271,15 @@ def _verify_models_pinned(root: ProjectRoot, helper: Any,
         if row is None or any(row.get(key) != expected.get(key) for key in (
                 "revision", "repo", "source_filename", "expected_sha256", "expected_bytes", "model_relative_path")):
             raise H3SetupError(f"MiniMax H3 {role} model acquisition receipt differs from catalog")
-        relative = spike + "/_work/local_models/" + expected["model_relative_path"]
-        if row.get("actual", {}).get("path") != relative:
-            raise H3SetupError(f"MiniMax H3 {role} load path is not the catalog-pinned path")
+        relative = "local_models/" + expected["model_relative_path"]
+        recorded_path = row.get("actual", {}).get("path")
+        if not isinstance(recorded_path, str) or _runtime_receipt_relative(recorded_path, "local_models") != relative:
+            raise H3SetupError(f"MiniMax H3 {role} receipt path is not relative to the configured models directory")
         models.append({"role": role, **_verify_one(root, relative, int(expected["expected_bytes"]),
                                                    expected["expected_sha256"], cancel)})
     if len(models) != 4 or {row["role"] for row in models} != {"diffusion", "text_encoder", "video_vae", "audio_vae"}:
         raise H3SetupError("Exactly four catalog-pinned MiniMax H3 components are required")
-    docs_identity = _identity(root, docs_rel)
+    docs_identity = _identity_path(docs_path)
     if docs_identity["sha256"] != _DOC_CATALOG_SHA256 or receipt.get("documentation_catalog", {}).get("sha256") != docs_identity["sha256"]:
         raise H3SetupError("MiniMax H3 documentation catalog no longer matches acquisition receipt")
     expected_docs = docs_catalog.get("documents", [])
@@ -1194,7 +1292,11 @@ def _verify_models_pinned(root: ProjectRoot, helper: Any,
         if row is None or any(row.get(key) != value for key, value in expected.items()):
             raise H3SetupError(f"Pinned MiniMax H3 documentation receipt differs: {expected.get('role')}")
         actual = row.get("actual", {})
-        documents.append(_verify_one(root, actual["path"], int(expected["expected_bytes"]),
+        relative = _runtime_receipt_relative(actual.get("path", ""), "local_models")
+        expected_relative = "local_models/notices/" + str(expected["local_filename"])
+        if relative != expected_relative:
+            raise H3SetupError(f"Pinned MiniMax H3 documentation path differs: {expected.get('role')}")
+        documents.append(_verify_one(root, relative, int(expected["expected_bytes"]),
                                      expected["expected_sha256"], cancel))
     return {"receipt": _identity(root, receipt_rel), "catalog": catalog_id,
             "documentation_catalog": docs_identity, "models": models, "documents": documents}
@@ -1214,7 +1316,7 @@ def _verify_receipt_files(root: ProjectRoot, relative: str,
     for item in files:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             raise H3SetupError("Pinned ComfyUI source receipt contains malformed file identity")
-        path = item["path"]
+        path = _runtime_receipt_relative(item["path"], "local_runtime")
         if path in seen:
             raise H3SetupError(f"Duplicate pinned ComfyUI source path: {path}")
         seen.add(path)
@@ -1224,7 +1326,7 @@ def _verify_receipt_files(root: ProjectRoot, relative: str,
 
 
 def _verify_easy_stage(root: ProjectRoot, cancel: Callable[[], bool] | None) -> dict[str, Any]:
-    relative = "spikes/22_minimax_h3_workflows/_work/local_runtime/receipts/stage_receipt_20261109T214241Z.json"
+    relative = "local_runtime/receipts/stage_receipt_20261109T214241Z.json"
     receipt = _json_record(root, relative)
     if _identity(root, relative)["sha256"] != _EASY_STAGE_SHA256:
         raise H3SetupError("Pinned MiniMax H3 Easy stage receipt changed")
@@ -1235,7 +1337,8 @@ def _verify_easy_stage(root: ProjectRoot, cancel: Callable[[], bool] | None) -> 
     if not isinstance(files, list) or not files:
         raise H3SetupError("Pinned MiniMax H3 Easy plugin file list is missing")
     for item in files:
-        _verify_one(root, item["path"], int(item["bytes"]), item["sha256"], cancel)
+        path = _runtime_receipt_relative(item["path"], "local_runtime")
+        _verify_one(root, path, int(item["bytes"]), item["sha256"], cancel)
     return {"path": relative, "commit": expected["commit"], "files_verified": len(files),
             "receipt_sha256": _identity(root, relative)["sha256"]}
 

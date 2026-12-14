@@ -37,10 +37,12 @@ from orchestrator.jobs.gpu_slot import GpuExecutionSlot, GpuSlotBusy
 from orchestrator.jobs.lease import pid_is_alive
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.platform.runtime_locations import default_repository_root, resolve_runtime_directory
+from orchestrator.platform.settings import Settings
 
-ROOT = Path(__file__).resolve().parents[3]
-SPIKE = "spikes/23_joint_av_analyzer"
-BASE = f"{SPIKE}/_work"
+# The repository root remains the default contained project for the standalone helper.
+ROOT = default_repository_root()
+HELPER_LOCK_REL = "_work/qwen_helper.lock"
 LIMITATIONS = [
     "Advisory text only; every Qwen response is unverified and requires creator review.",
     "The helper lock coordinates helper invocations only; other GPU applications are not serialized.",
@@ -249,17 +251,18 @@ def _validate_native_result(item: dict, *, prompt: str, cap: int, modality: str,
 
 
 class NativeBackend:
-    """FFmpeg decoded preparation plus the spike's isolated supervisor and original worker."""
-    def __init__(self, root: ProjectRoot):
+    """FFmpeg preparation plus the packaged analyzer and configured isolated worker."""
+    def __init__(self, root: ProjectRoot, runtime_dir: Path | None = None):
         self.root = root
-        self.spike_path = root.resolve(f"{SPIKE}/analyze.py")
+        self.runtime_dir = resolve_runtime_directory("qwen_review", runtime_dir)
+        self.analyzer_path = Path(__file__).with_name("analyze.py").resolve()
         self._analyzer = None
 
     def _module(self):
         if self._analyzer is None:
-            spec = importlib.util.spec_from_file_location("qwen_spike_analyze", self.spike_path)
+            spec = importlib.util.spec_from_file_location("shotwright_qwen_analyze", self.analyzer_path)
             if spec is None or spec.loader is None:
-                raise QwenSetupError("spike analyzer cannot be loaded")
+                raise QwenSetupError(f"packaged Qwen analyzer cannot be loaded: {self.analyzer_path}")
             module = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = module
             spec.loader.exec_module(module)
@@ -388,7 +391,6 @@ class NativeBackend:
         stdout_rel, stderr_rel = f"{work_rel}/batches/{run_id}_stdout.log", f"{work_rel}/batches/{run_id}_stderr.log"
         resources_rel = f"{work_rel}/batches/{run_id}_resources.jsonl"
         module = analyze
-        module.BASE = BASE
         items = [{"media": str(self.root.resolve(item.media_path)), "start": spec.source_start_seconds,
                   "media_sha256": item.media_sha256} for item, spec in zip(prepared, windows, strict=True)]
         monitor_stop = threading.Event()
@@ -423,7 +425,8 @@ class NativeBackend:
             output, telemetry = analyze.run_supervised(
                 items, modality, max_new_tokens,
                 max(spec.duration_seconds for spec in windows), result_rel, stdout_rel, stderr_rel,
-                resources_rel, prompt, **supervised_kwargs,
+                resources_rel, prompt, project_root=self.root.path, runtime_directory=self.runtime_dir,
+                **supervised_kwargs,
             )
         except BaseException as interruption:  # noqa: BLE001 - supervisor has completed its cleanup path
             output = {}
@@ -512,7 +515,7 @@ class _Lock:
         self.execution_slot = execution_slot
         self.file = None
     def __enter__(self):
-        path = self.root.write_with(f"{BASE}/helper.lock", lambda p: p.touch(exist_ok=True))
+        path = self.root.write_with(HELPER_LOCK_REL, lambda p: p.touch(exist_ok=True))
         self.file = path.open("r+b")
         try:
             if os.name == "nt":
@@ -560,12 +563,20 @@ class _Lock:
 
 
 class QwenAdapter:
-    def __init__(self, root: ProjectRoot | None = None, *, backend: Backend | None = None):
+    def __init__(self, root: ProjectRoot | None = None, *, backend: Backend | None = None,
+                 settings: Settings | None = None):
+        self.settings = settings or Settings()
         self.root = root or ProjectRoot(ROOT)
-        self.backend = backend or NativeBackend(self.root)
+        self.runtime_dir = resolve_runtime_directory(
+            "qwen_review", self.settings.qwen_review.runtime_dir,
+        )
+        self.backend = backend or NativeBackend(self.root, self.runtime_dir)
         self.native = isinstance(self.backend, NativeBackend)
-        if self.native and self.root.path != ROOT.resolve():
-            raise QwenSetupError(f"native Qwen backend is restricted to repository root {ROOT}")
+        if self.native and self.backend.runtime_dir.resolve(strict=False) != self.runtime_dir.resolve(strict=False):
+            raise QwenSetupError(
+                "native Qwen worker runtime does not match the configured qwen_review.runtime_dir "
+                f"({self.runtime_dir})"
+            )
 
     def run(self, request: AnalysisRequest) -> dict:
         return self._run(
@@ -612,11 +623,16 @@ class QwenAdapter:
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                                "staged source media does not match the verified SHA-256")
         if self.native:
-            analyzer = self.root.resolve(f"{SPIKE}/analyze.py")
-            env_python = self.root.resolve(f"{BASE}/env/Scripts/python.exe" if os.name == "nt" else f"{BASE}/env/bin/python")
-            model = self.root.resolve(f"{BASE}/model")
-            if not analyzer.is_file() or not env_python.is_file() or not model.is_dir():
-                raise QwenSetupError("isolated Qwen spike runtime is unavailable; install is not performed by this helper")
+            analyzer = self.backend.analyzer_path
+            runtime = self.backend.runtime_dir
+            env_python = runtime / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            model = runtime / "model"
+            missing = [str(path) for path in (analyzer, env_python, model)
+                       if not (path.is_dir() if path == model else path.is_file())]
+            if missing:
+                raise QwenSetupError(
+                    f"configured Qwen runtime is incomplete under {runtime}: " + ", ".join(missing)
+                )
         rid = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + secrets.token_hex(4)
         run_rel = f"_work/qwen_helper/{rid}"
         self.root.write_with(run_rel, lambda path: path.mkdir(parents=True, exist_ok=False))
@@ -624,7 +640,7 @@ class QwenAdapter:
                   "status": "planned", "request": request.__dict__, "media": {"path": request.media},
                   "artifacts": {"adapter_sha256": _sha(Path(__file__).resolve()),
                                 "helper_sha256": _sha(Path(__file__).with_name("__main__.py")),
-                                "analyzer_sha256": _sha(self.root.resolve(f"{SPIKE}/analyze.py")) if self.native else None,
+                                "analyzer_sha256": _sha(self.backend.analyzer_path) if self.native else None,
                                 "core_sha256": _sha(Path(__file__).with_name("core.py"))},
                   "brief": {"text": request.brief, "sha256": hashlib.sha256(request.brief.encode()).hexdigest() if request.brief is not None else None},
                   "windows": [], "batches": [], "input_coverage": {}, "has_truncated_responses": False,
@@ -633,7 +649,10 @@ class QwenAdapter:
         self.root.write_text(request_rel, json.dumps(report["request"], ensure_ascii=False, allow_nan=False, indent=2))
         self.root.append_line(f"{run_rel}/events.jsonl", json.dumps({"event": "request_created", "report_id": rid}, separators=(",", ":")))
         try:
-            shared_slot = GpuExecutionSlot(self.root) if not managed and not request.dry_run else None
+            shared_slot = (
+                GpuExecutionSlot(ProjectRoot(default_repository_root()))
+                if not managed and not request.dry_run else None
+            )
             lock = nullcontext() if managed else _Lock(self.root, execution_slot=shared_slot)
             with lock:
                 if not managed and not request.dry_run:

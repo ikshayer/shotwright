@@ -20,6 +20,7 @@ import orchestrator.api.cli as cli
 import orchestrator.platform.doctor as doctor
 import orchestrator.platform.settings as settings_mod
 import orchestrator.platform.setup as setup_mod
+from orchestrator.platform.runtime_locations import LEGACY_RUNTIME_PATHS
 from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.loopback_token import TOKEN_ENV, TokenError
 from orchestrator.platform.settings import (
@@ -421,7 +422,7 @@ def _seed_fake_core_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> di
     }
 
 
-def test_stage_detection_finds_fake_path_install_dirs_and_spike_runtimes(
+def test_stage_detection_finds_fake_path_install_dirs_and_legacy_runtimes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _isolate_env(monkeypatch, tmp_path)
@@ -442,7 +443,7 @@ def test_stage_detection_finds_fake_path_install_dirs_and_spike_runtimes(
         lambda settings, **_kw: [tools["comfyui_root"]],
     )
 
-    # Absent H3 & Qwen report unrelocatable note; present repo-relative runtime reports found.
+    # With no discovered runtimes, H3 and Qwen stay absent; the shared legacy table is the fallback.
     repo = tmp_path / "repo"
     repo.mkdir()
     ctx_missing = setup_mod.SetupContext(
@@ -467,17 +468,30 @@ def test_stage_detection_finds_fake_path_install_dirs_and_spike_runtimes(
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "empty-pf"))
     assert setup_mod._common_blender_candidates(missing_settings) == []
 
-    # Populate repo-relative H3 & Qwen runtimes
-    h3_base = repo / "spikes" / "22_minimax_h3_workflows"
-    (h3_base / "_work" / "local_runtime").mkdir(parents=True)
-    (h3_base / "LOCAL_MODEL_CATALOG.json").write_text("{}", encoding="utf-8")
+    # Populate runtime layouts beneath the legacy-table paths.
+    h3_runtime = repo / LEGACY_RUNTIME_PATHS["minimax_h3"]
+    h3_python = h3_runtime / "local_runtime" / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    h3_python.parent.mkdir(parents=True)
+    h3_python.write_bytes(b"")
+    comfy = h3_runtime / "local_runtime" / "source" / "ComfyUI"
+    (comfy / "custom_nodes" / "ComfyUI-MiniMaxH3-Easy").mkdir(parents=True)
+    (comfy / "main.py").write_text("", encoding="utf-8")
+    (comfy / "custom_nodes" / "ComfyUI-MiniMaxH3-Easy" / "__init__.py").write_text("", encoding="utf-8")
+    (h3_runtime / "local_models").mkdir()
+    catalog_path = (
+        Path(__file__).resolve().parents[2]
+        / "orchestrator" / "adapters" / "minimax_h3" / "LOCAL_MODEL_CATALOG.json"
+    )
+    for component in json.loads(catalog_path.read_text(encoding="utf-8"))["components"]:
+        model_path = h3_runtime / "local_models" / component["model_relative_path"]
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_bytes(b"fixture model placeholder")
 
-    qwen_base = repo / "spikes" / "23_joint_av_analyzer"
-    qwen_py = qwen_base / "_work" / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    qwen_runtime = repo / LEGACY_RUNTIME_PATHS["qwen_review"]
+    qwen_py = qwen_runtime / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     qwen_py.parent.mkdir(parents=True)
     qwen_py.write_bytes(b"")
-    (qwen_base / "_work" / "model").mkdir(parents=True)
-    (qwen_base / "analyze.py").write_text("", encoding="utf-8")
+    (qwen_runtime / "model").mkdir()
 
     assert setup_mod.STAGE_BY_ID["minimax_h3"].detect_fn(ctx_missing) is not None
     assert setup_mod.STAGE_BY_ID["qwen_review"].detect_fn(ctx_missing) is not None
@@ -540,7 +554,7 @@ def test_interactive_wizard_via_cli_runner_point_reask_and_skip(
     )
     assert result.exit_code == 0, result.output
     assert "Invalid path" in result.output
-    assert "not yet installable or relocatable; skip" in result.output
+    assert "Operator-managed local runtime" in result.output
     assert '"SHOTWRIGHT_TOKEN": "${SHOTWRIGHT_TOKEN}"' in result.output
     assert proj_dir.is_dir()
 
@@ -978,11 +992,25 @@ def test_optional_stages_without_reservations_not_reported_ready_in_wizard(
     monkeypatch.setenv(TOKEN_ENV, "a" * 64)
 
     repo = tmp_path / "repo"
-    # Populate H3 runtime
-    h3_base = repo / "spikes" / "22_minimax_h3_workflows"
-    (h3_base / "_work" / "local_runtime").mkdir(parents=True)
-    (h3_base / "LOCAL_MODEL_CATALOG.json").write_text("{}", encoding="utf-8")
-    # Populate IndexTTS-2 runtime + config + tiny fake weight pin + commit
+    # Populate H3 runtime at the shared legacy fallback location.
+    h3_runtime = repo / LEGACY_RUNTIME_PATHS["minimax_h3"]
+    h3_python = h3_runtime / "local_runtime" / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    h3_python.parent.mkdir(parents=True)
+    h3_python.write_bytes(b"")
+    comfy = h3_runtime / "local_runtime" / "source" / "ComfyUI"
+    (comfy / "custom_nodes" / "ComfyUI-MiniMaxH3-Easy").mkdir(parents=True)
+    (comfy / "main.py").write_text("", encoding="utf-8")
+    (comfy / "custom_nodes" / "ComfyUI-MiniMaxH3-Easy" / "__init__.py").write_text("", encoding="utf-8")
+    (h3_runtime / "local_models").mkdir()
+    catalog_path = (
+        Path(__file__).resolve().parents[2]
+        / "orchestrator" / "adapters" / "minimax_h3" / "LOCAL_MODEL_CATALOG.json"
+    )
+    for component in json.loads(catalog_path.read_text(encoding="utf-8"))["components"]:
+        model_path = h3_runtime / "local_models" / component["model_relative_path"]
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_bytes(b"fixture model placeholder")
+        # Populate IndexTTS-2 runtime + config + tiny fake weight pin + commit
     import orchestrator.adapters.tts.core as tts_core
     import orchestrator.adapters.tts.indextts2 as indextts2_mod
     from orchestrator.adapters.tts.core import (
@@ -993,14 +1021,15 @@ def test_optional_stages_without_reservations_not_reported_ready_in_wizard(
         INDEXTTS2_REPOSITORY,
     )
 
-    (repo / INDEXTTS2_PYTHON).parent.mkdir(parents=True)
-    (repo / INDEXTTS2_PYTHON).write_bytes(b"")
-    (repo / INDEXTTS2_CONFIG).parent.mkdir(parents=True, exist_ok=True)
+    it2_runtime = repo / LEGACY_RUNTIME_PATHS["indextts2"]
+    (it2_runtime / INDEXTTS2_PYTHON).parent.mkdir(parents=True)
+    (it2_runtime / INDEXTTS2_PYTHON).write_bytes(b"")
+    (it2_runtime / INDEXTTS2_CONFIG).parent.mkdir(parents=True, exist_ok=True)
     it2_cfg_data = b"{}"
-    (repo / INDEXTTS2_CONFIG).write_bytes(it2_cfg_data)
+    (it2_runtime / INDEXTTS2_CONFIG).write_bytes(it2_cfg_data)
     it2_gpt_data = b"gpt-weights"
-    (repo / INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(it2_gpt_data)
-    git_dir = repo / INDEXTTS2_REPOSITORY / ".git"
+    (it2_runtime / INDEXTTS2_CHECKPOINTS / "gpt.pth").write_bytes(it2_gpt_data)
+    git_dir = it2_runtime / INDEXTTS2_REPOSITORY / ".git"
     git_dir.mkdir(parents=True)
     (git_dir / "HEAD").write_text(f"{INDEXTTS2_COMMIT}\n", encoding="utf-8")
     monkeypatch.setattr(
@@ -1704,8 +1733,12 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     # 0. Absent runtime -> missing.
     empty_repo = tmp_path / "empty_repo_for_it2"
     empty_repo.mkdir()
+    missing_runtime = empty_repo / "index-tts"
+    missing_settings = settings.model_copy(update={
+        "indextts2": settings.indextts2.model_copy(update={"runtime_dir": missing_runtime})
+    })
     missing_row = next(
-        row for row in setup_mod.get_setup_status(settings, repo_root=empty_repo)["stages"]
+        row for row in setup_mod.get_setup_status(missing_settings, repo_root=empty_repo)["stages"]
         if row["stage"] == "indextts2"
     )
     assert missing_row["status"] == "missing"
@@ -1726,6 +1759,9 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     (git_dir / "HEAD").write_text(f"{tts_core.INDEXTTS2_COMMIT}\n", encoding="utf-8")
 
     # 1. Complete install -> ready in setup_status (no weight hashing), found & valid in setup.
+    settings = settings.model_copy(update={
+        "indextts2": settings.indextts2.model_copy(update={"runtime_dir": repo})
+    })
     ready_row = next(
         row for row in setup_mod.get_setup_status(settings, repo_root=repo)["stages"]
         if row["stage"] == "indextts2"
@@ -1741,7 +1777,7 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
         hasher=lambda p: (hashed.append(p), setup_mod.sha256_file(p))[1],
     )
     assert setup_mod._detect_indextts2(ctx) is not None
-    assert setup_mod._validate_indextts2(ctx, {"present": True}).ok
+    assert setup_mod._validate_indextts2(ctx, repo).ok
     assert (ckpt_dir / "gpt.pth") in hashed
     assert len(hashed) == 4
 
@@ -1755,7 +1791,7 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     assert "1 issue(s)" in missing_pin_row["next_step"]
     assert "gpt.pth" in missing_pin_row["next_step"]
     assert setup_mod._detect_indextts2(ctx) is None
-    val_missing = setup_mod._validate_indextts2(ctx, {"present": True})
+    val_missing = setup_mod._validate_indextts2(ctx, repo)
     assert not val_missing.ok
     assert "gpt.pth" in val_missing.message
 
@@ -1779,7 +1815,7 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
         if row["stage"] == "indextts2"
     )
     assert missing_aux_row["status"] == "misconfigured"
-    assert "hf_cache/extra.bin" in missing_aux_row["next_step"]
+    assert "hf_cache/extra.bin" in missing_aux_row["next_step"].replace("\\", "/")
     assert setup_mod._detect_indextts2(ctx) is None
     (ckpt_dir / "hf_cache/extra.bin").write_bytes(aux_bytes)
 
@@ -1793,7 +1829,7 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     assert "config.yaml" in bad_cfg_row["reason"]
     assert "SHA-256" in bad_cfg_row["reason"]
     assert setup_mod._detect_indextts2(ctx) is None
-    val_bad_cfg = setup_mod._validate_indextts2(ctx, {"present": True})
+    val_bad_cfg = setup_mod._validate_indextts2(ctx, repo)
     assert not val_bad_cfg.ok
     assert "config.yaml" in val_bad_cfg.message
     (ckpt_dir / "config.yaml").write_bytes(cfg_bytes)
@@ -1807,7 +1843,7 @@ def test_indextts2_completeness_requires_all_pinned_and_auxiliary_files(
     assert bad_commit_row["status"] == "misconfigured"
     assert "0" * 40 in bad_commit_row["reason"]
     assert setup_mod._detect_indextts2(ctx) is None
-    assert not setup_mod._validate_indextts2(ctx, {"present": True}).ok
+    assert not setup_mod._validate_indextts2(ctx, repo).ok
 
     (git_dir / "HEAD").unlink()
     missing_commit_row = next(
@@ -1989,6 +2025,7 @@ def test_tts_runtime_inspection_rejects_mocked_junction_component(
         tmp_path,
         indextts2={
             "enabled": True,
+            "runtime_dir": it2_repo,
             "required_vram_gb": 8.0,
             "required_ram_gb": 12.0,
             "required_disk_gb": 1.0,
@@ -2052,7 +2089,7 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
 
     it2_status = indextts2_mod.inspect_indextts2_runtime(it2_repo)
     assert it2_status.complete is False
-    assert it2_status.issues == (f"not a regular file {tts_core.INDEXTTS2_PYTHON}",)
+    assert it2_status.issues == (f"not a regular file {it2_py}",)
 
     # Mock PermissionError from stat() on interpreter and weight files -> unreadable with strerror, not missing.
     real_stat = Path.stat
@@ -2108,6 +2145,7 @@ def test_tts_inspectors_report_single_specific_issue_and_keep_oserror_strerror(
         tmp_path,
         indextts2={
             "enabled": True,
+            "runtime_dir": it2_repo,
             "required_vram_gb": 8.0,
             "required_ram_gb": 12.0,
             "required_disk_gb": 1.0,
@@ -2226,6 +2264,7 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
         tmp_path,
         indextts2={
             "enabled": True,
+            "runtime_dir": it2_repo,
             "required_vram_gb": 8.0,
             "required_ram_gb": 12.0,
             "required_disk_gb": 1.0,
@@ -2283,7 +2322,7 @@ def test_tts_inspectors_setup_status_and_generation_handle_directory_permission_
 
     # 2. Mock PermissionError from os.lstat / Path.is_symlink on the directories themselves.
     denied_link_dirs = {
-        os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_REPOSITORY)),
+        os.path.normcase(str(it2_repo / tts_core.INDEXTTS2_CHECKPOINTS)),
     }
 
     def failing_dir_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:

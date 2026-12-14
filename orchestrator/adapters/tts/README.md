@@ -39,6 +39,7 @@ Disabled by default. When disabled, it refuses its operation, naming `[indextts2
 ```toml
 [indextts2]
 enabled = false
+# runtime_dir = "D:/local-models/index-tts"  # optional absolute checkout path; see Runtime layout
 required_vram_gb = 8.0             # required when enabled; strict finite positive numbers
 required_ram_gb = 12.0
 required_disk_gb = 1.0
@@ -59,14 +60,23 @@ allowances separately and the lease/watchdog backstops the sum.
 
 ## Runtime layout
 
-Fixed and repository-relative (not settings), under the gitignored `spikes/05_voice/_work/`.
-The adapter never installs, downloads or modifies anything there.
+`[indextts2].runtime_dir` is an optional absolute path to the `index-tts` checkout. When
+it is unset, the shared runtime resolver checks the user runtime directory first and then
+the existing legacy checkout; if neither exists, status reports the user runtime directory
+as missing. The user runtime root is `%LOCALAPPDATA%/Shotwright/runtimes/indextts2` on
+Windows and `$XDG_DATA_HOME/shotwright/runtimes/indextts2` elsewhere, with the platform
+standard local-data fallback when the variable is unset. On the creator's existing machine,
+no settings file is needed: the resolver finds the checkout in its current legacy location.
 
-| Item | Path |
+The runtime directory is the checkout root. The adapter never installs, downloads, moves,
+or modifies the checkout. Keep the existing Windows virtual environment in place because
+it embeds absolute paths.
+
+| Item | Path relative to `runtime_dir` |
 |---|---|
-| IndexTTS-2 repo | `index-tts` (git commit `d9e41aac89fd00b3d71497fddb287b7f24613712`, checked before every run) |
-| IndexTTS-2 interpreter | `index-tts/.venv/Scripts/python.exe` |
-| IndexTTS-2 checkpoints | `index-tts/checkpoints` (`config.yaml` SHA-256 `ea9c2815...6539081` and pinned weights, checked before every run) |
+| IndexTTS-2 repo | `.` (git commit `d9e41aac89fd00b3d71497fddb287b7f24613712`, checked before every run) |
+| IndexTTS-2 interpreter | `.venv/Scripts/python.exe` on Windows; `.venv/bin/python` elsewhere |
+| IndexTTS-2 checkpoints | `checkpoints` (`config.yaml` SHA-256 `ea9c2815...6539081` and pinned weights, checked before every run) |
 
 ## IndexTTS-2 supervision
 

@@ -44,11 +44,7 @@ from orchestrator.adapters.comfyui.profiles import (
     TRELLIS_GGUF_REVISION,
     TRELLIS_GGUF_SOURCE,
 )
-from orchestrator.adapters.tts.core import (
-    INDEXTTS2_CHECKPOINTS,
-    INDEXTTS2_COMMIT,
-    INDEXTTS2_WEIGHT_PINS,
-)
+from orchestrator.adapters.tts.core import INDEXTTS2_COMMIT, INDEXTTS2_WEIGHT_PINS
 from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
 from orchestrator.platform import doctor
 from orchestrator.platform.containment import (
@@ -65,6 +61,7 @@ from orchestrator.platform.loopback_token import (
     is_valid_token,
     redact,
 )
+from orchestrator.platform.runtime_locations import default_repository_root, resolve_runtime_directory
 from orchestrator.platform.settings import (
     BinariesSettings,
     ImageModelSettings,
@@ -89,7 +86,7 @@ WizardStageResultCode = Literal["ready", "pointed", "skipped", "missing", "misco
 StageChoiceKind = Literal["found", "point", "install", "skip"]
 
 _SKIP_DIR_NAMES = frozenset({".git", "__pycache__", ".venv", "python_embeded", "node_modules"})
-_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_REPO_ROOT = default_repository_root()
 _WINDOWS_BLENDER_FALLBACKS: tuple[Path, ...] = (Path(r"D:\Blender\blender.exe"),)
 _POSIX_BLENDER_FALLBACKS: tuple[Path, ...] = (
     Path("/usr/bin/blender"),
@@ -2147,29 +2144,45 @@ def _status_stable_audio(settings: Settings, ctx: SetupContext) -> StageStatus:
     )
 
 
-def _h3_runtime_present(repo_root: Path) -> bool:
-    base = repo_root / "spikes" / "22_minimax_h3_workflows"
-    runtime = base / "_work" / "local_runtime"
-    catalog = base / "LOCAL_MODEL_CATALOG.json"
-    return base.is_dir() and runtime.is_dir() and catalog.is_file()
+def _h3_runtime_issues(runtime_dir: Path) -> list[str]:
+    from orchestrator.adapters.minimax_h3.native import minimax_h3_runtime_issues
+
+    return minimax_h3_runtime_issues(runtime_dir)
+
+
+def _h3_runtime_dir(settings: Settings, repo_root: Path) -> Path:
+    return resolve_runtime_directory(
+        "minimax_h3", settings.minimax_h3.runtime_dir, repo_root=repo_root
+    )
 
 
 def _detect_h3(ctx: SetupContext) -> StageCandidate | None:
-    if _h3_runtime_present(ctx.repo_root):
-        return StageCandidate(value={"present": True}, summary="spikes/22_minimax_h3_workflows/_work/local_runtime")
+    runtime_dir = _h3_runtime_dir(ctx.settings, ctx.repo_root)
+    if not _h3_runtime_issues(runtime_dir):
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_h3(ctx: SetupContext, raw: Any) -> StageValidation:
-    if _h3_runtime_present(ctx.repo_root):
-        return StageValidation(ok=True, message="Repo-relative MiniMax H3 runtime is present.", normalized=raw)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid MiniMax H3 runtime directory: {exc}")
+    issues = _h3_runtime_issues(runtime_dir)
+    if not issues:
+        return StageValidation(
+            ok=True,
+            message=f"MiniMax H3 runtime layout is present at {runtime_dir}.",
+            normalized=runtime_dir,
+        )
     return StageValidation(
         ok=False,
-        message="MiniMax H3 is not yet installable or relocatable; skip.",
+        message=f"MiniMax H3 runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
     )
 
 
 def _apply_h3(settings: Settings, value: Any) -> Settings:
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
     h3 = settings.minimax_h3
     can_enable = all(
         item is not None
@@ -2180,7 +2193,9 @@ def _apply_h3(settings: Settings, value: Any) -> Settings:
             h3.throughput_floor_per_second,
         )
     )
-    return settings.model_copy(update={"minimax_h3": h3.model_copy(update={"enabled": can_enable})})
+    return settings.model_copy(update={
+        "minimax_h3": h3.model_copy(update={"runtime_dir": runtime_dir, "enabled": can_enable})
+    })
 
 
 def _disable_h3(settings: Settings) -> Settings:
@@ -2191,22 +2206,26 @@ def _disable_h3(settings: Settings) -> Settings:
 
 def _status_h3(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["minimax_h3"]
-    present = _h3_runtime_present(ctx.repo_root)
+    runtime_dir = _h3_runtime_dir(settings, ctx.repo_root)
+    issues = _h3_runtime_issues(runtime_dir)
     if not settings.minimax_h3.enabled:
-        reason = (
-            "MiniMax H3 runtime found, but [minimax_h3] is disabled."
-            if present else "MiniMax H3 is disabled (not yet installable or relocatable; skip)."
-        )
+        state = "present" if not issues else f"incomplete ({_summarize_issues(issues)})"
         return _stage_status(
-            spec, "skipped", reason,
-            next_step="Set [minimax_h3] reservations and enabled = true once runtime is present."
-            if present else "Skip for now; Phase 3 relocates the MiniMax H3 runtime.",
+            spec, "skipped", f"MiniMax H3 is disabled; runtime at {runtime_dir} is {state}.",
+            next_step=(
+                f"Set [minimax_h3] reservations and enabled = true when the runtime at {runtime_dir} is ready."
+                if not issues else f"Point minimax_h3.runtime_dir at a complete runtime, then configure reservations. Checked {runtime_dir}."
+            ),
         )
-    if present:
-        return _stage_status(spec, "ready", "MiniMax H3 runtime and admission policy are configured.", next_step="None.")
+    if not issues:
+        return _stage_status(
+            spec, "ready", f"MiniMax H3 runtime and admission policy are configured at {runtime_dir}.",
+            next_step="None.",
+        )
+    status = "misconfigured" if runtime_dir.is_dir() else "missing"
     return _stage_status(
-        spec, "missing", "MiniMax H3 is enabled, but spikes/22_minimax_h3_workflows/_work/local_runtime is missing.",
-        next_step="Disable minimax_h3.enabled or restore the pinned local runtime.",
+        spec, status, f"MiniMax H3 runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
+        next_step=f"Repair or point minimax_h3.runtime_dir to a complete runtime at {runtime_dir}, or disable minimax_h3.enabled.",
     )
 
 
@@ -2221,28 +2240,42 @@ def _summarize_issues(issues: Sequence[str], *, limit: int = 3) -> str:
 
 
 def _detect_indextts2(ctx: SetupContext) -> StageCandidate | None:
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    runtime_dir = resolve_runtime_directory(
+        "indextts2", ctx.settings.indextts2.runtime_dir, repo_root=ctx.repo_root
+    )
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=True, hasher=ctx.hasher)
     if rt_status.complete:
-        return StageCandidate(value={"present": True}, summary="IndexTTS-2 runtime & checkpoints")
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_indextts2(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid IndexTTS-2 runtime directory: {exc}")
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=True, hasher=ctx.hasher)
     if rt_status.complete:
-        return StageValidation(ok=True, message="IndexTTS-2 runtime and checkpoints found.", normalized=raw)
+        return StageValidation(
+            ok=True,
+            message=f"IndexTTS-2 runtime and checkpoints found at {runtime_dir}.",
+            normalized=runtime_dir,
+        )
     issues = rt_status.issues
     summary = _summarize_issues(issues)
     return StageValidation(
         ok=False,
-        message=f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+        message=f"IndexTTS-2 runtime at {runtime_dir} is incomplete ({len(issues)} issue(s): {summary}).",
     )
 
 
 def _apply_indextts2(settings: Settings, value: Any) -> Settings:
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
     i2 = settings.indextts2
     can_enable = all(item is not None for item in (i2.required_vram_gb, i2.required_ram_gb, i2.required_disk_gb))
-    return settings.model_copy(update={"indextts2": i2.model_copy(update={"enabled": can_enable})})
+    return settings.model_copy(update={
+        "indextts2": i2.model_copy(update={"runtime_dir": runtime_dir, "enabled": can_enable})
+    })
 
 
 def _disable_indextts2(settings: Settings) -> Settings:
@@ -2251,64 +2284,103 @@ def _disable_indextts2(settings: Settings) -> Settings:
 
 def _status_indextts2(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["indextts2"]
+    runtime_dir = resolve_runtime_directory(
+        "indextts2", settings.indextts2.runtime_dir, repo_root=ctx.repo_root
+    )
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=False)
     if not settings.indextts2.enabled:
+        state = "present" if rt_status.complete else f"incomplete ({_summarize_issues(rt_status.issues)})"
         return _stage_status(
-            spec, "skipped", "IndexTTS-2 is disabled (optional stage).",
-            next_step="Configure [indextts2] reservations and enabled = true when IndexTTS-2 is installed.",
+            spec, "skipped", f"IndexTTS-2 is disabled; runtime at {runtime_dir} is {state}.",
+            next_step=f"Configure [indextts2] reservations and enabled = true when the runtime at {runtime_dir} is ready.",
         )
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=False)
     if rt_status.complete:
-        return _stage_status(spec, "ready", "IndexTTS-2 runtime and all pinned checkpoints are present.", next_step="None.")
+        return _stage_status(
+            spec, "ready", f"IndexTTS-2 runtime and all pinned checkpoints are present at {runtime_dir}.",
+            next_step="None.",
+        )
     issues = rt_status.issues
     summary = _summarize_issues(issues)
     return _stage_status(
         spec,
         "misconfigured" if rt_status.partial_present else "missing",
-        f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+        f"IndexTTS-2 runtime at {runtime_dir} is incomplete ({len(issues)} issue(s): {summary}).",
         next_step=(
-            f"Restore missing/invalid IndexTTS-2 files under {INDEXTTS2_CHECKPOINTS} "
-            f"({len(issues)} issue(s): {summary}), or set indextts2.enabled = false."
+            f"Restore missing/invalid files under {runtime_dir} ({len(issues)} issue(s): {summary}), "
+            "or set indextts2.enabled = false."
         ),
     )
 
 
-def _qwen_runtime_present(repo_root: Path) -> bool:
-    spike = repo_root / "spikes" / "23_joint_av_analyzer"
-    py = spike / "_work" / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    return (spike / "analyze.py").is_file() and py.is_file() and (spike / "_work" / "model").is_dir()
+def _qwen_runtime_issues(runtime_dir: Path) -> list[str]:
+    if not runtime_dir.is_dir():
+        return [f"runtime directory is missing: {runtime_dir}"]
+    python_path = runtime_dir / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    model_path = runtime_dir / "model"
+    issues = []
+    if not python_path.is_file():
+        issues.append(f"missing interpreter {python_path}")
+    if not model_path.is_dir():
+        issues.append(f"missing model directory {model_path}")
+    return issues
+
+
+def _qwen_runtime_dir(settings: Settings, repo_root: Path) -> Path:
+    return resolve_runtime_directory(
+        "qwen_review", settings.qwen_review.runtime_dir, repo_root=repo_root
+    )
 
 
 def _detect_qwen(ctx: SetupContext) -> StageCandidate | None:
-    if _qwen_runtime_present(ctx.repo_root):
-        return StageCandidate(value={"present": True}, summary="spikes/23_joint_av_analyzer/_work")
+    runtime_dir = _qwen_runtime_dir(ctx.settings, ctx.repo_root)
+    if not _qwen_runtime_issues(runtime_dir):
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_qwen(ctx: SetupContext, raw: Any) -> StageValidation:
-    if _qwen_runtime_present(ctx.repo_root):
-        return StageValidation(ok=True, message="Repo-relative Qwen2.5-Omni runtime is present.", normalized=raw)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid Qwen runtime directory: {exc}")
+    issues = _qwen_runtime_issues(runtime_dir)
+    if not issues:
+        return StageValidation(
+            ok=True, message=f"Qwen2.5-Omni runtime is present at {runtime_dir}.", normalized=runtime_dir
+        )
     return StageValidation(
         ok=False,
-        message="Qwen2.5-Omni is not yet installable or relocatable; skip.",
+        message=f"Qwen2.5-Omni runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
     )
 
 
 def _apply_qwen(settings: Settings, value: Any) -> Settings:
-    return _with_skipped(settings, "qwen_review", skipped=False)
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
+    updated = settings.model_copy(update={
+        "qwen_review": settings.qwen_review.model_copy(update={"runtime_dir": runtime_dir})
+    })
+    return _with_skipped(updated, "qwen_review", skipped=False)
 
 
 def _status_qwen(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["qwen_review"]
+    runtime_dir = _qwen_runtime_dir(settings, ctx.repo_root)
+    issues = _qwen_runtime_issues(runtime_dir)
     if "qwen_review" in _skipped_set(settings):
+        state = "present" if not issues else f"incomplete ({_summarize_issues(issues)})"
         return _stage_status(
-            spec, "skipped", "Qwen2.5-Omni review was skipped (not yet installable or relocatable).",
-            next_step="Skip for now; Phase 3 relocates the Qwen runtime.",
+            spec, "skipped", f"Qwen2.5-Omni review was skipped; runtime at {runtime_dir} is {state}.",
+            next_step=f"Remove qwen_review from setup.skipped_stages and point qwen_review.runtime_dir at a complete runtime ({runtime_dir}).",
         )
-    if _qwen_runtime_present(ctx.repo_root):
-        return _stage_status(spec, "ready", "Qwen2.5-Omni runtime is present.", next_step="None.")
+    if not issues:
+        return _stage_status(
+            spec, "ready", f"Qwen2.5-Omni runtime is present at {runtime_dir}.", next_step="None."
+        )
     return _stage_status(
-        spec, "missing", "Qwen2.5-Omni runtime is missing under spikes/23_joint_av_analyzer/_work.",
-        next_step="Run `shotwright setup` and skip qwen_review, or install the Phase 3 runtime when available.",
+        spec,
+        "misconfigured" if runtime_dir.is_dir() else "missing",
+        f"Qwen2.5-Omni runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
+        next_step=f"Point qwen_review.runtime_dir at a complete runtime, or skip qwen_review. Checked {runtime_dir}.",
     )
 
 
@@ -2642,20 +2714,20 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         optional=True,
         has_enabled_flag=True,
         settings_paths=(
+            "minimax_h3.runtime_dir",
             "minimax_h3.enabled",
             "minimax_h3.required_vram_gb",
             "minimax_h3.required_ram_gb",
             "minimax_h3.required_disk_gb",
             "minimax_h3.throughput_floor_per_second",
         ),
-        sources=("spikes/22_minimax_h3_workflows/_work/local_runtime",),
-        prompt_hint="Repo-relative MiniMax H3 runtime",
+        sources=("Operator-managed local runtime",),
+        prompt_hint="Directory containing local_runtime/ and local_models/",
         detect_fn=_detect_h3,
         validate_fn=_validate_h3,
         apply_fn=_apply_h3,
         disable_fn=_disable_h3,
         status_fn=_status_h3,
-        unrelocatable_spike_note="not yet installable or relocatable; skip",
     ),
     StageSpec(
         stage_id="indextts2",
@@ -2663,6 +2735,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         optional=True,
         has_enabled_flag=True,
         settings_paths=(
+            "indextts2.runtime_dir",
             "indextts2.enabled",
             "indextts2.required_vram_gb",
             "indextts2.required_ram_gb",
@@ -2672,7 +2745,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
             f"IndexTeam/IndexTTS-2@{INDEXTTS2_COMMIT}",
             INDEXTTS2_WEIGHT_PINS[0].source,
         ),
-        prompt_hint="Repo-relative IndexTTS-2 runtime",
+        prompt_hint="IndexTTS-2 checkout directory containing its venv and checkpoints",
         detect_fn=_detect_indextts2,
         validate_fn=_validate_indextts2,
         apply_fn=_apply_indextts2,
@@ -2684,15 +2757,14 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         label="Qwen2.5-Omni Review",
         optional=True,
         has_enabled_flag=False,
-        settings_paths=("qwen_review.required_vram_gb", "setup.skipped_stages"),
-        sources=("spikes/23_joint_av_analyzer/_work",),
-        prompt_hint="Repo-relative Qwen2.5-Omni runtime",
+        settings_paths=("qwen_review.runtime_dir", "qwen_review.required_vram_gb", "setup.skipped_stages"),
+        sources=("Operator-managed local runtime",),
+        prompt_hint="Directory containing env/ and model/",
         detect_fn=_detect_qwen,
         validate_fn=_validate_qwen,
         apply_fn=_apply_qwen,
         disable_fn=_skip_stage_flag("qwen_review"),
         status_fn=_status_qwen,
-        unrelocatable_spike_note="not yet installable or relocatable; skip",
     ),
     StageSpec(
         stage_id="freesound",

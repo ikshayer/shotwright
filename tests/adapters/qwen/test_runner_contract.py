@@ -15,9 +15,9 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture
-def project():
-    parent = ProjectRoot(REPO)
-    directory = parent.make_dir("_work/qwen_contract_tests/" + uuid.uuid4().hex)
+def project(tmp_path: Path):
+    parent = ProjectRoot(tmp_path)
+    directory = parent.make_dir("qwen_project/" + uuid.uuid4().hex)
     root = ProjectRoot(directory)
     root.write_bytes("media.mkv", b"fake media; backend probes independently")
     return root

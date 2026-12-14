@@ -51,7 +51,7 @@ from fastapi.testclient import TestClient
 from orchestrator.adapters.export.snapshot import plan_snapshot
 import orchestrator.adapters.qwen.job as job_module
 from orchestrator.adapters.qwen.core import QwenRequestError, QwenSetupError
-from orchestrator.adapters.qwen.runner import QwenAdapter
+from orchestrator.adapters.qwen.runner import Backend, QwenAdapter
 from orchestrator.api import cli as cli_module
 from orchestrator.api.app import create_app
 from orchestrator.domain.entities import (
@@ -238,8 +238,16 @@ class Env:
 
         monkeypatch.setattr(app_module, "JobQueue", ClockedQueue)
 
-        def injected_init(self: QwenAdapter, root: Any = None, *, backend: Any = None) -> None:
-            _ORIGINAL_QWEN_INIT(self, root, backend=env.fake)
+        def injected_init(
+            self: QwenAdapter,
+            root: ProjectRoot | None = None,
+            *,
+            backend: Backend | None = None,
+            settings: Settings | None = None,
+        ) -> None:
+            _ORIGINAL_QWEN_INIT(
+                self, root, backend=env.fake if backend is None else backend, settings=settings,
+            )
             env.fake.root = self.root
             self.native = False
 

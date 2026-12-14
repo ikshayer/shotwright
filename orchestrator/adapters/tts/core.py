@@ -21,15 +21,16 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 from orchestrator.platform.containment import (
     ContainmentError,
     ProjectRoot,
+    RuntimeFileCheck,
     find_symlink_or_junction_component,
+    inspect_venv_interpreter,
 )
 from orchestrator.platform.errors import JobError, JobErrorKind
 
-#: Fixed, repository-relative runtime layout. Deliberately not settings (contract 1).
-WORK_DIRECTORY = "spikes/05_voice/_work"
-INDEXTTS2_REPOSITORY = f"{WORK_DIRECTORY}/index-tts"
-INDEXTTS2_PYTHON = f"{INDEXTTS2_REPOSITORY}/.venv/Scripts/python.exe"
-INDEXTTS2_CHECKPOINTS = f"{INDEXTTS2_REPOSITORY}/checkpoints"
+#: Runtime paths are relative to the configured IndexTTS-2 checkout directory.
+INDEXTTS2_REPOSITORY = "."
+INDEXTTS2_PYTHON = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+INDEXTTS2_CHECKPOINTS = "checkpoints"
 INDEXTTS2_CONFIG = f"{INDEXTTS2_CHECKPOINTS}/config.yaml"
 
 INDEXTTS2_COMMIT = "d9e41aac89fd00b3d71497fddb287b7f24613712"
@@ -513,18 +514,6 @@ def inspect_runtime_directory(path: Path, label: str) -> tuple[bool, str | None,
     return True, None, None
 
 
-@dataclass(frozen=True)
-class RuntimeFileCheck:
-    """Result of checking one runtime file without following symlinks or junctions."""
-
-    kind: Literal["ok", "invalid_path", "link", "missing", "unreadable", "not_regular", "size_mismatch"]
-    path: Path | None = None
-    file_stat: os.stat_result | None = None
-    issue: str | None = None
-    link_path: Path | None = None
-    cause: BaseException | None = None
-
-
 def inspect_runtime_file(
     repo_root: Path,
     relative: str,
@@ -579,3 +568,19 @@ def inspect_runtime_file(
             issue=f"{label} ({file_stat.st_size} != {expected_size} bytes)",
         )
     return RuntimeFileCheck(kind="ok", path=target, file_stat=file_stat)
+
+
+def inspect_runtime_interpreter(
+    runtime_root: Path,
+    relative: str,
+    label: str,
+) -> RuntimeFileCheck:
+    """Check a venv interpreter, sharing POSIX leaf-symlink validation."""
+    if os.name == "nt":
+        return inspect_runtime_file(runtime_root, relative, label)
+    return inspect_venv_interpreter(
+        runtime_root,
+        relative,
+        label,
+        find_link=find_symlink_or_junction_component,
+    )

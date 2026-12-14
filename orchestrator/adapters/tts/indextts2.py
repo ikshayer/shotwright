@@ -28,8 +28,9 @@ from orchestrator.adapters.worker_supervision import (
     write_json_request,
 )
 from orchestrator.domain.entities import Asset, Job
-from orchestrator.platform.containment import ContainmentError, ProjectRoot
+from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.platform.runtime_locations import resolve_runtime_directory
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
@@ -40,7 +41,6 @@ from .core import (
     INDEXTTS2_CONFIG,
     INDEXTTS2_CONFIG_SHA256,
     INDEXTTS2_PYTHON,
-    INDEXTTS2_REPOSITORY,
     INDEXTTS2_WEIGHT_PINS,
     EmotionReference,
     EmotionText,
@@ -53,11 +53,11 @@ from .core import (
     TtsSetupError,
     inspect_runtime_directory,
     inspect_runtime_file,
+    inspect_runtime_interpreter,
     inspect_wav,
     job_error,
     last_lines,
     require_cancel_clear,
-    repository_root,
     sha256_file,
 )
 
@@ -163,9 +163,8 @@ def _pinned_file_error_message(relative: str, pin: IndexTTS2WeightPin, check: Ru
 
 
 def _evaluate_indextts2_runtime(
-    repo_root: Path,
+    runtime_dir: Path,
     *,
-    project_root: ProjectRoot | None = None,
     verify_weight_hashes: bool = False,
     hasher: Callable[[Path], str] | None = None,
     cancel: Callable[[], bool] | None = None,
@@ -180,10 +179,10 @@ def _evaluate_indextts2_runtime(
     config_rel = INDEXTTS2_CONFIG
     config_label = config_rel.removeprefix(f"{checkpoints_rel}/")
     python_rel = INDEXTTS2_PYTHON
-    repo_rel = INDEXTTS2_REPOSITORY
     expected_config_sha256 = INDEXTTS2_CONFIG_SHA256
     expected_commit = INDEXTTS2_COMMIT
-    base_root = project_root.path if project_root is not None else repo_root
+    runtime_dir = runtime_dir.expanduser().resolve(strict=False)
+    base_root = runtime_dir
 
     def hash_file(path: Path, cancel_message: str) -> str:
         if hasher is not None:
@@ -211,7 +210,9 @@ def _evaluate_indextts2_runtime(
 
     python_present = False
     python_issue: str | None = None
-    py_check = inspect_runtime_file(repo_root, python_rel, python_rel, project_root=project_root)
+    py_check = inspect_runtime_interpreter(
+        runtime_dir, python_rel, str(runtime_dir / python_rel)
+    )
     if py_check.kind == "ok":
         partial_present = True
         python_present = True
@@ -221,19 +222,19 @@ def _evaluate_indextts2_runtime(
         python_issue = py_check.issue
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
-            _runtime_file_error_message(python_rel, py_check),
+            _runtime_file_error_message(str(runtime_dir / python_rel), py_check),
             py_check.cause,
         )
 
     repo_dir_present, repo_dir_issue, repo_dir_err = inspect_runtime_directory(
-        base_root / repo_rel, repo_rel
+        runtime_dir, str(runtime_dir)
     )
     if repo_dir_present:
         partial_present = True
     if repo_dir_issue is not None:
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
-            f"IndexTTS-2 file is missing and will not be downloaded: {repo_rel}",
+            f"IndexTTS-2 runtime directory is unreadable: {runtime_dir}",
             repo_dir_err,
         )
         if python_issue is None:
@@ -241,10 +242,15 @@ def _evaluate_indextts2_runtime(
             python_issue = repo_dir_issue
 
     config_path: Path | None = None
-    runtime_entries: list[tuple[str, str]] = [(config_rel, config_label)]
-    runtime_entries.extend((f"{checkpoints_rel}/{aux}", aux) for aux in auxiliaries)
+    runtime_entries: list[tuple[str, str]] = [
+        (config_rel, str(runtime_dir / config_rel))
+    ]
+    runtime_entries.extend(
+        (f"{checkpoints_rel}/{aux}", str(runtime_dir / checkpoints_rel / aux))
+        for aux in auxiliaries
+    )
     for relative, label in runtime_entries:
-        check = inspect_runtime_file(repo_root, relative, label, project_root=project_root)
+        check = inspect_runtime_file(runtime_dir, relative, label)
         if check.kind == "ok":
             partial_present = True
             if relative == config_rel:
@@ -257,7 +263,7 @@ def _evaluate_indextts2_runtime(
             saw_unreadable_under_checkpoints = True
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
-            _runtime_file_error_message(relative, check),
+            _runtime_file_error_message(label, check),
             check.cause,
         )
         if check.issue is None:
@@ -273,10 +279,9 @@ def _evaluate_indextts2_runtime(
         if relative in failed_paths:
             continue
         check = inspect_runtime_file(
-            repo_root,
+            runtime_dir,
             relative,
-            pin.path,
-            project_root=project_root,
+            str(runtime_dir / relative),
             expected_size=pin.size,
         )
         if check.kind == "ok":
@@ -292,27 +297,27 @@ def _evaluate_indextts2_runtime(
             saw_unreadable_under_checkpoints = True
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
-            _pinned_file_error_message(relative, pin, check),
+            _pinned_file_error_message(str(runtime_dir / relative), pin, check),
             check.cause,
         )
         if check.issue is None:
             raise RuntimeError(f"RuntimeFileCheck({check.kind!r}) for {relative} missing issue text")
         if check.kind == "missing":
-            missing_files.append(pin.path)
+            missing_files.append(str(runtime_dir / relative))
         elif check.kind == "size_mismatch":
             size_mismatches.append(check.issue)
         else:
             invalid_paths.append(check.issue)
 
     ckpt_dir_present, ckpt_dir_issue, ckpt_dir_err = inspect_runtime_directory(
-        base_root / checkpoints_rel, checkpoints_rel
+        base_root / checkpoints_rel, str(runtime_dir / checkpoints_rel)
     )
     if ckpt_dir_present:
         partial_present = True
     if ckpt_dir_issue is not None:
         raise_if_fail_fast(
             JobErrorKind.MISSING_MODEL_ARTIFACT,
-            f"IndexTTS-2 file is missing and will not be downloaded: {checkpoints_rel}",
+            f"IndexTTS-2 checkpoints directory is unreadable: {runtime_dir / checkpoints_rel}",
             ckpt_dir_err,
         )
         if not saw_unreadable_under_checkpoints:
@@ -328,7 +333,7 @@ def _evaluate_indextts2_runtime(
             failed_paths.add(config_rel)
             raise_if_fail_fast(
                 JobErrorKind.MISSING_MODEL_ARTIFACT,
-                f"IndexTTS-2 file is missing and will not be downloaded: {config_rel}",
+                f"IndexTTS-2 config file is unreadable: {runtime_dir / config_rel}",
                 exc,
             )
             detail = exc.strerror or str(exc)
@@ -338,7 +343,7 @@ def _evaluate_indextts2_runtime(
                 failed_paths.add(config_rel)
                 raise_if_fail_fast(
                     JobErrorKind.CORRUPT_ARTIFACT,
-                    f"{config_rel} does not match the pinned SHA-256: expected "
+                    f"{runtime_dir / config_rel} does not match the pinned SHA-256: expected "
                     f"{expected_config_sha256}, observed {config_sha256}",
                 )
                 hash_mismatches.append(f"{config_label} (SHA-256 mismatch)")
@@ -354,11 +359,11 @@ def _evaluate_indextts2_runtime(
                         continue
             if fail_fast:
                 require_cancel_clear(
-                    cancel, job, f"IndexTTS-2 weight verification cancelled: {relative}"
+                    cancel, job, f"IndexTTS-2 weight verification cancelled: {runtime_dir / relative}"
                 )
             try:
                 observed_sha256 = hash_file(
-                    path, f"IndexTTS-2 weight verification cancelled: {relative}"
+                    path, f"IndexTTS-2 weight verification cancelled: {runtime_dir / relative}"
                 )
             except OSError as exc:
                 raise_if_fail_fast(
@@ -372,10 +377,10 @@ def _evaluate_indextts2_runtime(
             if observed_sha256 != pin.sha256.lower():
                 raise_if_fail_fast(
                     JobErrorKind.MISSING_MODEL_ARTIFACT,
-                    f"IndexTTS-2 pinned file {relative} SHA-256 mismatch: expected "
+                    f"IndexTTS-2 pinned file {runtime_dir / relative} SHA-256 mismatch: expected "
                     f"{pin.sha256}, observed {observed_sha256}",
                 )
-                hash_mismatches.append(f"{pin.path} (SHA-256 mismatch)")
+                hash_mismatches.append(f"{runtime_dir / relative} (SHA-256 mismatch)")
                 continue
             if use_cache:
                 with _VERIFICATION_CACHE_LOCK:
@@ -383,14 +388,12 @@ def _evaluate_indextts2_runtime(
 
     commit_issue: str | None = None
     try:
-        repo_dir = project_root.resolve(repo_rel) if project_root is not None else (repo_root / repo_rel)
-    except (ContainmentError, OSError):
+        commit = _git_head(runtime_dir)
+    except OSError:
         commit = None
-    else:
-        commit = _git_head(repo_dir)
     if commit != expected_commit:
         commit_message = (
-            f"{repo_rel} is at {commit or 'an unreadable commit'}, "
+            f"{runtime_dir} is at {commit or 'an unreadable commit'}, "
             f"not the pinned {expected_commit}"
         )
         raise_if_fail_fast(JobErrorKind.CORRUPT_ARTIFACT, commit_message)
@@ -417,7 +420,7 @@ def _evaluate_indextts2_runtime(
 
 
 def inspect_indextts2_runtime(
-    repo_root: Path,
+    runtime_dir: Path,
     *,
     verify_hashes: bool = False,
     hasher: Callable[[Path], str] | None = None,
@@ -429,7 +432,7 @@ def inspect_indextts2_runtime(
     SHA-256 and `.git` commit checks still run because both are cheap and read-only.
     """
     return _evaluate_indextts2_runtime(
-        repo_root,
+        runtime_dir,
         verify_weight_hashes=verify_hashes,
         hasher=hasher,
         fail_fast=False,
@@ -448,7 +451,13 @@ class IndexTTS2Adapter:
                  popen: Callable[..., Any] = subprocess.Popen,
                  repository: ProjectRoot | None = None) -> None:
         self.root, self.settings, self.popen = root, settings, popen
-        self.repository = repository or repository_root()
+        self.runtime_directory = (
+            repository.path
+            if repository is not None
+            else resolve_runtime_directory(
+                "indextts2", getattr(settings.indextts2, "runtime_dir", None)
+            )
+        ).expanduser().resolve(strict=False)
         self._worker = IndexTTS2WorkerControl()
 
     @property
@@ -462,8 +471,9 @@ class IndexTTS2Adapter:
         if not self.settings.indextts2.enabled:
             raise TtsSetupError(f"IndexTTS-2 is disabled; {_SETTINGS_HINT}")
         for relative in (INDEXTTS2_PYTHON, INDEXTTS2_CONFIG):
-            if not self.repository.resolve(relative).is_file():
-                raise TtsSetupError(f"IndexTTS-2 runtime file is missing: {relative}")
+            path = self.runtime_directory / relative
+            if not path.is_file():
+                raise TtsSetupError(f"IndexTTS-2 runtime file is missing: {path}")
         if not WORKER_SCRIPT.is_file():
             raise TtsSetupError(f"IndexTTS-2 worker script is missing: {WORKER_SCRIPT}")
 
@@ -577,8 +587,7 @@ class IndexTTS2Adapter:
         Returns the verified (git commit, config.yaml SHA-256, weights digest).
         """
         result = _evaluate_indextts2_runtime(
-            self.repository.path,
-            project_root=self.repository,
+            self.runtime_directory,
             verify_weight_hashes=True,
             cancel=cancel,
             job=job,
@@ -673,17 +682,17 @@ class IndexTTS2Adapter:
                                 "emotion mode 'reference' reached the worker without a staged clip", job)
             emotion_record.update(audio_path=str(self.root.resolve(emotion_rel)),
                                   alpha=emotion.strength)
-        repo_dir = self.repository.resolve(INDEXTTS2_REPOSITORY)
-        checkpoints = self.repository.resolve(INDEXTTS2_CHECKPOINTS)
+        repo_dir = self.runtime_directory
+        checkpoints = repo_dir / INDEXTTS2_CHECKPOINTS
         write_json_request(self.root, request_rel, {
             "repo_dir": str(repo_dir), "model_dir": str(checkpoints),
-            "cfg_path": str(self.repository.resolve(INDEXTTS2_CONFIG)),
+            "cfg_path": str(repo_dir / INDEXTTS2_CONFIG),
             "use_fp16": cfg.use_fp16, "speaker_path": str(self.root.resolve(speaker_rel)),
             "text": request.text, "emotion": emotion_record,
             "output_path": str(self.root.resolve(files.temporary_take)),
             "result_path": str(self.root.resolve(result_rel)),
         })
-        argv = [str(self.repository.resolve(INDEXTTS2_PYTHON)), "-B", "-I", str(WORKER_SCRIPT),
+        argv = [str(repo_dir / INDEXTTS2_PYTHON), "-B", "-I", str(WORKER_SCRIPT),
                 str(self.root.resolve(request_rel))]
         environment = os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
         stdout_path, stderr_path = self.root.resolve(files.stdout), self.root.resolve(files.stderr)

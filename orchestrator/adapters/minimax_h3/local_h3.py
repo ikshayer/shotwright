@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 import shutil
 import socket
@@ -20,18 +21,119 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+PACKAGE_DIRECTORY = Path(__file__).resolve().parent
 from orchestrator.domain.seeds import derive_seed
 from orchestrator.jobs.lease import PynvmlProbe
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import ProjectRoot, inspect_venv_interpreter
+from orchestrator.platform.runtime_locations import (
+    LEGACY_RUNTIME_PATHS, default_repository_root, resolve_runtime_directory,
+)
 
-PROJECT = ProjectRoot(ROOT)
-SPIKE = "spikes/22_minimax_h3_workflows"
-MODEL = SPIKE + "/_work/local_models"
-RUNTIME = SPIKE + "/_work/local_runtime"
+MODEL = "local_models"
+RUNTIME = "local_runtime"
+H3_ENV_PYTHON = "env/Scripts/python.exe" if os.name == "nt" else "env/bin/python"
 COMFY = RUNTIME + "/source/ComfyUI"
-INPUT = SPIKE + "/_work/test_inputs/20261109T165721Z_e1e1bf74/manifest.json"
+INPUT = "test_inputs/20261109T165721Z_e1e1bf74/manifest.json"
+_STAGE_EXTENSION = PACKAGE_DIRECTORY / "h3_staging"
+_STAGE_CUSTOM_NODES = _STAGE_EXTENSION / "custom_nodes"
+_ROOT_MARKERS = ("local_models", "local_runtime", "local_runs", "test_inputs")
+
+
+class _RuntimeProjectRoot(ProjectRoot):
+    """Contain every runtime read/write while accepting old receipt prefixes."""
+
+    def resolve(self, relative: str) -> Path:
+        return super().resolve(_runtime_relative_path(relative))
+
+
+def _runtime_relative_path(relative: str | Path) -> str:
+    raw = str(relative).replace("\\", "/")
+    parts = Path(raw).parts
+    if Path(raw).is_absolute() or any(part in (".", "..") for part in parts):
+        raise ValueError(f"runtime path must be a contained relative path: {relative}")
+    normalized_parts = tuple(part for part in raw.split("/") if part)
+    for index, part in enumerate(normalized_parts):
+        if part in _ROOT_MARKERS:
+            return "/".join(normalized_parts[index:])
+    return "/".join(normalized_parts)
+
+
+_RUNTIME_DIRECTORY: Path | None = None
+ROOT: Path | None = None
+PROJECT: _RuntimeProjectRoot | None = None
+
+
+def configure(runtime_dir: Path | str | None = None) -> Path:
+    """Bind helper operations to the selected H3 runtime directory."""
+    global _RUNTIME_DIRECTORY, ROOT, PROJECT
+    chosen = runtime_dir or resolve_runtime_directory("minimax_h3")
+    resolved = Path(chosen).expanduser().resolve(strict=False)
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"MiniMax H3 runtime directory is missing: {resolved}")
+    _RUNTIME_DIRECTORY = resolved
+    ROOT = resolved
+    PROJECT = _RuntimeProjectRoot(resolved)
+    return resolved
+
+
+def _runtime_project() -> _RuntimeProjectRoot:
+    if PROJECT is None:
+        configure()
+    assert PROJECT is not None
+    return PROJECT
+
+
+def runtime_path(relative: str | Path) -> Path:
+    """Resolve a runtime-relative path through the runtime containment helper."""
+    return _runtime_project().resolve(str(relative))
+
+
+def resolve_h3_interpreter(runtime_dir: Path | str | None = None) -> Path:
+    """Resolve the pinned H3 venv interpreter through the shared runtime check."""
+    if runtime_dir is None:
+        runtime = _runtime_project().path
+    else:
+        runtime = Path(runtime_dir).expanduser().resolve(strict=False)
+    root = ProjectRoot(runtime)
+    relative = RUNTIME + "/" + H3_ENV_PYTHON
+    if os.name == "nt":
+        interpreter = root.resolve(relative)
+        if not interpreter.is_file():
+            raise FileNotFoundError(
+                f"MiniMax H3 interpreter is missing or not a file: {interpreter}"
+            )
+        return interpreter
+
+    check = inspect_venv_interpreter(root.path, relative, "MiniMax H3 interpreter")
+    if check.kind != "ok" or check.path is None:
+        raise FileNotFoundError(check.issue or f"MiniMax H3 interpreter is invalid: {relative}")
+    return check.path
+
+
+def package_path(name: str) -> Path:
+    normalized = str(name).replace("\\", "/")
+    parts = tuple(part for part in normalized.split("/") if part)
+    if (not parts or normalized.startswith("/") or ntpath.isabs(normalized)
+            or ntpath.splitdrive(normalized)[0] or any(part in (".", "..") for part in parts)):
+        raise ValueError("package data path must remain beneath the H3 package directory")
+    root = PACKAGE_DIRECTORY.resolve()
+    path = root.joinpath(*parts)
+    if not path.resolve(strict=False).is_relative_to(root):
+        raise ValueError("package data path must remain beneath the H3 package directory")
+    return path
+
+
+def package_read_json(name: str) -> dict[str, Any]:
+    value = json.loads(package_path(name).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"H3 package data must contain an object: {name}")
+    return value
+
+
+def package_identity(name: str) -> dict[str, Any]:
+    path = package_path(name)
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": digest(path)}
+
 CANONICAL_SHA = "a27d7f2a4d56f144f79c4efbb1740ff59a68e1610b9010f5dc764cb7aa3d0a2c"
 PORT = 8295
 GIB = 1024 ** 3
@@ -42,11 +144,11 @@ def utc() -> str:
 
 
 def write_json(rel: str, value: Any) -> None:
-    PROJECT.write_text(rel, json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+    _runtime_project().write_text(rel, json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def read_json(rel: str) -> Any:
-    return json.loads(PROJECT.read_text(rel))
+    return json.loads(_runtime_project().read_text(rel))
 
 
 def digest(path: Path) -> str:
@@ -57,21 +159,78 @@ def digest(path: Path) -> str:
     return result.hexdigest()
 
 
-def identity(rel: str) -> dict[str, Any]:
-    path = PROJECT.resolve(rel)
+def identity(rel: str, *, repository_relative: bool = False) -> dict[str, Any]:
+    if repository_relative:
+        rel = str(rel).replace("\\", "/")
+        project = ProjectRoot(default_repository_root())
+    else:
+        rel = _runtime_relative_path(rel)
+        project = _runtime_project()
+    path = project.resolve(rel)
     return {"path": rel, "bytes": path.stat().st_size, "sha256": digest(path)}
 
 
-def checked(record: dict[str, Any]) -> dict[str, Any]:
-    observed = identity(record["path"])
+def checked(record: dict[str, Any], *, repository_relative: bool = False) -> dict[str, Any]:
+    observed = identity(record["path"], repository_relative=repository_relative)
     if observed["sha256"] != record["sha256"]:
         raise ValueError(f"Hash differs: {record['path']}")
     return observed
 
 
+def _receipt_model_path(recorded: str, expected_relative: str) -> str:
+    expected = str(expected_relative).replace("\\", "/")
+    parts = tuple(part for part in expected.split("/") if part)
+    if (not parts or expected.startswith("/") or ntpath.isabs(expected)
+            or ntpath.splitdrive(expected)[0] or any(part in (".", "..") for part in parts)):
+        raise ValueError("expected receipt path must be model-relative")
+    raw = str(recorded).replace("\\", "/")
+    raw_parts = tuple(part for part in raw.split("/") if part)
+    if (not raw_parts or raw.startswith("/") or ntpath.isabs(raw)
+            or ntpath.splitdrive(raw)[0] or any(part in (".", "..") for part in raw_parts)):
+        raise ValueError(f"receipt path is not an allowed relative model path: {recorded}")
+    legacy_prefix = (
+        LEGACY_RUNTIME_PATHS["minimax_h3"].replace("\\", "/").rstrip("/")
+        + "/local_models/"
+    )
+    allowed = {expected, MODEL + "/" + expected, legacy_prefix + expected}
+    if raw not in allowed:
+        raise ValueError(f"receipt path is not an allowed relative model path: {recorded}")
+    return MODEL + "/" + expected
+
+
+def _checked_model_receipt(record: dict[str, Any], expected_relative: str) -> dict[str, Any]:
+    rel = _receipt_model_path(record["path"], expected_relative)
+    observed = identity(rel)
+    if observed["sha256"] != record["sha256"]:
+        raise ValueError(f"Hash differs: {record['path']}")
+    return observed
+
+
+def _manifest_repository_relative(manifest: dict[str, Any]) -> bool:
+    base = manifest.get("media_path_base", "runtime_root")
+    if base == "worktree_root":
+        return True
+    if base == "runtime_root":
+        return False
+    raise ValueError(f"Unsupported H3 manifest media_path_base: {base!r}")
+
+
+def _manifest_project(manifest: dict[str, Any]) -> ProjectRoot:
+    if _manifest_repository_relative(manifest):
+        return ProjectRoot(default_repository_root())
+    return _runtime_project()
+
+
+def _manifest_path(manifest: dict[str, Any], key: str) -> Path:
+    record = manifest[key]
+    if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+        raise ValueError(f"H3 manifest has no recorded path for {key}")
+    return _manifest_project(manifest).resolve(record["path"])
+
+
 def catalog() -> dict[str, Any]:
-    value = read_json(SPIKE + "/LOCAL_MODEL_CATALOG.json")
-    if value["model_root"] != MODEL or len(value["components"]) != 4 or value["total_file_bytes"] != 30766905991:
+    value = package_read_json("LOCAL_MODEL_CATALOG.json")
+    if Path(value["model_root"]).name != MODEL or len(value["components"]) != 4 or value["total_file_bytes"] != 30766905991:
         raise ValueError("Unexpected reviewed model catalog")
     if sum(c["expected_bytes"] for c in value["components"]) != value["total_file_bytes"]:
         raise ValueError("Catalog size mismatch")
@@ -79,21 +238,21 @@ def catalog() -> dict[str, Any]:
         expected = f"https://huggingface.co/{c['repo']}/resolve/{c['revision']}/{c['source_filename']}"
         if c["url"] != expected or len(c["revision"]) != 40 or c["format"] != "safetensors":
             raise ValueError("Model catalog must contain immutable safetensors HTTPS URLs")
-        PROJECT.resolve(MODEL + "/" + c["model_relative_path"])
+        _runtime_project().resolve(MODEL + "/" + c["model_relative_path"])
     return value
 
 
 def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
           progress: dict[str, Any], deadline_seconds: int = 7200) -> dict[str, Any]:
     """One bounded atomic transfer. Caller decides whether a retry is permitted."""
-    target = PROJECT.resolve(rel)
+    target = _runtime_project().resolve(rel)
     if target.exists():
         actual = identity(rel)
         if actual["bytes"] != expected_bytes or actual["sha256"] != expected_sha256:
             raise ValueError(f"Existing file differs from pinned bytes/hash; retained unchanged: {rel}")
         return {**actual, "reused": True, "started_utc": utc(), "finished_utc": utc()}
     staged_rel = rel + "." + uuid.uuid4().hex + ".partial"
-    staged = PROJECT.resolve(staged_rel)
+    staged = _runtime_project().resolve(staged_rel)
     started = utc()
     until = time.monotonic() + deadline_seconds
     count = 0
@@ -122,7 +281,7 @@ def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
                         progress.update({"bytes": count, "updated_utc": utc()})
                         write_json(MODEL + "/acquisition_progress.json", progress)
                         last_update = time.monotonic()
-        PROJECT.write_with(staged_rel, transfer)
+        _runtime_project().write_with(staged_rel, transfer)
         actual_hash = hashed.hexdigest()
         if count != expected_bytes or actual_hash != expected_sha256:
             raise ValueError(f"Downloaded bytes/hash mismatch: {count} / {actual_hash}")
@@ -131,33 +290,33 @@ def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
         return {"path": rel, "bytes": count, "sha256": actual_hash, "reused": False,
                 "started_utc": started, "finished_utc": utc()}
     finally:
-        PROJECT.resolve(staged_rel).unlink(missing_ok=True)
+        _runtime_project().resolve(staged_rel).unlink(missing_ok=True)
 
 
 def archive_previous_acquisition() -> dict[str, Any] | None:
     """Preserve the prior index byte-for-byte before starting another invocation."""
     rel = MODEL + "/acquisition_receipt.json"
-    if not PROJECT.resolve(rel).exists():
+    if not _runtime_project().resolve(rel).exists():
         return None
-    data = PROJECT.read_bytes(rel)
+    data = _runtime_project().read_bytes(rel)
     sha = hashlib.sha256(data).hexdigest()
     archived = MODEL + "/audit/previous_receipt_" + sha + ".json"
-    if PROJECT.resolve(archived).exists():
-        if PROJECT.read_bytes(archived) != data:
+    if _runtime_project().resolve(archived).exists():
+        if _runtime_project().read_bytes(archived) != data:
             raise ValueError("Prior immutable acquisition archive differs")
     else:
-        PROJECT.write_bytes(archived, data)
+        _runtime_project().write_bytes(archived, data)
     progress_rel = MODEL + "/acquisition_progress.json"
     progress_archive = None
-    if PROJECT.resolve(progress_rel).exists():
-        progress_data = PROJECT.read_bytes(progress_rel)
+    if _runtime_project().resolve(progress_rel).exists():
+        progress_data = _runtime_project().read_bytes(progress_rel)
         progress_sha = hashlib.sha256(progress_data).hexdigest()
         progress_archive = MODEL + "/audit/previous_progress_" + progress_sha + ".json"
-        if PROJECT.resolve(progress_archive).exists():
-            if PROJECT.read_bytes(progress_archive) != progress_data:
+        if _runtime_project().resolve(progress_archive).exists():
+            if _runtime_project().read_bytes(progress_archive) != progress_data:
                 raise ValueError("Prior immutable progress archive differs")
         else:
-            PROJECT.write_bytes(progress_archive, progress_data)
+            _runtime_project().write_bytes(progress_archive, progress_data)
     return {**identity(archived), "previous_progress_path": progress_archive}
 
 
@@ -177,7 +336,7 @@ def download_env(invocation: str, role: str) -> dict[str, str]:
                    "TMP": f"hf_downloads/{role}/{invocation}/temp",
                    "TMPDIR": f"hf_downloads/{role}/{invocation}/temp"}
     for key, leaf in directories.items():
-        env[key] = str(PROJECT.make_dir(MODEL + "/" + leaf))
+        env[key] = str(_runtime_project().make_dir(MODEL + "/" + leaf))
     env.update({"HF_HUB_OFFLINE": "0", "TRANSFORMERS_OFFLINE": "0",
                 "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
                 "HF_HUB_DISABLE_PROGRESS_BARS": "1", "HF_XET_HIGH_PERFORMANCE": "0",
@@ -506,22 +665,22 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
              progress: dict[str, Any], deadline_seconds: int = 7200) -> dict[str, Any]:
     """Official HFHub/Xet in an isolated child; only exact bytes/hash enter load paths."""
     import psutil
-    target = PROJECT.resolve(rel)
+    target = _runtime_project().resolve(rel)
     if target.exists():
         actual = identity(rel)
         if actual["bytes"] != component["expected_bytes"] or actual["sha256"] != component["expected_sha256"]:
             raise ValueError(f"Existing catalog load path differs; retained unchanged: {rel}")
         return {**actual, "reused": True, "started_utc": utc(), "finished_utc": utc()}
     stage_rel = MODEL + "/hf_downloads/" + component["role"] + "/" + invocation
-    PROJECT.make_dir(stage_rel)
+    _runtime_project().make_dir(stage_rel)
     staged_rel = stage_rel + "/" + component["source_filename"]
-    staged = PROJECT.resolve(staged_rel)
-    PROJECT.make_dir(str(Path(staged_rel).parent).replace("\\", "/"))
+    staged = _runtime_project().resolve(staged_rel)
+    _runtime_project().make_dir(str(Path(staged_rel).parent).replace("\\", "/"))
     if staged.exists():
         raise FileExistsError("Fresh per-invocation HF staging path already exists; retained unchanged")
     cancel_rel = MODEL + "/cancel_acquisition_" + invocation
     log_rel = MODEL + "/audit/" + invocation + "/hf_" + component["role"] + ".log"
-    PROJECT.write_bytes(log_rel, b"")
+    _runtime_project().write_bytes(log_rel, b"")
     env = download_env(invocation, component["role"])
     child_code = (
         "import importlib.metadata as m,json,sys; "
@@ -532,8 +691,8 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
         "local_dir=sys.argv[4],token=False,etag_timeout=30); "
         "print('HF_RESULT:'+json.dumps({'path':str(path),'versions':versions}),flush=True)"
     )
-    args = [str(PROJECT.resolve(RUNTIME + "/env/Scripts/python.exe")), "-B", "-c", child_code,
-            component["repo"], component["source_filename"], component["revision"], str(PROJECT.resolve(stage_rel))]
+    args = [str(resolve_h3_interpreter()), "-B", "-c", child_code,
+            component["repo"], component["source_filename"], component["revision"], str(_runtime_project().resolve(stage_rel))]
     started = utc()
     clock_start = time.monotonic()
     progress.update({"backend": "huggingface_hub2.4.0/hf_xet1.8.0", "high_performance": False,
@@ -542,15 +701,15 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
         "started_utc": started, "failed_partials_from_prior_invocations_retained": True,
         "library_temporary_cleanup": "stock HFHub2.4 may remove only its own new UUID.incomplete on natural failure; advance notice provided by parent; old staging retained"})
     write_json(MODEL + "/acquisition_progress.json", progress)
-    if PROJECT.resolve(cancel_rel).exists():
+    if _runtime_project().resolve(cancel_rel).exists():
         raise RuntimeError("Acquisition canceled by contained marker before starting child")
     process = None
-    with PROJECT.resolve(log_rel).open("ab") as log:
+    with _runtime_project().resolve(log_rel).open("ab") as log:
         try:
-            process = subprocess.Popen(args, cwd=PROJECT.resolve(stage_rel), env=env, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(args, cwd=_runtime_project().resolve(stage_rel), env=env, stdout=log, stderr=subprocess.STDOUT)
             progress.update({"owned_launcher_pid": process.pid, "command": args})
             while process.poll() is None:
-                if PROJECT.resolve(cancel_rel).exists():
+                if _runtime_project().resolve(cancel_rel).exists():
                     progress["termination"] = stop_owned_tree(process)
                     raise RuntimeError("Acquisition canceled by contained marker; retained remaining stage/cache files")
                 if time.monotonic() - clock_start > deadline_seconds:
@@ -569,7 +728,7 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
                     pass
                 progress.update({"updated_utc": utc(), "elapsed_seconds": time.monotonic() - clock_start,
                     "process_observations": observed_processes,
-                    "disk_free_bytes": shutil.disk_usage(PROJECT.resolve(MODEL)).free})
+                    "disk_free_bytes": shutil.disk_usage(_runtime_project().resolve(MODEL)).free})
                 write_json(MODEL + "/acquisition_progress.json", progress)
                 time.sleep(2)
             if process.returncode:
@@ -580,7 +739,7 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
             progress["owned_child_stopped"] = process is None or process.poll() is not None
             progress["child_returncode"] = None if process is None else process.returncode
             progress["retained_stage_root"] = stage_rel
-    reports = [line.removeprefix("HF_RESULT:") for line in PROJECT.read_text(log_rel).splitlines()
+    reports = [line.removeprefix("HF_RESULT:") for line in _runtime_project().read_text(log_rel).splitlines()
                if line.startswith("HF_RESULT:")]
     if len(reports) != 1 or Path(json.loads(reports[0])["path"]).resolve() != staged:
         raise ValueError("HF child did not report expected contained source-filename stage path")
@@ -599,23 +758,23 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
 
 def acquire(*, retry_transient: bool = False) -> dict[str, Any]:
     spec = catalog()
-    PROJECT.make_dir(MODEL)
+    _runtime_project().make_dir(MODEL)
     receipt: dict[str, Any] = {"status": "acquiring", "started_utc": utc(),
-        "catalog": identity(SPIKE + "/LOCAL_MODEL_CATALOG.json"),
-        "documentation_catalog": identity(SPIKE + "/LOCAL_MODEL_DOCUMENTATION.json"), "components": [],
+        "catalog": package_identity("LOCAL_MODEL_CATALOG.json"),
+        "documentation_catalog": package_identity("LOCAL_MODEL_DOCUMENTATION.json"), "components": [],
         "documentation": [], "attempts": [], "invocation_id": datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8], "territory_basis": spec["territory_basis"],
         "approval_scope": spec["approval_scope"], "runtime_fit_passed": False}
     receipt_rel = MODEL + "/acquisition_receipt.json"
     try:
         missing = sum(c["expected_bytes"] for c in spec["components"]
-                      if not PROJECT.resolve(MODEL + "/" + c["model_relative_path"]).exists())
-        if shutil.disk_usage(PROJECT.resolve(MODEL)).free < missing + 8 * GIB:
+                      if not _runtime_project().resolve(MODEL + "/" + c["model_relative_path"]).exists())
+        if shutil.disk_usage(_runtime_project().resolve(MODEL)).free < missing + 8 * GIB:
             raise OSError("Insufficient disk for missing pinned weights plus configured 8GiB disk safety headroom")
         # Documentation metadata is pinned separately before the large transfers.
         receipt["documentation"] = acquire_documentation()
         for component in spec["components"]:
             rel = MODEL + "/" + component["model_relative_path"]
-            PROJECT.make_dir(str(Path(rel).parent).replace("\\", "/"))
+            _runtime_project().make_dir(str(Path(rel).parent).replace("\\", "/"))
             for attempt in range(2 if retry_transient else 1):
                 state = {"component": component["role"], "attempt": attempt + 1, "status": "downloading",
                          "expected_bytes": component["expected_bytes"], "bytes": 0}
@@ -649,19 +808,19 @@ def acquire(*, retry_transient: bool = False) -> dict[str, Any]:
 
 def acquire_documentation() -> list[dict[str, Any]]:
     """Only revision-pinned documents from catalog-controlled repos plus canonical license."""
-    provenance_rel = SPIKE + "/LOCAL_MODEL_DOCUMENTATION.json"
-    if not PROJECT.resolve(provenance_rel).is_file():
-        raise FileNotFoundError("Parent must pin LOCAL_MODEL_DOCUMENTATION.json (canonical license/cards) before acquisition")
-    docs = read_json(provenance_rel)
+    provenance_path = package_path("LOCAL_MODEL_DOCUMENTATION.json")
+    if not provenance_path.is_file():
+        raise FileNotFoundError("Pinned LOCAL_MODEL_DOCUMENTATION.json package data is missing")
+    docs = package_read_json("LOCAL_MODEL_DOCUMENTATION.json")
     records = []
     for item in docs["documents"]:
         if len(item["revision"]) != 40 or item["url"] != f"https://huggingface.co/{item['repo']}/resolve/{item['revision']}/{item['source_filename']}":
             raise ValueError("Documentation must use pinned HF revisions")
         rel = MODEL + "/notices/" + item["local_filename"]
-        PROJECT.make_dir(MODEL + "/notices")
+        _runtime_project().make_dir(MODEL + "/notices")
         actual = fetch(item["url"], rel, expected_bytes=item["expected_bytes"],
                        expected_sha256=item["expected_sha256"], progress={"component": "notice"})
-        payload = PROJECT.read_bytes(rel)
+        payload = _runtime_project().read_bytes(rel)
         blob = hashlib.sha1(b"blob " + str(len(payload)).encode() + b"\0" + payload).hexdigest()
         if blob != item["git_blob_sha1"]:
             raise ValueError("Pinned documentation git blob differs")
@@ -676,7 +835,7 @@ def verify_models() -> dict[str, Any]:
     receipt = read_json(MODEL + "/acquisition_receipt.json")
     if receipt["status"] != "all_components_verified":
         raise ValueError("All four pinned components must have verified execution receipts")
-    if receipt["catalog"]["sha256"] != identity(SPIKE + "/LOCAL_MODEL_CATALOG.json")["sha256"]:
+    if receipt["catalog"]["sha256"] != package_identity("LOCAL_MODEL_CATALOG.json")["sha256"]:
         raise ValueError("Catalog changed since acquisition")
     for wanted in spec["components"]:
         row = next(c for c in receipt["components"] if c["role"] == wanted["role"])
@@ -684,37 +843,58 @@ def verify_models() -> dict[str, Any]:
             if row[key] != wanted[key]:
                 raise ValueError("Receipt component identity differs from control catalog")
         load_path = MODEL + "/" + wanted["model_relative_path"]
-        if row["actual"]["path"] != load_path:
+        actual = _checked_model_receipt(row["actual"], wanted["model_relative_path"])
+        if actual["path"] != load_path:
             raise ValueError("Receipt actual path is not the catalog-derived model load path")
-        actual = identity(load_path)
         if actual["bytes"] != wanted["expected_bytes"] or actual["sha256"] != wanted["expected_sha256"]:
             raise ValueError("Model verification failed")
-    if receipt["documentation_catalog"]["sha256"] != identity(SPIKE + "/LOCAL_MODEL_DOCUMENTATION.json")["sha256"]:
+    if receipt["documentation_catalog"]["sha256"] != package_identity("LOCAL_MODEL_DOCUMENTATION.json")["sha256"]:
         raise ValueError("Documentation control catalog changed since acquisition")
-    expected_docs = read_json(SPIKE + "/LOCAL_MODEL_DOCUMENTATION.json")["documents"]
+    expected_docs = package_read_json("LOCAL_MODEL_DOCUMENTATION.json")["documents"]
     if len(receipt["documentation"]) != len(expected_docs):
         raise ValueError("Incomplete pinned model documentation")
     for wanted in expected_docs:
         doc = next(row for row in receipt["documentation"] if row["role"] == wanted["role"])
         if any(doc[key] != value for key, value in wanted.items()):
             raise ValueError("Documentation execution identity differs from pinned control catalog")
-        actual = checked(doc["actual"])
+        actual = _checked_model_receipt(
+            doc["actual"], "notices/" + wanted["local_filename"],
+        )
         if actual["bytes"] != wanted["expected_bytes"] or actual["sha256"] != wanted["expected_sha256"]:
             raise ValueError("Pinned documentation bytes/hash mismatch")
     return receipt
 
 
-def command(args: list[str], run_rel: str, name: str, *, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+def command(
+    args: list[str],
+    run_rel: str,
+    name: str,
+    *,
+    timeout: int = 180,
+    evidence_root: ProjectRoot | None = None,
+) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
-    PROJECT.write_text(run_rel + "/" + name + ".log", json.dumps(args) + "\n" + result.stdout + "\n" + result.stderr)
+    (evidence_root or _runtime_project()).write_text(
+        run_rel + "/" + name + ".log",
+        json.dumps(args) + "\n" + result.stdout + "\n" + result.stderr,
+    )
     if result.returncode:
         raise RuntimeError(f"{name} exited {result.returncode}; log retained")
     return result
 
 
-def probe(rel: str, run_rel: str, name: str) -> dict[str, Any]:
+def probe(
+    rel: str,
+    run_rel: str,
+    name: str,
+    *,
+    project_root: ProjectRoot | None = None,
+    evidence_root: ProjectRoot | None = None,
+) -> dict[str, Any]:
+    root = project_root or _runtime_project()
     result = command(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format",
-                      "-of", "json", str(PROJECT.resolve(rel))], run_rel, name)
+                      "-of", "json", str(root.resolve(rel))], run_rel, name,
+                     evidence_root=evidence_root)
     return json.loads(result.stdout)
 
 
@@ -732,19 +912,26 @@ def check_silent(probed: dict[str, Any], width: int, height: int) -> None:
 
 def prepare_input(run_rel: str, width: int = 640, height: int = 480) -> dict[str, Any]:
     source = read_json(INPUT)
-    for key in ("source", "input_video", "prompt"):
-        checked(source[key])
+    repository_relative = _manifest_repository_relative(source)
+    for key in ("source", "input_video", "prompt", "request_template", "contact_sheet"):
+        checked(source[key], repository_relative=repository_relative)
+    checked(source["preparation"]["code"], repository_relative=repository_relative)
     if source["input_video"]["sha256"] != CANONICAL_SHA:
         raise ValueError("Canonical input identity differs")
-    check_silent(probe(source["input_video"]["path"], run_rel, "canonical_probe"), 1024, 768)
+    source_project = _manifest_project(source)
+    check_silent(
+        probe(source["input_video"]["path"], run_rel, "canonical_probe", project_root=source_project),
+        1024,
+        768,
+    )
     rel = run_rel + "/input/model_proxy.mp4"
-    PROJECT.make_dir(run_rel + "/input")
+    _runtime_project().make_dir(run_rel + "/input")
     def transcode(path: Path) -> None:
         command(["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i",
-                 str(PROJECT.resolve(source["input_video"]["path"])), "-map", "0:v:0", "-an",
+                 str(source_project.resolve(source["input_video"]["path"])), "-map", "0:v:0", "-an",
                  "-vf", f"scale={width}:{height}:flags=lanczos,setsar=1", "-c:v", "libx264", "-crf", "18",
                  "-pix_fmt", "yuv420p", "-f", "mp4", str(path)], run_rel, "proxy_create")
-    PROJECT.write_with(rel, transcode)
+    _runtime_project().write_with(rel, transcode)
     metadata = probe(rel, run_rel, "proxy_probe")
     check_silent(metadata, width, height)
     return {"manifest": identity(INPUT), "source": source, "source_notices": source_notices(source), "proxy": {**identity(rel), "probe": metadata},
@@ -831,8 +1018,9 @@ def build_graph(info: dict[str, Any], input_name: str, prompt: str, *, staged: b
     return graph, {"shot_id": "s1", "degrade_seed": 0, "stage_name": "minimax_h3_ambience", "stage": "minimax_h3_ambience",
                    "max_value": maximum, "value": seed, "repeatability_measured": False}
 
-def clean_env(run_rel: str) -> dict[str, str]:
+def clean_env(run_rel: str, *, output_root: ProjectRoot | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    contained_output_root = output_root or _runtime_project()
     env.pop("CCTV_H3_AUDIO_DIAGNOSTIC", None)
     for key in list(env):
         upper = key.upper()
@@ -844,7 +1032,7 @@ def clean_env(run_rel: str) -> dict[str, str]:
                       "TRITON_CACHE_DIR": "cache/triton", "TORCHINDUCTOR_CACHE_DIR": "cache/inductor",
                       "NUMBA_CACHE_DIR": "cache/numba", "MPLCONFIGDIR": "cache/matplotlib",
                       "PIP_CACHE_DIR": "cache/pip"}.items():
-        env[key] = str(PROJECT.make_dir(run_rel + "/" + leaf))
+        env[key] = str(contained_output_root.make_dir(run_rel + "/" + leaf))
     env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
                 "DO_NOT_TRACK": "1", "CUDA_VISIBLE_DEVICES": "0", "PYTHONDONTWRITEBYTECODE": "1",
                 "NO_PROXY": "127.0.0.1,localhost", "HTTP_PROXY": "http://127.0.0.1:9",
@@ -880,7 +1068,7 @@ def resources(gpu: PynvmlProbe, tree: OwnedProcessTree | None = None) -> dict[st
             "windows_commit_used_bytes": status.total_pagefile - status.available_pagefile,
             "gpu_whole_device_mb": asdict(gpu.device_memory()),
             "process_memory_bytes": process_memory,
-            "disk_free_bytes": shutil.disk_usage(PROJECT.resolve(MODEL)).free,
+            "disk_free_bytes": shutil.disk_usage(_runtime_project().resolve(MODEL)).free,
             "disk_free_bytes_by_drive": {drive: shutil.disk_usage(drive + ":\\").free for drive in ("C", "D")}}
 
 
@@ -910,11 +1098,11 @@ def native_evidence(run_rel: str, *, staged: bool = False, audio_diagnostic: boo
 
 def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnostic: bool = False) -> dict[str, Any]:
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
-    run_rel = SPIKE + "/_work/local_runs/" + run_id
+    run_rel = "local_runs/" + run_id
     if audio_diagnostic and not staged:
         raise ValueError("Audio diagnostic actions imply staged mode")
     width, height = (384, 288) if staged else (640, 480)
-    PROJECT.make_dir(run_rel)
+    _runtime_project().make_dir(run_rel)
     result: dict[str, Any] = {"schema_version": 1, "status": "preflight", "started_utc": utc(),
         "media_path_base": "worktree_root", "shot_id": "s1", "shot_version": 2,
         "candidate_status": "new_candidate_unapproved", "source_offset_seconds": 0,
@@ -959,7 +1147,10 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         result["sources"] = {"canonical": {**inputs["source"]["input_video"], "manifest": inputs["manifest"]},
                              "proxy": inputs["proxy"], "upstream": inputs["source"]["source"]}
         result["transforms"]["canonical_to_proxy"] = inputs["proxy_transforms"]
-        result["prompt"] = checked(inputs["source"]["prompt"])
+        result["prompt"] = checked(
+            inputs["source"]["prompt"],
+            repository_relative=_manifest_repository_relative(inputs["source"]),
+        )
         result["provenance"] = {"model_components": model_receipt["components"], "model_notices": model_receipt["documentation"],
             "source_manifest": inputs["source"], "current_source_notices": inputs["source_notices"], "production_state_mutated": False, "creator_approval": "pending",
             "sound_quality": "pending creator audition", "timing_realism": "pending"}
@@ -989,39 +1180,41 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         if audio_diagnostic:
             env["CCTV_H3_AUDIO_DIAGNOSTIC"] = "1"
         for leaf in ("input", "output", "temp", "user", "previews", "database"):
-            PROJECT.make_dir(run_rel + "/" + leaf)
-        python = PROJECT.resolve(RUNTIME + "/env/Scripts/python.exe")
-        main = PROJECT.resolve(COMFY + "/main.py")
-        help_run = subprocess.run([str(python), "-B", str(main), "--help"], env=env, cwd=PROJECT.resolve(COMFY),
+            _runtime_project().make_dir(run_rel + "/" + leaf)
+        python = resolve_h3_interpreter()
+        main = _runtime_project().resolve(COMFY + "/main.py")
+        help_run = subprocess.run([str(python), "-B", str(main), "--help"], env=env, cwd=_runtime_project().resolve(COMFY),
                                   capture_output=True, text=True, timeout=60, check=True)
         help_text = help_run.stdout + help_run.stderr
-        PROJECT.write_text(run_rel + "/runtime_help.log", help_text)
+        _runtime_project().write_text(run_rel + "/runtime_help.log", help_text)
         args = [str(python), "-B", str(main), "--listen", "127.0.0.1", "--port", str(PORT),
                 "--offline", "--disable-all-custom-nodes", "--cuda-device", "0",
                 "--use-pytorch-cross-attention", "--fast-disk", "--disable-pinned-memory",
                 *([] if staged else ["--cache-none"]),
-                "--base-directory", str(PROJECT.resolve(COMFY)), "--models-directory", str(PROJECT.resolve(MODEL))]
+                "--base-directory", str(_runtime_project().resolve(COMFY)), "--models-directory", str(_runtime_project().resolve(MODEL))]
         for leaf, flag in (("input", "--input-directory"), ("output", "--output-directory"),
                            ("temp", "--temp-directory"), ("user", "--user-directory"), ("previews", "--previews-directory")):
-            args.extend([flag, str(PROJECT.resolve(run_rel + "/" + leaf))])
-        args.extend(["--database-url", "sqlite:///" + str(PROJECT.resolve(run_rel + "/database/comfy.db")).replace("\\", "/")])
+            args.extend([flag, str(_runtime_project().resolve(run_rel + "/" + leaf))])
+        args.extend(["--database-url", "sqlite:///" + str(_runtime_project().resolve(run_rel + "/database/comfy.db")).replace("\\", "/")])
         if staged:
-            extension = SPIKE + "/stage_extension"
+            extension = _STAGE_EXTENSION.resolve()
             extension_config = run_rel + "/extra_model_paths.yaml"
-            yaml = "h3_staging:\n  base_path: " + str(PROJECT.resolve(extension)).replace("\\", "/") + "\n  custom_nodes: .\n"
-            PROJECT.write_text(extension_config, yaml)
-            args.extend(["--extra-model-paths-config", str(PROJECT.resolve(extension_config)), "--whitelist-custom-nodes", "h3_staging"])
+            custom_nodes_rel = _STAGE_CUSTOM_NODES.relative_to(_STAGE_EXTENSION).as_posix()
+            yaml = "h3_staging:\n  base_path: " + str(extension).replace("\\", "/") + "\n  custom_nodes: " + custom_nodes_rel + "\n"
+            _runtime_project().write_text(extension_config, yaml)
+            args.extend(["--extra-model-paths-config", str(_runtime_project().resolve(extension_config)), "--whitelist-custom-nodes", "h3_staging"])
             env["CCTV_H3_RUN_REL"] = run_rel
             env["CCTV_H3_INVOCATION_ID"] = run_id
+            env["CCTV_H3_RUNTIME_ROOT"] = str(_runtime_project().path)
         flags = [arg for arg in args if arg.startswith("--")]
         if any(flag not in help_text for flag in flags):
             raise RuntimeError("Actual CLI does not support all selected isolated runtime flags")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", PORT))
         log_rel = run_rel + "/comfy.log"
-        PROJECT.write_bytes(log_rel, b"")
-        log = PROJECT.resolve(log_rel).open("ab")
-        process = subprocess.Popen(args, env=env, cwd=PROJECT.resolve(COMFY), stdout=log, stderr=subprocess.STDOUT)
+        _runtime_project().write_bytes(log_rel, b"")
+        log = _runtime_project().resolve(log_rel).open("ab")
+        process = subprocess.Popen(args, env=env, cwd=_runtime_project().resolve(COMFY), stdout=log, stderr=subprocess.STDOUT)
         owned_tree = OwnedProcessTree(process)
         owned_tree.refresh()
         result["runtime"] = {"command": args, "pid": process.pid, "owned_process_identities": owned_tree.snapshot(), "source": identity(COMFY + "/main.py"),
@@ -1029,7 +1222,7 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                              "freeze": identity(RUNTIME + "/receipts/freeze.txt"),
                              "isolated_env": RUNTIME + "/env", "model_root": MODEL,
                              "network": "loopback server,offline native nodes,HF/Transformers offline,remote proxies closed; noOSfirewall claim",
-                             "gpu": result["device"], "graph_evidence": evidence, **({"extension": identity(SPIKE + "/stage_extension/h3_staging/__init__.py"), "extra_paths_config": identity(run_rel + "/extra_model_paths.yaml")} if staged else {})}
+                             "gpu": result["device"], "graph_evidence": evidence, **({"extension": package_identity("h3_staging/__init__.py"), "loader": package_identity("h3_staging/custom_nodes/h3_staging/__init__.py"), "extra_paths_config": identity(run_rel + "/extra_model_paths.yaml")} if staged else {})}
         deadline = time.monotonic() + 180
         watchdog_deadline.update({"at": deadline, "phase": "startup"})
         def watch() -> None:
@@ -1040,7 +1233,7 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                     if process.poll() is not None and not any(row["live_identity_verified"] for row in observed):
                         raise RuntimeError(f"Owned Comfy process tree exited unexpectedly: {process.returncode}")
                     reading = resources(gpu, owned_tree)
-                    PROJECT.append_line(run_rel + "/resources.jsonl", json.dumps(reading))
+                    _runtime_project().append_line(run_rel + "/resources.jsonl", json.dumps(reading))
                     peaks = result["resource_peaks"]
                     peaks["minimum_ram_available_bytes"] = min(peaks["minimum_ram_available_bytes"], reading["ram_available_bytes"])
                     peaks["maximum_commit_used_bytes"] = max(peaks["maximum_commit_used_bytes"], reading["windows_commit_used_bytes"])
@@ -1084,7 +1277,13 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         write_json(run_rel + "/system_stats.json", stats)
         info = http("/object_info", timeout=30)
         write_json(run_rel + "/object_info.json", info)
-        graph, seed = build_graph(info, "model_proxy.mp4", PROJECT.read_text(result["prompt"]["path"]), staged=staged, audio_diagnostic=audio_diagnostic)
+        graph, seed = build_graph(
+            info,
+            "model_proxy.mp4",
+            _manifest_path(inputs["source"], "prompt").read_text(encoding="utf-8"),
+            staged=staged,
+            audio_diagnostic=audio_diagnostic,
+        )
         write_json(run_rel + "/graph.json", graph)
         result["graph"] = identity(run_rel + "/graph.json")
         result["seed"] = seed
@@ -1130,7 +1329,7 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         result["generation_wall_seconds"] = time.monotonic() - (until - 1800)
         if audio_diagnostic:
             receipt_rel = run_rel + "/audio_diagnostic/receipt.json"
-            if not PROJECT.resolve(receipt_rel).is_file():
+            if not _runtime_project().resolve(receipt_rel).is_file():
                 raise RuntimeError("Audio diagnostic did not retain its required receipt")
             result["audio_diagnostic"] = identity(receipt_rel)
         result["media"], result["transforms"]["native_to_edit"] = export_media(run_rel, history, inputs, result, width=width, height=height)
@@ -1174,17 +1373,17 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                     "owned_process_identities_final": owned_tree.snapshot() if owned_tree else []})
             if log is not None:
                 log.close()
-            if audio_diagnostic and PROJECT.resolve(run_rel + "/audio_diagnostic/receipt.json").is_file():
+            if audio_diagnostic and _runtime_project().resolve(run_rel + "/audio_diagnostic/receipt.json").is_file():
                 result["audio_diagnostic"] = identity(run_rel + "/audio_diagnostic/receipt.json")
             if staged:
-                if PROJECT.resolve(run_rel + "/stage_events.jsonl").is_file():
+                if _runtime_project().resolve(run_rel + "/stage_events.jsonl").is_file():
                     result["stage_events"] = identity(run_rel + "/stage_events.jsonl")
-                if PROJECT.resolve(run_rel + "/stage_release.json").is_file():
+                if _runtime_project().resolve(run_rel + "/stage_release.json").is_file():
                     result["stage_release"] = identity(run_rel + "/stage_release.json")
             result["finished_utc"] = utc()
             result["wall_seconds"] = time.monotonic() - started
             result["resource_observation_scope"] = "whole-deviceGPU/systemRAM/Windowscommit/owned-process-tree memory observations; notattributableminimumdemand"
-            result["code"] = identity(SPIKE + "/local_h3.py")
+            result["code"] = package_identity("local_h3.py")
             write_json(run_rel + "/generation.json", result)
             write_json(run_rel + "/editor_manifest.json", result)
             print(json.dumps({"status": result["status"], "generation": run_rel + "/generation.json"}), flush=True)
@@ -1201,12 +1400,12 @@ def audio_metadata(rel: str, run_rel: str, label: str) -> dict[str, Any]:
     stream = streams[0]
     raw_rel = run_rel + "/analysis/" + label + ".f32le"
     def decode(path: Path) -> None:
-        command(["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(PROJECT.resolve(rel)),
+        command(["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(_runtime_project().resolve(rel)),
                  "-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "f32le", str(path)],
                 run_rel, label + "_decode")
-    PROJECT.write_with(raw_rel, decode)
+    _runtime_project().write_with(raw_rel, decode)
     samples = array.array("f")
-    samples.frombytes(PROJECT.read_bytes(raw_rel))
+    samples.frombytes(_runtime_project().read_bytes(raw_rel))
     if sys.byteorder != "little":
         samples.byteswap()
     finite = [value for value in samples if math.isfinite(value)]
@@ -1214,7 +1413,7 @@ def audio_metadata(rel: str, run_rel: str, label: str) -> dict[str, Any]:
     channels = int(stream["channels"])
     if count % channels:
         raise ValueError("Decoded sample count is not channel aligned")
-    stats = command(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(PROJECT.resolve(rel)), "-map", "0:a:0",
+    stats = command(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(_runtime_project().resolve(rel)), "-map", "0:a:0",
                      "-af", "ebur128=peak=true", "-f", "null", "-"], run_rel, label + "_loudness")
     summary = stats.stderr.rsplit("Summary:", 1)[-1]
     lufs = re.search(r"I:\s+([-+\w.]+) LUFS", summary)
@@ -1249,7 +1448,7 @@ def export_media(run_rel: str, history: dict[str, Any], inputs: dict[str, Any],
                         filename = item["filename"]
                         if filename.lower().endswith((".mp4", ".mkv", ".mov", ".webm")):
                             rel = run_rel + "/output/" + (item.get("subfolder", "") + "/" if item.get("subfolder") else "") + filename
-                            PROJECT.resolve(rel)
+                            _runtime_project().resolve(rel)
                             candidates.append(rel)
     candidates = sorted(set(candidates))
     if len(candidates) != 1:
@@ -1263,19 +1462,19 @@ def export_media(run_rel: str, history: dict[str, Any], inputs: dict[str, Any],
     v = videos[0]
     if (v["width"], v["height"], v["avg_frame_rate"], int(v["nb_read_frames"])) != (width, height, "24/1", 192):
         raise ValueError("Native generated output canvas/rate/framecount differs")
-    command(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(PROJECT.resolve(native_av)),
+    command(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(_runtime_project().resolve(native_av)),
              "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], run_rel, "generated_av_full_decode")
     media_dir = run_rel + "/media"
-    PROJECT.make_dir(media_dir)
+    _runtime_project().make_dir(media_dir)
     native_wav = media_dir + "/native_decoded_audio.wav"
-    PROJECT.write_with(native_wav, lambda path: command(
-        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(PROJECT.resolve(native_av)),
+    _runtime_project().write_with(native_wav, lambda path: command(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(_runtime_project().resolve(native_av)),
          "-map", "0:a:0", "-vn", "-c:a", "pcm_f32le", "-f", "wav", str(path)], run_rel, "native_wav_extract"))
     native_meta = audio_metadata(native_wav, run_rel, "native_wav")
     native_meta["identity_label"] = "extracted/decoded native-rate audio from encoded nativeAV; not precodec modelwaveform"
     resampled = media_dir + "/resampled_unfitted_pcm24.wav"
-    PROJECT.write_with(resampled, lambda path: command(
-        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(PROJECT.resolve(native_wav)),
+    _runtime_project().write_with(resampled, lambda path: command(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(_runtime_project().resolve(native_wav)),
          "-af", "aresample=48000", "-c:a", "pcm_s24le", "-f", "wav", str(path)], run_rel, "edit_resample"))
     resampled_meta = audio_metadata(resampled, run_rel, "resampled_unfitted")
     target_count = 8 * 48000
@@ -1284,23 +1483,23 @@ def export_media(run_rel: str, history: dict[str, Any], inputs: dict[str, Any],
     pad = max(0, target_count - original_count)
     edit = media_dir + "/editing_48k_pcm24.wav"
     if trim or pad:
-        PROJECT.write_with(edit, lambda path: command(
-            ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(PROJECT.resolve(resampled)),
+        _runtime_project().write_with(edit, lambda path: command(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(_runtime_project().resolve(resampled)),
              "-af", "apad=whole_len=384000,atrim=end_sample=384000", "-c:a", "pcm_s24le", "-f", "wav", str(path)],
             run_rel, "editor_timeline_fit"))
     else:
-        with PROJECT.resolve(resampled).open("rb") as stream:
-            PROJECT.write_stream(edit, stream)
+        with _runtime_project().resolve(resampled).open("rb") as stream:
+            _runtime_project().write_stream(edit, stream)
     edit_meta = audio_metadata(edit, run_rel, "edit_wav")
     if edit_meta["sample_rate"] != 48000 or edit_meta["sample_count"] != target_count:
         raise ValueError("Editor PCM timeline differs from explicit 8second/48kHz sample grid")
     audition = media_dir + "/audition_original_video.mkv"
-    PROJECT.write_with(audition, lambda path: command(
-        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(PROJECT.resolve(inputs["source"]["input_video"]["path"])),
-         "-i", str(PROJECT.resolve(edit)), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
+    _runtime_project().write_with(audition, lambda path: command(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-i", str(_manifest_path(inputs["source"], "input_video")),
+         "-i", str(_runtime_project().resolve(edit)), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
          "-f", "matroska", str(path)], run_rel, "audition_mux"))
     audition_probe = probe(audition, run_rel, "audition_probe")
-    command(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(PROJECT.resolve(audition)),
+    command(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(_runtime_project().resolve(audition)),
              "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"], run_rel, "audition_full_decode")
     transforms = {"resample_to_hz": 48000, "format": "pcm_s24le", "gain_db": 0,
                   "native_rate_hz": native_meta["sample_rate"], "native_sample_count": native_meta["sample_count"],
@@ -1317,40 +1516,59 @@ def export_media(run_rel: str, history: dict[str, Any], inputs: dict[str, Any],
 
 def source_notices(source_manifest: dict[str, Any]) -> dict[str, Any]:
     """Retain available current source JSON license/credit evidence without changing it."""
+    if source_manifest.get("media_path_base") != "worktree_root":
+        raise ValueError("H3 source notices require the manifest's recorded worktree_root path base")
+    repository = ProjectRoot(default_repository_root())
     source_path = source_manifest["source"]["path"]
     project_rel = source_path.split("/renders/", 1)[0]
     shot_rel = project_rel + "/episodes/ep1/shots/s1/v0002.json"
-    shot = read_json(shot_rel)
+    shot = json.loads(repository.read_text(shot_rel))
     if shot.get("degrade_seed") != 0:
         raise ValueError("Actual source shot degrade_seed changed from authorized seed inputs")
     paths = [project_rel + "/project.json", shot_rel]
-    asset_root = PROJECT.resolve(project_rel + "/assets")
+    asset_root = repository.resolve(project_rel + "/assets")
     if asset_root.is_dir():
-        paths.extend(str(path.relative_to(ROOT)).replace("\\", "/") for path in sorted(asset_root.rglob("*.json")))
-    return {"current_source_snapshots": [identity(path) for path in paths],
-            "source_metadata": {path: read_json(path) for path in paths},
+        paths.extend(str(path.relative_to(repository.path)).replace("\\", "/") for path in sorted(asset_root.rglob("*.json")))
+    return {"current_source_snapshots": [identity(path, repository_relative=True) for path in paths],
+            "source_metadata": {path: json.loads(repository.read_text(path)) for path in paths},
             "rights_status": source_manifest["source"]["upstream_rights_status"],
             "local_internal_test_only": True, "creator_approval": "pending"}
 
 
 def make_bundle(run_rel: str, generation: dict[str, Any]) -> None:
     base = run_rel + "/editor_bundle"
-    PROJECT.make_dir(base)
+    _runtime_project().make_dir(base)
     files: dict[str, Any] = {}
-    def copy(label: str, source_rel: str, bundle_rel: str) -> None:
+    source_project = _manifest_project(generation["provenance"]["source_manifest"])
+
+    def copy(
+        label: str,
+        source_rel: str,
+        bundle_rel: str,
+        *,
+        source_root: ProjectRoot | None = None,
+    ) -> None:
         destination = base + "/" + bundle_rel
-        with PROJECT.resolve(source_rel).open("rb") as stream:
-            PROJECT.write_stream(destination, stream)
+        with (source_root or _runtime_project()).resolve(source_rel).open("rb") as stream:
+            _runtime_project().write_stream(destination, stream)
         actual = identity(destination)
         files[label] = {**actual, "path": bundle_rel}
-    copy("original_video", generation["sources"]["canonical"]["path"], "media/original_video.mp4")
+
+    copy(
+        "original_video", generation["sources"]["canonical"]["path"],
+        "media/original_video.mp4", source_root=source_project,
+    )
     copy("model_proxy", generation["sources"]["proxy"]["path"], "media/model_proxy.mp4")
     for name, record in generation["media"].items():
         copy(name, record["path"], "media/" + Path(record["path"]).name)
     copy("graph", generation["graph"]["path"], "provenance/graph.json")
-    copy("prompt", generation["prompt"]["path"], "provenance/prompt.txt")
+    copy(
+        "prompt", generation["prompt"]["path"],
+        "provenance/prompt.txt", source_root=source_project,
+    )
     copy("acquisition_receipt", generation["acquisition_receipt"]["path"], "provenance/acquisition_receipt.json")
-    copy("catalog", SPIKE + "/LOCAL_MODEL_CATALOG.json", "provenance/model_catalog.json")
+    _runtime_project().write_bytes(base + "/provenance/model_catalog.json", package_path("LOCAL_MODEL_CATALOG.json").read_bytes())
+    files["catalog"] = {**identity(base + "/provenance/model_catalog.json"), "path": "provenance/model_catalog.json"}
     copy("object_info", generation["object_info"]["path"], "provenance/object_info.json")
     if generation.get("audio_diagnostic"):
         for source_name, bundle_name in (("receipt.json", "receipt.json"), ("tensors.safetensors", "tensors.safetensors"), ("raw_decoded_audio.wav", "raw_decoded_audio.wav"), ("post_native_audio.wav", "post_native_audio.wav")):

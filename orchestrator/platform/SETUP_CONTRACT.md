@@ -82,9 +82,9 @@ transforms, and read-only status inspection.
 | `trellis` | Yes | `trellis.*` (`enabled` flag) | `True` |
 | `matfuse` | Yes | `matfuse.*` (`enabled` flag) | `True` |
 | `stable_audio` | Yes | `stable_audio.*` (`enabled` flag) | `True` |
-| `minimax_h3` | Yes | `minimax_h3.*` (`enabled` flag) | `False` |
-| `indextts2` | Yes | `indextts2.*` (`enabled` flag) | `False` |
-| `qwen_review` | Yes | `qwen_review.*`, `setup.skipped_stages` | `False` |
+| `minimax_h3` | Yes | `minimax_h3.*` (`enabled`, `runtime_dir`) | `False` |
+| `indextts2` | Yes | `indextts2.*` (`enabled`, `runtime_dir`) | `False` |
+| `qwen_review` | Yes | `qwen_review.*` (`runtime_dir`), `setup.skipped_stages` | `False` |
 | `freesound` | Yes | `freesound.*` (`enabled` flag), `credentials.freesound_*` | `False` |
 | `ntsc_pipe` | Yes | `binaries.ntsc_pipe_exe`, `setup.skipped_stages` | `False` |
 
@@ -146,9 +146,35 @@ transforms, and read-only status inspection.
   `orchestrator/platform/doctor.py` (`check_blender_binary`, `check_ffmpeg_binary`,
   `check_comfyui_install`, `check_trellis`, `check_matfuse`, `check_stable_audio`,
   `check_ntsc_pipe`).
-- **Spike-resident runtimes (`minimax_h3`, `qwen_review`):** report `"not yet installable or
-  relocatable; skip"` when absent, and report found when the repo-relative `spikes/_work`
-  runtime already exists.
+- **Local runtimes (`minimax_h3`, `qwen_review`, `indextts2`):** their code and pinned
+  static data ship in the `orchestrator` package. Each stage has one optional absolute
+  `runtime_dir` setting. An explicit setting is authoritative. When unset, the shared
+  resolver in `orchestrator/platform/runtime_locations.py` checks, in order, the existing
+  `<user-runtimes-root>/<stage>` directory and then the existing legacy directory from its
+  single `LEGACY_RUNTIME_PATHS` table; if neither exists it returns the user-runtimes path
+  so status names the missing location. The Windows user-runtimes root is
+  `%LOCALAPPDATA%/Shotwright/runtimes` (or `~/AppData/Local/Shotwright/runtimes` when
+  unset); elsewhere it is `$XDG_DATA_HOME/shotwright/runtimes` (or
+  `~/.local/share/shotwright/runtimes` when unset). H3's directory contains
+  `local_runtime/` and `local_models/`; Qwen's contains `env/` and `model/`; IndexTTS-2's
+  is the `index-tts` checkout containing its venv and checkpoints. `found` records the
+  resolved absolute directory, and `point` validates and records a user-chosen directory.
+  Status, setup detection, adapters, and model-free inspect operations use this resolver.
+  These stages remain non-installable. Their missing/misconfigured reasons name the
+  directory checked.
+- **H3 receipt compatibility:** existing receipts are immutable and contain legacy
+  repo-relative paths. Verification maps recorded paths under the legacy H3 runtime to the
+  configured runtime, checks model files relative to the configured models directory, and
+  still verifies the pinned sizes and SHA-256 values. The unchanged model catalog's
+  historical `model_root` value is metadata; each model file is resolved from its pinned
+  `model_relative_path`. No receipt is rewritten. Historical code hashes in H3 candidates
+  and Qwen reviews remain run-time snapshots; readers do not compare them with today's
+  code. DVR profile provenance continues to carry the unchanged hashes of the packaged
+  measured JSON inputs.
+- **Per-job outputs:** H3's direct Comfy session files live under the active project root
+  at `_work/direct_comfy/`, and use that project's containment helper. This keeps transient
+  job output with the project while the runtime and model files remain in the configured
+  runtime directory.
 - **Recording choices and post-apply status:** stages with an `enabled` flag record
   disabled/skipped as `enabled = false`; stages without `enabled` record skipped choices
   in `[setup].skipped_stages`. Setup must never invent admission reservations for stages
@@ -347,8 +373,12 @@ reading on every probe:
     reservation is filled in. A stage remains not-ready after installation if its runtime or
     required reservations are missing, and status names what remains missing. Pins without
     exact byte sizes are not downloadable until the size is recorded.
-- **Phase 3 (isolated envs & relocations):** updates `minimax_h3`, `qwen_review`,
-  `indextts2`, `trellis`, and `matfuse` detection/installers out of `spikes/_work`.
+- **Phase 3 (isolated envs & relocations):** complete for `minimax_h3`, `qwen_review`,
+  and `indextts2`. Their tracked helper scripts, catalogs, and measured DVR defaults are
+  package data; each runtime is resolved by its settings path or the shared user-runtime /
+  legacy fallback rule in Section 3. No installer is added for these stages. TRELLIS and
+  MatFuse already use settings-driven runtime paths and remain covered by their Phase 2
+  registry entries.
 - **Phase 4 (implemented tool gating):** each `Operation` declares the setup stages it
   cannot work without in `requires_stages: tuple[str, ...] = ()`. Stage ids are checked
   against `STAGE_REGISTRY` when the operation table is imported; optional inputs or

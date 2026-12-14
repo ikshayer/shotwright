@@ -16,12 +16,34 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
 from orchestrator.platform.containment import ProjectRoot
 
-PROJECT = ProjectRoot(ROOT)
-BASE = "spikes/23_joint_av_analyzer/_work"
+_PROJECT_ENV = "SHOTWRIGHT_QWEN_PROJECT_ROOT"
+_RUNTIME_ENV = "SHOTWRIGHT_QWEN_RUNTIME_DIR"
+PROJECT = ProjectRoot(Path(os.environ.get(_PROJECT_ENV, Path.cwd())).expanduser().resolve(strict=False))
+RUNTIME_ROOT = (
+    ProjectRoot(Path(os.environ[_RUNTIME_ENV]).expanduser().resolve(strict=False))
+    if os.environ.get(_RUNTIME_ENV) else None
+)
+
+
+def configure_roots(project_root: Path, runtime_root: Path) -> None:
+    """Bind contained project artifacts and the configured isolated Qwen runtime."""
+    global PROJECT, RUNTIME_ROOT
+    PROJECT = ProjectRoot(Path(project_root).expanduser().resolve(strict=False))
+    RUNTIME_ROOT = ProjectRoot(Path(runtime_root).expanduser().resolve(strict=False))
+
+
+def _runtime_root() -> ProjectRoot:
+    if RUNTIME_ROOT is not None:
+        return RUNTIME_ROOT
+    configured = os.environ.get(_RUNTIME_ENV)
+    if not configured:
+        raise RuntimeError("SHOTWRIGHT_QWEN_RUNTIME_DIR must name the configured Qwen runtime")
+    return ProjectRoot(Path(configured).expanduser().resolve(strict=False))
 MODEL_ID = "Qwen/Qwen2.5-Omni-7B"
 REVISION = "ae9e1690543ffd5c0221dc27f79834d0294cba00"
 PROMPT = (
@@ -180,10 +202,10 @@ _process_tree_module = None
 def _load_process_tree_module():
     global _process_tree_module
     if _process_tree_module is None:
-        helper_path = PROJECT.resolve("spikes/22_minimax_h3_workflows/local_h3.py")
-        spec = importlib.util.spec_from_file_location("_analyzer_owned_process_helpers", helper_path)
+        helper_path = Path(__file__).resolve().parents[1] / "minimax_h3" / "local_h3.py"
+        spec = importlib.util.spec_from_file_location("_qwen_owned_process_helpers", helper_path)
         if spec is None or spec.loader is None:
-            raise ImportError("cannot load the existing owned process tree helper")
+            raise ImportError(f"cannot load packaged process-tree helper: {helper_path}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         _process_tree_module = module
@@ -191,7 +213,7 @@ def _load_process_tree_module():
 
 
 def OwnedProcessTree(process: subprocess.Popen):
-    """Factory for the existing, independently lifecycle-verified spike helper."""
+    """Factory for the packaged, independently lifecycle-verified process helper."""
     module = _load_process_tree_module()
     return module.OwnedProcessTree(process)
 
@@ -332,7 +354,8 @@ def load_model() -> tuple[object, object, dict, list[str], list[str], str, int, 
         raise RuntimeError("Need at least 8 GiB free on CUDA device 0")
     if _ram_available() < 6 * 1024**3:
         raise RuntimeError("Need at least 6 GiB available RAM")
-    model_dir = PROJECT.resolve(f"{BASE}/model")
+    runtime_root = _runtime_root()
+    model_dir = runtime_root.resolve("model")
     manifest_path = model_dir / "manifest.json"
     if not manifest_path.is_file():
         raise RuntimeError("verified model manifest is missing")
@@ -358,7 +381,7 @@ def load_model() -> tuple[object, object, dict, list[str], list[str], str, int, 
     weights_receipts = sorted(model_dir.glob("weights_receipt*.json"), key=lambda path: path.name)
     if not weights_receipts:
         raise RuntimeError("verified model weights receipt is missing")
-    runtime_receipts = sorted((PROJECT.resolve(BASE)).glob("*runtime*receipt*.json"), key=lambda path: path.name)
+    runtime_receipts = sorted(runtime_root.path.glob("*runtime*receipt*.json"), key=lambda path: path.name)
     processor = Qwen2_5OmniProcessor.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
     quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
                                bnb_4bit_compute_dtype=torch.bfloat16, llm_int8_skip_modules=["model.audio_tower", "model.visual", "lm_head"])
@@ -527,33 +550,43 @@ def _gpu_memory_sample() -> dict:
 def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_limit: float,
                    result_rel: str, stdout_rel: str, stderr_rel: str,
                    resources_rel: str, analysis_prompt: str | None = None, *,
-                   should_stop: Callable[[], bool] | None = None) -> tuple[dict, dict]:
+                   should_stop: Callable[[], bool] | None = None,
+                   project_root: Path | str | None = None,
+                   runtime_directory: Path | str | None = None) -> tuple[dict, dict]:
     """Launch only the isolated runtime worker and enforce the 900s/low-RAM limits."""
     _validate_analysis_prompt(analysis_prompt)
-    env_dir = PROJECT.resolve(f"{BASE}/env")
+    worker_project = Path(project_root).expanduser().resolve(strict=False) if project_root is not None else PROJECT.path
+    worker_runtime = (Path(runtime_directory).expanduser().resolve(strict=False)
+                      if runtime_directory is not None else _runtime_root().path)
+    project = ProjectRoot(worker_project)
+    runtime_root = ProjectRoot(worker_runtime)
+    env_dir = runtime_root.resolve("env")
     python = env_dir / "Scripts" / "python.exe" if os.name == "nt" else env_dir / "bin" / "python"
     if not python.is_file():
-        raise FileNotFoundError(f"isolated inference interpreter is missing: {python}")
-    tmp = PROJECT.resolve(f"{BASE}/temp"); cache = PROJECT.resolve(f"{BASE}/cache")
-    cuda_cache = PROJECT.resolve(f"{BASE}/cuda_cache")
-    PROJECT.make_dir(f"{BASE}/temp"); PROJECT.make_dir(f"{BASE}/cache"); PROJECT.make_dir(f"{BASE}/cuda_cache")
+        raise FileNotFoundError(f"configured isolated inference interpreter is missing: {python}")
+    tmp = runtime_root.resolve("temp"); cache = runtime_root.resolve("cache")
+    cuda_cache = runtime_root.resolve("cuda_cache")
+    runtime_root.make_dir("temp"); runtime_root.make_dir("cache"); runtime_root.make_dir("cuda_cache")
     child_env = os.environ.copy()
-    child_env.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1",
-                     TRANSFORMERS_OFFLINE="1", TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp),
-                     XDG_CACHE_HOME=str(cache), HF_HOME=str(cache / "hf"), TORCH_HOME=str(cache / "torch"),
-                     CUDA_CACHE_PATH=str(cuda_cache), TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"),
-                     TRITON_CACHE_DIR=str(cache / "triton"), TORCH_EXTENSIONS_DIR=str(cache / "extensions"))
+    child_env.update({
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1", "TMP": str(tmp), "TEMP": str(tmp), "TMPDIR": str(tmp),
+        "XDG_CACHE_HOME": str(cache), "HF_HOME": str(cache / "hf"), "TORCH_HOME": str(cache / "torch"),
+        "CUDA_CACHE_PATH": str(cuda_cache), "TORCHINDUCTOR_CACHE_DIR": str(cache / "inductor"),
+        "TRITON_CACHE_DIR": str(cache / "triton"), "TORCH_EXTENSIONS_DIR": str(cache / "extensions"),
+        _PROJECT_ENV: str(worker_project), _RUNTIME_ENV: str(worker_runtime),
+    })
     child_env.pop("PYTHONPATH", None); child_env.pop("PYTHONHOME", None)
     gpu_before = _gpu_memory_sample()
     _load_process_tree_module()
-    PROJECT.append_line(resources_rel, json.dumps({"event": "gpu_baseline", "gpu_device": gpu_before}, separators=(",", ":")))
+    project.append_line(resources_rel, json.dumps({"event": "gpu_baseline", "gpu_device": gpu_before}, separators=(",", ":")))
     import threading
 
     cmd = [str(python), "-B", str(Path(__file__).resolve()), "--_worker-json",
            json.dumps({"items": items, "mode": mode, "max_new_tokens": max_new_tokens,
                        "duration_limit": duration_limit, "result_rel": result_rel,
                        "analysis_prompt": analysis_prompt}, separators=(",", ":"))]
-    process = subprocess.Popen(cmd, cwd=str(PROJECT.path), env=child_env, stdout=subprocess.PIPE,
+    process = subprocess.Popen(cmd, cwd=str(project.path), env=child_env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     stdout_thread = stderr_thread = None
@@ -629,7 +662,7 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                           "owned_worker_rss_bytes": worker_rss, "owned_processes": rss_rows,
                           "process_tree_identities": process_memory["identity_snapshot"], "gpu_device": gpu_now}
                 samples.append(sample)
-                PROJECT.append_line(resources_rel, json.dumps({"event": "sample", **sample}, separators=(",", ":")))
+                project.append_line(resources_rel, json.dumps({"event": "sample", **sample}, separators=(",", ":")))
                 low_samples = low_samples + 1 if available < 2 * 1024**3 else 0
                 if low_samples >= 3:
                     stopped = "available RAM below 2 GiB for three consecutive samples"
@@ -659,13 +692,13 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
             cleanup_record = {"event": "supervisor_failure", "error": f"{type(supervisor_error).__name__}: {supervisor_error}",
                               "owned_process_tree_cleanup": tree_events, "cleanup_error": cleanup_error,
                               "owned_process_identities": tree.snapshot() if tree is not None else []}
-            PROJECT.append_line(resources_rel, json.dumps(cleanup_record, separators=(",", ":")))
+            project.append_line(resources_rel, json.dumps(cleanup_record, separators=(",", ":")))
         except Exception as telemetry_error:  # noqa: BLE001 - report failure to retain supervisor diagnostics
             raise RuntimeError(f"failed to persist supervisor cleanup evidence: {telemetry_error}") from supervisor_error
         if stdout_thread and stdout_thread.ident is not None: stdout_thread.join(timeout=5)
         if stderr_thread and stderr_thread.ident is not None: stderr_thread.join(timeout=5)
-        PROJECT.write_text(stdout_rel, stdout_tail.decode("utf-8", errors="replace"))
-        PROJECT.write_text(stderr_rel, stderr_tail.decode("utf-8", errors="replace"))
+        project.write_text(stdout_rel, stdout_tail.decode("utf-8", errors="replace"))
+        project.write_text(stderr_rel, stderr_tail.decode("utf-8", errors="replace"))
         raise
     finally:
         if "stop_poll_shutdown" in locals():
@@ -676,11 +709,11 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
     stdout_thread.join(timeout=5); stderr_thread.join(timeout=5)
     stdout_text = stdout_tail.decode("utf-8", errors="replace")
     stderr_text = stderr_tail.decode("utf-8", errors="replace")
-    PROJECT.write_text(stdout_rel, stdout_text)
-    PROJECT.write_text(stderr_rel, stderr_text)
+    project.write_text(stdout_rel, stdout_text)
+    project.write_text(stderr_rel, stderr_text)
     gpu_after = _gpu_memory_sample()
-    PROJECT.append_line(resources_rel, json.dumps({"event": "gpu_post", "gpu_device": gpu_after}, separators=(",", ":")))
-    result_path = PROJECT.resolve(result_rel)
+    project.append_line(resources_rel, json.dumps({"event": "gpu_post", "gpu_device": gpu_after}, separators=(",", ":")))
+    result_path = project.resolve(result_rel)
     worker_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else None
     gpu_samples = [sample["gpu_device"] for sample in samples]
     gpu_peak = max(gpu_samples, key=lambda row: row["used_mib"]) if gpu_samples else gpu_before
@@ -690,7 +723,7 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                  "gpu_device_peak_sample": gpu_peak, "gpu_device_post": gpu_after,
                  "owned_worker_peak_rss_bytes": max((s["owned_worker_rss_bytes"] or 0 for s in samples), default=0),
                  "stdout_log_path": stdout_rel, "stderr_log_path": stderr_rel,
-                 "resources_path": resources_rel, "resources_sha256": digest(PROJECT.resolve(resources_rel))}
+                 "resources_path": resources_rel, "resources_sha256": digest(project.resolve(resources_rel))}
     if stopped:
         return {"status": "failure", "error_type": "CallerCancelled" if caller_cancelled else "WorkerStopped", "error": stopped,
                 "results": worker_result.get("results", []) if worker_result else []}, telemetry
@@ -756,13 +789,14 @@ def main() -> None:
         except UnicodeDecodeError as exc:
             raise ValueError("prompt file must contain valid UTF-8") from exc
         _validate_analysis_prompt(analysis_prompt)
-    expected_env = PROJECT.resolve(f"{BASE}/env")
+    runtime_root = _runtime_root()
+    expected_env = runtime_root.resolve("env")
     if Path(sys.prefix).resolve() != expected_env.resolve():
         raise SystemExit(
-            "Inference must run from the isolated spike environment "
+            "Inference must run from the configured isolated Qwen environment "
             f"({expected_env}); the bootstrap environment is inspect-only"
         )
-    disk = __import__("shutil").disk_usage(PROJECT.resolve(BASE))
+    disk = __import__("shutil").disk_usage(runtime_root.path)
     items = []
     if args.media:
         media = contained(args.media)
@@ -781,7 +815,7 @@ def main() -> None:
                           "relative_start_seconds": float(window["relative_start_seconds"]),
                           "media_sha256": window["sha256"]})
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + secrets.token_hex(4)
-    run_rel = f"{BASE}/runs/{stamp}"
+    run_rel = f"_work/qwen_helper/native_{stamp}"
     PROJECT.make_dir(run_rel)
     output_rel = f"{run_rel}/analysis.json" if len(items) == 1 else None
     base_receipt = {"model_id": MODEL_ID, "revision": REVISION, "mode": args.mode,

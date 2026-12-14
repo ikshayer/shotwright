@@ -193,8 +193,18 @@ class AssetProviderSettings(_Section):
         return value
 
 
+def _absolute_runtime_dir(value: Path | None, label: str) -> Path | None:
+    if value is not None and not value.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    return value
+
+
 class MinimaxH3Settings(_Section):
     enabled: bool = False
+    runtime_dir: Path | None = Field(
+        None, description="Absolute directory containing local_runtime/ and local_models/; unset uses shared runtime discovery."
+    )
+
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
@@ -202,6 +212,11 @@ class MinimaxH3Settings(_Section):
     execution_timeout_seconds: float = Field(1800.0, gt=0)
     wall_clock_seconds: float = Field(2400.0, gt=0)
     throughput_floor_per_second: float | None = None
+
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_h3_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "minimax_h3.runtime_dir")
 
     @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", "throughput_floor_per_second", mode="before")
     @classmethod
@@ -238,12 +253,20 @@ class Indextts2Settings(_Section):
     """
 
     enabled: bool = False
+    runtime_dir: Path | None = Field(
+        None, description="Absolute IndexTTS-2 checkout directory; unset uses shared runtime discovery."
+    )
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
     startup_allowance_seconds: float = Field(300.0, gt=0)
     execution_timeout_seconds: float = Field(900.0, gt=0)
     use_fp16: bool = True
+
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_indextts2_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "indextts2.runtime_dir")
 
     @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", mode="before")
     @classmethod
@@ -475,8 +498,11 @@ class MatfuseSettings(_Section):
 
 
 class QwenReviewSettings(_Section):
-    """Admission and watchdog policy for queued advisory Qwen reviews."""
+    """Admission, runtime location, and watchdog policy for queued advisory Qwen reviews."""
 
+    runtime_dir: Path | None = Field(
+        None, description="Absolute directory containing env/ and model/; unset uses shared runtime discovery."
+    )
     required_vram_gb: float = Field(8.0, gt=0, description="Measured helper admission guard.")
     required_ram_gb: float = Field(6.0, gt=0, description="Measured helper admission guard.")
     required_disk_gb: float = Field(8.0, gt=0, description="Measured helper admission guard.")
@@ -490,6 +516,11 @@ class QwenReviewSettings(_Section):
     max_interval_seconds: float = Field(
         120.0, gt=0, description="A1 limit: five 25-second windows in two native batches."
     )
+
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_qwen_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "qwen_review.runtime_dir")
 
     @field_validator(
         "required_vram_gb", "required_ram_gb", "required_disk_gb",

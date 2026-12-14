@@ -20,10 +20,10 @@ one allow-list would accept ``format.codec.encoding`` under ``codec = "auto"``, 
 server does not offer -- trading an early, clear refusal for a late failure after a model
 load. Names that do not resolve are simply omitted, so the caller still refuses them.
 
-`spikes/22_minimax_h3_workflows/local_h3.py` has its own one-level version of this. It is
-deliberately **not** shared from: it cannot express `format.codec.encoding`, and its
-SHA-256 is recorded in every run's provenance receipt, so editing it would change that
-receipt. This module is the superset and the only copy the orchestrator uses.
+The historical spike helper had its own one-level version of this. It could not express
+`format.codec.encoding`; this packaged module is now the shared schema resolver used by the
+orchestrator. Previously stored helper hashes remain provenance snapshots and are not
+rechecked against the packaged helper.
 """
 from __future__ import annotations
 

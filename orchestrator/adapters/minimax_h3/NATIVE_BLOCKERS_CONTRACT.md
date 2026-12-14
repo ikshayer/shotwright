@@ -339,8 +339,9 @@ carries dotted sub-input names, and ComfyUI 0.44.0 exposes `SaveVideo.format` as
 `format[1]["options"][k]["inputs"]["required"]`. Those dotted names therefore **can never
 appear** in the flat set, so this check cannot pass — the run dies before `POST /prompt`.
 
-**The spike helper already solves this and the adapter reimplemented it without the
-expansion.** `spikes/22_minimax_h3_workflows/local_h3.py` (lines ~801-816) expands both
+**The then-spike helper, now packaged at `orchestrator/adapters/minimax_h3/local_h3.py`,
+solved this and the adapter reimplemented it without the expansion.** The historical source
+was `spikes/22_minimax_h3_workflows/local_h3.py` (lines ~801-816); it expands both
 shapes before comparing:
 
 ```python

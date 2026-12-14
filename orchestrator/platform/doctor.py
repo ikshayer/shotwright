@@ -29,6 +29,7 @@ from orchestrator.adapters.comfyui.profiles import (
 from orchestrator.adapters.comfyui.runtime import COMFYUI_VERSION
 from orchestrator.jobs.lease import PynvmlProbe
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.runtime_locations import resolve_runtime_directory
 
 _OUTPUT_LIMIT = 64 * 1024
 _BINARY_TIMEOUT_SECONDS = 8.0
@@ -61,6 +62,9 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     _safe_probe(checks, "stable_audio", lambda: checks.append(check_stable_audio(settings)))
     _safe_probe(checks, "trellis", lambda: checks.append(check_trellis(settings)))
     _safe_probe(checks, "matfuse", lambda: checks.append(check_matfuse(settings)))
+    _safe_probe(checks, "minimax_h3_runtime", lambda: checks.append(check_minimax_h3_runtime(settings)))
+    _safe_probe(checks, "qwen_review_runtime", lambda: checks.append(check_qwen_review_runtime(settings)))
+    _safe_probe(checks, "indextts2_runtime", lambda: checks.append(check_indextts2_runtime(settings)))
 
     if deep:
         blender = resolve_executable(settings.binaries.blender_exe)
@@ -424,6 +428,88 @@ def _check_model_roots(checks: list[dict[str, Any]], settings: Settings) -> None
         if existing else "No known extra model-path configuration or nested models directory was found.",
         paths=existing,
     ))
+
+
+def check_minimax_h3_runtime(settings: Settings) -> dict[str, Any]:
+    """Inspect configured H3 directories without starting ComfyUI or hashing model files."""
+    runtime_dir = resolve_runtime_directory("minimax_h3", settings.minimax_h3.runtime_dir)
+    from orchestrator.adapters.minimax_h3.native import minimax_h3_runtime_issues
+
+    missing = minimax_h3_runtime_issues(runtime_dir)
+    complete = not missing
+    enabled = settings.minimax_h3.enabled
+    status = "ok" if complete and enabled else "blocked" if enabled else "skipped"
+    if not enabled:
+        message = (
+            f"MiniMax H3 is disabled; resolved runtime at {runtime_dir} is present."
+            if complete else
+            f"MiniMax H3 is disabled; optional runtime at {runtime_dir} is incomplete or missing."
+        )
+    elif complete:
+        message = f"MiniMax H3 runtime directory is present at {runtime_dir}; no runtime was started."
+    else:
+        message = f"Enabled MiniMax H3 runtime is incomplete at {runtime_dir}."
+    return _check(
+        "minimax_h3_runtime", status, message,
+        runtime_dir=str(runtime_dir), runtime_present=complete, enabled=enabled, missing=missing,
+    )
+
+
+def check_qwen_review_runtime(settings: Settings) -> dict[str, Any]:
+    """Inspect Qwen's configured environment/model paths without starting its worker."""
+    runtime_dir = resolve_runtime_directory("qwen_review", settings.qwen_review.runtime_dir)
+    python_path = runtime_dir / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    model_path = runtime_dir / "model"
+    missing = []
+    if not python_path.is_file():
+        missing.append(str(python_path))
+    if not model_path.is_dir():
+        missing.append(str(model_path))
+    present = not missing
+    skipped = "qwen_review" in settings.setup.skipped_stages
+    status = "skipped" if skipped or not present else "ok"
+    message = (
+        f"Qwen review was skipped; resolved runtime at {runtime_dir} is "
+        f"{'present' if present else 'missing or incomplete'}."
+        if skipped else
+        f"Resolved Qwen runtime at {runtime_dir} is present; no worker was started."
+        if present else
+        f"Optional Qwen runtime at {runtime_dir} is missing or incomplete."
+    )
+    return _check(
+        "qwen_review_runtime", status, message,
+        runtime_dir=str(runtime_dir), runtime_present=present, skipped=skipped, missing=missing,
+    )
+
+
+def check_indextts2_runtime(settings: Settings) -> dict[str, Any]:
+    """Inspect IndexTTS-2 pins without launching its Python environment or loading weights."""
+    runtime_dir = resolve_runtime_directory("indextts2", settings.indextts2.runtime_dir)
+    enabled = settings.indextts2.enabled
+    try:
+        from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
+
+        runtime = inspect_indextts2_runtime(runtime_dir, verify_hashes=False)
+        complete = runtime.complete
+        missing = list(runtime.issues)
+    except Exception as exc:  # noqa: BLE001 - optional runtime inspection remains diagnostic.
+        complete = False
+        missing = [f"inspection failed: {type(exc).__name__}: {exc}"]
+    status = "ok" if complete and enabled else "blocked" if enabled else "skipped"
+    if not enabled:
+        message = (
+            f"IndexTTS-2 is disabled; resolved checkout at {runtime_dir} is present."
+            if complete else
+            f"IndexTTS-2 is disabled; optional checkout at {runtime_dir} is incomplete or missing."
+        )
+    elif complete:
+        message = f"IndexTTS-2 checkout and pinned file sizes are ready at {runtime_dir}; no worker was started."
+    else:
+        message = f"Enabled IndexTTS-2 checkout at {runtime_dir} is incomplete."
+    return _check(
+        "indextts2_runtime", status, message,
+        runtime_dir=str(runtime_dir), runtime_present=complete, enabled=enabled, missing=missing,
+    )
 
 
 def check_freesound(settings: Settings) -> dict[str, Any]:

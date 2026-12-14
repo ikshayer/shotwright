@@ -143,7 +143,7 @@ class QwenAudioReviewAdapter:
         self.root = root
         self.settings = settings_for_audio_review(settings)
         self.repository_root = repository_root or ProjectRoot(ROOT)
-        self.qwen = QwenAdapter(self.repository_root, backend=backend)
+        self.qwen = QwenAdapter(self.repository_root, backend=backend, settings=self.settings)
         self._worker = QwenAudioReviewWorkerControl()
 
     @property
