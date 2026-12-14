@@ -1,7 +1,7 @@
 # FR-21 PostProfile adapter contract
 
 Written before implementation. Normative PRD: FR-21, §4.4, FR-25/27,
-FR-32, §8.4, AT-05 and AT-14. Promote `spikes/01_postprofile_determinism`;
+FR-32, §8.4, AT-05 and AT-14. Promote spike 01 (`docs/SPIKE_FINDINGS.md`);
 do not alter the measured behavior without a reproduced measurement and a written
 adjudication. API/service/store integration is owned elsewhere.
 

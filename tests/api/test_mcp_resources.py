@@ -152,7 +152,7 @@ def test_craft_resources_depend_only_on_served_documents(
         assert text.startswith("# "), slug
         assert "../" not in text and "](" not in text, slug  # no links a client cannot follow
         assert set(re.findall(r"[\w./-]+\.md\b", text)) == {
-            "spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md"
+            "docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md"
         }, slug
         for named in re.findall(r"`([a-z]+(?:-[a-z]+)+)`", text):
             assert named in served, (slug, named)

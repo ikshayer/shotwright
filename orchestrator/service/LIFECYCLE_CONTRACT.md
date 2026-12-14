@@ -21,7 +21,7 @@ unreachable.** Running `build-scene`, `render-master` and `degrade-media` to com
 leaves the shot `draft`: the pipeline produces artifacts and never advances the record
 describing them.
 
-Measured in `spikes/13_episode_cut/FINDINGS.md`.
+Measured in spike 13 (`docs/SPIKE_FINDINGS.md`).
 
 ## Creator decisions of 2026-11-06, which this contract implements
 

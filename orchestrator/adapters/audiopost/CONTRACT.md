@@ -10,7 +10,7 @@ only: a versioned, seeded degradation chain applied to one voice take. Out of sc
 not to be started: `PerformanceEdit`, the calm-baseline F0 acceptance check, mixing,
 attaching takes to Shots, and any change to the video `PostProfile` (FR-21).
 
-Evidence: spike 29 (`spikes/29_voice_degradation/`). The creator chose the `overdriven` chain
+Evidence: spike 29 (`docs/SPIKE_FINDINGS.md`). The creator chose the `overdriven` chain
 at +30 dB. A feasibility check on 2026-11-17 ran that chain with two-pass loudness
 normalisation twice on a real take: the outputs were **byte-identical**, and the 8 kHz µ-law
 encode measured **−17.9 LUFS**.

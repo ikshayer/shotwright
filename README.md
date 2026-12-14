@@ -24,7 +24,7 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
   and so on) stay hidden until `shotwright setup` makes it ready.
 - **Craft guidance it can read.** Five references are served as MCP resources under
   `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
-  preview review. They draw on the filmmaking research in `spikes/32_filmmaking_knowledge`.
+  preview review. They draw on the filmmaking research in `docs/filmmaking-knowledge`.
   Field guides for camera profiles, scripts and shots sit beside them, each with its JSON schema.
 - **Guard rails.** A job starts only when the GPU, RAM and disk it needs are free. Sound is
   licence-checked before it downloads. Approvals stay with you.
@@ -191,7 +191,7 @@ timings are in the `scene-realism` reference.
 | `orchestrator/adapters/qwen` | Local Qwen2.5-Omni review helper, standalone and advisory-only |
 | `orchestrator/jobs` | Job queue and journal |
 | `orchestrator/store` | On-disk project store |
-| `spikes/` | 32 research spikes recording what was tested and the measured findings |
+| `docs/` | `SPIKE_FINDINGS.md` (measured findings of the research spikes) and `filmmaking-knowledge/` (the craft research behind the references and skills) |
 | `tests/` | Contract and conformance tests |
 
 Adapter behaviour is pinned by `*_CONTRACT.md` files kept beside the code they constrain.

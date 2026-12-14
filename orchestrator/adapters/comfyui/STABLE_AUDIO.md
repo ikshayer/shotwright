@@ -41,7 +41,7 @@ text_encoder_path = "E:/AI/pipeline-models/stable-audio/t5gemma_b_b_ul2.safetens
 
 `startup_allowance_seconds` defaults to 220 seconds. Every take hashes the pinned weights
 and boots ComfyUI, and a live 5-second take spent about 147 seconds on that (185.75 s wall,
-39.0 s generating; `spikes/33_audio_sources/FINDINGS.md`). A take wrote 3.5 MB, so 1 GB of
+39.0 s generating; spike 33 in `docs/SPIKE_FINDINGS.md`). A take wrote 3.5 MB, so 1 GB of
 disk reservation is ample; RAM is the tight resource, because the checkpoint loads into
 host memory. The worker checks the
 live `EmptyLatentAudio.seconds` limit before submitting the ComfyUI graph; keep

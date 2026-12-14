@@ -5,7 +5,7 @@ by **different agents, in parallel, from this document** — not from each other
 they disagree, this file decides, and the disagreement is reported rather than patched.
 
 Everything here is derived from Phase 0 ComfyUI fit and voice measurements
-(`spikes/05_voice/FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
+(spike 05 in `docs/SPIKE_FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
 
 ## Why the previous attempt was rejected
 

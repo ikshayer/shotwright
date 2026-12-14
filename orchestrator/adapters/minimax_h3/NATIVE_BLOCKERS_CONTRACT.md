@@ -341,7 +341,7 @@ appear** in the flat set, so this check cannot pass — the run dies before `POS
 
 **The then-spike helper, now packaged at `orchestrator/adapters/minimax_h3/local_h3.py`,
 solved this and the adapter reimplemented it without the expansion.** The historical source
-was `spikes/22_minimax_h3_workflows/local_h3.py` (lines ~801-816); it expands both
+was `spikes/22_minimax_h3_workflows/local_h3.py` (`git show 228533a:` that path; lines ~801-816); it expands both
 shapes before comparing:
 
 ```python
@@ -590,7 +590,7 @@ follow; the second half is not the PRD's claim.
   baseline). 9 s passes.
 - **The gate passes anyway.** §4.3 requires 4 or more of 5 on at least 80% of sampled
   frames with **criterion 3** mandatory — criterion 5 is not mandatory. All 7 samples score
-  4 or better and criterion 3 passes on all 7. `spikes/15_phase1_exit/FINDINGS.md:31` reads
+  4 or better and criterion 3 passes on all 7. The spike 15 findings line 31 (`git show 228533a:spikes/15_phase1_exit/FINDINGS.md`; digest in `docs/SPIKE_FINDINGS.md`) reads
   **"Result: PASS."** The verdict also survives the stricter reading in which the four
   pre-anomaly samples scoring criterion 5 not-applicable are excluded rather than counted
   as passes: 3 anomaly frames, all 4 or better, still 100%.

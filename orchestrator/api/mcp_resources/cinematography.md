@@ -2,7 +2,7 @@
 
 Reference for agents who frame, move, light or emulate a camera for a Shotwright shot. Read
 `scene-realism` before building or dressing a set, and `horror-direction` before planning the
-sequence. Evidence IDs (E-…) refer to `spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`.
+sequence. Evidence IDs (E-…) refer to `docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md`.
 These are textbook principles and practitioner accounts. Verify every choice in a rendered
 preview at delivery size.
 

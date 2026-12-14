@@ -1,7 +1,7 @@
 # Sound design: plan, spot and mix sound for dread
 
 Reference for agents who plan, spot, design or revise sound for a Shotwright scene. Evidence
-IDs (E-…) refer to `spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`. Practitioner
+IDs (E-…) refer to `docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md`. Practitioner
 methods are testimony, and the research findings come from small samples. Judge every cue in
 audiovisual playback.
 

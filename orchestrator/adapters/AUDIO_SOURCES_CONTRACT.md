@@ -337,7 +337,7 @@ Credits will list these as unrecognised-licence publication blockers. That is de
 - runs the full suite and Ruff;
 - reviews security and licensing;
 - runs one live Freesound search and acquisition of a small CC0 sound, and one live Stable Audio generation of a 5 s clip once disk headroom allows;
-- records both in a new spike `spikes/33_audio_sources/FINDINGS.md`.
+- records both in a new spike (33, now summarised in `docs/SPIKE_FINDINGS.md`).
 
 Nothing is reported complete that was not run.
 

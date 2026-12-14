@@ -3,7 +3,7 @@
 Reference for agents planning a horror scene, sequence or episode in this pipeline: found
 footage, CCTV, analog horror or conventional coverage. The creator directs and approves. This
 guidance grants no approvals and no inference budget. Evidence IDs (E-…) refer to the
-source register in `spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`. Every claim
+source register in `docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md`. Every claim
 here is practitioner testimony, textbook guidance or small-sample research. None of it is
 measured audience response to Shotwright footage.
 

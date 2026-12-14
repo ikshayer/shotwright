@@ -435,7 +435,7 @@ fields and matching-discriminator union fields; `{}`, mappings, lists, scalars, 
 union objects switching discriminator replace whole). A resource's URI is
 `RESOURCE_URI_PREFIX + slug`. The craft documents are the packaged, self-contained guidance.
 The Claude Code skills under `.claude/skills/` point to them, and their evidence IDs trace to
-`spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`.
+`docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md`.
 
 ### D3. Protocol additions to `McpServer.handle`
 

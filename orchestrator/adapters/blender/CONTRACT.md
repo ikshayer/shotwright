@@ -2,7 +2,7 @@
 
 Written by the orchestrator before implementation. Tests have a separate author in
 an isolated copy without implementation. Normative PRD: FR-04, 4.4, 8.3, 8.4.
-This package promotes spikes/02_render_budget/{synthetic_interior,render_probe}.py;
+This package promotes the spike 02 `synthetic_interior.py` and `render_probe.py` (`git show 228533a:spikes/02_render_budget/`);
 spike 04 consumes the same greybox geometry. Do not modify spikes, API, service or store.
 
 ## Scope and interfaces (binding)

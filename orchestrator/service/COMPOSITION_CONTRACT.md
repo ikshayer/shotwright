@@ -58,7 +58,7 @@ route at all to fail.
    from so it is traceable.
 3. The defaults' *content* comes from what is already measured. `dvr-2005` is named
    throughout the PRD; spike 01 measured the degradation chain and
-   `spikes/01_postprofile_determinism/post_profile.json` holds a real profile. **Use the
+   `orchestrator/service/data/post_profile.json` (promoted from spike 01) holds a real profile. **Use the
    measured file; do not compose a new chain by hand.** If a field has no measured value,
    say so rather than inventing one.
 

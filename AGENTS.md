@@ -11,7 +11,7 @@ production plan (`PRODUCTION_PLAN.md`) before proposing or changing production b
 current requirements section. It supersedes conflicting historical CCTV requirements.
 Where this file and the PRD disagree, tell the human. The PRD governs.
 
-**Measured facts live in §8.4 and `spikes/*/FINDINGS.md`.** Five Phase 0 spikes measured
+**Measured facts live in §8.4 and `docs/SPIKE_FINDINGS.md`.** Five Phase 0 spikes measured
 this machine. Do not re-derive those numbers from documentation, and do not invent one:
 if a value is needed and not recorded, say so.
 
@@ -92,8 +92,9 @@ Cycles enables the iGPU by default).
 ```
 Shotwright_PRD_v1.2.md    the spec
 references/             REF-001 and the style bible (frames are gitignored, third-party)
-spikes/0N_*/            Phase 0 measurements; each has FINDINGS.md and is reproducible
-  01 determinism  02 render budget  03 flux fit  04 geometry conditioning  05 voice
+docs/SPIKE_FINDINGS.md  measured findings of every research spike (spike code is in git history)
+docs/filmmaking-knowledge/ filmmaking research: source register, technique cards, execution notes
+spikes/                 only ignored `_work/` runtimes and assets remain; no tracked files
 .venv/                  orchestrator environment (gitignored)
 ```
 
@@ -156,7 +157,7 @@ Get-Content prompt.txt -Raw | codex exec -m <model> --sandbox read-only -C <repo
 
 ## Local Qwen audio/video helper (advisory)
 
-Qwen Omni is available as a local perceptual helper for reference analysis and generated-audio review. This is useful when the driving agent cannot listen directly. Read `orchestrator/adapters/qwen/README.md` and `spikes/23_joint_av_analyzer/CREATOR_INTENT_AND_REVIEW.md`.
+Qwen Omni is available as a local perceptual helper for reference analysis and generated-audio review. This is useful when the driving agent cannot listen directly. Read `orchestrator/adapters/qwen/README.md` and `orchestrator/adapters/qwen/CREATOR_INTENT_AND_REVIEW.md`.
 
 From this checkout, use the existing orchestrator Python with `-B -m orchestrator.adapters.qwen`:
 
@@ -170,7 +171,7 @@ Read the saved JSON/Markdown paths returned by the CLI. Retain raw Qwen text, wi
 
 ## MiniMax H3 production requirements and adapter controls
 
-- Before using H3, read `orchestrator/adapters/minimax_h3/README.md`, the adapter contract, and `spikes/22_minimax_h3_workflows/CREATOR_PROMPT_RUN.md`. Preserve the creator prompt byte-for-byte after UTF-8 decoding and keep the mode video-plus-prompt only.
+- Before using H3, read `orchestrator/adapters/minimax_h3/README.md`, the adapter contract, and `orchestrator/adapters/minimax_h3/CREATOR_PROMPT_RUN.md`. Preserve the creator prompt byte-for-byte after UTF-8 decoding and keep the mode video-plus-prompt only.
 - Bind the source to a hash-matching MASTER or DEGRADED receipt for the requested historical Shot version; never use references or unbound video. `expected_version` is the current mutation token, separate from `shot_version`.
 - H3 is required for captured narrative footage in the agreed production design. The adapter stays disabled until positive operator VRAM/RAM/disk reservations and throughput floor are configured. Check the live schema and `_BASELINE_SHAPES` in `orchestrator/adapters/minimax_h3/core.py`. Other shapes require `experimental=true` and all existing guards. The pilot handoff uses the 8-second, 384x288, 24 fps, 20-step baseline.
 - Obtain creator approval of the first representative look and the episode H3 budget. Within that budget, Claude can proceed when the preview validates the shot. Escalate material look changes, a key event that cannot be preserved, or a request exceeding the budget.

@@ -66,7 +66,7 @@ SHA-256. The same take, edit, seed and FFmpeg give a byte-identical `take.wav`.
 
 ## Spike 05's approved example
 
-`spikes/05_voice/performance_edit.json` named pauses by the phrase they follow. Here they are
+Spike 05's `performance_edit.json` (`git show 228533a:spikes/05_voice/performance_edit.json`) named pauses by the phrase they follow. Here they are
 named by the `index` that `inspect_take_pauses` reports for that take. Assuming the three
 phrase-final pauses came back as 0, 1 and 2 (check yours; they depend on the take):
 

@@ -2,7 +2,7 @@
 
 Reference for agents who review a Shotwright preview, take or edit. Read it before reporting
 on a render or cut. Evidence IDs (E-…) refer to
-`spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md`. Review informs the creator.
+`docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md`. Review informs the creator.
 Approval binds only the exact version or edit the creator names.
 
 ## 1. Watch the way an audience will

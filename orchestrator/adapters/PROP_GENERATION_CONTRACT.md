@@ -41,18 +41,18 @@ settings never hard-code them.
   SHA-256.
 - **Extra models:**
   - DINOv3 `Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors` (SHA `dcb2e451…8179`, full value
-    in `spikes/30_at18_found_footage/generate_trellis_sofa.py`);
+    in `git show 228533a:spikes/30_at18_found_footage/generate_trellis_sofa.py`);
   - BRIA RMBG `bria-rmbg.onnx` (SHA `5b486f08…9958`), stored at
     `%USERPROFILE%\.rembg\models\bria-rmbg\`.
 - **Runtime:** a separate ComfyUI at `D:\Work\comfyui-trellis`. It has its own `.venv` (Python
   3.11.9, torch 2.8.0+cu128) and is launched by `run_trellis.bat` on port 8189.
 - **Custom nodes:** `ComfyUI-Trellis2` (visualbruno), `ComfyUI-Trellis2-GGUF` (Aero-Ex) and
   `ComfyUI-GGUF` (city96, required but undocumented upstream). Install bugs are recorded in
-  `spikes/16_trellis_assets/TRELLIS_INSTALL_NOTES.md`.
+  `git show 228533a:spikes/16_trellis_assets/TRELLIS_INSTALL_NOTES.md` (digest: spike 16 in `docs/SPIKE_FINDINGS.md`).
 - **The main ComfyUI is unchanged.** It still runs with `--disable-all-custom-nodes`, and TRELLIS
   never enters it.
 
-**Graph** (`spikes/16_trellis_assets/run_trellis.py:28-65`)
+**Graph** (`git show 228533a:spikes/16_trellis_assets/run_trellis.py`, lines 28-65)
 - `Trellis2LoadImageWithTransparency_GGUF`.
 - `Trellis2PreProcessImage_GGUF`: `remove_background=True`, `padding=0`.
 - `Trellis2LoadModel_GGUF`: `modelname="TRELLIS.2-4B"`, `model_format="GGUF Q8_0"`,
@@ -570,7 +570,7 @@ interpreter and torch versions, and the contract records this as a known gap.
   (A1.2), all of that happens inside the runtime directory.
 - **BRIA is staged, not cleaned up in the install.**
   - Stage a verified copy of the BRIA ONNX into `<runtime>/rembg/`.
-  - Set the variable that `spikes/30_at18_found_footage/generate_trellis_sofa.py:362` uses
+  - Set the variable that `generate_trellis_sofa.py:362` (`git show 228533a:spikes/30_at18_found_footage/generate_trellis_sofa.py`) uses
     (`REMBG_HOME`, and `U2NET_HOME` if the installed rembg reads it) so removal uses those bytes.
   - The §4.2 deletion inside the TRELLIS install is **withdrawn**. Nothing outside the managed
     runtime directory is ever deleted.
