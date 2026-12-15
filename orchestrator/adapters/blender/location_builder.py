@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import ntpath
 import os
 import re
@@ -23,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from orchestrator.adapters.worker_supervision import PerJobWorkerControl
 from orchestrator.domain.entities import Asset, GenerationRun, Job, Location
 from orchestrator.jobs.journal import job_record_lock, read_job
-from orchestrator.jobs.lease import process_identity_status
+from orchestrator.jobs.lease import _ProcessLock, process_identity_status
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -43,11 +44,15 @@ from .appcontainer import (
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _STAGING_RELATIVE = re.compile(r"^tmp/location-build-staging/[a-f0-9]{32}$")
 _STAGING_JOURNAL = "tmp/location-build-staging/journal.json"
+_STAGING_DIRECTORY = "tmp/location-build-staging"
 _LOG_TAIL_BYTES = 64 * 1024
 _TERMINAL_MESSAGE_LIMIT = 4096
 _TERMINAL_REPORT_LIMIT = 1024 * 1024
-_STAGING_LOCK_JOB_ID = "_location_staging_sweep_"
+_STAGING_LOCK_RELATIVE = "_work/location_staging.lock"
 _REPARSE_POINT_ATTRIBUTE = 0x400
+_READONLY_ATTRIBUTE = 0x1
+_STAGING_CLEANUP_INITIAL_BACKOFF_SECONDS = 60
+_STAGING_CLEANUP_MAX_BACKOFF_SECONDS = 24 * 60 * 60
 _AUTHOR_REPARSE_POLICY = "Reject the build if the author folder contains any reparse point."
 
 
@@ -131,11 +136,7 @@ class LocationBuildResult:
 
 def recover_location_staging(root: ProjectRoot) -> None:
     """Persist recovered run diagnostics and delete only provably abandoned staging."""
-    entries = _read_staging_journal(root)
-    if not entries:
-        return
-    with _location_staging_lock(root):
-        _sweep_stale_staging(root, lock_held=True)
+    _sweep_stale_staging(root)
 
 
 def _read_staging_journal(root: ProjectRoot) -> list[dict[str, Any]]:
@@ -169,31 +170,45 @@ def _write_staging_journal(root: ProjectRoot, entries: list[dict[str, Any]]) -> 
     )
 
 
-def _sweep_stale_staging(root: ProjectRoot, *, lock_held: bool = False) -> None:
-    """Sweep only entries whose matching job owner is proven dead.
-
-    The same cross-process lock covers staging registration, so a sweep cannot race
-    a runner that is about to create a fresh staging directory.
-    """
-    if not lock_held:
-        with _location_staging_lock(root):
-            return _sweep_stale_staging(root, lock_held=True)
+def _sweep_stale_staging(root: ProjectRoot) -> None:
+    """Recover dead owners and remove their trees without holding the journal lock."""
+    if not _staging_state_exists(root):
+        return
     entries = _read_staging_journal(root)
     if not entries:
         return
-    kept: list[dict[str, Any]] = []
-    for entry in entries:
-        relative = entry["stage_relative"]
-        job_id = entry.get("job_id")
-        run_id = entry.get("run_id")
+    with _location_staging_lock(root):
+        if not _staging_state_exists(root):
+            return
+        entries = [dict(entry) for entry in _read_staging_journal(root)]
+        if not entries:
+            return
+    for snapshot in entries:
+        relative = snapshot["stage_relative"]
+        job_id = snapshot.get("job_id")
+        run_id = snapshot.get("run_id")
         if not isinstance(job_id, str) or not job_id or not isinstance(run_id, str) or not run_id:
-            kept.append(entry)
             continue
         try:
             with job_record_lock(root, job_id):
+                with _location_staging_lock(root):
+                    current_entries = _read_staging_journal(root)
+                    matching = [
+                        entry for entry in current_entries
+                        if entry.get("stage_relative") == relative
+                    ]
+                    if not matching:
+                        continue
+                    if len(matching) != 1:
+                        raise ValueError("Location staging journal contains a duplicate staging path")
+                    entry = dict(matching[0])
+                    if (entry.get("job_id"), entry.get("run_id")) != (job_id, run_id):
+                        raise ValueError("Location staging identity changed during recovery")
+                    if not _staging_cleanup_retry_due(entry, time.time()):
+                        continue
+
                 raw_job = read_job(root, job_id)
                 if raw_job is None:
-                    kept.append(entry)
                     continue
                 job = Job.model_validate(raw_job)
                 if (
@@ -203,28 +218,48 @@ def _sweep_stale_staging(root: ProjectRoot, *, lock_held: bool = False) -> None:
                     or job.target_id != entry.get("location_id")
                     or not _staging_request_matches(root, job_id, entry)
                 ):
-                    kept.append(entry)
                     continue
                 owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
-                # An owner must be proven dead. In particular, alive self-owned jobs,
-                # untracked jobs, absent identities and ambiguous identities remain.
+                # An owner must be proven dead. Alive, untracked and ambiguous identities remain.
                 if owner_state != "dead":
-                    kept.append(entry)
                     continue
+
+                # Persist the next retry before touching the tree. If this process exits
+                # during a partial delete, another build will still observe the backoff.
+                _schedule_staging_cleanup_retry(entry, time.time())
+                _merge_staging_cleanup_result(root, entry, keep_entry=True)
                 target = _staging_entry_path(root, relative)
                 _persist_recovered_location_run(root, job, entry, target)
+                recovered_run = ProjectStore(root).load(GenerationRun, run_id)
                 cleanup_report_error: str | None = None
+                try:
+                    _remove_unreceipted_cleanup_reports(root, run_id, set(recovered_run.output_paths))
+                except Exception as prune_exc:  # noqa: BLE001 - pruning is advisory housekeeping.
+                    cleanup_report_error = _combine_staging_cleanup_report_errors(None, prune_exc)
                 removal_failed = False
                 prior_cleanup_error = entry.get("staging_cleanup_error")
                 if isinstance(prior_cleanup_error, str):
                     try:
-                        _record_staging_cleanup_failure(root, job, prior_cleanup_error)
+                        prior_paths = entry.get("staging_cleanup_undeletable_paths")
+                        _record_staging_cleanup_failure(
+                            root,
+                            job,
+                            prior_cleanup_error,
+                            prior_paths if isinstance(prior_paths, list) else None,
+                            failure_kind=(
+                                entry.get("staging_cleanup_failure_kind")
+                                if isinstance(entry.get("staging_cleanup_failure_kind"), str)
+                                else None
+                            ),
+                        )
                     except Exception as report_exc:
-                        cleanup_report_error = _bounded(
-                            f"{type(report_exc).__name__}: {report_exc}", 4096,
+                        cleanup_report_error = _combine_staging_cleanup_report_errors(
+                            cleanup_report_error, report_exc,
                         )
                     else:
                         entry.pop("staging_cleanup_error", None)
+                        entry.pop("staging_cleanup_failure_kind", None)
+                        entry.pop("staging_cleanup_undeletable_paths", None)
                         entry.pop("staging_cleanup_report_error", None)
                 try:
                     if _is_reparse_point(target) or target.exists():
@@ -234,27 +269,42 @@ def _sweep_stale_staging(root: ProjectRoot, *, lock_held: bool = False) -> None:
                     cleanup_error = _bounded(
                         f"{type(cleanup_exc).__name__}: {cleanup_exc}", 4096,
                     )
+                    undeletable_paths = getattr(cleanup_exc, "undeletable_paths", None)
                     try:
-                        _record_staging_cleanup_failure(root, job, cleanup_error)
+                        _record_staging_cleanup_failure(
+                            root,
+                            job,
+                            cleanup_error,
+                            undeletable_paths if isinstance(undeletable_paths, tuple) else None,
+                            failure_kind=type(cleanup_exc).__name__,
+                        )
                     except Exception as report_exc:
                         entry["staging_cleanup_error"] = cleanup_error
-                        cleanup_report_error = _bounded(
-                            f"{type(report_exc).__name__}: {report_exc}", 4096,
+                        entry["staging_cleanup_failure_kind"] = type(cleanup_exc).__name__
+                        if isinstance(undeletable_paths, tuple):
+                            entry["staging_cleanup_undeletable_paths"] = list(undeletable_paths)
+                        else:
+                            entry.pop("staging_cleanup_undeletable_paths", None)
+                        cleanup_report_error = _combine_staging_cleanup_report_errors(
+                            cleanup_report_error, report_exc,
                         )
                     else:
                         entry.pop("staging_cleanup_error", None)
+                        entry.pop("staging_cleanup_failure_kind", None)
+                        entry.pop("staging_cleanup_undeletable_paths", None)
                         entry.pop("staging_cleanup_report_error", None)
-                        cleanup_report_error = None
-                if removal_failed or cleanup_report_error is not None:
+
+                keep_entry = removal_failed or cleanup_report_error is not None
+                if entry.get("staging_cleanup_error") is not None:
+                    # Preserve the report-repair marker even if tree removal succeeded.
+                    keep_entry = True
+                if keep_entry:
                     if cleanup_report_error is None:
                         entry.pop("staging_cleanup_report_error", None)
                     else:
                         entry["staging_cleanup_report_error"] = cleanup_report_error
-                    kept.append(entry)
-                elif entry.get("staging_cleanup_error") is not None:
-                    # The report update itself failed. Keep the retry marker even if
-                    # removal succeeded so a later sweep can repair the report hash.
-                    kept.append(entry)
+                    _schedule_staging_cleanup_retry(entry, time.time(), increment=False)
+                _merge_staging_cleanup_result(root, entry, keep_entry=keep_entry)
         except JobError:
             raise
         except (OSError, ValueError) as exc:
@@ -264,7 +314,96 @@ def _sweep_stale_staging(root: ProjectRoot, *, lock_held: bool = False) -> None:
                 cause=exc,
             ) from exc
         # NVIDIA OptiX/CUDA caches live outside this journal and are deliberately retained.
-    _write_staging_journal(root, kept)
+
+
+def _merge_staging_cleanup_result(
+    root: ProjectRoot,
+    entry: dict[str, Any],
+    *,
+    keep_entry: bool,
+) -> None:
+    """Merge one cleanup result without overwriting concurrent journal registrations."""
+    retry_fields = (
+        "staging_cleanup_error",
+        "staging_cleanup_failure_kind",
+        "staging_cleanup_undeletable_paths",
+        "staging_cleanup_report_error",
+        "staging_cleanup_retry_attempts",
+        "staging_cleanup_next_attempt_at",
+    )
+    with _location_staging_lock(root):
+        entries = _read_staging_journal(root)
+        matches = [
+            index for index, existing in enumerate(entries)
+            if existing.get("stage_relative") == entry.get("stage_relative")
+        ]
+        if not matches:
+            return
+        if len(matches) != 1:
+            raise ValueError("Location staging journal contains a duplicate staging path")
+        index = matches[0]
+        existing = entries[index]
+        if (existing.get("job_id"), existing.get("run_id")) != (
+            entry.get("job_id"), entry.get("run_id"),
+        ):
+            raise ValueError("Location staging identity changed before its cleanup result was saved")
+        if keep_entry:
+            for name in retry_fields:
+                if name in entry:
+                    existing[name] = entry[name]
+                else:
+                    existing.pop(name, None)
+        else:
+            entries.pop(index)
+        _write_staging_journal(root, entries)
+
+
+def _combine_staging_cleanup_report_errors(
+    previous: str | None,
+    error: BaseException,
+) -> str:
+    kind = type(error).__name__
+    prefix = f"{kind}: "
+    latest = prefix + _bounded(str(error), max(0, 4096 - len(prefix)))
+    if not previous:
+        return latest
+    combined = f"{previous}; {latest}"
+    if len(combined) <= 4096:
+        return combined
+    return f"{previous[:2030]}...[truncated]...{latest[-2048:]}"
+
+
+def _cleanup_failure_kind_from_error(error: str) -> str | None:
+    kind, separator, _message = error.partition(": ")
+    return kind if separator and kind else None
+
+
+def _staging_cleanup_retry_due(entry: dict[str, Any], now: float) -> bool:
+    next_attempt = entry.get("staging_cleanup_next_attempt_at")
+    if type(next_attempt) not in (int, float):
+        return True
+    try:
+        return not math.isfinite(next_attempt) or next_attempt <= now
+    except OverflowError:
+        return True
+
+
+def _schedule_staging_cleanup_retry(
+    entry: dict[str, Any],
+    now: float,
+    *,
+    increment: bool = True,
+) -> None:
+    attempts = entry.get("staging_cleanup_retry_attempts", 0)
+    if type(attempts) is not int or attempts < 0:
+        attempts = 0
+    attempts = min(attempts + 1, 2**31 - 1) if increment else max(attempts, 1)
+    delay = min(
+        _STAGING_CLEANUP_INITIAL_BACKOFF_SECONDS * 2 ** min(attempts - 1, 31),
+        _STAGING_CLEANUP_MAX_BACKOFF_SECONDS,
+    )
+    entry["staging_cleanup_retry_attempts"] = attempts
+    entry["staging_cleanup_next_attempt_at"] = now + delay
 
 
 def _register_staging(root: ProjectRoot, entry: dict[str, Any], *, lock_held: bool = False) -> str:
@@ -281,8 +420,9 @@ def _register_staging(root: ProjectRoot, entry: dict[str, Any], *, lock_held: bo
 
 @contextmanager
 def _location_staging_lock(root: ProjectRoot) -> Iterator[None]:
-    """Cross-process lock shared by sweeps and staging-directory creation."""
-    with job_record_lock(root, _STAGING_LOCK_JOB_ID):
+    """Brief cross-process lock for staging journal reads, writes and registrations."""
+    root.make_dir("_work")
+    with _ProcessLock(root.resolve(_STAGING_LOCK_RELATIVE)):
         yield
 
 
@@ -477,10 +617,11 @@ def _record_staging_cleanup_failure(
     root: ProjectRoot,
     job: Job,
     cleanup_error: str,
+    undeletable_paths: list[str] | tuple[str, ...] | None = None,
+    *,
+    failure_kind: str | None = None,
 ) -> None:
-    """Add cleanup diagnostics to the recovered report and refresh its receipt hash."""
-    report_relative = f"generations/{job.run_id}/report.json"
-    report_path = _project_path_no_reparse(root, report_relative)
+    """Record changed cleanup diagnostics without changing the build report receipt."""
     store = ProjectStore(root)
     with store.command():
         generation, token = store.load_with_version(GenerationRun, job.run_id)
@@ -490,43 +631,172 @@ def _record_staging_cleanup_failure(
             or generation.run_id != job.run_id
         ):
             raise ValueError("recovered GenerationRun identity does not match the staging cleanup")
-        old_report_text = report_path.read_text(encoding="utf-8")
-        report = _read_diagnostic_json(root, report_relative)
-        if report is None:
+        settings = dict(generation.settings)
+        build_report_relative = settings.get("report_path")
+        cleanup_report_relative = settings.get("cleanup_report_path")
+        legacy_build_relative = settings.get("original_report_path")
+        if "original_report_path" in settings:
+            if isinstance(legacy_build_relative, str):
+                if cleanup_report_relative is None and build_report_relative != legacy_build_relative:
+                    # Earlier cleanup receipts stored the cleanup report in report_path.
+                    cleanup_report_relative = build_report_relative
+                build_report_relative = legacy_build_relative
+            else:
+                build_report_relative = None
+        elif "report_path" not in settings:
+            build_report_relative = f"generations/{job.run_id}/report.json"
+        if (
+            not isinstance(build_report_relative, str)
+            or build_report_relative not in generation.output_paths
+            or build_report_relative not in generation.output_hashes
+        ):
+            raise ValueError("recovered Location run does not receipt its declared build report")
+        if cleanup_report_relative == build_report_relative:
+            raise ValueError("recovered Location build and cleanup report paths must be distinct")
+        for relative in (build_report_relative, cleanup_report_relative):
+            if relative is None:
+                continue
+            if not isinstance(relative, str) or relative not in generation.output_paths:
+                raise ValueError("recovered Location cleanup report is not declared by its GenerationRun receipt")
+            expected_hash = generation.output_hashes.get(relative)
+            if expected_hash is None:
+                raise ValueError("recovered Location report is not covered by its GenerationRun receipt")
+            artifact_path = _project_path_no_reparse(root, relative)
+            artifact_info = artifact_path.lstat()
+            if not stat.S_ISREG(artifact_info.st_mode) or artifact_info.st_nlink != 1:
+                raise ValueError("recovered Location report is not a regular single-link file")
+            artifact_bytes = root.read_bytes(relative)
+            if hashlib.sha256(artifact_bytes).hexdigest() != expected_hash:
+                raise ValueError("recovered Location report does not match its GenerationRun receipt")
+
+        report_relative = cleanup_report_relative or build_report_relative
+        old_report_bytes = root.read_bytes(report_relative)
+        try:
+            report = json.loads(old_report_bytes.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError("recovered Location report is not valid UTF-8 JSON") from exc
+        if not isinstance(report, dict):
             raise ValueError("recovered Location report is unavailable for staging cleanup diagnostics")
+
+        cleanup_directory = f"generations/{job.run_id}/cleanup-reports"
+        cleanup_prefix = f"{cleanup_directory}/"
+        canonical_paths = sorted(set(undeletable_paths or []))
+        outcome_digest = hashlib.sha256(
+            json.dumps(canonical_paths, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        bounded_error = _bounded(cleanup_error, 4096)
+        failure_kind = failure_kind or _cleanup_failure_kind_from_error(cleanup_error)
+        prior_error = report.get("staging_cleanup_error")
+        prior_kind = report.get("staging_cleanup_failure_kind")
+        if not isinstance(prior_kind, str):
+            prior_kind = _cleanup_failure_kind_from_error(
+                prior_error if isinstance(prior_error, str) else "",
+            )
+        prior_paths = report.get("staging_cleanup_undeletable_paths", [])
+        if isinstance(prior_paths, list) and all(isinstance(path, str) for path in prior_paths):
+            prior_count = report.get("staging_cleanup_undeletable_count", len(prior_paths))
+            prior_digest = report.get("staging_cleanup_undeletable_sha256")
+            if not isinstance(prior_digest, str):
+                prior_digest = hashlib.sha256(
+                    json.dumps(prior_paths, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+        else:
+            prior_count = None
+            prior_digest = None
+        if (
+            prior_error == bounded_error
+            and prior_kind == failure_kind
+            and prior_paths == canonical_paths[:200]
+            and prior_count == len(canonical_paths)
+            and prior_digest == outcome_digest
+        ):
+            _remove_unreceipted_cleanup_reports(root, job.run_id, set(generation.output_paths))
+            return
+
+        _remove_unreceipted_cleanup_reports(root, job.run_id, set(generation.output_paths))
         attempts = report.get("staging_cleanup_attempts", 0)
         if type(attempts) is not int or attempts < 0:
             attempts = 0
-        report["staging_cleanup_error"] = _bounded(cleanup_error, 4096)
+        report["staging_cleanup_failure_kind"] = failure_kind
+        report["staging_cleanup_error"] = bounded_error
         report["staging_cleanup_attempts"] = attempts + 1
+        report["staging_cleanup_undeletable_paths"] = canonical_paths[:200]
+        report["staging_cleanup_undeletable_count"] = len(canonical_paths)
+        report["staging_cleanup_undeletable_sha256"] = outcome_digest
         report_text = json.dumps(
             _bounded_location_report(report), ensure_ascii=False, sort_keys=True,
             indent=2, allow_nan=False,
         ) + "\n"
-        try:
-            root.write_text(report_relative, report_text)
-            hashes = dict(generation.output_hashes)
-            output_paths = list(generation.output_paths)
-            if report_relative not in output_paths:
-                output_paths.append(report_relative)
-            hashes[report_relative] = _sha256(root.resolve(report_relative))
-            updated = GenerationRun.model_validate(generation.model_copy(update={
-                "output_paths": output_paths,
-                "output_hashes": hashes,
-            }).model_dump(mode="python"))
-            store.save(updated, expected_version=token)
-        except Exception as update_exc:
-            # Keep the existing receipt and report in sync if the metadata update is
-            # rejected; a subsequent sweep can retry the cleanup diagnostic update.
-            try:
-                root.write_text(report_relative, old_report_text)
-            except Exception as rollback_exc:
-                raise OSError(
-                    "could not update the recovered GenerationRun cleanup report or restore its prior report: "
-                    f"{type(update_exc).__name__}: {update_exc}; "
-                    f"{type(rollback_exc).__name__}: {rollback_exc}"
-                ) from update_exc
-            raise
+        update_id = uuid.uuid4().hex
+        new_report_relative = f"{cleanup_directory}/{update_id}/cleanup_report.json"
+        root.make_dir(f"{cleanup_directory}/{update_id}")
+        root.write_text(new_report_relative, report_text)
+
+        output_paths = [
+            path for path in generation.output_paths
+            if path == build_report_relative
+            or not path.replace("\\", "/").startswith(cleanup_prefix)
+        ]
+        if build_report_relative not in output_paths:
+            output_paths.append(build_report_relative)
+        output_paths.append(new_report_relative)
+        hashes = {
+            path: digest for path, digest in generation.output_hashes.items()
+            if path == build_report_relative
+            or not path.replace("\\", "/").startswith(cleanup_prefix)
+        }
+        hashes[new_report_relative] = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+        settings["report_path"] = build_report_relative
+        settings.pop("original_report_path", None)
+        settings["cleanup_report_path"] = new_report_relative
+        updated = GenerationRun.model_validate(generation.model_copy(update={
+            "settings": settings,
+            "output_paths": output_paths,
+            "output_hashes": hashes,
+        }).model_dump(mode="python"))
+        store.save(updated, expected_version=token)
+        _remove_unreceipted_cleanup_reports(root, job.run_id, set(updated.output_paths))
+
+
+def _remove_unreceipted_cleanup_reports(
+    root: ProjectRoot,
+    run_id: str,
+    receipted_paths: set[str],
+) -> None:
+    """Remove only unreceipted files and directories in a run's cleanup-report area."""
+    relative = f"generations/{run_id}/cleanup-reports"
+    directory = _project_path_no_reparse(root, relative)
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or _is_reparse_point(directory):
+        raise ValueError("Location cleanup-report directory is not a real directory")
+
+    def prune(parent: Path, parent_relative: str) -> None:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                child_relative = f"{parent_relative}/{entry.name}"
+                child_info = entry.stat(follow_symlinks=False)
+                attributes = getattr(child_info, "st_file_attributes", 0)
+                is_reparse = (
+                    stat.S_ISLNK(child_info.st_mode)
+                    or bool(attributes & _REPARSE_POINT_ATTRIBUTE)
+                    or bool(getattr(child_info, "st_reparse_tag", 0))
+                )
+                is_directory = stat.S_ISDIR(child_info.st_mode) or bool(attributes & 0x10)
+                if child_relative in receipted_paths:
+                    continue
+                if is_directory and not is_reparse and any(
+                    path.replace("\\", "/").startswith(f"{child_relative}/")
+                    for path in receipted_paths
+                ):
+                    prune(child, child_relative)
+                else:
+                    _safe_remove_tree(child)
+
+    prune(directory, relative)
 
 
 def recover_location_run_from_durable_artifacts(
@@ -755,14 +1025,121 @@ def _find_reparse_points(root: Path, *, limit: int = 256) -> list[Path]:
     return found
 
 
+class _StagingTreeRemovalError(OSError):
+    def __init__(self, message: str, undeletable_paths: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.undeletable_paths = undeletable_paths
+
+
 def _safe_remove_tree(path: Path) -> None:
-    """Delete a tree without traversing symlinks, junctions, or other reparse points."""
+    """Delete without following reparse points, continuing after individual failures."""
     pending = [(path, False)]
+    failures: list[str] = []
+    failure_paths: set[str] = set()
+    failure_count = 0
+
+    def record_failure(failed_path: Path, exc: OSError) -> None:
+        nonlocal failure_count
+        failure_count += 1
+        try:
+            failure_paths.add(failed_path.relative_to(path).as_posix())
+        except ValueError:
+            failure_paths.add(failed_path.name)
+        if len(failures) < 16:
+            failures.append(f"{failed_path}: {type(exc).__name__}: {exc}")
+
+    def unlink_direct(current: Path) -> None:
+        try:
+            os.unlink(current)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            record_failure(current, exc)
+
+    def remove_file(current: Path, info: os.stat_result, is_reparse: bool) -> None:
+        try:
+            os.unlink(current)
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if is_reparse or not stat.S_ISREG(info.st_mode):
+                record_failure(current, exc)
+                return
+            try:
+                current_info = current.lstat()
+            except FileNotFoundError:
+                return
+            except OSError as recheck_exc:
+                record_failure(current, recheck_exc)
+                return
+            current_attributes = getattr(current_info, "st_file_attributes", 0)
+            current_is_reparse = (
+                stat.S_ISLNK(current_info.st_mode)
+                or bool(current_attributes & _REPARSE_POINT_ATTRIBUTE)
+                or bool(getattr(current_info, "st_reparse_tag", 0))
+            )
+            if current_is_reparse or not stat.S_ISREG(current_info.st_mode):
+                record_failure(current, exc)
+                return
+            if current_info.st_nlink != 1:
+                # Unlinking a hard link removes only this staging name. Never chmod its target.
+                unlink_direct(current)
+                return
+            if not (current_attributes & _READONLY_ATTRIBUTE):
+                record_failure(current, exc)
+                return
+
+            # Recheck no-follow metadata immediately before chmod; the entry may have changed
+            # since the first lstat or the permission failure.
+            try:
+                chmod_info = current.lstat()
+            except FileNotFoundError:
+                return
+            except OSError as recheck_exc:
+                record_failure(current, recheck_exc)
+                return
+            chmod_attributes = getattr(chmod_info, "st_file_attributes", 0)
+            chmod_is_reparse = (
+                stat.S_ISLNK(chmod_info.st_mode)
+                or bool(chmod_attributes & _REPARSE_POINT_ATTRIBUTE)
+                or bool(getattr(chmod_info, "st_reparse_tag", 0))
+            )
+            if chmod_is_reparse or not stat.S_ISREG(chmod_info.st_mode):
+                record_failure(current, exc)
+                return
+            if chmod_info.st_nlink != 1:
+                unlink_direct(current)
+                return
+            if not (chmod_attributes & _READONLY_ATTRIBUTE):
+                record_failure(current, exc)
+                return
+            try:
+                # Only a regular, non-reparse, single-link file can have its read-only bit cleared.
+                os.chmod(current, stat.S_IWRITE)
+                os.unlink(current)
+            except FileNotFoundError:
+                return
+            except OSError as retry_exc:
+                record_failure(current, retry_exc)
+        except OSError as exc:
+            record_failure(current, exc)
+
     while pending:
         current, visited = pending.pop()
+        if visited:
+            try:
+                os.rmdir(current)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                record_failure(current, exc)
+            continue
         try:
             info = current.lstat()
         except FileNotFoundError:
+            continue
+        except OSError as exc:
+            record_failure(current, exc)
             continue
         attributes = getattr(info, "st_file_attributes", 0)
         is_reparse = (
@@ -773,17 +1150,35 @@ def _safe_remove_tree(path: Path) -> None:
         is_directory = stat.S_ISDIR(info.st_mode) or bool(attributes & 0x10)
         if is_reparse:
             if is_directory:
-                os.rmdir(current)
+                try:
+                    os.rmdir(current)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    record_failure(current, exc)
             else:
-                os.unlink(current)
-        elif is_directory and not visited:
-            pending.append((current, True))
-            with os.scandir(current) as entries:
-                pending.extend((Path(entry.path), False) for entry in entries)
+                remove_file(current, info, is_reparse=True)
         elif is_directory:
-            os.rmdir(current)
+            pending.append((current, True))
+            children: list[Path] = []
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        children.append(Path(entry.path))
+            except OSError as exc:
+                record_failure(current, exc)
+            pending.extend((child, False) for child in reversed(children))
         else:
-            os.unlink(current)
+            remove_file(current, info, is_reparse=False)
+
+    if failure_count:
+        details = "; ".join(failures)
+        if failure_count > len(failures):
+            details += f"; {failure_count - len(failures)} additional removal failure(s)"
+        raise _StagingTreeRemovalError(
+            _bounded(f"could not fully remove {path}: {details}", 4096),
+            tuple(sorted(failure_paths)),
+        )
 
 
 def _copy_author_structure_blend(
@@ -918,11 +1313,6 @@ def _open_regular_file_no_follow(path: Path, allowed_root: Path) -> BinaryIO:
         raise
 
 
-def _remove_staging_record(root: ProjectRoot, relative: str) -> None:
-    entries = [entry for entry in _read_staging_journal(root) if entry["stage_relative"] != relative]
-    _write_staging_journal(root, entries)
-
-
 class LocationBuildAdapter:
     """Run the agent author stage and trusted inspection in separate AppContainer processes."""
 
@@ -1024,8 +1414,8 @@ class LocationBuildAdapter:
 
             identity = ensure_appcontainer_profile(self.settings.location_sandbox.profile_name)
             cache_path = prepare_profile_caches(self.settings.location_sandbox.profile_name)
+            _sweep_stale_staging(self.root)
             with _location_staging_lock(self.root):
-                _sweep_stale_staging(self.root, lock_held=True)
                 stage_rel = _register_staging(self.root, {
                     "job_id": job.job_id,
                     "run_id": request.run_id,
@@ -1649,10 +2039,36 @@ def cleanup_location_staging_after_receipt(
     *,
     job_id: str,
     run_id: str,
+    job_lock_held: bool = False,
 ) -> None:
-    """Delete this job's contained staging tree after its GenerationRun is durable."""
-    if not isinstance(job_id, str) or not job_id or not isinstance(run_id, str) or not _SAFE_ID.fullmatch(run_id):
+    """Delete this job's contained staging tree after its GenerationRun is durable.
+
+    The caller may pass ``job_lock_held=True`` when it already owns the per-job lock.
+    Journal changes take the staging lock briefly, while tree deletion holds only the
+    per-job lock.
+    """
+    if (
+        not isinstance(job_id, str) or not _SAFE_ID.fullmatch(job_id)
+        or not isinstance(run_id, str) or not _SAFE_ID.fullmatch(run_id)
+    ):
         raise ValueError("Location staging cleanup requires a valid job and run identity")
+    if type(job_lock_held) is not bool:
+        raise ValueError("Location staging cleanup job_lock_held must be a bool")
+    if job_lock_held:
+        _cleanup_location_staging_after_receipt_locked(root, relative, job_id=job_id, run_id=run_id)
+        return
+    with job_record_lock(root, job_id):
+        _cleanup_location_staging_after_receipt_locked(root, relative, job_id=job_id, run_id=run_id)
+
+
+def _cleanup_location_staging_after_receipt_locked(
+    root: ProjectRoot,
+    relative: str,
+    *,
+    job_id: str,
+    run_id: str,
+) -> None:
+    """Perform terminal cleanup while the matching per-job lock is held."""
     with _location_staging_lock(root):
         entries = _read_staging_journal(root)
         matching = [entry for entry in entries if entry.get("stage_relative") == relative]
@@ -1666,15 +2082,50 @@ def cleanup_location_staging_after_receipt(
             or matching[0].get("run_id") != run_id
         ):
             raise ValueError("Location staging journal identity does not match its terminal receipt")
+        _schedule_staging_cleanup_retry(matching[0], time.time())
+        _write_staging_journal(root, entries)
+        entry = dict(matching[0])
+    try:
+        _safe_remove_tree(target)
+    except OSError as exc:
+        entry["staging_cleanup_error"] = _bounded(f"{type(exc).__name__}: {exc}", 4096)
+        entry["staging_cleanup_failure_kind"] = type(exc).__name__
+        undeletable_paths = getattr(exc, "undeletable_paths", None)
+        if isinstance(undeletable_paths, tuple):
+            entry["staging_cleanup_undeletable_paths"] = list(undeletable_paths)
+        else:
+            entry.pop("staging_cleanup_undeletable_paths", None)
+        _schedule_staging_cleanup_retry(entry, time.time(), increment=False)
         try:
-            _safe_remove_tree(target)
-            _remove_staging_record(root, relative)
-        except OSError as exc:
+            _merge_staging_cleanup_result(root, entry, keep_entry=True)
+        except (OSError, ValueError) as journal_exc:
             raise JobError(
                 JobErrorKind.WORKER_UNREACHABLE,
-                f"could not safely remove Location staging directory {relative}: {exc}",
-                cause=exc,
+                f"could not persist the retry state for Location staging {relative}: {journal_exc}; "
+                f"cleanup error: {exc}",
+                cause=journal_exc,
             ) from exc
+        raise JobError(
+            JobErrorKind.WORKER_UNREACHABLE,
+            f"could not safely remove Location staging directory {relative}: {exc}",
+            cause=exc,
+        ) from exc
+    try:
+        _merge_staging_cleanup_result(root, entry, keep_entry=False)
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.WORKER_UNREACHABLE,
+            f"Location staging directory {relative} was removed but its journal entry remains: {exc}",
+            cause=exc,
+        ) from exc
+
+
+def _staging_state_exists(root: ProjectRoot) -> bool:
+    """Check staging paths without creating the job-record lock as a side effect."""
+    return (
+        root.resolve(_STAGING_JOURNAL).exists()
+        or root.resolve(_STAGING_DIRECTORY).exists()
+    )
 
 
 def _read_tail(path: Path) -> str:
@@ -1722,7 +2173,9 @@ def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
         "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
         "recovered_log_sections", "author_folder_reparse_policy",
             "author_folder_reparse_found", "recovery_diagnostic_note",
-            "staging_cleanup_error", "staging_cleanup_attempts",
+            "staging_cleanup_failure_kind", "staging_cleanup_error", "staging_cleanup_attempts",
+            "staging_cleanup_undeletable_paths", "staging_cleanup_undeletable_count",
+            "staging_cleanup_undeletable_sha256",
         ) if key in report
     }
     for key in ("rejections", "objects", "lights", "materials", "previews"):
@@ -1748,7 +2201,9 @@ def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
                 "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
                 "recovered_log_sections", "author_folder_reparse_policy",
                 "author_folder_reparse_found", "recovery_diagnostic_note",
-                "staging_cleanup_error", "staging_cleanup_attempts",
+                "staging_cleanup_failure_kind", "staging_cleanup_error", "staging_cleanup_attempts",
+                "staging_cleanup_undeletable_paths", "staging_cleanup_undeletable_count",
+                "staging_cleanup_undeletable_sha256",
             ) if key in compact
         }
         minimal["input_hashes"] = dict(list(report.get("input_hashes", {}).items())[:32])

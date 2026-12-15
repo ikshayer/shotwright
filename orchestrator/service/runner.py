@@ -2309,14 +2309,60 @@ def get_location_build_report(
             f"Location build run {run_id!r} has no output hash receipt",
             run_id=run_id,
         )
-    if set(generation.output_paths) != set(generation.output_hashes):
+    root = store._root
+    settings = generation.settings
+    report_path = settings.get("report_path")
+    legacy_build_path = settings.get("original_report_path")
+    cleanup_report_path = settings.get("cleanup_report_path")
+    if "original_report_path" in settings:
+        if isinstance(legacy_build_path, str):
+            if cleanup_report_path is None and report_path != legacy_build_path:
+                # Rounds 10–11 used report_path for the current cleanup report. Recover
+                # that role explicitly when reading an existing receipt.
+                cleanup_report_path = report_path
+            report_path = legacy_build_path
+        else:
+            report_path = None
+    elif "report_path" not in settings:
+        report_path = f"generations/{run_id}/report.json"
+    cleanup_prefix = f"generations/{run_id}/cleanup-reports/".casefold()
+
+    def is_cleanup_report_path(path: str) -> bool:
+        normalized = path.replace("\\", "/")
+        return (
+            normalized.casefold().startswith(cleanup_prefix)
+            or (isinstance(cleanup_report_path, str) and path == cleanup_report_path)
+        )
+
+    mismatched_paths = set(generation.output_paths) ^ set(generation.output_hashes)
+    if any(not is_cleanup_report_path(path) for path in mismatched_paths):
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
             f"Location build run {run_id!r} does not hash every declared output",
             run_id=run_id,
         )
-    root = store._root
+    if (
+        not isinstance(report_path, str)
+        or report_path not in generation.output_hashes
+        or report_path not in generation.output_paths
+    ):
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build run {run_id!r} does not declare its build report",
+            run_id=run_id,
+        )
+    # Cleanup reports are advisory and can be replaced while a reader is using an
+    # older receipt. Keep their availability out of the strict artifact checks.
     for relative, expected in generation.output_hashes.items():
+        normalized_relative = relative.replace("\\", "/")
+        if relative != report_path and (
+            normalized_relative.casefold().startswith(cleanup_prefix)
+            or (
+                isinstance(cleanup_report_path, str)
+                and relative == cleanup_report_path
+            )
+        ):
+            continue
         try:
             artifact = root.resolve(relative)
         except Exception as exc:
@@ -2332,18 +2378,6 @@ def get_location_build_report(
                 f"Location build output failed hash verification: {relative}",
                 run_id=run_id,
             )
-    report_path = generation.settings.get("report_path")
-    if not isinstance(report_path, str) or report_path not in generation.output_hashes:
-        report_path = next(
-            (item for item in generation.output_paths if item.endswith("report.json")),
-            None,
-        )
-    if not isinstance(report_path, str):
-        raise JobError(
-            JobErrorKind.CORRUPT_ARTIFACT,
-            f"Location build run {run_id!r} does not declare a report.json output",
-            run_id=run_id,
-        )
     try:
         report = json.loads(root.read_text(report_path, encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -2359,6 +2393,86 @@ def get_location_build_report(
             f"Location build report for run {run_id!r} is not a JSON object",
             run_id=run_id,
         )
+    if cleanup_report_path is not None:
+        def read_cleanup_report(
+            receipt: GenerationRun,
+            candidate_path: object,
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            if (
+                not isinstance(candidate_path, str)
+                or candidate_path == report_path
+                or candidate_path not in receipt.output_paths
+            ):
+                return None, "cleanup report is not declared by the receipt"
+            expected_hash = receipt.output_hashes.get(candidate_path)
+            if not isinstance(expected_hash, str):
+                return None, "cleanup report has no output hash receipt"
+            try:
+                artifact_bytes = root.read_bytes(candidate_path)
+                actual_hash = hashlib.sha256(artifact_bytes).hexdigest()
+                if actual_hash != expected_hash:
+                    return None, "cleanup report no longer matches its output receipt"
+                cleanup_report = json.loads(artifact_bytes.decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - cleanup diagnostics are advisory.
+                return None, f"{type(exc).__name__}: {exc}"
+            if not isinstance(cleanup_report, dict):
+                return None, "cleanup report is not a JSON object"
+            return {
+                "path": candidate_path,
+                "sha256": expected_hash,
+                "available": True,
+                **{
+                    key: value for key, value in cleanup_report.items()
+                    if key.startswith("staging_cleanup_")
+                },
+            }, None
+
+        cleanup_info, cleanup_unavailable_reason = read_cleanup_report(
+            generation, cleanup_report_path,
+        )
+        if cleanup_info is None:
+            # The receipt may have advanced after this request loaded it. Re-read once
+            # to use the current cleanup report if one is available.
+            try:
+                current_generation = store.load(GenerationRun, run_id)
+            except Exception as exc:  # noqa: BLE001 - report cleanup is optional.
+                current_generation = None
+                cleanup_unavailable_reason = f"{type(exc).__name__}: {exc}"
+            if (
+                current_generation is not None
+                and current_generation.target_kind == "location"
+                and current_generation.target_id == location_id
+                and current_generation.run_id == run_id
+            ):
+                current_settings = current_generation.settings
+                current_cleanup_path = current_settings.get("cleanup_report_path")
+                if "original_report_path" in current_settings:
+                    current_build_path = current_settings.get("original_report_path")
+                    current_report_path = current_settings.get("report_path")
+                    if isinstance(current_build_path, str):
+                        if current_cleanup_path is None and current_report_path != current_build_path:
+                            current_cleanup_path = current_report_path
+                cleanup_info, cleanup_unavailable_reason = read_cleanup_report(
+                    current_generation, current_cleanup_path,
+                )
+            else:
+                cleanup_info = None
+        if cleanup_info is None:
+            report["cleanup_report"] = {
+                "available": False,
+                "diagnostics_available": False,
+                "reason": cleanup_unavailable_reason or "cleanup report is unavailable",
+            }
+            report["staging_cleanup_diagnostics_available"] = False
+        else:
+            cleanup_diagnostics = {
+                key: value for key, value in cleanup_info.items()
+                if key.startswith("staging_cleanup_")
+            }
+            report["cleanup_report"] = cleanup_info | {"diagnostics_available": True}
+            report["staging_cleanup_diagnostics_available"] = True
+            # Preserve the original flat diagnostics fields for existing API clients.
+            report.update(cleanup_diagnostics)
     if generation.log_path is not None:
         if generation.log_path not in generation.output_hashes:
             raise JobError(

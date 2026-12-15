@@ -344,16 +344,23 @@ def _verified_generation_output(store: ProjectStore, run: GenerationRun, path: s
 
 
 def _location_build_report(store: ProjectStore, run: GenerationRun) -> dict[str, Any]:
-    candidates = [
-        path for path in run.output_paths
-        if path.replace("\\", "/").rsplit("/", 1)[-1] in {"report.json", "build_report.json"}
-    ]
-    if len(candidates) != 1:
+    settings = run.settings
+    path = settings.get("report_path")
+    legacy_build_path = settings.get("original_report_path")
+    if "original_report_path" in settings:
+        if isinstance(legacy_build_path, str):
+            # Earlier cleanup receipts repointed report_path at their diagnostics report.
+            # original_report_path is the explicit role marker for those receipts.
+            path = legacy_build_path
+        else:
+            path = None
+    elif "report_path" not in settings:
+        path = f"generations/{run.run_id}/report.json"
+    if not isinstance(path, str) or path not in run.output_paths:
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
-            f"Location build GenerationRun {run.run_id!r} must receipt exactly one build report",
+            f"Location build GenerationRun {run.run_id!r} does not receipt its declared build report",
         )
-    path = candidates[0]
     try:
         report = json.loads(_verified_generation_output(store, run, path).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

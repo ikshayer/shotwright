@@ -67,6 +67,25 @@ _ADMIN_DIRS = frozenset({
 })
 
 
+def _location_report_paths(run: GenerationRun) -> tuple[object, object]:
+    """Select the immutable build report and optional transient cleanup report."""
+    settings = run.settings
+    report_path = settings.get("report_path")
+    legacy_build_path = settings.get("original_report_path")
+    cleanup_report_path = settings.get("cleanup_report_path")
+    if "original_report_path" in settings:
+        if isinstance(legacy_build_path, str):
+            if cleanup_report_path is None and report_path != legacy_build_path:
+                # Rounds 10–11 used report_path for the current cleanup report.
+                cleanup_report_path = report_path
+            report_path = legacy_build_path
+        else:
+            report_path = None
+    elif "report_path" not in settings:
+        report_path = f"generations/{run.run_id}/report.json"
+    return report_path, cleanup_report_path
+
+
 @dataclass(frozen=True)
 class SnapshotFile:
     relative_path: str
@@ -531,12 +550,12 @@ class _Snapshot:
             raise _invalid(f"scene manifest {scene_path!r} references a mismatched or unsuccessful Location build")
         if run.output_hashes.get(blend_path) != blend_hash or blend_path not in run.output_paths:
             raise _invalid(f"Location build {run_id!r} does not receipt the bound structure blend")
-        report_path = run.settings.get("report_path")
+        report_path, _cleanup_report_path = _location_report_paths(run)
         if not isinstance(report_path, str) or report_path not in run.output_paths:
-            raise _invalid(f"Location build {run_id!r} does not receipt its inspection report")
+            raise _invalid(f"Location build {run_id!r} does not receipt its declared build report")
         report_hash = run.output_hashes.get(report_path)
         if not isinstance(report_hash, str) or not _SHA256.fullmatch(report_hash):
-            raise _invalid(f"Location build {run_id!r} has no inspection report hash")
+            raise _invalid(f"Location build {run_id!r} has no build report hash")
         self.add(blend_path, blend_hash)
         self.add(report_path, report_hash)
 
@@ -674,7 +693,22 @@ class _Snapshot:
     def generation(self, run: GenerationRun) -> None:
         for path in run.input_paths:
             self.run_file(path, skip_private=True)
+        cleanup_report_path = None
+        cleanup_prefix = ""
+        build_report_path = None
+        if run.target_kind == "location":
+            build_report_path, cleanup_report_path = _location_report_paths(run)
+            cleanup_prefix = f"generations/{run.run_id}/cleanup-reports/".casefold()
         for path in run.output_paths:
+            normalized = path.replace("\\", "/")
+            if run.target_kind == "location" and path != build_report_path and (
+                normalized.casefold().startswith(cleanup_prefix)
+                or path == cleanup_report_path
+            ):
+                # Cleanup reports are transient diagnostics. The immutable build
+                # report remains explicitly selected and verified by the Location
+                # structure receipt above.
+                continue
             self.run_file(path, run.output_hashes.get(path))
         if run.log_path is not None:
             self.run_file(run.log_path, skip_private=True, optional=True)
