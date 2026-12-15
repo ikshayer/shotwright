@@ -263,6 +263,7 @@ def _setup_command(
     accept_found: bool,
     accept_reference_reservations: tuple[str, ...],
     accept_licence: tuple[str, ...],
+    accept_agy_upload_consent: bool,
     json_output: bool,
 ) -> None:
     """Configure Shotwright's loopback token, project root, and local pipeline stages."""
@@ -281,6 +282,7 @@ def _setup_command(
             accept_found=accept_found,
             accept_reference_reservations=accept_reference_reservations,
             accept_licences=accept_licence,
+            accept_agy_upload_consent=accept_agy_upload_consent,
             json_output=json_output,
         )
     except Exception as exc:  # noqa: BLE001 - report setup errors cleanly to stderr.
@@ -362,6 +364,11 @@ app.add_command(click.Command(
             ["--accept-licence", "accept_licence"],
             multiple=True,
             help="Accept a pinned-weight licence id for a non-interactive install (repeatable).",
+        ),
+        click.Option(
+            ["--accept-agy-upload-consent"],
+            is_flag=True,
+            help="Consent to sending review WAVs and still frames to Google through agy; results are not reproducible and quota is limited.",
         ),
         click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON summary."),
     ],

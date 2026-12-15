@@ -151,4 +151,5 @@ The following come from sources but are **not supported** (E-133, E-134):
   - silence reads as intended rather than as a dropout;
   - the hit lands on its planned frame.
 - Keep observations, source guesses, measurements and creator decisions distinct. Model
-  listening, such as Qwen, is advisory only.
+  listening is advisory only. Trust agy for sound timing and realism, but verify sound
+  identity and all picture claims; Qwen remains an available fallback.

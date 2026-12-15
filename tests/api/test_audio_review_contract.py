@@ -1,30 +1,9 @@
-"""Audio review contract: tests from ``orchestrator/api/AUDIO_REVIEW_CONTRACT.md``.
+"""Qwen-specific audio review compatibility and lifecycle tests.
 
-Authored from the contract alone, without reading the implementation. Where these tests and
-the implementation disagree, the contract decides and the disagreement is a finding.
-
-Media is real (FFmpeg generates a clip with a tone, a video-only clip, WAV/FLAC/M4A/OGG
-audio, a PNG); inference is not: the helper's injectable ``Backend`` is replaced by
-``ManagedFakeBackend`` (tests/adapters/qwen/test_managed_contract.py), installed by wrapping
-``QwenAdapter.__init__`` so that whatever ``orchestrator/adapters/qwen/job.py`` constructs
-runs against the fake. The production queue composition is kept: ``_DefaultRuntime`` builds
-the adapter and a real ``GpuLease`` holding the real ``GpuExecutionSlot``; only NVML, host
-resources and the queue clock are substituted.
-
-Production names and seams these tests assume (everything else is existing code):
-
-* ``AdapterKind.AUDIO_REVIEW`` (``"qwen_audio_review"``) in ``service.runner._GPU_KINDS``
-* ``Settings.qwen_review`` with the six R4 fields
-* the three operations at the R1 paths; ``review_audio`` answers 202 ``{job_id, state}``
-* job adapter built by ``_DefaultRuntime.adapter_for`` that constructs ``QwenAdapter(...)``
-  (the fake backend is injected into that constructor) and exposes ``.worker``
-* project report at ``<project>/audio_reviews/<audio_review_id>.json``; ``audio_review_id``
-  equals ``Job.run_id``
-* the stored request snapshot is ``AdapterRequest.payload`` as passed to ``JobRunner.submit``
-  (read tolerantly: the contract does not name its keys)
-
-Interpretations the contract leaves open are marked ``AMBIGUOUS`` in the docstring of the
-test that encodes them.
+These tests exercise the existing Qwen GPU adapter with synthetic media and a fake native
+backend. Their request helpers now explicitly select backend="qwen" so this suite continues
+to verify Qwen's lease and report shape independently of the new agy-first auto policy.
+A separate agy suite covers backend selection, agy staging, parsing and comparison.
 """
 
 from __future__ import annotations
@@ -428,11 +407,12 @@ def env(make_env: Callable[..., Env]) -> Env:
 
 def output_body(output_id: str = "out1", **over: Any) -> dict[str, Any]:
     return {"target": {"kind": "output", "episode_id": EP, "output_id": output_id},
-            "brief": BRIEF, **over}
+            "brief": BRIEF, "backend": "qwen", **over}
 
 
 def asset_body(asset_id: str = "aud1", **over: Any) -> dict[str, Any]:
-    return {"target": {"kind": "asset", "asset_id": asset_id}, "brief": BRIEF, **over}
+    return {"target": {"kind": "asset", "asset_id": asset_id}, "brief": BRIEF,
+            "backend": "qwen", **over}
 
 
 _CURRENT_REPO: list[Path] = []
@@ -1029,6 +1009,7 @@ def test_r5_the_project_report_is_written_with_every_listed_field(env: Env) -> N
     assert record["audio_review_id"] == review_id
     assert record["job_id"] == job["job_id"]
     assert record["advisory"] is True
+    assert record["backend"] == "qwen"
     assert record["mode"] == "audio"
     assert record["brief_actor"] == "agent"
     assert record["status"] == "completed"
@@ -1125,7 +1106,9 @@ def test_r5_the_list_is_newest_first_and_each_entry_has_its_four_fields(env: Env
     assert response.status_code == 200, response.text
     entries = response.json()
     assert [entry["audio_review_id"] for entry in entries] == list(reversed(ids))
-    assert all(set(entry) >= {"audio_review_id", "status", "target", "created_at"} for entry in entries)
+    assert all(set(entry) >= {"audio_review_id", "status", "target", "created_at", "backend"}
+               for entry in entries)
+    assert {entry["backend"] for entry in entries} == {"qwen"}
     stamps = [entry["created_at"] for entry in entries]
     assert stamps == sorted(stamps, reverse=True)
     assert {entry["status"] for entry in entries} == {"completed"}
@@ -1195,29 +1178,31 @@ def test_r6_operations_are_in_the_tool_manifest_and_not_creator_only(env: Env, n
 
 
 @pytest.mark.parametrize("name", sorted(SUMMARY_ROUTES))
-def test_r6_each_summary_meets_the_description_standard_and_reaches_the_cli_help(env: Env, name: str) -> None:
-    assert len(summary_of(env, name).split()) >= 15, summary_of(env, name)
+def test_r6_each_summary_is_short_and_reaches_the_cli_help(env: Env, name: str) -> None:
+    summary = summary_of(env, name)
+    assert 1 <= len(summary.split()) <= 55, summary
     command = cli_module.app.commands.get(name) or cli_module.app.commands[name.replace("_", "-")]
-    assert command.help and len(command.help.split()) >= 15
+    assert command.help and len(command.help.split()) <= 80
 
 
-def test_r6_the_review_summary_places_the_step_and_says_it_is_never_an_approval(env: Env) -> None:
-    text = summary_of(env, "review_audio")
-    lowered = text.lower()
-    for fragment in ("measure_asset", "measure_output", "get_audio_review", "record_review"):
-        assert fragment in text, f"review_audio does not mention {fragment}: {text!r}"
-    assert "advisory" in lowered
-    assert "approv" in lowered and ("never" in lowered or "not" in lowered)
-    assert "brief" in lowered
-    assert "minute" in lowered, "the duration (minutes) is not stated"
-    assert "gpu" in lowered or "queue" in lowered
+def test_r6_review_summary_is_backend_neutral_and_states_timing_and_trust(env: Env) -> None:
+    text = summary_of(env, "review_audio").lower()
+    assert "agy" in text and "qwen" in text
+    assert "3.5" in text and "7" in text and "min" in text
+    assert "timing" in text and "identity" in text
+    assert "text" in text and "number" in text
+    assert "brief" in text and "advisory" in text
+    assert "never" in text and "approval" in text
 
 
-def test_r6_the_read_summaries_say_what_they_return(env: Env) -> None:
+def test_r6_get_and_list_summaries_only_describe_their_own_operation(env: Env) -> None:
     got = summary_of(env, "get_audio_review").lower()
-    assert "advisory" in got or "unverified" in got
     listed = summary_of(env, "list_audio_reviews").lower()
+    assert "review" in got or "record" in got
     assert "newest" in listed and "target_kind" in listed
+    for summary in (got, listed):
+        assert not any(fragment in summary for fragment in
+                       ("measure_asset", "measure_output", "review_audio", "record_review", "listening"))
 
 
 def test_r6_the_cli_waits_and_prints_job_id_state_and_audio_review_id(

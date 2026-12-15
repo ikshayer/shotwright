@@ -497,6 +497,22 @@ class MatfuseSettings(_Section):
         return self
 
 
+class AgyReviewSettings(_Section):
+    """Executable, model, timeout, and explicit external-upload consent for agy reviews."""
+
+    executable: str = Field("agy", min_length=1)
+    model: str = Field("gemini-4-hydrogen-high", min_length=1)
+    timeout_sec: int = Field(1800, gt=0, strict=True)
+    upload_consent: bool = Field(False, strict=True)
+
+    @field_validator("executable", "model")
+    @classmethod
+    def _nonempty_agy_strings(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("agy review executable and model must be nonempty and contain no NUL")
+        return value
+
+
 class QwenReviewSettings(_Section):
     """Admission, runtime location, and watchdog policy for queued advisory Qwen reviews."""
 
@@ -589,6 +605,7 @@ class Settings(_Section):
     stable_audio: StableAudioSettings = StableAudioSettings()
     trellis: TrellisSettings = TrellisSettings()
     matfuse: MatfuseSettings = MatfuseSettings()
+    agy_review: AgyReviewSettings = AgyReviewSettings()
     qwen_review: QwenReviewSettings = QwenReviewSettings()
     setup: SetupSettings = SetupSettings()
     credentials: dict[str, str] = Field(

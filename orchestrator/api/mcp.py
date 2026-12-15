@@ -346,6 +346,14 @@ def _require_routable(tool: Any) -> None:
             f"manifest tool {tool['name']!r} has invalid requires_stages metadata "
             "(expected a list of stage names)"
         )
+    if "requires_any_stages" in tool and (
+        not isinstance(tool["requires_any_stages"], list)
+        or any(not isinstance(stage, str) for stage in tool["requires_any_stages"])
+    ):
+        raise ValueError(
+            f"manifest tool {tool['name']!r} has invalid requires_any_stages metadata "
+            "(expected a list of alternative stage names)"
+        )
 
 
 def tools_from_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -603,9 +611,12 @@ class McpServer:
             else None
         )
         requirements = tool.get("requires_stages") if tool is not None else None
+        any_requirements = tool.get("requires_any_stages") if tool is not None else None
         stage_gated = (
-            isinstance(requirements, list) and bool(requirements)
-        ) or (isinstance(hidden, list) and bool(hidden))
+            (isinstance(requirements, list) and bool(requirements))
+            or (isinstance(any_requirements, list) and bool(any_requirements))
+            or (isinstance(hidden, list) and bool(hidden))
+        )
 
         # A discovery manifest is a snapshot. Refresh only operations identified as
         # stage-gated, so a cached list can neither dispatch an operation whose stage has

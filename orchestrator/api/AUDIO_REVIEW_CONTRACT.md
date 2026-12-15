@@ -1,5 +1,11 @@
 # Audio review contract (2026-11-21)
 
+> Historical Qwen-only implementation contract. The active backend-neutral review, agy-first
+> selection, setup consent, trust policy and any-of stage gating are specified in
+> `orchestrator/service/REVIEW.md`, `orchestrator/platform/SETUP_CONTRACT.md`, and
+> `orchestrator/adapters/agy/CONTRACT.md`. Qwen-specific implementation details below apply
+> only to the retained Qwen fallback/helper.
+
 The step after perception in `docs/history/GAP_REVIEW.md`'s fix order, agreed with the creator on
 2026-11-21. Claude cannot hear, and the perception step returns only measured numbers
 for audio. The project already has a verified local Qwen2.5-Omni helper

@@ -48,6 +48,12 @@ paths (`binaries.blender_exe`, `binaries.ffmpeg_exe`, and
 flag (`trellis`, `matfuse`, `stable_audio`, `minimax_h3`, `indextts2`, `freesound`)
 already skip path checks when `enabled = false`.
 
+The `agy_review` stage stores its executable, model, timeout and explicit
+`upload_consent` under `[agy_review]`. Found means the configured executable resolves and
+the bounded, no-shell `[resolved_executable, "--help"]` probe exits 0. Ready also requires
+`upload_consent = true`. Setup does not inspect agy sign-in or quota. Readiness/status may
+run this help probe; it never submits media or a prompt.
+
 ## 2. Loopback token handling (`orchestrator/platform/loopback_token.py`)
 
 - `shotwright setup` keeps an existing valid `SHOTWRIGHT_TOKEN` found in the process
@@ -84,6 +90,7 @@ transforms, and read-only status inspection.
 | `stable_audio` | Yes | `stable_audio.*` (`enabled` flag) | `True` |
 | `minimax_h3` | Yes | `minimax_h3.*` (`enabled`, `runtime_dir`) | `False` |
 | `indextts2` | Yes | `indextts2.*` (`enabled`, `runtime_dir`) | `False` |
+| `agy_review` | Yes | `agy_review.*` (`upload_consent`), `setup.skipped_stages` | `False` |
 | `qwen_review` | Yes | `qwen_review.*` (`runtime_dir`), `setup.skipped_stages` | `False` |
 | `freesound` | Yes | `freesound.*` (`enabled` flag), `credentials.freesound_*` | `False` |
 | `ntsc_pipe` | Yes | `binaries.ntsc_pipe_exe`, `setup.skipped_stages` | `False` |
@@ -162,6 +169,14 @@ transforms, and read-only status inspection.
   Status, setup detection, adapters, and model-free inspect operations use this resolver.
   These stages remain non-installable. Their missing/misconfigured reasons name the
   directory checked.
+- **External agy review:** agy is not a local runtime and setup never signs in or checks
+  account quota. The optional `agy_review` stage is found only after its resolved
+  executable passes `--help`; it is ready only after explicit upload consent. The wizard
+  explains that audio and joint-mode still frames are uploaded to Google through the
+  user's own agy sign-in, results are not reproducible, and quota is limited. Interactive
+  acceptance is a direct yes/no choice. Non-interactive setup requires
+  `--accept-agy-upload-consent` or `accept_agy_upload_consent = true` in an answers file;
+  `--accept-found` and a detected executable never imply consent.
 - **H3 receipt compatibility:** existing receipts are immutable and contain legacy
   repo-relative paths. Verification maps recorded paths under the legacy H3 runtime to the
   configured runtime, checks model files relative to the configured models directory, and
@@ -214,11 +229,14 @@ stage unresolved according to its existing setup rules.
 Non-interactive flags: `--non-interactive`, `--answers <file.toml|.json>`, `--project-root`,
 `--settings`, `--stage STAGE=PATH` (or `--stage STAGE=install` for an installable stage),
 `--skip STAGE`, `--accept-found`, repeatable `--accept-licence ID`,
-`--accept-reference-reservations STAGE`, `--json`. Answers files may use:
+`--accept-reference-reservations STAGE`, `--accept-agy-upload-consent`, `--json`. The agy
+consent flag is explicit consent to upload review WAVs and still frames to Google; it is
+independent of `--accept-found`. Answers files may use:
 
 ```toml
 accept_licences = ["apache-2.0"]
 accept_reference_reservations = ["trellis"]
+accept_agy_upload_consent = true
 
 [stages]
 comfyui = "install"
@@ -231,7 +249,8 @@ or:
 {
   "stages": {"comfyui": "install", "trellis": "install"},
   "accept_licences": ["apache-2.0"],
-  "accept_reference_reservations": ["trellis"]
+  "accept_reference_reservations": ["trellis"],
+  "accept_agy_upload_consent": true
 }
 ```
 
@@ -258,8 +277,8 @@ Stable Audio additionally requires `HF_TOKEN` in the process environment.
 `OPERATIONS` (automatically published in OpenAPI, `/tool-manifest`, `pipeline_setup_status`
 in MCP, and `shotwright setup-status` in CLI).
 
-- Starts no workers or subprocess probes (CLI diagnostic operations skip `JobRunner`
-  construction entirely), writes nothing (Freesound uses lock-free read-only token
+- Starts no workers. Except for agy's bounded `--help` check, it runs no subprocess probes
+  (CLI diagnostic operations skip `JobRunner` construction entirely), writes nothing (Freesound uses lock-free read-only token
   inspection `inspect_token_file_readonly`, reporting concurrent/unreadable reads as
   `"misconfigured"` / cannot confirm without creating a `.lock` file), and triggers no
   job reconciliation.
@@ -267,6 +286,8 @@ in MCP, and `shotwright setup-status` in CLI).
   `settings_path` / `settings_paths`, `next_step`, `source`, and `installable`:
   - `ready`: the stage is active (not skipped/disabled) and all required executables,
     directories, pinned weights, and credentials exist and pass static validation.
+    For `agy_review`, this means the executable resolves, its `--help` exits 0, and
+    `upload_consent = true`; setup does not inspect sign-in or quota.
   - `skipped`: the stage was skipped (`stage_id` in `[setup].skipped_stages`, or
     `enabled = false` with no partial/stale paths configured).
   - `missing`: the stage's primary executable, install root, or runtime is not present on
@@ -396,3 +417,15 @@ reading on every probe:
     `tools/call` can return an `isError` tool result naming the tool and each blocking
     stage, and directing the caller to `pipeline_setup_status` for enablement steps.
     Genuinely unknown tool names remain JSON-RPC `-32602`.
+
+
+## 6. Any-of stage gating
+
+An operation's `requires_stages` is an all-of list: every named stage must be ready.
+`requires_any_stages` is one any-of group: at least one named stage must be ready. If an
+operation has both, it is published only when all all-of stages and at least one alternative
+are ready. The manifest records both metadata fields and hides a blocked operation with its
+current blocker reasons. The MCP `tools/list` filter and call-time manifest refresh consume
+this generic metadata; they do not special-case operation names. `review_audio` requires
+`ffmpeg` and either `agy_review` or `qwen_review`. At request submission, the API checks the
+selected backend again; automatic selection prefers ready agy, then ready Qwen.

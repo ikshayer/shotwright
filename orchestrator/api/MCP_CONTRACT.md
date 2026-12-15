@@ -72,9 +72,10 @@ top-level `components`) keep their current meaning. Existing tests must still pa
   neither a tool, a CLI command nor part of the parity tests.
 - It is built **per request** from `app.routes`. Never cache it on `app.state`; see
   `CONTRACT.md` "The manifest is keyed on the route name and never reads a cached schema".
-- Each stage-gated tool includes an internal `requires_stages` list in the manifest. The
-  list is used by the MCP adapter to detect gated calls and is not exposed in the MCP tool
-  definition. Blocked operations appear in `hidden_tools` with their current blockers.
+- Each stage-gated tool includes internal `requires_stages` (all-of) and/or
+  `requires_any_stages` (one any-of group) metadata in the manifest. MCP uses this generic
+  metadata to refresh gated calls; it is not exposed in the MCP tool definition. Blocked
+  operations appear in `hidden_tools` with their current blockers.
 - It is a read: it passes through the existing middleware (Host, Origin) and needs no
   token, like every other `GET`.
 
@@ -241,17 +242,18 @@ an empty list would look like a server with no tools.
 
 **`tools/call`.** If no manifest is held yet, fetch one first, as `tools/list` does.
 
-- If the cached manifest contains a callable tool with non-empty `requires_stages`, or its
-  `hidden_tools` metadata identifies the requested operation, refresh `GET /tool-manifest`
+- If the cached manifest contains a callable tool with non-empty `requires_stages` or
+  `requires_any_stages`, or its `hidden_tools` metadata identifies the requested operation,
+  refresh `GET /tool-manifest`
   before deciding whether to dispatch. This refresh evaluates the server's current setup
   status. If the refresh still hides the operation, return a **tool error** (`isError: true`)
   naming the tool and each blocking stage, status and reason, and tell the caller to run
   `pipeline_setup_status`. If the stage is ready now, dispatch using the refreshed tool
   definition, even if the last `tools/list` hid it. A call that had to fetch its first
   manifest already has a current status snapshot and does not immediately fetch it again.
-- Operations without required stages use their cached tool definition without a readiness
-  refresh. Thus a cached `tools/list` does not trigger another setup-status evaluation for
-  an ungated call.
+- Operations without stage requirements use their cached tool definition without a
+  readiness refresh. Thus a cached `tools/list` does not trigger another setup-status
+  evaluation for an ungated call.
 - A name that is neither a published tool nor known hidden (not prefixed, genuinely
   unknown, or an excluded upload operation) remains JSON-RPC error `-32602`.
 - `arguments` absent or `null` means `{}`; any other non-object is `-32602`. (`null` is

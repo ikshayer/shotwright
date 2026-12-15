@@ -69,6 +69,25 @@ class RequestMismatch(Exception):
         self.body_value = body_value
 
 
+class AudioReviewSetupError(Exception):
+    """A review backend is not ready; this request failure has no retry policy."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str | None = None,
+        reason: str | None = None,
+        next_step: str | None = None,
+        alternatives: list[dict[str, str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.reason = reason
+        self.next_step = next_step
+        self.alternatives = alternatives
+
+
 class AdapterRequestInvalid(Exception):
     """A routed job request lacks a valid Shot binding or resource declaration."""
 
@@ -96,7 +115,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     VersionConflict, RecordNotFound, ContainmentError, UploadRejected,
     H3RequestError, H3SetupError, TtsRequestError, TtsSetupError, AudioPostRequestError,
     FreesoundRequestError,
-    StableAudioRequestError, StableAudioSetupError,
+    StableAudioRequestError, StableAudioSetupError, AudioReviewSetupError,
     PerformanceEditRequestError,
     TransitionError, ReviewApprovalError, JobError, MissingAdapter, RequestMismatch,
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
@@ -139,6 +158,13 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="prop_request")
     if isinstance(exc, PropSetupError):
         return 503, error_body("prop_setup_unavailable", str(exc), field="prop_generation")
+    if isinstance(exc, AudioReviewSetupError):
+        details: dict[str, Any] = {"field": "audio_review"}
+        for name in ("stage", "reason", "next_step", "alternatives"):
+            value = getattr(exc, name, None)
+            if value is not None:
+                details[name] = value
+        return 503, error_body("audio_review_backend_not_ready", str(exc), **details)
     if isinstance(exc, TtsRequestError):
         return 422, error_body("validation_error", str(exc), field="speech_request")
     if isinstance(exc, AudioPostRequestError):

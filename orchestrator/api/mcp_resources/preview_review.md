@@ -80,7 +80,9 @@ For each finding, give:
 Separate the categories:
 - measurable faults: collision, sync drift, clipping, crop, dropout;
 - craft judgments: weak anticipation, an unmotivated move;
-- model advice: Qwen output is advisory and may hallucinate or echo the prompt;
+- model advice: trust agy for sound timing and realism, but verify sound identity and all
+  picture claims, especially text and numbers; agy and Qwen reports may hallucinate or echo
+  the prompt;
 - creator decisions.
 
 State what stayed unverified, for example that motion was judged from stills.

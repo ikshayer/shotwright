@@ -530,12 +530,44 @@ AudioReviewTarget = Annotated[
 ]
 
 
+class AudioReviewExpectedEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=200)
+    start_sec: float = Field(ge=0, allow_inf_nan=False, strict=True)
+    end_sec: float | None = Field(None, ge=0, allow_inf_nan=False, strict=True)
+
+    @field_validator("label")
+    @classmethod
+    def _valid_expected_event_label(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("expected event label must contain 1 through 200 non-whitespace characters and no NUL")
+        return value
+
+    @field_validator("start_sec", "end_sec", mode="before")
+    @classmethod
+    def _strict_expected_event_times(cls, value: object) -> object:
+        if value is None:
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("expected event times must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def _ordered_expected_event_interval(self) -> AudioReviewExpectedEvent:
+        if self.end_sec is not None and self.end_sec < self.start_sec:
+            raise ValueError("expected event end_sec must be greater than or equal to start_sec")
+        return self
+
+
 class AudioReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target: AudioReviewTarget
     brief: str
     mode: Literal["audio", "joint"] = "audio"
+    backend: Literal["auto", "agy", "qwen"] = "auto"
+    expected_events: list[AudioReviewExpectedEvent] | None = Field(None, max_length=2000)
     start_sec: float = Field(0.0, ge=0, allow_inf_nan=False, strict=True)
     duration_sec: float | None = Field(None, gt=0, allow_inf_nan=False, strict=True)
 
@@ -674,11 +706,13 @@ class Operation:
     creator_only: bool = False
     #: The successful JSON response includes one or more base64-encoded images.
     returns_images: bool = False
-    #: Setup stages an agent-facing tool cannot usefully operate without.
+    #: Setup stages an agent-facing tool cannot usefully operate without (all are required).
     requires_stages: tuple[str, ...] = ()
+    #: One alternative group: at least one named setup stage must be ready.
+    requires_any_stages: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        unknown = sorted(set(self.requires_stages) - _SETUP_STAGE_IDS)
+        unknown = sorted((set(self.requires_stages) | set(self.requires_any_stages)) - _SETUP_STAGE_IDS)
         if unknown:
             raise ValueError(
                 f"operation {self.name!r} requires unknown setup stage(s): "
@@ -703,7 +737,7 @@ def path_parameters(path: str) -> list[str]:
 OPERATIONS = (
     Operation("health", "GET", "/health", "Check API liveness. Set detailed=true for environment readiness checks.", False, "api", HealthQuery, _call("health")),
     Operation("doctor", "GET", "/doctor", "Check local pipeline binaries, ComfyUI availability and machine resources. Set deep=true for additional diagnostics.", False, "platform.doctor", DoctorQuery, _call("doctor")),
-    Operation("setup_status", "GET", "/setup-status", "Inspect per-stage setup readiness (ready, skipped, missing, misconfigured), controlling settings paths, and next steps without starting workers or writing files.", False, "platform.setup", None, _call("setup_status")),
+    Operation("setup_status", "GET", "/setup-status", "Inspect per-stage readiness, settings paths, and next steps without starting workers or writing files; agy readiness runs only agy --help.", False, "platform.setup", None, _call("setup_status")),
     Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name) and title are required; story_brief, style_defaults, default_duration_sec (default 180) and output_profile (default dvr-2005) are optional. Seeds the dvr-2005, low-light-bw and consumer-2002 camera and post profiles, and installs the pinned DejaVu Sans Mono font and licence. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
     Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", _CREATE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.create_camera_profile_from_base", CameraProfileCreation, _call("create_camera_profile")),
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned CCTV video degradation chain (FFmpeg stages, pinned binaries, overlay, encode quality: preset, crf, pix_fmt, threads). Frame rate, resolution, aspect ratio, artifact schedule, and codec live on CameraProfile. payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
@@ -782,9 +816,9 @@ OPERATIONS = (
     Operation("contact_sheet", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/contact-sheet", "Return a labelled PNG contact sheet from a hash-verified video output. Send frames (2–16), optional ascending times (2–16 seconds values), and mode=frames or difference; the output receipt must exist and identify a supported video. Use with inspect_output to inspect specific times, and record the opinion with record_review.", False, "service.perception.contact_sheet", ContactSheetQuery, _call("contact_sheet"), requires_stages=("ffmpeg",)),
     Operation("measure_output", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics", "Measure a hash-verified output's container, sampled luma and flicker, saturation, edge energy, active image area, scene changes, and audio loudness (LUFS), range and true peak, or image luma metrics. Send samples (1–60) for video; the output receipt must exist. Returns the metrics; use them alongside contact_sheet or inspect_output before recording an opinion with record_review.", False, "service.perception.measure_output", OutputMetricsQuery, _call("measure_output")),
     Operation("measure_asset", "GET", "/projects/{project_id}/assets/{asset_id}/metrics", "Measure loudness (LUFS), loudness range, true peak and silence intervals for a registered local audio Asset after verifying its checksum. The Asset must be an audio or voice type with a supported local file. Returns container and audio metrics; use them alongside contact_sheet or inspect_output and record_review when reviewing a cut.", False, "service.perception.measure_asset", None, _call("measure_asset"), requires_stages=("ffmpeg",)),
-    Operation("review_audio", "POST", "/projects/{project_id}/audio-reviews", "After measure_asset or measure_output for the numbers, submit a required intent brief for advisory Qwen audio or joint audio/video review. The request is validated and then queued behind GPU work under the production lease; it takes minutes (about 2 minutes for 8 seconds, about 5 minutes for 35 seconds). Wait for the job, then call get_audio_review and form your own opinion with record_review. The result is unverified model output and never an approval.", True, "service.audio_review", AudioReviewRequest, _call("review_audio"), requires_stages=("ffmpeg", "qwen_review")),
-    Operation("get_audio_review", "GET", "/projects/{project_id}/audio-reviews/{audio_review_id}", "After measure_asset or measure_output for numbers, submit review_audio with an intent brief and wait for its GPU queued job (about 2 minutes for 8 seconds or 5 minutes for 35 seconds). Read this bounded report, check its unverified responses against the measurements and your own listening, then record your own record_review opinion. It never approves a target.", False, "service.audio_review", None, _call("get_audio_review")),
-    Operation("list_audio_reviews", "GET", "/projects/{project_id}/audio-reviews", "After measure_asset or measure_output for numbers, submit review_audio with an intent brief and wait for its job, which queues behind GPU work and takes minutes (about 2 minutes for 8 seconds or 5 minutes for 35 seconds). List reports newest first, optionally filter by target_kind=output or asset and target_id (target_id requires target_kind), then use get_audio_review to check unverified responses against the measurements and your own listening before recording your own record_review opinion. It never approves a target.", False, "service.audio_review", AudioReviewListQuery, _call("list_audio_reviews")),
+    Operation("review_audio", "POST", "/projects/{project_id}/audio-reviews", "Queue advisory audio/joint audio-video review with an intent brief. Auto uses ready agy, otherwise Qwen; backend is selectable. Agy takes about 3.5 min per 30 s or 7 min per 3 min. Trust agy for sound timing and realism; verify sound identity, picture claims, text and numbers. Results never grant approval.", True, "service.audio_review", AudioReviewRequest, _call("review_audio"), requires_stages=("ffmpeg",), requires_any_stages=("agy_review", "qwen_review")),
+    Operation("get_audio_review", "GET", "/projects/{project_id}/audio-reviews/{audio_review_id}", "Read one audio review record.", False, "service.audio_review", None, _call("get_audio_review")),
+    Operation("list_audio_reviews", "GET", "/projects/{project_id}/audio-reviews", "List audio review records newest first, optionally filtered by target_kind and target_id.", False, "service.audio_review", AudioReviewListQuery, _call("list_audio_reviews")),
     Operation("export", "POST", "/projects/{project_id}/export", "Export an approved episode cut and its portable project source package: delivery.mp4 plus a project snapshot under exports/{export_id}. payload {episode_id, cut_output_id, expected_version}: cut_output_id is a cut in the Episode's outputs and expected_version is the Episode's mutation token. The selected cut must match the current Timeline, the Episode must carry its exact cut approval, and the receipt must bind the SHA-256 of its Shot-input sidecar. Export refuses a cut that predates output binding, even if the Episode has an older approval; reassemble it with assemble_cut and approve the new cut.", True, "adapters.export.package", ProjectExportRequest, _call("export"), requires_stages=("ffmpeg",)),
 )
 

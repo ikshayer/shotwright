@@ -20,9 +20,10 @@ Review the audience experience before explaining the setup. Read the packaged re
   watching at speed.
 
 Use [evaluation interfaces](../../../docs/filmmaking-knowledge/EXECUTION.md#x-10)
-selectively. Contact sheets miss brief events. Qwen reports are advisory and may hallucinate
-or echo the prompt. When comparing variants, order them so that one cannot teach the viewer
-where to look in the next.
+selectively. Contact sheets miss brief events. Trust agy for sound timing and realism,
+but verify sound identity and all picture claims, especially text and numbers. Agy and Qwen
+reports may hallucinate or echo the prompt. When comparing variants, order them so that one
+cannot teach the viewer where to look in the next.
 
 Name the highest-impact observable fault and propose the smallest targeted change, with a way
 to check it. Accept when the planned build, event, cue and response survive playback, and the

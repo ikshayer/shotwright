@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shlex
+import subprocess
 import shutil
 import sys
 import tomllib
@@ -2384,6 +2385,130 @@ def _status_qwen(settings: Settings, ctx: SetupContext) -> StageStatus:
     )
 
 
+_AGY_UPLOAD_CONSENT_NOTICE = (
+    "Review media (audio and, in joint mode, still frames) will be uploaded to Google "
+    "through your own agy sign-in. Results are not reproducible and quota is limited."
+)
+
+
+def _resolve_agy_executable(value: str) -> Path | None:
+    """Resolve a configured agy command without invoking a shell."""
+    command = value.strip()
+    if not command or "\x00" in command:
+        return None
+    path = Path(command).expanduser()
+    has_directory = path.is_absolute() or "/" in command or "\\" in command
+    if has_directory:
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return resolved if resolved.is_file() else None
+    found = shutil.which(command)
+    if not found:
+        return None
+    try:
+        resolved = Path(found).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def probe_agy_help(executable: Path, *, timeout_sec: float = 10) -> tuple[bool, str]:
+    """Run only [resolved agy path, --help] with a bounded timeout and no shell."""
+    try:
+        resolved = Path(executable).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return False, f"agy executable path cannot be resolved ({type(exc).__name__})"
+    if not resolved.is_file():
+        return False, "agy executable path is not a file"
+    if (isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(timeout_sec) or timeout_sec <= 0):
+        return False, "agy help timeout must be finite and positive"
+    try:
+        result = subprocess.run(
+            [str(resolved), "--help"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=float(timeout_sec), check=False, shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"agy --help timed out after {timeout_sec:g} seconds"
+    except OSError as exc:
+        return False, f"agy --help could not start ({type(exc).__name__})"
+    if result.returncode != 0:
+        return False, f"agy --help exited with status {result.returncode}"
+    return True, "agy --help exited with status 0"
+
+
+def _detect_agy(ctx: SetupContext) -> StageCandidate | None:
+    executable = _resolve_agy_executable(ctx.settings.agy_review.executable)
+    if executable is not None and probe_agy_help(executable)[0]:
+        return StageCandidate(value=executable, summary=f"agy executable at {executable}")
+    return None
+
+
+def _validate_agy(ctx: SetupContext, raw: Any) -> StageValidation:
+    value = raw.get("executable") if isinstance(raw, Mapping) else raw
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        return StageValidation(ok=False, message="agy executable must be a command name or executable path")
+    executable = _resolve_agy_executable(str(value))
+    if executable is None:
+        return StageValidation(ok=False, message=f"agy executable {value!s} was not found on PATH or at that path")
+    help_ok, help_reason = probe_agy_help(executable)
+    if not help_ok:
+        return StageValidation(ok=False, message=f"{help_reason} for {executable}")
+    return StageValidation(
+        ok=True, message=f"agy --help succeeded for {executable}.", normalized=executable,
+    )
+
+
+def _apply_agy(settings: Settings, value: Any) -> Settings:
+    executable = _resolve_agy_executable(str(value))
+    if executable is None:
+        raise ValueError(f"agy executable could not be resolved: {value!s}")
+    updated = settings.model_copy(update={
+        "agy_review": settings.agy_review.model_copy(update={"executable": str(executable)})
+    })
+    return _with_skipped(updated, "agy_review", skipped=False)
+
+
+def _status_agy(settings: Settings, ctx: SetupContext) -> StageStatus:
+    spec = STAGE_BY_ID["agy_review"]
+    executable = _resolve_agy_executable(settings.agy_review.executable)
+    if "agy_review" in _skipped_set(settings):
+        return _stage_status(
+            spec, "skipped", "agy review was skipped.",
+            next_step="Remove agy_review from setup.skipped_stages, then configure its executable and explicitly accept upload consent.",
+        )
+    if executable is None:
+        return _stage_status(
+            spec, "missing",
+            f"agy executable {settings.agy_review.executable!r} was not found on PATH or at the configured path.",
+            next_step="Install agy or set agy_review.executable to its executable path, then run agy --help successfully.",
+        )
+    help_ok, help_reason = probe_agy_help(executable)
+    if not help_ok:
+        return _stage_status(
+            spec, "misconfigured", f"{help_reason} for {executable}.",
+            next_step=f"Repair or replace {executable}, then confirm that agy --help exits successfully.",
+        )
+    if not settings.agy_review.upload_consent:
+        return _stage_status(
+            spec, "misconfigured",
+            f"agy is usable at {executable}, but upload consent has not been recorded.",
+            next_step=(
+                "After accepting the upload disclosure, set agy_review.upload_consent = true "
+                "or rerun shotwright setup --accept-agy-upload-consent. "
+                + _AGY_UPLOAD_CONSENT_NOTICE
+            ),
+        )
+    return _stage_status(
+        spec, "ready", f"agy executable is usable at {executable}; upload consent is recorded.",
+        next_step="None.",
+    )
+
+
 def _detect_freesound(ctx: SetupContext) -> StageCandidate | None:
     id_env = ctx.settings.credentials.get("freesound_client_id", "FREESOUND_CLIENT_ID")
     secret_env = ctx.settings.credentials.get("freesound_client_secret", "FREESOUND_CLIENT_SECRET")
@@ -2753,6 +2878,23 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         status_fn=_status_indextts2,
     ),
     StageSpec(
+        stage_id="agy_review",
+        label="agy Audio/Video Review",
+        optional=True,
+        has_enabled_flag=False,
+        settings_paths=(
+            "agy_review.executable", "agy_review.model", "agy_review.timeout_sec",
+            "agy_review.upload_consent", "setup.skipped_stages",
+        ),
+        sources=("Operator-managed agy CLI",),
+        prompt_hint="agy executable command or path",
+        detect_fn=_detect_agy,
+        validate_fn=_validate_agy,
+        apply_fn=_apply_agy,
+        disable_fn=_skip_stage_flag("agy_review"),
+        status_fn=_status_agy,
+    ),
+    StageSpec(
         stage_id="qwen_review",
         label="Qwen2.5-Omni Review",
         optional=True,
@@ -2833,7 +2975,10 @@ def get_setup_status(
     *,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Return read-only per-stage readiness without starting workers or writing files."""
+    """Return per-stage readiness without starting workers or writing files.
+
+    agy readiness runs only its bounded --help probe; it does not sign in or inspect quota.
+    """
     effective_repo_root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
     ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
     stages = [spec.status_fn(settings, ctx).as_dict() for spec in STAGE_REGISTRY]
@@ -3160,6 +3305,31 @@ def _maybe_confirm_stage_reservations(
     return value
 
 
+def _maybe_confirm_agy_upload_consent(
+    settings: Settings,
+    *,
+    interactive: bool,
+    prompt_fn: Callable[..., Any],
+    echo: Callable[[str], None],
+    json_output: bool,
+) -> Settings:
+    """Persist only a direct user acceptance of agy's external media upload."""
+    if settings.agy_review.upload_consent or not interactive:
+        return settings
+    if not json_output:
+        echo("  " + _AGY_UPLOAD_CONSENT_NOTICE)
+    accepted = bool(prompt_fn(
+        _AGY_UPLOAD_CONSENT_NOTICE + " Do you explicitly consent to enable agy review?",
+        type=bool,
+        default=False,
+    ))
+    if not accepted:
+        return settings
+    return settings.model_copy(update={
+        "agy_review": settings.agy_review.model_copy(update={"upload_consent": True})
+    })
+
+
 def run_setup(
     *,
     settings_path: Path | None = None,
@@ -3171,6 +3341,7 @@ def run_setup(
     accept_found: bool = False,
     accept_reference_reservations: Sequence[str] = (),
     accept_licences: Sequence[str] = (),
+    accept_agy_upload_consent: bool = False,
     json_output: bool = False,
     env_backend: UserEnvironmentBackend | None = None,
     repo_root: Path | None = None,
@@ -3202,6 +3373,10 @@ def run_setup(
         answers = load_answers_file(answers_path)
 
     accept_found_effective = accept_found or bool(answers.get("accept_found", False))
+    raw_agy_consent = answers.get("accept_agy_upload_consent", False)
+    if type(accept_agy_upload_consent) is not bool or type(raw_agy_consent) is not bool:
+        raise ValueError("agy upload consent must be an explicit boolean")
+    accept_agy_consent_effective = accept_agy_upload_consent or raw_agy_consent
     accepted_licences: set[str] = {str(item).strip().lower() for item in accept_licences}
     raw_answers_licences = answers.get("accept_licences", ())
     if isinstance(raw_answers_licences, str):
@@ -3270,6 +3445,10 @@ def run_setup(
             chosen_proj = Path(str(raw_proj))
     proj_root = ensure_root_directory(chosen_proj)
     current = existing_settings.model_copy(update={"project_root": proj_root.path})
+    if accept_agy_consent_effective:
+        current = current.model_copy(update={
+            "agy_review": current.agy_review.model_copy(update={"upload_consent": True})
+        })
 
     outcomes: list[_WizardStepOutcome] = []
 
@@ -3322,6 +3501,11 @@ def run_setup(
                 echo=echo,
                 json_output=json_output,
             )
+            if spec.stage_id == "agy_review":
+                current = _maybe_confirm_agy_upload_consent(
+                    current, interactive=False, prompt_fn=prompt_fn, echo=echo,
+                    json_output=json_output,
+                )
             current = spec.apply_fn(current, applied_val)
             outcomes.append(_wizard_outcome_from_status(
                 spec, current, ctx, success_status="pointed", detail=validation.message,
@@ -3346,6 +3530,11 @@ def run_setup(
                     echo=echo,
                     json_output=json_output,
                 )
+                if spec.stage_id == "agy_review":
+                    current = _maybe_confirm_agy_upload_consent(
+                        current, interactive=False, prompt_fn=prompt_fn, echo=echo,
+                        json_output=json_output,
+                    )
                 current = spec.apply_fn(current, applied_val)
                 outcomes.append(_wizard_outcome_from_status(
                     spec, current, ctx, success_status="ready", detail=candidate.summary,
@@ -3416,6 +3605,11 @@ def run_setup(
                 echo=echo,
                 json_output=json_output,
             )
+            if spec.stage_id == "agy_review":
+                current = _maybe_confirm_agy_upload_consent(
+                    current, interactive=True, prompt_fn=prompt_fn, echo=echo,
+                    json_output=json_output,
+                )
             current = spec.apply_fn(current, applied_val)
             outcomes.append(_wizard_outcome_from_status(
                 spec, current, ctx, success_status="ready", detail=candidate.summary,
@@ -3450,6 +3644,11 @@ def run_setup(
                         echo=echo,
                         json_output=json_output,
                     )
+                    if spec.stage_id == "agy_review":
+                        current = _maybe_confirm_agy_upload_consent(
+                            current, interactive=True, prompt_fn=prompt_fn, echo=echo,
+                            json_output=json_output,
+                        )
                     current = spec.apply_fn(current, applied_val)
                     outcomes.append(_wizard_outcome_from_status(
                         spec, current, ctx, success_status="pointed", detail=validation.message,

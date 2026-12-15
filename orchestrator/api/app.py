@@ -159,6 +159,7 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound
 from .errors import (
     MAPPED,
     AdapterRequestInvalid,
+    AudioReviewSetupError,
     CreatorOnly,
     MissingAdapter,
     OutputInspectionInvalid,
@@ -1290,7 +1291,7 @@ class OperationContext:
         }
 
     def _submit_audio_review(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Verify an immutable media target, then queue one advisory review."""
+        """Recheck backend readiness, verify the target, then queue one review."""
         if self.job_runner is None:
             raise RuntimeError("default JobRunner was not configured")
         from .routes import AudioReviewRequest
@@ -1298,7 +1299,83 @@ class OperationContext:
         body = AudioReviewRequest.model_validate({
             key: data[key] for key in AudioReviewRequest.model_fields if key in data
         })
-        policy = self.settings.qwen_review
+        setup = self.setup_status_provider(self.settings)
+        rows = {
+            row.get("stage"): row for row in setup.get("stages", [])
+            if isinstance(row, dict) and isinstance(row.get("stage"), str)
+        } if isinstance(setup, dict) else {}
+
+        def stage_status(stage_id: str) -> tuple[bool, dict[str, Any]]:
+            row = rows.get(stage_id)
+            if row is None:
+                return False, {
+                    "status": "misconfigured",
+                    "reason": "setup status did not report this stage",
+                    "next_step": f"Call pipeline_setup_status and configure {stage_id}.",
+                }
+            return row.get("status") == "ready", row
+
+        ffmpeg_ready, ffmpeg_row = stage_status("ffmpeg")
+        if not ffmpeg_ready:
+            reason = str(ffmpeg_row.get("reason", ffmpeg_row.get("status", "unavailable")))
+            next_step = str(ffmpeg_row.get("next_step", "configure ffmpeg"))
+            raise AudioReviewSetupError(
+                f"Audio review requires ready ffmpeg ({reason}). Next step: {next_step}.",
+                stage="ffmpeg",
+                reason=reason,
+                next_step=next_step,
+            )
+
+        agy_ready, agy_row = stage_status("agy_review")
+        qwen_ready, qwen_row = stage_status("qwen_review")
+        if body.backend == "auto":
+            if agy_ready:
+                backend = "agy"
+                backend_selection_reason = "auto selected agy_review because its setup stage was ready."
+            elif qwen_ready:
+                backend = "qwen"
+                backend_selection_reason = (
+                    "auto selected qwen_review because agy_review was not ready: "
+                    f"{agy_row.get('reason', agy_row.get('status', 'unknown status'))}; "
+                    "qwen_review was ready."
+                )
+            else:
+                alternatives = [
+                    {
+                        "stage": stage_id,
+                        "status": str(row.get("status", "misconfigured")),
+                        "reason": str(row.get("reason", "setup status did not report this stage")),
+                        "next_step": str(row.get("next_step", f"configure {stage_id}")),
+                    }
+                    for stage_id, row in (("agy_review", agy_row), ("qwen_review", qwen_row))
+                ]
+                raise AudioReviewSetupError(
+                    "No audio review backend is ready. "
+                    + " ".join(
+                        f"{item['stage']}: {item['reason']}; next step: {item['next_step']}."
+                        for item in alternatives
+                    ),
+                    alternatives=alternatives,
+                )
+        else:
+            backend = body.backend
+            ready, row = agy_ready, agy_row
+            stage_id = "agy_review"
+            if backend == "qwen":
+                ready, row, stage_id = qwen_ready, qwen_row, "qwen_review"
+            if not ready:
+                reason = str(row.get("reason", row.get("status", "unavailable")))
+                next_step = str(row.get("next_step", "configure the requested backend stage"))
+                raise AudioReviewSetupError(
+                    f"Requested review backend {backend!r} is not ready ({stage_id}: "
+                    f"{reason}). Next step: {next_step}.",
+                    stage=stage_id,
+                    reason=reason,
+                    next_step=next_step,
+                )
+            backend_selection_reason = f"explicitly selected backend={backend}."
+
+        max_interval_seconds = 1800.0 if backend == "agy" else self.settings.qwen_review.max_interval_seconds
         store = self._store(data["project_id"])
         try:
             snapshot = resolve_audio_review_snapshot(
@@ -1308,25 +1385,43 @@ class OperationContext:
                 mode=body.mode,
                 start_sec=body.start_sec,
                 duration_sec=body.duration_sec,
-                max_interval_seconds=policy.max_interval_seconds,
+                max_interval_seconds=max_interval_seconds,
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
         except PerceptionInvalid as exc:
             raise OutputInspectionInvalid(str(exc)) from exc
         snapshot = with_brief_actor(snapshot, self.actor)
+        snapshot.update({
+            "backend": backend,
+            "requested_backend": body.backend,
+            "backend_selection_reason": backend_selection_reason,
+            "expected_events": (
+                [item.model_dump(mode="json") for item in body.expected_events]
+                if body.expected_events is not None else None
+            ),
+        })
         audio_review_id = uuid.uuid4().hex
         output_episode_id = (
             snapshot["target"].get("episode_id") if snapshot["target"]["kind"] == "output" else None
         )
+        if backend == "agy":
+            kind = AdapterKind.AGY_AUDIO_REVIEW
+            required_vram_gb = required_ram_gb = required_disk_gb = 0.0
+        else:
+            policy = self.settings.qwen_review
+            kind = AdapterKind.AUDIO_REVIEW
+            required_vram_gb = policy.required_vram_gb
+            required_ram_gb = policy.required_ram_gb
+            required_disk_gb = policy.required_disk_gb
         request = AdapterRequest(
-            kind=AdapterKind.AUDIO_REVIEW,
+            kind=kind,
             payload={"audio_review_id": audio_review_id, "snapshot": snapshot},
             record_id=audio_review_id,
             record_version=0,
             episode_id=output_episode_id,
-            required_vram_gb=policy.required_vram_gb,
-            required_ram_gb=policy.required_ram_gb,
-            required_disk_gb=policy.required_disk_gb,
+            required_vram_gb=required_vram_gb,
+            required_ram_gb=required_ram_gb,
+            required_disk_gb=required_disk_gb,
         )
         job = self.job_runner.submit(data["project_id"], request)
         return {"job_id": job.job_id, "state": job.state}
@@ -1839,16 +1934,26 @@ class _RuntimeAdapter:
     def set_cancel_check(self, check: Any) -> None:
         self._local.cancel_check = check
 
+    def set_project_lock(self, lock: Any) -> None:
+        self._local.project_lock = lock
+
+    def set_finalization_check(self, check: Any) -> None:
+        self._local.finalization_check = check
+
     def invoke(self, request: Any, job: Any, *, queue: JobQueue) -> Any:
         adapter = self.runtime.adapter_for(queue.root, self.kind)
         from orchestrator.service.runner import _AdapterShim
 
         shim = _AdapterShim(self.kind, adapter, self.runtime.settings)
         shim.cancel_check = getattr(self._local, "cancel_check", None)
+        shim.project_lock = getattr(self._local, "project_lock", None)
+        shim.begin_finalization = getattr(self._local, "finalization_check", None)
         try:
             return shim.invoke(request, job, queue=queue)
         finally:
             self._local.cancel_check = None
+            self._local.project_lock = None
+            self._local.finalization_check = None
 
     def close(self) -> None:
         self.runtime.close()
@@ -1942,6 +2047,9 @@ class _DefaultRuntime:
                 elif kind is AdapterKind.AUDIO_REVIEW:
                     from orchestrator.adapters.qwen.job import QwenAudioReviewAdapter
                     adapter = QwenAudioReviewAdapter(project_root, self.settings)
+                elif kind is AdapterKind.AGY_AUDIO_REVIEW:
+                    from orchestrator.adapters.agy.job import AgyAudioReviewAdapter
+                    adapter = AgyAudioReviewAdapter(project_root, self.settings)
                 else:
                     raise ValueError(f"no adapter is defined for {kind.value}")
                 self._adapters[key] = adapter
@@ -1962,6 +2070,7 @@ class _DefaultRuntime:
             adapter = self.adapter_for(root, kind)
             queue_settings = (adapter.settings if kind in {
                 AdapterKind.H3_CANDIDATE, AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
+                AdapterKind.AGY_AUDIO_REVIEW,
                 AdapterKind.GENERATE_AUDIO,
             }
                               else self.settings)
@@ -1973,7 +2082,7 @@ class _DefaultRuntime:
                              execution_slot=GpuExecutionSlot(repo_root))
             queue = JobQueue(root, queue_settings, lease, ProjectStore(root), nvml=self._nvml,
                              host=SystemHostResources(), quarantine=ProjectQuarantine(root),
-                             attempt_limit=1 if kind is AdapterKind.AUDIO_REVIEW or kind in {
+                             attempt_limit=1 if kind in {AdapterKind.AUDIO_REVIEW, AdapterKind.AGY_AUDIO_REVIEW} or kind in {
                                  AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH,
                                  AdapterKind.PROP_TURNTABLE, AdapterKind.SURFACE_MAPS,
                              } else None)

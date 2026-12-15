@@ -1,4 +1,4 @@
-﻿"""Asynchronous adapter dispatch with append-only, version-bound outputs."""
+"""Asynchronous adapter dispatch with append-only, version-bound outputs."""
 
 from __future__ import annotations
 
@@ -77,6 +77,7 @@ class AdapterKind(StrEnum):
     PERFORMANCE_EDIT = "performance_edit"
     ASSEMBLE = "cut_assembly"
     AUDIO_REVIEW = "qwen_audio_review"
+    AGY_AUDIO_REVIEW = "agy_audio_review"
     PROP_REFERENCE = "prop_reference"
     PROP_MESH = "prop_mesh"
     PROP_TURNTABLE = "prop_turntable"
@@ -86,7 +87,7 @@ class AdapterKind(StrEnum):
 #: Kinds that never take the GPU lease: they pass CPU admission and run outside the GPU lock.
 _CPU_KINDS = frozenset({
     AdapterKind.SCENE, AdapterKind.DEGRADE, AdapterKind.AUDIO_POST,
-    AdapterKind.PERFORMANCE_EDIT, AdapterKind.ASSEMBLE,
+    AdapterKind.PERFORMANCE_EDIT, AdapterKind.ASSEMBLE, AdapterKind.AGY_AUDIO_REVIEW,
 })
 #: Kinds that run under the GPU lease, the budget ledger and the watchdog.
 _GPU_KINDS = frozenset({
@@ -96,6 +97,7 @@ _GPU_KINDS = frozenset({
     AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH, AdapterKind.PROP_TURNTABLE,
     AdapterKind.SURFACE_MAPS,
 })
+_AUDIO_REVIEW_KINDS = frozenset({AdapterKind.AUDIO_REVIEW, AdapterKind.AGY_AUDIO_REVIEW})
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
 _SIDECAR_KINDS = frozenset({
@@ -178,6 +180,8 @@ class _AdapterShim:
     def __init__(self, kind: AdapterKind, adapter: Any, settings: Settings) -> None:
         self.kind, self.adapter, self.settings = kind, adapter, settings
         self.cancel_check: Callable[[], bool] | None = None
+        self.project_lock: Any | None = None
+        self.begin_finalization: Callable[[], bool] | None = None
 
     def invoke(self, request: AdapterRequest, job: Job, *, queue: JobQueue) -> AdapterResult:
         payload = request.payload
@@ -202,6 +206,13 @@ class _AdapterShim:
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                                "cut assembly adapter returned no EpisodeOutput receipt")
             return AdapterResult(artifact_path=receipt.relative_path, value=receipt)
+        if self.kind is AdapterKind.AGY_AUDIO_REVIEW:
+            return self.adapter.invoke(
+                request, job, queue=queue,
+                cancel=self.cancel_check or _cancel_callback(request.payload),
+                project_lock=self.project_lock,
+                begin_finalization=self.begin_finalization,
+            )
         if self.kind is AdapterKind.AUDIO_REVIEW:
             return self.adapter.invoke(
                 request, job, queue=queue,
@@ -362,6 +373,7 @@ class JobRunner:
         job: Job,
         *,
         owner_status: str,
+        project_lock: threading.Lock | None = None,
     ) -> dict[str, Any]:
         """Replay a job's saved terminal hook and append its failed snapshot.
 
@@ -409,6 +421,7 @@ class JobRunner:
                 recovered_request,
                 error,
                 apply_shot_failure=not shot_protectors,
+                project_lock=project_lock,
             )
             receipts_replayed = True
         except Exception as exc:  # noqa: BLE001 - keep recovery failure visible and retryable.
@@ -562,6 +575,7 @@ class JobRunner:
                         project_store,
                         job,
                         owner_status=recovery_owner_status,
+                        project_lock=self._project_lock_for(project_id),
                     )
                     if outcome["status"] == "recovery_failed":
                         item = {"job_id": job.job_id, "message": outcome["message"]}
@@ -651,7 +665,7 @@ class JobRunner:
                 required_ram_gb=request.required_ram_gb,
                 required_disk_gb=request.required_disk_gb,
             )
-        if request.kind is AdapterKind.AUDIO_REVIEW:
+        if request.kind in _AUDIO_REVIEW_KINDS:
             payload = request.payload
             if not isinstance(payload, dict) or not isinstance(payload.get("snapshot"), dict):
                 raise ValueError("audio review request must contain a validated snapshot")
@@ -729,7 +743,7 @@ class JobRunner:
                     shot_id=None, episode_id=None, target_id=request.record_id,
                     run_id=_job_run_id(request),
                 )
-            elif request.kind is AdapterKind.AUDIO_REVIEW:
+            elif request.kind in _AUDIO_REVIEW_KINDS:
                 payload = request.payload
                 audio_review_id = payload["audio_review_id"]
                 job = Job(
@@ -939,10 +953,11 @@ class JobRunner:
                             active_request.kind is AdapterKind.ASSEMBLE
                             or active_request.is_analog_degrade
                             or active_request.kind in _PROP_KINDS
+                            or active_request.kind is AdapterKind.AGY_AUDIO_REVIEW
                         )
                     else:
                         if (pending_request is None
-                                or pending_request.kind is not AdapterKind.AUDIO_REVIEW):
+                                or pending_request.kind not in _AUDIO_REVIEW_KINDS):
                             # Other queued jobs have not started work and owe no receipt.
                             job.state = "cancelled"
                             job.error_kind = JobErrorKind.CANCELLED.value
@@ -991,6 +1006,7 @@ class JobRunner:
                         )
                 outcome = self._recover_job_locked(
                     store, job, owner_status="untracked_self",
+                    project_lock=self._project_lock_for(project_id),
                 )
                 if outcome["status"] == "recovery_failed":
                     raise self._job_owner_conflict(
@@ -1174,13 +1190,20 @@ class JobRunner:
                 project_id, request, job = self._pending.popleft()
                 key = (project_id, job.job_id)
                 cancelled_pending = key in self._cancelled
-                if not cancelled_pending or request.kind is AdapterKind.AUDIO_REVIEW:
+                if not cancelled_pending or request.kind in _AUDIO_REVIEW_KINDS:
                     # A pending audio review still owns work while its report and terminal
                     # snapshot are written, even though no adapter has started.
                     self._active[key] = request
             if cancelled_pending:
+                if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
+                    threading.Thread(
+                        target=self._finish_cancelled_pending_agy_review,
+                        args=(project_id, request, job, key),
+                        name=f"agy-cancel-{job.job_id}", daemon=True,
+                    ).start()
+                    continue
                 try:
-                    if request.kind is AdapterKind.AUDIO_REVIEW:
+                    if request.kind in _AUDIO_REVIEW_KINDS:
                         store = self.store_for(project_id)
                         error = JobError(
                             JobErrorKind.CANCELLED,
@@ -1209,21 +1232,71 @@ class JobRunner:
             threading.Thread(target=self._execute, args=(project_id, request, job, key),
                              name=f"adapter-{job.job_id}", daemon=True).start()
 
+    def _finish_cancelled_pending_agy_review(
+        self, project_id: str, request: AdapterRequest, job: Job, key: tuple[str, str],
+    ) -> None:
+        try:
+            store = self.store_for(project_id)
+            error = JobError(
+                JobErrorKind.CANCELLED,
+                "audio review cancelled before adapter start",
+                job_id=job.job_id,
+                shot_id=job.shot_id,
+                run_id=job.run_id,
+            )
+            self._persist_audio_review_terminal(
+                store, request, job, error,
+                project_lock=self._project_lock_for(project_id),
+            )
+            terminal_job = job.model_copy(deep=True)
+            terminal_job.state = "cancelled"
+            terminal_job.error_kind = error.kind.value
+            terminal_job.error_message = error.message
+            append_job(store._root, terminal_job)
+        except Exception:  # noqa: BLE001 - a failed terminal write remains recoverable.
+            _LOGGER.exception(
+                "could not persist cancelled pending agy job %s; it remains nonterminal",
+                job.job_id,
+            )
+        finally:
+            with self._condition:
+                self._active.pop(key, None)
+                self._cancelled.discard(key)
+                self._condition.notify_all()
+
+    def _project_lock_for(self, project_id: str) -> threading.Lock:
+        with self._condition:
+            return self._project_locks.setdefault(project_id, threading.Lock())
+
     def _execute(self, project_id: str, request: AdapterRequest, job: Job,
                  key: tuple[str, str]) -> None:
-        with self._condition:
-            project_lock = self._project_locks.setdefault(project_id, threading.Lock())
-        with project_lock:
-            self._execute_job(project_id, request, job, key)
+        project_lock = self._project_lock_for(project_id)
+        if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
+            # The adapter uses this lock only for its store reads and writes.
+            self._execute_job(project_id, request, job, key, project_lock=project_lock)
+        else:
+            with project_lock:
+                self._execute_job(project_id, request, job, key)
 
     def _execute_job(self, project_id: str, request: AdapterRequest, job: Job,
-                     key: tuple[str, str]) -> None:
+                     key: tuple[str, str], *, project_lock: threading.Lock | None = None) -> None:
         store = self.store_for(project_id)
         root = store._root
         try:
             queue = _kind_queue(self.queue_for, project_id, request.kind)
             adapter = self.adapters.get(request.kind)
             set_cancel_check = getattr(adapter, "set_cancel_check", None)
+            set_project_lock = getattr(adapter, "set_project_lock", None)
+            set_finalization_check = getattr(adapter, "set_finalization_check", None)
+
+            def begin_agy_review_finalization() -> bool:
+                # Arbitrate cancellation at the report-persist boundary. Once this
+                # claims _finalizing, cancel() cannot turn an immutable completed
+                # review record into a cancelled job.
+                with self._condition:
+                    cancelled = key in self._cancelled
+                    self._finalizing.add(key)
+                    return not cancelled
 
             def invoke_if_not_cancelled(active: Job) -> AdapterResult:
                 if self._is_cancelled(key):
@@ -1234,10 +1307,14 @@ class JobRunner:
                     if _request_moves_shot_lifecycle(request):
                         _begin_shot_work(store, request, active)
                     if callable(set_cancel_check):
-                        # Installed here, on the thread that is about to call the adapter
-                        # (not earlier, while this job may still wait for the GPU lock), so a
-                        # concurrent job on the same adapter cannot replace or clear it.
+                        # Installed here on the thread that calls the adapter, so a
+                        # concurrent job on the same adapter keeps its own cancellation check.
                         set_cancel_check(lambda: self._is_cancelled(key))
+                    if request.kind is AdapterKind.AGY_AUDIO_REVIEW and callable(set_project_lock):
+                        set_project_lock(project_lock)
+                    if (request.kind is AdapterKind.AGY_AUDIO_REVIEW
+                            and callable(set_finalization_check)):
+                        set_finalization_check(begin_agy_review_finalization)
                     value = adapter.invoke(request, active, queue=queue)
                     # The result is now ready to publish. Linearize it against cancel,
                     # persist every receipt/ledger entry, then let the queue journal
@@ -1292,8 +1369,11 @@ class JobRunner:
                 self._persist_job_success(store, root, request, job, value)
                 queue._transition(job, "completed")
         except JobError as exc:
-            if request.kind is AdapterKind.AUDIO_REVIEW:
-                self._persist_audio_review_terminal(store, request, job, exc)
+            if request.kind in _AUDIO_REVIEW_KINDS:
+                self._persist_audio_review_terminal(
+                    store, request, job, exc,
+                    project_lock=project_lock if request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
+                )
             if request.kind is AdapterKind.H3_CANDIDATE:
                 try:
                     from orchestrator.service.minimax_h3 import persist_h3_terminal
@@ -1338,8 +1418,11 @@ class JobRunner:
             error = JobError.from_exception(
                 exc, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, origin="runner"
             )
-            if request.kind is AdapterKind.AUDIO_REVIEW:
-                self._persist_audio_review_terminal(store, request, job, error)
+            if request.kind in _AUDIO_REVIEW_KINDS:
+                self._persist_audio_review_terminal(
+                    store, request, job, error,
+                    project_lock=project_lock if request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
+                )
             if request.kind is AdapterKind.H3_CANDIDATE:
                 try:
                     from orchestrator.service.minimax_h3 import persist_h3_terminal
@@ -1409,22 +1492,26 @@ class JobRunner:
     @staticmethod
     def _persist_audio_review_terminal(
         store: ProjectStore, request: AdapterRequest, job: Job, error: JobError,
+        *, project_lock: threading.Lock | None = None,
     ) -> None:
         """Ensure a pre-helper failure still has a project-visible immutable report."""
         try:
+            from contextlib import nullcontext
             from orchestrator.service.audio_review import persist_minimal_audio_review_if_missing
 
-            persist_minimal_audio_review_if_missing(
-                store,
-                audio_review_id=job.run_id or request.record_id,
-                job_id=job.job_id,
-                snapshot=request.payload["snapshot"],
-                status="cancelled" if error.kind is JobErrorKind.CANCELLED else "failed",
-                errors=[{
-                    "family": "job", "kind": error.kind.value, "message": error.message,
-                    "retryable": error.retryable, "remediation": error.remediation,
-                }],
-            )
+            lock_context = project_lock if project_lock is not None else nullcontext()
+            with lock_context:
+                persist_minimal_audio_review_if_missing(
+                    store,
+                    audio_review_id=job.run_id or request.record_id,
+                    job_id=job.job_id,
+                    snapshot=request.payload["snapshot"],
+                    status="cancelled" if error.kind is JobErrorKind.CANCELLED else "failed",
+                    errors=[{
+                        "family": "job", "kind": error.kind.value, "message": error.message,
+                        "retryable": error.retryable, "remediation": error.remediation,
+                    }],
+                )
         except Exception as report_error:  # noqa: BLE001 - keep the primary failure and annotate the record.
             message = (
                 f"audio review terminal report persistence failed: "
@@ -1462,11 +1549,15 @@ class JobRunner:
         error: JobError,
         *,
         apply_shot_failure: bool = True,
+        project_lock: threading.Lock | None = None,
     ) -> None:
         """Apply the same per-kind terminal path as an in-process worker failure."""
         _validate_recovery_binding(job, request)
-        if request.kind is AdapterKind.AUDIO_REVIEW:
-            self._persist_audio_review_terminal(store, request, job, error)
+        if request.kind in _AUDIO_REVIEW_KINDS:
+            self._persist_audio_review_terminal(
+                store, request, job, error,
+                project_lock=project_lock if request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
+            )
         if request.kind is AdapterKind.H3_CANDIDATE:
             from orchestrator.service.minimax_h3 import persist_h3_terminal
 
@@ -1505,7 +1596,7 @@ class JobRunner:
             from orchestrator.service.props import persist_prop_success
 
             persist_prop_success(store, job, request, result.value)
-        elif request.kind is not AdapterKind.AUDIO_REVIEW:
+        elif request.kind not in _AUDIO_REVIEW_KINDS:
             self._record_result(store, root, request, job, result)
 
     def _record_result(self, store: ProjectStore, root: ProjectRoot, request: AdapterRequest,
@@ -1682,7 +1773,7 @@ def _job_run_id(request: AdapterRequest) -> str:
         return payload.run_id
     if request.kind in _SIDECAR_KINDS and isinstance(payload, dict):
         return payload["request"].run_id
-    if request.kind is AdapterKind.AUDIO_REVIEW and isinstance(payload, dict):
+    if request.kind in _AUDIO_REVIEW_KINDS and isinstance(payload, dict):
         return payload["audio_review_id"]
     if request.kind in {AdapterKind.GENERATE, AdapterKind.GENERATE_AUDIO}:
         run_id = _payload_value(_payload_body(payload), "run_id")
@@ -2327,7 +2418,7 @@ def _restore_adapter_request(record: dict[str, Any]) -> AdapterRequest:
     """Rehydrate request models required by the existing per-kind terminal hooks."""
     kind = AdapterKind(record["kind"])
     payload = record["payload"]
-    if kind is not AdapterKind.AUDIO_REVIEW:
+    if kind not in _AUDIO_REVIEW_KINDS:
         body = payload.get("request", payload) if isinstance(payload, dict) else payload
         if isinstance(body, dict):
             restored_body = _restore_request_body(kind, body)
@@ -2406,7 +2497,7 @@ def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
                 or request.record_version != 0 or request.episode_id is not None):
             raise ValueError("prop recovery request does not match the job's project binding")
         expected_run_id = _job_run_id(request)
-    elif request.kind is AdapterKind.AUDIO_REVIEW:
+    elif request.kind in _AUDIO_REVIEW_KINDS:
         review_id = request.payload.get("audio_review_id") if isinstance(request.payload, dict) else None
         if (review_id != request.record_id or review_id != job.run_id
                 or request.episode_id != job.episode_id):
@@ -2447,7 +2538,7 @@ def _job_type_moves_shot_lifecycle(job_type: AdapterKind | str) -> bool:
         return True
     return (
         kind not in _SIDECAR_KINDS
-        and kind not in {AdapterKind.ASSEMBLE, AdapterKind.AUDIO_REVIEW}
+        and kind not in {AdapterKind.ASSEMBLE, *_AUDIO_REVIEW_KINDS}
         and kind not in _PROP_KINDS
     )
 

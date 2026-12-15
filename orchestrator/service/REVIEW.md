@@ -98,3 +98,17 @@ The preceding pass moved check_review_approval and Script impact selection into 
 domain, persisted real Reviews and proved mapping-only invalidation with retained
 history/artifacts and standalone reopen. It resolved policy placement, not the three
 consistency defects above. That distinction and its regression assertions are kept.
+
+
+## Current audio/video review backends
+
+`review_audio` accepts `backend="auto" | "agy" | "qwen"`. Auto selects ready agy first, then
+ready Qwen; an explicit backend must be ready at submission time. agy is the preferred
+reviewer and uses a CPU-class job with serialized invocations; Qwen remains the local GPU
+fallback. A failed agy job is reported as a typed failure and never rerun silently on Qwen.
+
+Review media sent to agy is uploaded to Google through the creator's agy sign-in after
+explicit setup consent. Setup can verify only the executable's bounded `--help` command; it
+cannot verify sign-in or remaining quota. Review output is advisory and never approves a
+version. Trust agy for sound timing and realism, but verify sound identity and every picture
+claim, especially text and numbers.

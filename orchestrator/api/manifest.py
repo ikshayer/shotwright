@@ -45,6 +45,10 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         operation.name: tuple(getattr(operation, "requires_stages", ()))
         for operation in getattr(app.state, "operations", ())
     }
+    operation_any_requirements = {
+        operation.name: tuple(getattr(operation, "requires_any_stages", ()))
+        for operation in getattr(app.state, "operations", ())
+    }
     hidden_tools: dict[str, list[dict[str, str]]] = {}
     returns_images = {
         operation.name
@@ -75,6 +79,26 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                     "status": str(row.get("status", "misconfigured")),
                     "reason": str(row.get("reason", "no readiness reason was reported")),
                 })
+        alternatives = operation_any_requirements.get(route.name, ())
+        if alternatives and not any(
+            stage_rows.get(stage_id, {}).get("status") == "ready"
+            for stage_id in alternatives
+        ):
+            alternative_reasons = []
+            for stage_id in alternatives:
+                row = stage_rows.get(stage_id)
+                if row is None:
+                    alternative_reasons.append(f"{stage_id}: setup status did not report this stage")
+                else:
+                    alternative_reasons.append(
+                        f"{stage_id}: {row.get('status', 'misconfigured')} — "
+                        f"{row.get('reason', 'no readiness reason was reported')}"
+                    )
+            blockers.append({
+                "stage": "one of " + " or ".join(alternatives),
+                "status": "misconfigured",
+                "reason": "no alternative stage is ready; " + "; ".join(alternative_reasons),
+            })
         if blockers:
             hidden_tools[route.name] = blockers
             continue
@@ -151,6 +175,9 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                 # Internal metadata for the MCP adapter; tools_from_manifest does not
                 # expose it in the client's tool schema.
                 tool["requires_stages"] = list(requirements)
+            any_requirements = operation_any_requirements.get(route.name, ())
+            if any_requirements:
+                tool["requires_any_stages"] = list(any_requirements)
             if route.name in returns_images:
                 tool["returns_images"] = True
             tools.append(tool)
