@@ -210,6 +210,8 @@ def shots_invalidated_by_script(
     def scene_blueprints(script: Script) -> dict[str, object]:
         result: dict[str, object] = {}
         for scene in getattr(script, "scenes", []):
+            if not isinstance(scene, Location):
+                continue
             payload = scene.model_dump(mode="python")
             for field in ("version", "supersedes", "schema_version", "approval_review_id"):
                 payload.pop(field, None)

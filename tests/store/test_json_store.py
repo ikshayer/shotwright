@@ -30,6 +30,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service.approval import approve_shot, approve_style_bible
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from tests.location_support import make_location
 
 
 @pytest.fixture
@@ -178,11 +179,11 @@ def test_approved_shot_stale_move_cannot_smuggle_other_changes(store):
 
 
 def test_approval_pointer_on_unstated_entity_makes_it_immutable(store):
-    store.create(Location(location_id="hall"))
-    store.update(Location(location_id="hall", approval_review_id="r1"), expected_version=current_token(store, Location(location_id="hall")))
+    store.create(make_location(location_id="hall"))
+    store.update(make_location(location_id="hall", approval_review_id="r1"), expected_version=current_token(store, make_location(location_id="hall")))
     with pytest.raises(JobError):
-        store.update(Location(location_id="hall", approval_review_id="r1",
-                              geometry_provenance="changed"), expected_version=current_token(store, Location(location_id="hall")))
+        store.update(make_location(location_id="hall", approval_review_id="r1",
+                              build_script="changed"), expected_version=current_token(store, make_location(location_id="hall")))
 
 
 def test_missing_record_raises_not_found(store):
@@ -288,9 +289,9 @@ def test_schema_version_is_written_on_every_record(store, root):
 def test_absolute_paths_are_refused(store):
     for bad in (r"C:\Users\x\scene.blend", "/home/x/scene.blend", r"\\server\share\a.blend"):
         with pytest.raises(JobError) as err:
-            store.create(Location(location_id="hall", blend_path=bad))
+            store.create(make_shot(framing_panel_ref=bad))
         assert err.value.kind is JobErrorKind.INVALID_MANIFEST
-    store.create(Location(location_id="hall", blend_path="locations/hall/scene.blend"))
+    store.create(make_shot(framing_panel_ref="panels/hall/frame.png"))
 
 
 def test_copied_project_reopens_standalone(store, root, tmp_path_factory):
@@ -337,7 +338,7 @@ def test_episode_scoped_type_requires_episode_id(store):
     (make_shot(), {"figure_params": {"pose": "standing"}}),
     (make_shot(), {"creator_authored": {"framing"}}),
     (Script(script_id="s1", episode_id="ep01", logline="original"), {"logline": "changed"}),
-    (Location(location_id="hall"), {"geometry_provenance": "changed"}),
+    (make_location(location_id="hall"), {"build_script": "changed"}),
     (CameraProfile(camera_id="c1", profile_name="dvr"), {"exposure_ev": 2.0}),
     (StyleBible(project_id="p1"), {
         "desired": [StyleClaim(claim="dark", evidence_tier="creator")],
@@ -385,7 +386,7 @@ def test_stale_approved_version_remains_immutable(store, changes):
 @pytest.mark.parametrize("entity", [
     make_shot(),
     Script(script_id="s1", episode_id="ep01", logline="logline"),
-    Location(location_id="hall"),
+    make_location(location_id="hall"),
     StyleBible(project_id="p1"),
 ])
 def test_revision_rejects_approval_pointer_on_every_type_that_has_one(store, entity):
@@ -648,7 +649,6 @@ def test_prose_starting_with_slash_is_storable(store):
 
 
 @pytest.mark.parametrize(("entity", "field"), [
-    (Location(location_id="hall", blend_path="/absolute.blend"), "blend_path"),
     (make_shot(audio_refs=["audio/relative.wav", "C:/absolute.wav"]), "audio_refs[1]"),
     (make_shot(framing_panel_ref="/absolute.png"), "framing_panel_ref"),
     (Timeline(episode_id="ep01", audio_tracks=[r"\\server\share\audio.wav"]), "audio_tracks[0]"),
@@ -728,22 +728,24 @@ class TestPathFieldContainment:
     )
     def test_unsafe_path_field_is_rejected_on_write(self, store, bad_path):
         with pytest.raises(JobError) as caught:
-            store.create(Location(location_id="L-bad", blend_path=bad_path))
+            store.create(make_shot(shot_id="L-bad", framing_panel_ref=bad_path))
         assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
 
     def test_safe_relative_path_is_accepted(self, store):
-        store.create(Location(location_id="L-ok", blend_path="locations/hall.blend"))
-        assert store.load(Location, "L-ok").blend_path == "locations/hall.blend"
+        shot = make_shot(shot_id="L-ok", framing_panel_ref="panels/hall.png")
+        store.create(shot)
+        assert store.load(Shot, "L-ok", episode_id=shot.episode_id).framing_panel_ref == "panels/hall.png"
 
     def test_unsafe_path_is_rejected_on_load(self, store, tmp_path):
         """A hand-edited or imported project folder is untrusted input."""
-        store.create(Location(location_id="L-edit", blend_path="locations/hall.blend"))
-        target = next(tmp_path.rglob("locations/L-edit/v0001.json"))
+        shot = make_shot(shot_id="L-edit", framing_panel_ref="panels/hall.png")
+        store.create(shot)
+        target = next(tmp_path.rglob("L-edit/v0001.json"))
         payload = json.loads(target.read_text(encoding="utf-8"))
-        payload["blend_path"] = "../../../outside.blend"
+        payload["framing_panel_ref"] = "../../../outside.png"
         target.write_text(json.dumps(payload), encoding="utf-8")
         with pytest.raises(JobError) as caught:
-            store.load(Location, "L-edit")
+            store.load(Shot, "L-edit", episode_id=shot.episode_id)
         assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
 
 

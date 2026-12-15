@@ -46,6 +46,7 @@ from orchestrator.service.compose import derive_postprofile_spec_for_shot, postp
 from orchestrator.store.json_store import ProjectStore
 from tests.service.conftest import bind_cut_receipt
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
+from tests.location_support import make_location
 
 _PROJECT = "portable"
 _EPISODE = "ep1"
@@ -157,9 +158,9 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
             preset="fast", crf=30, pix_fmt="yuv420p", threads=1,
         ),
     ), expected_version=0)
-    location = Location(location_id="room")
+    location = make_location(location_id="room")
     store.create(location)
-    store.revise(location.model_copy(update={**location.next_version(), "scene_look": "low_key"}),
+    store.revise(location.model_copy(update={**location.next_version(), "build_script": location.build_script + "# second version\n"}),
                  expected_version=1)
     store.create(StyleBible(project_id=_PROJECT))
     store.create(Script(script_id="script", episode_id=_EPISODE, logline="Two room angles"))

@@ -15,7 +15,6 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import CameraProfile, Episode, Project, Shot
@@ -24,9 +23,10 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.service.dependencies import create_project
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import STATIC_PLAN_SHA256, create_built_location, primitive_scene, structure_binding
 
 # Pinned by test_anomaly_plan_contract.py for the unchanged static fixture.
-_STATIC_PLAN_SHA256 = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
+_STATIC_PLAN_SHA256 = STATIC_PLAN_SHA256
 _CCTV = "cctv"
 _HANDHELD = "non_cctv"
 
@@ -53,7 +53,8 @@ def _request(
             camera_mode=camera_mode,
             camera_mount=camera_mount,
         ),
-        scene=scene or synthetic_interior(),
+        scene=scene or primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -72,7 +73,8 @@ def _legacy_static_request(
         camera_profile=camera_profile or CameraProfile(
             camera_id="cam", profile_name="test",
         ),
-        scene=scene or synthetic_interior(),
+        scene=scene or primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -319,7 +321,7 @@ def test_cctv_rejects_or_ignores_a_request_camera_motion_selector() -> None:
 
 
 def test_cctv_cannot_be_moved_by_caller_supplied_scene_camera_keyframes() -> None:
-    scene = synthetic_interior()
+    scene = primitive_scene()
     first_location = scene.camera_location
     second_location = (
         first_location[0] + 0.02,
@@ -371,9 +373,11 @@ def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> 
         ),
         expected_version=0,
     )
+    create_built_location(store)
     shot = Shot(
         shot_id="cctv-with-motion-text",
         episode_id="episode-motion",
+        location_id="loc-test",
         duration_sec=2.0,
         camera_profile="dvr-2005",
         camera_motion="handheld",

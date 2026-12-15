@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from orchestrator.adapters.blender.runner import BlenderAdapter
 from orchestrator.adapters.blender.scene import build_scene_plan, placement_binding_key
 from orchestrator.adapters.matfuse.runner import MatFuseRequest, MatFuseResult
 from orchestrator.domain import entities
@@ -36,6 +35,7 @@ from orchestrator.service.compose import compose_render_request
 from orchestrator.service.dependencies import create_location, revise_location
 from orchestrator.service.runner import AdapterKind, AdapterRequest
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
+from tests.location_support import make_location, persist_scene_plan, seed_structure_build
 from tests.service.test_asset_contract import _project_store, _tiny_glb
 
 
@@ -210,11 +210,7 @@ def _project(path: Path) -> tuple[ProjectRoot, ProjectStore]:
 
 
 def _location(*, material_id: str, location_id: str = "prop-room") -> Location:
-    return Location(
-        location_id=location_id,
-        scene_look="bright",
-        placements=[_placement(material_id)],
-    )
+    return make_location(location_id, placements=[_placement(material_id)])
 
 
 @pytest.mark.parametrize("mismatch", ["run_id", "prompt", "seed", "map_path"])
@@ -337,6 +333,7 @@ def test_location_creation_rejects_missing_wrong_type_and_bad_manifest(tmp_path:
     for case in cases:
         root, store = _project(tmp_path / case)
         material_id = f"material-{case}"
+        _model_asset(root, store)  # creation verifies the placed model before its material
         if case == "wrong-type":
             _material_asset(root, store, material_id, asset_type="texture")
         elif case == "bad-manifest":
@@ -352,6 +349,7 @@ def test_location_creation_rejects_missing_wrong_type_and_bad_manifest(tmp_path:
 def test_location_revision_revalidates_surface_detail_before_appending(tmp_path: Path) -> None:
     root, store = _project(tmp_path / "revision")
     _material_asset(root, store)
+    _model_asset(root, store)
     original = create_location(store, _location(material_id="mat-aged-enamel"))
     before, token = store.load_with_version(Location, original.location_id)
     invalid_placement = _placement("material-that-does-not-exist")
@@ -376,6 +374,7 @@ def test_composition_transports_frame_and_material_maps_into_binding_and_scene_i
     _material_asset(root, store)
     model = _model_asset(root, store, front_yaw_deg=90)
     location = create_location(store, _location(material_id="mat-aged-enamel"))
+    seed_structure_build(store, location)
     shot = store.load(Shot, "shot-1", episode_id="ep1")
     store.revise(
         shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
@@ -405,26 +404,13 @@ def test_composition_transports_frame_and_material_maps_into_binding_and_scene_i
     assert "front_yaw_deg" in plan_text and "normal_sha256" in plan_text
     assert detail_values["normal_path"] in plan_text
 
-    shared = request.shared_location
-    if shared is None:
-        from orchestrator.adapters.blender.scene import SharedLocation
-
-        shared = SharedLocation(
-            episode_id="ep1",
-            location_id=location.location_id,
-            location_version=location.version,
-            camera_id=request.camera_profile.camera_id,
-            object_names=tuple(item.name for item in request.scene.objects),
-            light_names=tuple(item.name for item in request.scene.lights),
-            material_names=tuple(item.name for item in request.scene.materials),
-        )
-        request = request.model_copy(update={"shared_location": shared})
     from orchestrator.adapters.blender.shared_base import SharedBase
 
+    staged = "scenes/shot-1/v0002/frame-map-transport/static-base.blend"
     first_plan = build_scene_plan(request)
     first = SharedBase.prepare(
         root, request, first_plan, worker_sha256="b" * 64, blender_sha256="c" * 64,
-        attempt="renders/shot-1/v0002/frame-map-transport/attempt-0001",
+        staged_blend=staged,
     )
     for index, changes in enumerate((
         {"front_yaw_deg": 180},
@@ -439,8 +425,7 @@ def test_composition_transports_frame_and_material_maps_into_binding_and_scene_i
         altered_plan = build_scene_plan(altered_request)
         altered = SharedBase.prepare(
             root, altered_request, altered_plan, worker_sha256="b" * 64,
-            blender_sha256="c" * 64,
-            attempt=f"renders/shot-1/v0002/frame-map-transport/attempt-{index:04d}",
+            blender_sha256="c" * 64, staged_blend=staged,
         )
         assert first.key != altered.key, (
             f"{next(iter(changes))} was omitted from the shared-scene identity"
@@ -454,6 +439,7 @@ def test_material_asset_and_model_asset_are_publication_blockers_in_placed_scene
     material = _material_asset(root, store)
     model = _model_asset(root, store, front_yaw_deg=270)
     location = create_location(store, _location(material_id=material.asset_id))
+    seed_structure_build(store, location)
     shot = store.load(Shot, "shot-1", episode_id="ep1")
     shot = shot.model_copy(update={**shot.next_version(), "location_id": location.location_id})
     store.revise(shot, expected_version=shot.version - 1)
@@ -462,11 +448,7 @@ def test_material_asset_and_model_asset_are_publication_blockers_in_placed_scene
         store, shot_id=shot.shot_id, episode_id=shot.episode_id,
         run_id="credits-with-material", mode="master",
     )
-    assembled = BlenderAdapter(root, parse_settings({"project_root": str(root.path)})).assemble_scene(
-        request,
-        Job(job_id="scene-job", type="build_scene", shot_id=shot.shot_id,
-            episode_id=shot.episode_id, run_id=request.run_id),
-    )
+    assembled = persist_scene_plan(root, request)
     scene_bytes = root.read_bytes(assembled.scene_path)
     store.append_shot_output(
         ShotOutput(
@@ -510,24 +492,20 @@ def test_credits_match_each_surface_detail_to_one_of_multiple_asset_placements(
         store,
         _location(material_id=first_material.asset_id).model_copy(update={"placements": placements}),
     )
+    seed_structure_build(store, location)
     shot = store.load(Shot, "shot-1", episode_id="ep1")
     store.revise(
         shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
         expected_version=shot.version,
     )
     shot = store.load(Shot, "shot-1", episode_id="ep1")
-    adapter = BlenderAdapter(root, parse_settings({"project_root": str(root.path)}))
 
     def append_scene_output(run_id: str, output_id: str, *, corrupt_detail: bool = False) -> None:
         request = compose_render_request(
             store, shot_id=shot.shot_id, episode_id=shot.episode_id,
             run_id=run_id, mode="master",
         )
-        assembled = adapter.assemble_scene(
-            request,
-            Job(job_id=f"job-{run_id}", type="build_scene", shot_id=shot.shot_id,
-                episode_id=shot.episode_id, run_id=request.run_id),
-        )
+        assembled = persist_scene_plan(root, request)
         if corrupt_detail:
             artifact = json.loads(root.read_text(assembled.scene_path, encoding="utf-8"))
             scene_objects = artifact["plan"]["scene"]["objects"]
@@ -582,21 +560,17 @@ def test_credits_for_a_retained_scene_survive_a_later_location_material_revision
     replacement_material = _material_asset(root, store, "mat-replacement")
     model = _model_asset(root, store)
     location = create_location(store, _location(material_id=original_material.asset_id))
+    seed_structure_build(store, location)
     shot = store.load(Shot, "shot-1", episode_id="ep1")
     store.revise(
         shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
         expected_version=shot.version,
     )
     shot = store.load(Shot, "shot-1", episode_id="ep1")
-    adapter = BlenderAdapter(root, parse_settings({"project_root": str(root.path)}))
     request = compose_render_request(
         store, shot_id=shot.shot_id, episode_id=shot.episode_id, run_id="retained", mode="master",
     )
-    assembled = adapter.assemble_scene(
-        request,
-        Job(job_id="job-retained", type="build_scene", shot_id=shot.shot_id,
-            episode_id=shot.episode_id, run_id=request.run_id),
-    )
+    assembled = persist_scene_plan(root, request)
     scene_bytes = root.read_bytes(assembled.scene_path)
     store.append_shot_output(
         ShotOutput(

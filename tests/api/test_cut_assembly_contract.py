@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from orchestrator.api import cli as cli_module
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
     CameraProfile,
@@ -47,6 +47,7 @@ from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import derive_postprofile_spec_for_shot, postprofile_spec_sha256
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
+from tests.location_support import primitive_scene, structure_binding
 
 from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app
 from .test_mcp_adapter import _all_ready_setup_status
@@ -186,7 +187,7 @@ def add_scene_receipt(store: ProjectStore, shot: Shot) -> ShotOutput:
         shot_id=shot.shot_id, shot_version=shot.version, run_id=f"scene-{shot.shot_id}",
         degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
         camera_profile=CameraProfile(camera_id=f"camera-{shot.shot_id}", profile_name="fixture"),
-        scene=synthetic_interior())
+        scene=primitive_scene(), location_structure=structure_binding())
     relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/cut-test/scene.json"
     data = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},
                       sort_keys=True).encode("utf-8")

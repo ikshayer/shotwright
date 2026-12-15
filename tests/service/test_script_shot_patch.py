@@ -43,6 +43,7 @@ from orchestrator.service.dependencies import (
     revise_shot_fields,
 )
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from tests.location_support import make_location
 
 _TOKEN = "patch-test-token"
 _HEADERS = {"X-Loopback-Token": _TOKEN}
@@ -837,7 +838,7 @@ def test_revise_shot_repointing_camera_profile_runs_cut_wide_overlay_preflight(
                     ),
                 ],
                 beat_to_shot={"b1": "shot1", "b2": "shot2"},
-                scenes=[Location(location_id="room1")],
+                scenes=[make_location(location_id="room1")],
             )
         )
 

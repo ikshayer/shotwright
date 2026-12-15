@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from orchestrator.domain.entities import CameraProfile, Episode, Project, Script, Shot
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.store.json_store import ProjectStore, VersionConflict
+from tests.location_support import make_location
 
 
 def _store(*, duration_target_sec=4):
@@ -26,7 +27,7 @@ def _store(*, duration_target_sec=4):
 
 def _script(store, *, direction=None):
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
-    room = Location(location_id="room1")
+    room = make_location(location_id="room1")
     beat = Beat(beat_id="b1", target_sec=4, subtlety=2, scene_direction=direction or BeatSceneDirection(
         location_id="room1", camera_profile="cam1", framing="wide", event_sec=2,
     ))
@@ -146,7 +147,7 @@ def test_scene_direction_event_is_relative_to_beat_target_and_anomaly_requires_e
     with pytest.raises(ValidationError):
         Script(script_id="script1", episode_id="ep1", logline="bad event",
                beats=[beat], beat_to_shot={"b1": "shot1"},
-               scenes=[Location(location_id="room1")])
+               scenes=[make_location(location_id="room1")])
     assert _files(store) == before
     with pytest.raises(ValidationError):
         BeatSceneDirection(location_id="room1", anomaly={"kind": "shadow"})
@@ -156,7 +157,7 @@ def test_incomplete_mapping_and_missing_direction_refuse_without_writes():
     store = _store()
     from orchestrator.domain.entities import Beat, Location
     record = Script(script_id="script1", episode_id="ep1", logline="incomplete",
-                    beats=[Beat(beat_id="b1", target_sec=4, subtlety=2)], scenes=[Location(location_id="room1")])
+                    beats=[Beat(beat_id="b1", target_sec=4, subtlety=2)], scenes=[make_location(location_id="room1")])
     store.create(record)
     before = _files(store)
     from orchestrator.platform.errors import JobError, JobErrorKind
@@ -177,7 +178,7 @@ def test_stale_script_mutation_token_is_a_version_conflict_before_writes():
 
 def _revise_embedded_scene(store, *, change_direction=False):
     script, token = store.load_with_version(Script, "script1", episode_id="ep1")
-    room = script.scenes[0].model_copy(update={"scene_look": "low_key"})
+    room = script.scenes[0].model_copy(update={"build_script": script.scenes[0].build_script + "# low key\n"})
     beats = list(script.beats)
     if change_direction:
         direction = beats[0].scene_direction.model_copy(update={"framing": "tight"})
@@ -284,7 +285,7 @@ def test_combined_location_and_direction_revision_uses_fresh_tokens_and_initial_
                      location_versions={"room1": store.load_with_version(Location, "room1")[1]})
     current = store.load(Shot, "shot1", episode_id="ep1")
     room = store.load(Location, "room1")
-    assert current.framing == "tight" and room.scene_look == "low_key"
+    assert current.framing == "tight" and room.build_script.endswith("# low key\n")
     assert result["changed"]
 
 
@@ -311,31 +312,6 @@ def test_beat_timing_edit_updates_successor_duration_without_changing_direction_
         before.camera_profile, before.framing, before.event_sec, before.location_id, before.beat_id,
     )
     assert current_script.beats[0].scene_direction == script.beats[0].scene_direction
-
-
-def test_anomaly_full_path_geometry_is_validated_before_any_derivation_writes():
-    from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
-    from orchestrator.platform.errors import JobError, JobErrorKind
-    from tests.adapters.blender.test_anomaly_plan_contract import _valid_anomaly
-
-    store = _store(duration_target_sec=5)
-    anomaly = _valid_anomaly(
-        "linear_walk_path", height_m=1.7, width_m=0.3, depth_m=0.2,
-        minimum_distance_m=2.0, maximum_on_frame_height_px=5000,
-        path=((0.0, 0.0, 0.0), (-2.48, -1.85, 0.0)),
-    )
-    beat = Beat(beat_id="b1", target_sec=5, subtlety=2,
-                scene_direction=BeatSceneDirection(
-                    location_id="room1", camera_profile="cam1", event_sec=1, anomaly=anomaly,
-                ))
-    store.create(Script(script_id="script1", episode_id="ep1", logline="walk",
-                        beats=[beat], beat_to_shot={"b1": "shot1"},
-                        scenes=[Location(location_id="room1")]))
-    before = _files(store)
-    with pytest.raises(JobError) as caught:
-        _derive(store)
-    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
-    assert _files(store) == before
 
 
 def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playback_overflow():
@@ -407,7 +383,7 @@ def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playbac
         ),
     )
 
-    room = Location(location_id="room1")
+    room = make_location(location_id="room1")
     b1 = Beat(
         beat_id="b1",
         target_sec=4,
@@ -524,7 +500,7 @@ def test_derive_script_scene_plan_rejects_duplicate_shot_ids_before_preflight_or
     store = _store(duration_target_sec=8)
     if existing_shot:
         propose_shots(store, [Shot(shot_id="shot1", episode_id="ep1", duration_sec=4)])
-    room = Location(location_id="room1")
+    room = make_location(location_id="room1")
     b1 = Beat(
         beat_id="b1",
         target_sec=4,
@@ -648,7 +624,7 @@ def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_ove
         ),
     )
 
-    room = Location(location_id="room1")
+    room = make_location(location_id="room1")
     b1 = Beat(
         beat_id="b1",
         target_sec=4,

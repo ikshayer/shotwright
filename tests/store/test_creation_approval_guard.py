@@ -21,6 +21,7 @@ from orchestrator.service.approval import approve_shot
 from orchestrator.service.dependencies import create_episode
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_compose import _tree_snapshot
+from tests.location_support import make_location
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def store(tmp_path: Path) -> ProjectStore:
     ("entity", "field", "writer"),
     [
         pytest.param(
-            Location(location_id="hall", approval_review_id="forged-review"),
+            make_location(location_id="hall", approval_review_id="forged-review"),
             "approval_review_id",
             "create",
             id="location-review-pointer",

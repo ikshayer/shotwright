@@ -42,6 +42,7 @@ from orchestrator.domain.entities import (
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import create_built_location
 
 from .conftest import TOKEN, TOKEN_HEADER, Op, operations
 from .test_parity import _cli
@@ -505,9 +506,11 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         Episode(episode_id="ep-default", project_id=project_id, number=1, duration_target_sec=30),
         expected_version=0,
     )
+    create_built_location(store)
     shot = Shot(
         shot_id="shot-default",
         episode_id="ep-default",
+        location_id="loc-test",
         camera_profile=camera_profile.camera_id,
         duration_sec=5.625,
         degrade_seed=15062025,
@@ -589,6 +592,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     low_light_shot = Shot(
         shot_id="shot-low-light",
         episode_id="ep-default",
+        location_id="loc-test",
         camera_profile=low_light_camera.camera_id,
         duration_sec=5.625,
     )

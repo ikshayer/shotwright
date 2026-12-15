@@ -133,6 +133,8 @@ from orchestrator.service.runner import (
     AdapterRegistry,
     AdapterRequest,
     JobRunner,
+    get_location_build_report,
+    location_owner_episode_id,
 )
 from orchestrator.service.sourcing import acquire_asset as source_acquire_asset
 from orchestrator.service.sourcing import list_asset_categories as source_list_asset_categories
@@ -154,7 +156,7 @@ from orchestrator.service.tts import (
     effective_indextts2_settings,
     inspect_tts,
 )
-from orchestrator.store.json_store import ProjectStore, RecordNotFound
+from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
 
 from .errors import (
     MAPPED,
@@ -173,6 +175,7 @@ from .routes import (
     MAGIC_HEADER_BYTES,
     OPERATIONS,
     AssetRegistration,
+    LocationBuildBody,
     Operation,
     ReferenceUpload,
     UploadedFile,
@@ -282,6 +285,28 @@ class OperationContext:
     def _store(self, project_id: str, *, create: bool = False) -> ProjectStore:
         return ProjectStore(self._project_root(project_id, create=create))
 
+    def _require_location_build_ready(self) -> None:
+        status = self.setup_status_provider(self.settings)
+        rows = {
+            row.get("stage"): row
+            for row in status.get("stages", ())
+            if isinstance(row, dict)
+        }
+        blockers = []
+        for stage in ("blender", "location_sandbox"):
+            row = rows.get(stage)
+            if row is None or row.get("status") != "ready":
+                reason = row.get("reason", "readiness status is unavailable") if row else "readiness status is unavailable"
+                next_step = row.get("next_step", "") if row else ""
+                if stage == "location_sandbox" and "unavailable on this platform" in reason.lower():
+                    reason = f"sandbox unavailable on this platform: {reason}"
+                blockers.append(f"{stage}: {reason}" + (f" Next step: {next_step}" if next_step else ""))
+        if blockers:
+            raise AdapterRequestInvalid(
+                "build_location cannot be queued because its required stages are not ready. "
+                + " ".join(blockers)
+            )
+
     def ensure_project_reconciled(self, operation: str, data: dict[str, Any]) -> None:
         """Reconcile an existing project once per process before its first mutation.
 
@@ -336,6 +361,12 @@ class OperationContext:
             return run_doctor(self.settings, deep=data.get("deep", False))
         if operation == "setup_status":
             return self.setup_status_provider(self.settings)
+        if operation == "get_location_build_report":
+            return get_location_build_report(
+                self._store(data["project_id"]),
+                location_id=data["location_id"],
+                run_id=data["run_id"],
+            )
         if operation == "generate_episode_sound":
             store = self._store(data["project_id"])
             store.load(Project)
@@ -871,7 +902,6 @@ class OperationContext:
             with store.command():
                 shot, token = store.load_with_version(Shot, data["shot_id"], episode_id=data["episode_id"])
                 if token != body.expected_version:
-                    from orchestrator.store.json_store import VersionConflict
                     raise VersionConflict(f"episodes/{data['episode_id']}/shots/{data['shot_id']}",
                                           body.expected_version, token, shot)
                 from orchestrator.jobs.journal import read_job
@@ -976,8 +1006,50 @@ class OperationContext:
         if operation == "review_audio":
             return self._submit_audio_review(data)
         if operation in ASYNC_ADAPTER_OPERATIONS:
+            if operation == "build_location":
+                self._require_location_build_ready()
             if self.job_runner is None:
                 raise RuntimeError("default JobRunner was not configured")
+            if operation == "build_location":
+                store = self._store(data["project_id"])
+                body = LocationBuildBody.model_validate({
+                    key: data[key]
+                    for key in LocationBuildBody.model_fields
+                    if key in data
+                })
+                try:
+                    location, current_version = store.load_with_version(Location, data["location_id"])
+                except RecordNotFound as exc:
+                    raise RecordNotFound(f"Location {data['location_id']!r} does not exist") from exc
+                if body.expected_version != current_version:
+                    raise VersionConflict(
+                        f"locations/{location.location_id}",
+                        body.expected_version,
+                        current_version,
+                        location,
+                    )
+                try:
+                    episode_id = location_owner_episode_id(store, location)
+                except ValueError as exc:
+                    raise AdapterRequestInvalid(str(exc)) from exc
+                run_id = uuid.uuid4().hex
+                job = self.job_runner.submit(
+                    data["project_id"],
+                    AdapterRequest(
+                        kind=AdapterKind.LOCATION_BUILD,
+                        payload={
+                            "run_id": run_id,
+                            "preview_views": [
+                                view.model_dump(mode="python") for view in body.preview_views
+                            ],
+                        },
+                        record_id=location.location_id,
+                        record_version=body.expected_version,
+                        episode_id=episode_id,
+                        binding="location",
+                    ),
+                )
+                return {"job_id": job.job_id, "run_id": job.run_id, "state": job.state}
             kind = {
                 "build_scene": AdapterKind.SCENE,
                 "render_preview": AdapterKind.RENDER,
@@ -2006,7 +2078,10 @@ class _DefaultRuntime:
         key = (str(project_root.path), kind)
         with self._lock:
             if key not in self._adapters:
-                if kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
+                if kind is AdapterKind.LOCATION_BUILD:
+                    from orchestrator.adapters.blender.location_builder import LocationBuildAdapter
+                    adapter = LocationBuildAdapter(project_root, self.settings)
+                elif kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
                     from orchestrator.adapters.blender.runner import BlenderAdapter
                     adapter = BlenderAdapter(project_root, self.settings)
                 elif kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:

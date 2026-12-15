@@ -11,13 +11,13 @@ import pytest
 from orchestrator.adapters.blender.scene import (
     RenderRequest,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.anomaly import StaticSilhouette
 from orchestrator.domain.entities import CameraProfile, Shot
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import inject_composed_scene, primitive_scene, structure_binding
 from tests.service.test_asset_contract import (
     _asset,
     _asset_fit_function,
@@ -100,10 +100,7 @@ def _revise_shot_with_anomaly(store: ProjectStore, anomaly: StaticSilhouette) ->
 
 
 def _compose_request(store: ProjectStore, monkeypatch: pytest.MonkeyPatch):
-    from orchestrator.service import compose as compose_service
-
-    scene = synthetic_interior()
-    monkeypatch.setattr(compose_service, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, primitive_scene())
     return compose_render_request(
         store,
         shot_id="shot-1",
@@ -130,7 +127,8 @@ def test_figure_without_asset_keeps_the_eight_primitive_objects() -> None:
         degrade_seed=9,
         duration_sec=4.0,
         camera_profile=CameraProfile(camera_id="cam-1", profile_name="test"),
-        scene=synthetic_interior(),
+        scene=primitive_scene(),
+        location_structure=structure_binding(),
         event_sec=0.5,
         anomaly=_figure_anomaly(),
     )

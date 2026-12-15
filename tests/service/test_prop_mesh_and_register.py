@@ -18,6 +18,7 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.jobs.journal import append_job, read_job
 from orchestrator.platform.containment import ProjectRoot
+from tests.location_support import make_location
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 from tests.adapters.comfyui.test_trellis_contract import _synthetic_glb
 
@@ -336,9 +337,9 @@ def test_legacy_asset_location_and_job_load_without_amendment_fields_and_new_rec
     root.write_text("assets/registry/legacy-asset.json", json.dumps(asset_data))
     location_data = {
         "schema_version": 2, "location_id": "legacy-location", "version": 1, "supersedes": None,
-        "base_shell": "american_living_room", "scene_look": "bright",
+        "build_script": "import bpy\n",
         "placements": [{"asset_id": "legacy-model", "position": [0, 0, 0], "dimensions": [1, 1, 1]}],
-        "asset_ids": [], "material_overrides": {}, "environment": None, "camera_rigs": [],
+        "structure_asset_ids": [], "material_overrides": {}, "environment": None, "camera_rigs": [],
         "_mutation_token": 1, "_predecessor_token": 0,
     }
     root.write_text("locations/legacy-location/v0001.json", json.dumps(location_data))
@@ -367,7 +368,7 @@ def test_legacy_asset_location_and_job_load_without_amendment_fields_and_new_rec
         checksum="b" * 64, reuse_scope="project", model_frame=model_frame,
     )
     store.save(new_asset, expected_version=0)
-    store.create(Location(
+    store.create(make_location(
         location_id="new-location", placements=[{
             "asset_id": "round-trip", "position": (0.0, 0.0, 0.0),
             "dimensions": (0.4, 0.3, 0.2), "surface_detail": None,

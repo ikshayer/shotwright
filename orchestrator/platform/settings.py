@@ -551,6 +551,36 @@ class QwenReviewSettings(_Section):
         return value
 
 
+class LocationSandboxSettings(_Section):
+    """Windows AppContainer controls for script-built Location structures."""
+
+    wall_clock_seconds: float = Field(
+        900.0, gt=0,
+        description="Maximum elapsed seconds for a sandboxed Blender Location build.",
+    )
+    profile_name: str = Field(
+        "Shotwright.LocationBuilds",
+        min_length=1,
+        max_length=64,
+        description="Persistent Windows AppContainer profile name used for Location builds.",
+    )
+
+    @field_validator("profile_name")
+    @classmethod
+    def _safe_appcontainer_profile_name(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value):
+            raise ValueError("location_sandbox.profile_name may contain only letters, digits, dot, underscore, and hyphen")
+        return value
+
+    @field_validator("wall_clock_seconds", mode="before")
+    @classmethod
+    def _finite_wall_clock(cls, value: object) -> object:
+        _strict_finite_number(value, "location_sandbox.wall_clock_seconds")
+        if value <= 0:  # type: ignore[operator]
+            raise ValueError("location_sandbox.wall_clock_seconds must be finite and positive")
+        return value
+
+
 class ApprovalSettings(_Section):
     #: D1. When false (default), an agent-authored Review is an opinion and approves nothing.
     agent_may_approve: bool = False
@@ -595,6 +625,7 @@ class Settings(_Section):
     server: ServerSettings = ServerSettings()
     upload: UploadLimits = UploadLimits()
     approvals: ApprovalSettings = ApprovalSettings()
+    location_sandbox: LocationSandboxSettings = LocationSandboxSettings()
     budget: BudgetSettings = BudgetSettings()
     retention: RetentionSettings = RetentionSettings()
     resources: ResourceSettings = ResourceSettings()

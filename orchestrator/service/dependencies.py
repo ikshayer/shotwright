@@ -6,6 +6,7 @@ import copy
 import hashlib
 from importlib.resources import files
 import json
+import re
 import types
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
@@ -19,9 +20,11 @@ from pydantic.fields import FieldInfo
 from orchestrator.domain.base import ShotStatus, VersionedEntity
 from orchestrator.domain.entities import (
     ArtifactScheduleEntry,
+    Asset,
     CAMERA_PROFILE_SCHEMA_VERSION,
     CameraProfile,
     Episode,
+    GenerationRun,
     Location,
     PostProfile,
     PostProfileEncode,
@@ -318,6 +321,17 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
     plans = store.cascades()
     for plan in plans:
         entity_type = plan["entity_type"]
+        if entity_type == "LocationStructure":
+            try:
+                _validate_location_structure_cascade(store, plan)
+            except Exception as exc:
+                cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"cascade {plan['cascade_id']} has invalid Location structure payload; cause: {cause}",
+                    cause=cause,
+                ) from exc
+            continue
         cls = _ENTITY_TYPES.get(entity_type)
         if cls is None:
             raise JobError(
@@ -348,6 +362,8 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                     diff is not None and diff.post_only and not diff.requires_rebuild
                 ):
                     raise ValueError("post scope requires a post-only CameraProfile revision")
+                if scope == "location_structure":
+                    raise ValueError("location_structure scope requires a LocationStructure cascade")
         except Exception as exc:
             cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
             raise JobError(
@@ -356,6 +372,78 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 cause=cause,
             ) from exc
     return plans
+
+
+def _validate_location_structure_cascade(
+    store: ProjectStore,
+    plan: dict[str, Any],
+) -> None:
+    """Validate a build-triggered cascade without inventing a Location revision."""
+    before, after = plan.get("before"), plan.get("after")
+    if (
+        not isinstance(before, dict)
+        or set(before) != {"location_id", "location_version", "prior_structure_sha256s"}
+        or not isinstance(after, dict)
+        or set(after) != {
+            "location_id", "location_version", "build_run_id", "blend_path", "structure_sha256",
+        }
+    ):
+        raise ValueError("LocationStructure before/after payloads have invalid fields")
+    location_id = before.get("location_id")
+    location_version = before.get("location_version")
+    if (
+        not isinstance(location_id, str) or not location_id
+        or type(location_version) is not int or location_version < 1
+        or after.get("location_id") != location_id
+        or after.get("location_version") != location_version
+    ):
+        raise ValueError("LocationStructure identity or content version changed")
+    prior_hashes = before.get("prior_structure_sha256s")
+    new_hash = after.get("structure_sha256")
+    run_id = after.get("build_run_id")
+    blend_path = after.get("blend_path")
+    if (
+        not isinstance(prior_hashes, list) or not prior_hashes
+        or prior_hashes != sorted(set(prior_hashes))
+        or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in prior_hashes)
+        or not isinstance(new_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", new_hash)
+        or not isinstance(run_id, str) or not run_id
+        or not isinstance(blend_path, str) or not blend_path
+    ):
+        raise ValueError("LocationStructure build or hash identity is invalid")
+    if not plan.get("affected") or any(
+        row.get("scope") != "location_structure" for row in plan["affected"]
+    ):
+        raise ValueError("LocationStructure cascade requires affected rows with location_structure scope")
+
+    historical_location, historical_token = store.load_with_version(
+        Location, location_id, version=location_version,
+    )
+    if (
+        historical_location.location_id != location_id
+        or historical_location.version != location_version
+        or historical_token != plan.get("expected_version")
+    ):
+        raise ValueError("LocationStructure cascade no longer matches its Location version token")
+
+    try:
+        store._root.resolve(blend_path)
+    except Exception as exc:
+        raise ValueError(f"LocationStructure blend path is not contained: {exc}") from exc
+
+    try:
+        run = store.load(GenerationRun, run_id)
+    except RecordNotFound:
+        # The journal is intentionally durable before the run receipt is saved. Recovery
+        # may roll it forward after a crash in that window; without the GenerationRun the
+        # planned structure still cannot be accepted by build_scene or package export.
+        return
+    if (
+        run.target_kind != "location" or run.target_id != location_id
+        or run.target_version != location_version or run.status != "completed"
+        or blend_path not in run.output_paths or run.output_hashes.get(blend_path) != new_hash
+    ):
+        raise ValueError("LocationStructure cascade does not match its successful build run")
 
 
 def _record_id(entity: VersionedEntity) -> str:
@@ -1074,6 +1162,170 @@ def _stale_affected(store: ProjectStore, plan: dict[str, Any], changed: list[str
         # Review and draft records retain their lifecycle state; the journal fences them.
 
 
+def stale_scenes_for_location_structure(
+    store: ProjectStore,
+    *,
+    location_id: str,
+    location_version: int,
+    build_run_id: str,
+    structure_blend_path: str,
+    structure_sha256: str,
+) -> tuple[str, ...]:
+    """Prepare and execute a recoverable LocationStructure cascade.
+
+    Call inside a ProjectStore command after the successful GenerationRun is stored.
+    Production calls should instead use prepare/execute around the GenerationRun write to
+    keep the plan durable before the new build becomes visible.
+    """
+    cascade_id = prepare_location_structure_invalidation(
+        store,
+        location_id=location_id,
+        location_version=location_version,
+        build_run_id=build_run_id,
+        structure_blend_path=structure_blend_path,
+        structure_sha256=structure_sha256,
+    )
+    if cascade_id is None:
+        return ()
+    return execute_location_structure_invalidation(store, cascade_id)
+
+
+def prepare_location_structure_invalidation(
+    store: ProjectStore,
+    *,
+    location_id: str,
+    location_version: int,
+    build_run_id: str,
+    structure_blend_path: str,
+    structure_sha256: str,
+) -> str | None:
+    """Persist a LocationStructure cascade before its successful GenerationRun.
+
+    Call inside the enclosing ProjectStore command. A process crash after this journal
+    write leaves approvals fenced and lets normal cascade recovery finish invalidation.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", structure_sha256):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "new Location structure has no valid SHA-256")
+    if not build_run_id or type(location_version) is not int or location_version < 1:
+        raise JobError(JobErrorKind.INVALID_MANIFEST, "Location structure build identity is invalid")
+
+    location, location_token = store.load_with_version(Location, location_id)
+    if location.version != location_version:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Location {location_id!r} changed before structure invalidation was journaled",
+        )
+    try:
+        canonical_blend = store._root.resolve(structure_blend_path)
+        if canonical_blend != store._root.path.joinpath(*structure_blend_path.split("/")):
+            raise ValueError("path is not canonical")
+        with canonical_blend.open("rb") as stream:
+            actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual_hash != structure_sha256:
+            raise ValueError("structure blend content does not match its supplied SHA-256")
+    except Exception as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"new Location structure path {structure_blend_path!r} is not contained",
+            cause=exc,
+        ) from exc
+
+    affected: list[dict[str, Any]] = []
+    episode_ids: set[str] = set()
+    prior_hashes: set[str] = set()
+    root = store._root
+    from orchestrator.service.compose import selected_scene_output
+
+    for episode_id in store.episode_ids():
+        for shot_id in store.ids(Shot, episode_id=episode_id):
+            shot = store.load(Shot, shot_id, episode_id=episode_id)
+            if shot.location_id != location_id:
+                continue
+            output = selected_scene_output(store, shot)
+            if output is None:
+                continue
+            try:
+                artifact = json.loads(root.read_text(output.relative_path, encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"cannot verify selected scene output {output.relative_path!r} while applying a new Location structure",
+                    cause=exc,
+                ) from exc
+            binding = artifact.get("location_structure") if isinstance(artifact, dict) else None
+            if not isinstance(binding, dict) and isinstance(artifact, dict):
+                plan = artifact.get("plan")
+                binding = plan.get("location_structure") if isinstance(plan, dict) else None
+            bound_hash = binding.get("sha256") if isinstance(binding, dict) else None
+            bound_location = binding.get("location_id") if isinstance(binding, dict) else None
+            bound_version = binding.get("location_version") if isinstance(binding, dict) else None
+            if not isinstance(bound_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", bound_hash):
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"selected scene output {output.relative_path!r} has no valid Location structure hash",
+                )
+            if (
+                bound_location != location_id
+                or type(bound_version) is not int
+                or bound_version != location_version
+                or bound_hash != structure_sha256
+            ):
+                affected.append({
+                    "episode_id": episode_id,
+                    "shot_id": shot_id,
+                    "version": shot.version,
+                    "scope": "location_structure",
+                })
+                episode_ids.add(episode_id)
+                prior_hashes.add(bound_hash)
+    if not affected:
+        return None
+
+    plan = {
+        "cascade_id": uuid.uuid4().hex,
+        "entity_type": "LocationStructure",
+        "before": {
+            "location_id": location_id,
+            "location_version": location_version,
+            "prior_structure_sha256s": sorted(prior_hashes),
+        },
+        "after": {
+            "location_id": location_id,
+            "location_version": location_version,
+            "build_run_id": build_run_id,
+            "blend_path": structure_blend_path,
+            "structure_sha256": structure_sha256,
+        },
+        "expected_version": location_token,
+        "episode_ids": sorted(episode_ids),
+        "affected": sorted(affected, key=lambda row: (row["episode_id"], row["shot_id"], row["version"])),
+    }
+    try:
+        store.record_cascade(plan)
+    except Exception as exc:
+        cause = exc.__cause__ or exc
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location structure cascade {plan['cascade_id']} could not be journaled before build receipt: {cause}",
+            cause=cause,
+        ) from exc
+    return plan["cascade_id"]
+
+
+def execute_location_structure_invalidation(
+    store: ProjectStore,
+    cascade_id: str,
+) -> tuple[str, ...]:
+    """Roll a prepared LocationStructure cascade forward under the same command lock."""
+    plans = validated_cascades(store)
+    plan = next((item for item in plans if item["cascade_id"] == cascade_id), None)
+    if plan is None or plan["entity_type"] != "LocationStructure":
+        raise JobError(JobErrorKind.INVALID_MANIFEST, f"unknown Location structure cascade {cascade_id!r}")
+    if cascade_id not in {item["cascade_id"] for item in store.cascades(pending_only=True)}:
+        return ()
+    return _roll_forward(store, plan)
+
+
 def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
     phase = "gate revocation"
     revoked: list[str] = []
@@ -1082,7 +1334,10 @@ def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
     try:
         _revoke_gates(store, plan, revoked)
         phase = "upstream commit"
-        upstream_committed = _commit_upstream(store, plan)
+        upstream_committed = (
+            False if plan["entity_type"] == "LocationStructure"
+            else _commit_upstream(store, plan)
+        )
         phase = "Shot staleness"
         _stale_affected(store, plan, affected_ids)
         phase = "completion marker"
@@ -1229,17 +1484,69 @@ def revise_script_fields(
 
 
 def revise_location(store: ProjectStore, revised: Location, *, expected_version: int) -> tuple[str, ...]:
-    from orchestrator.service.props import validate_surface_detail
-
     with store.command():
         _pending_error(store)
+        current = store.load(Location, revised.location_id)
+        if (
+            current.owner_script_id != revised.owner_script_id
+            or current.owner_episode_id != revised.owner_episode_id
+        ):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Location Script and Episode ownership is immutable; create a new Location or reuse the "
+                "existing Location explicitly from another Script",
+            )
         store.validate_revision(revised, expected_version=expected_version)
         revised = store.validate_entity_payload(revised)
-        for placement in revised.placements:
-            if placement.surface_detail is not None:
-                validate_surface_detail(store, placement.surface_detail)
+        _validate_location_assets(store, revised)
         return _revise(store, revised, expected_version, store.episode_directories())
 
+
+def _validate_location_assets(store: ProjectStore, location: Location) -> None:
+    """Verify every registered file bound to this Location, including structure inputs."""
+    from orchestrator.service.props import validate_surface_detail
+
+    for asset_id in location.structure_asset_ids:
+        asset = store.load(Asset, asset_id)
+        if asset.type in {"model", "geometry", "mesh"}:
+            store.verify_asset(asset_id, usage="geometry")
+        elif asset.type == "texture":
+            store.verify_asset(asset_id, usage="texture")
+        elif asset.type == "hdri":
+            store.verify_asset(asset_id, usage="environment")
+        else:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location structure Asset {asset_id!r} has unsupported type {asset.type!r}; "
+                "structure scripts may read only registered models, textures, and HDRIs",
+            )
+
+    for placement in location.placements:
+        asset = store.verify_asset(placement.asset_id, usage="geometry")
+        if asset.type not in {"model", "geometry", "mesh"}:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location geometry binding {placement.asset_id!r} has wrong type {asset.type!r}",
+            )
+        if placement.surface_detail is not None:
+            validate_surface_detail(store, placement.surface_detail)
+
+    for textures in location.material_overrides.values():
+        for asset_id in textures.maps.values():
+            asset = store.verify_asset(asset_id, usage="texture")
+            if asset.type != "texture":
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Location map binding {asset_id!r} has wrong type {asset.type!r}",
+                )
+
+    if location.environment is not None:
+        asset = store.verify_asset(location.environment.asset_id, usage="environment")
+        if asset.type != "hdri":
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location environment {asset.asset_id!r} has wrong type {asset.type!r}",
+            )
 
 def _revise_camera_profile_locked(
     store: ProjectStore,
@@ -1782,19 +2089,36 @@ def create_camera_profile_from_base(
         return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)
 
 
-def create_location(store: ProjectStore, location: Location) -> Location:
-    """Create a project-local Location record with placements at content version 1."""
-    from orchestrator.service.props import validate_surface_detail
-
+def create_location(
+    store: ProjectStore,
+    location: Location,
+    *,
+    owned_by_script: tuple[str, str] | None = None,
+) -> Location:
+    """Create one standalone or Script-owned Location at content version 1."""
     with store.command():
         location = store.validate_entity_payload(location)
         store.load(Project)
-        for placement in location.placements:
-            if placement.surface_detail is not None:
-                validate_surface_detail(store, placement.surface_detail)
+        if owned_by_script is None:
+            if location.owner_script_id is not None or location.owner_episode_id is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Location ownership is server-managed; standalone Locations must have no Script or Episode owner",
+                )
+        else:
+            script_id, episode_id = owned_by_script
+            script = store.load(Script, script_id, episode_id=episode_id)
+            if (
+                location.owner_script_id != script.script_id
+                or location.owner_episode_id != script.episode_id
+            ):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Script-owned Location owner_script_id and owner_episode_id must match the deriving Script and Episode",
+                )
+        _validate_location_assets(store, location)
         store.create(location)
         return location
-
 
 def create_post_profile(store: ProjectStore, profile: PostProfile) -> PostProfile:
     """Persist a new agent-authored PostProfile without overwriting an existing one."""

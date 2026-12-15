@@ -326,13 +326,30 @@ class Beat(Entity):
     scene_direction: BeatSceneDirection | None = None
 
 
+class LocationReuseReference(BaseModel):
+    """An explicit reference to an existing Location owned outside this Script."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reuse_location_id: str
+
+    @field_validator("reuse_location_id")
+    @classmethod
+    def safe_reuse_location_id(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("reuse_location_id must be a safe Location id")
+        return value
+
+
 class Script(VersionedEntity):
     script_id: str
     episode_id: str
     logline: str
     beats: list[Beat] = Field(default_factory=list)
     beat_to_shot: dict[str, str] = Field(default_factory=dict)
-    scenes: list[Location] = Field(default_factory=list)
+    # Raw Location values are blueprints owned by this Script. A
+    # LocationReuseReference is an explicit, read-only reuse request.
+    scenes: list[Location | LocationReuseReference] = Field(default_factory=list)
     approval_review_id: str | None = None
 
     @model_validator(mode="after")
@@ -344,12 +361,21 @@ class Script(VersionedEntity):
             direction = beat.scene_direction
             if direction is not None and direction.event_sec is not None and direction.event_sec > beat.target_sec:
                 raise ValueError(f"beat {beat.beat_id!r} event_sec must not exceed target_sec")
-        scene_ids = [scene.location_id for scene in self.scenes]
+        scene_ids = [
+            scene.location_id if isinstance(scene, Location) else scene.reuse_location_id
+            for scene in self.scenes
+        ]
         if len(scene_ids) != len(set(scene_ids)):
-            raise ValueError("Location blueprints must have unique location_id values")
+            raise ValueError("Script.scenes Location IDs must be unique")
         for scene in self.scenes:
-            if scene.version != 1 or scene.supersedes is not None or scene.approval_review_id is not None:
-                raise ValueError("Script Location blueprints must be unapproved version 1 records")
+            if isinstance(scene, Location) and (
+                scene.version != 1 or scene.supersedes is not None
+                or scene.approval_review_id is not None
+                or scene.owner_script_id is not None or scene.owner_episode_id is not None
+            ):
+                raise ValueError(
+                    "Script Location blueprints must be unowned, unapproved version 1 records"
+                )
         return self
 
 
@@ -402,8 +428,6 @@ class Shot(VersionedEntity):
     # values still resolve from the latest profile for re-derivation.
     camera_profile_version: int | None = Field(None, ge=1)
     post_profile: str | None = None
-    # Legacy scene look applies only when no Location is bound; a Location owns its look.
-    scene_look: str | None = None
     camera_motion: str | None = None  # FR-30, non-CCTV profiles only
     beat_id: str | None = None
     narrative_beat: str = ""
@@ -691,7 +715,7 @@ class AssetPlacement(BaseModel):
 
 
 class PBRTextureSet(BaseModel):
-    """Explicit map roles and scalar settings for an existing room material."""
+    """Explicit map roles and scalar settings for a named structure material."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -721,56 +745,82 @@ class PBRTextureSet(BaseModel):
         return value
 
 
+class LocationSchemaError(ValueError):
+    """A persisted Location uses the removed built-in-scene schema."""
+
+
 class Location(VersionedEntity):
     location_id: str
-    blend_path: str | None = None
-    geometry_provenance: str = ""
-    # Reserved for non-geometry resources such as textures or HDRIs.
-    asset_ids: list[str] = Field(default_factory=list)
-    base_shell: Literal["american_living_room"] = rebuild_triggering(
-        "american_living_room"
-    )
-    scene_look: Literal["bright", "low_key"] = rebuild_triggering("bright")
+    build_script: str = rebuild_triggering(...)
+    structure_asset_ids: list[str] = rebuild_triggering(default_factory=list)
+    owner_script_id: str | None = None
+    owner_episode_id: str | None = None
     placements: list[AssetPlacement] = rebuild_triggering(default_factory=list)
     material_overrides: dict[str, PBRTextureSet] = rebuild_triggering(default_factory=dict)
     environment: EnvironmentBinding | None = rebuild_triggering(None)
     camera_rigs: list[str] = Field(default_factory=list)
     approval_review_id: str | None = None
 
-    @field_validator("asset_ids")
+    @model_validator(mode="before")
     @classmethod
-    def unique_nonempty_asset_ids(cls, value: list[str]) -> list[str]:
-        if any(not asset_id.strip() for asset_id in value):
-            raise ValueError("asset_ids must contain nonempty ids")
+    def reject_removed_scene_fields(cls, value: object) -> object:
+        if isinstance(value, dict):
+            removed = sorted({"base_shell", "scene_look"} & set(value))
+            if removed:
+                raise LocationSchemaError(
+                    "Location uses removed built-in room american_living_room fields "
+                    f"{removed}; replace them with build_script and structure_asset_ids. "
+                    "For a stored Location, create a new Location ID and relink its "
+                    "Script and Shots; legacy Location records are not migrated."
+                )
+        return value
+
+    @field_validator("location_id")
+    @classmethod
+    def safe_location_id(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("location_id must be a safe id")
+        return value
+
+    @field_validator("build_script")
+    @classmethod
+    def valid_build_script(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("build_script must not be blank")
+        if len(value.encode("utf-8")) > 256 * 1024:
+            raise ValueError("build_script must be at most 256 KiB encoded as UTF-8")
+        return value
+
+    @field_validator("structure_asset_ids")
+    @classmethod
+    def unique_registered_asset_ids(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", asset_id) for asset_id in value):
+            raise ValueError("structure_asset_ids must contain safe registered asset ids")
         if len(value) != len(set(value)):
-            raise ValueError("asset_ids must be unique")
+            raise ValueError("structure_asset_ids must be unique")
+        return value
+
+    @field_validator("owner_script_id")
+    @classmethod
+    def safe_owner_script_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("owner_script_id must be a safe Script id")
+        return value
+
+    @field_validator("owner_episode_id")
+    @classmethod
+    def safe_owner_episode_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("owner_episode_id must be a safe Episode id")
         return value
 
     @model_validator(mode="after")
-    def _asset_ids_exclude_placed_geometry(self) -> Location:
-        """Keep texture/HDRI references separate from geometry placements."""
-        map_ids = {
-            asset_id
-            for texture_set in self.material_overrides.values()
-            for asset_id in texture_set.maps.values()
-        }
+    def validate_material_override_names(self) -> Location:
+        if (self.owner_script_id is None) != (self.owner_episode_id is None):
+            raise ValueError("owner_script_id and owner_episode_id must be provided together")
         if any(not name.strip() for name in self.material_overrides):
             raise ValueError("material_overrides keys must be nonblank material names")
-        geometry_ids = {item.asset_id for item in self.placements}
-        overlaps = sorted(
-            (set(self.asset_ids) & geometry_ids)
-            | (set(self.asset_ids) & map_ids)
-            | (geometry_ids & map_ids)
-        )
-        if self.environment is not None:
-            overlaps = sorted(set(overlaps) | ({self.environment.asset_id} & (set(self.asset_ids) | geometry_ids | map_ids)))
-        if overlaps:
-            raise ValueError(
-                "asset_ids and material map bindings must not overlap each other or geometry "
-                f"placement ids: {overlaps}"
-            )
         return self
-
 
 class CameraProfile(VersionedEntity):
     """4.4's split is encoded in the field tags, not in prose.
@@ -1483,6 +1533,50 @@ class GenerationRun(Entity):
     #: Optional because FFmpeg and Blender runs share this entity and may have
     #: nothing to receipt, but never free-form: see the validators below.
     output_hashes: dict[str, str] = Field(default_factory=dict)
+    # Optional typed source identity for version-bound project artifact receipts.
+    target_kind: Literal["location"] | None = None
+    target_id: str | None = None
+    target_version: StrictInt | None = Field(None, ge=1)
+    input_hashes: dict[str, str] = Field(default_factory=dict)
+    #: Persisted monotonic order used when several successful Location builds share
+    #: one content version. UUID filenames do not encode completion order.
+    completion_order: StrictInt | None = Field(None, ge=1)
+
+    @field_validator("input_hashes")
+    @classmethod
+    def _run_input_hashes(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, digest in value.items():
+            if not isinstance(name, str) or not (
+                name == "script" or re.fullmatch(r"asset:[A-Za-z0-9_-]{1,64}", name)
+            ):
+                raise ValueError("GenerationRun input hash keys must be 'script' or 'asset:<safe-id>'")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(
+                    f"GenerationRun input hash for {name!r} must be 64 lowercase hexadecimal characters"
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _location_target_is_complete(self) -> GenerationRun:
+        identity = (self.target_kind, self.target_id, self.target_version)
+        present = tuple(value is not None for value in identity)
+        if any(present) and not all(present):
+            raise ValueError(
+                "GenerationRun target_kind, target_id, and target_version must be provided together"
+            )
+        if not any(present):
+            if self.input_hashes:
+                raise ValueError("GenerationRun input_hashes require a typed target identity")
+            return self
+        if self.target_kind != "location":
+            raise ValueError("GenerationRun target_kind must be 'location'")
+        if not isinstance(self.target_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.target_id):
+            raise ValueError("GenerationRun target_id must be a safe Location id")
+        if self.target_version is None:
+            raise ValueError("Location GenerationRun target_version is required")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.input_hashes.get("script", "")):
+            raise ValueError("Location GenerationRun input_hashes require the script SHA-256 under key 'script'")
+        return self
 
     @field_validator("output_hashes")
     @classmethod

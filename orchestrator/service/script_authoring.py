@@ -7,37 +7,26 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
-
-from orchestrator.adapters.blender.scene import (
-    RenderRequest,
-    build_scene_plan,
-    validate_camera_placement,
-)
 from orchestrator.domain.base import ProductionMethod, ShotStatus
 from orchestrator.domain.entities import (
-    Asset,
     Beat,
     CameraProfile,
     Episode,
     Location,
+    LocationReuseReference,
     Project,
     Script,
     Shot,
 )
 from orchestrator.domain.invalidation import agent_overwrites_creator_fields
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.service.compose import (
-    _asset_bindings_for_scene,
-    camera_profile_for_render,
-    compose_scene_for_location,
-)
 from orchestrator.service.dependencies import (
     _pending_error,
     _preflight_cut_format_change,
     _propose_shots_impl,
     _require_unique_shot_ids,
     _revise_shot_impl,
+    _validate_location_assets,
     create_location,
     revise_location,
     validated_cascades,
@@ -76,22 +65,44 @@ def derive_script_scene_plan(
         )
         if any(getattr(beat, "scene_direction", None) is None for beat in script.beats):
             raise _invalid("every Script beat requires structured scene_direction")
-        scenes = list(getattr(script, "scenes", []))
-        locations = {location.location_id: location for location in scenes}
-        if len(locations) != len(scenes):
-            raise _invalid("Script.scenes contains duplicate location ids")
+        scene_entries = list(script.scenes)
+        blueprint_entries = {
+            entry.location_id: entry
+            for entry in scene_entries if isinstance(entry, Location)
+        }
+        reuse_ids = {
+            entry.reuse_location_id
+            for entry in scene_entries if isinstance(entry, LocationReuseReference)
+        }
+        scene_ids = [*blueprint_entries, *reuse_ids]
+        if len(scene_ids) != len(set(scene_ids)):
+            raise _invalid("Script.scenes contains duplicate Location IDs")
         directions = {beat.beat_id: beat.scene_direction for beat in script.beats}
-        if any(direction.location_id not in locations for direction in directions.values()):
-            raise _invalid("every scene_direction must reference an embedded Script location")
+        all_location_ids = set(scene_ids)
+        if any(direction.location_id not in all_location_ids for direction in directions.values()):
+            raise _invalid(
+                "every scene_direction.location_id must reference a Location blueprint "
+                "or an explicit reuse_location_id"
+            )
         for beat in script.beats:
             direction = directions[beat.beat_id]
             if direction.event_sec is not None and direction.event_sec > beat.target_sec:
                 raise _invalid(f"Beat {beat.beat_id!r} scene_direction.event_sec exceeds Beat.target_sec")
-        location_ids = sorted(locations)
+        location_ids = sorted(blueprint_entries)
+        locations = {
+            location_id: blueprint.model_copy(update={
+                "owner_script_id": script.script_id,
+                "owner_episode_id": episode_id,
+            })
+            for location_id, blueprint in blueprint_entries.items()
+        }
         if set(expected_shot_versions) != set(shot_ids):
             raise _invalid("expected_shot_versions keys must exactly cover mapped Shot ids")
         if set(expected_location_versions) != set(location_ids):
-            raise _invalid("expected_location_versions keys must exactly cover embedded Location ids")
+            raise _invalid(
+                "expected_location_versions keys must exactly cover Script-owned Location "
+                "blueprint ids; explicit reuse references do not take mutation tokens"
+            )
         if any(type(value) is not int or value < 0 for value in expected_shot_versions.values()):
             raise _invalid("expected Shot mutation tokens must be non-negative integers")
         if any(type(value) is not int or value < 0 for value in expected_location_versions.values()):
@@ -120,14 +131,20 @@ def derive_script_scene_plan(
                 figure_asset = store.verify_asset(figure_asset_id, usage="geometry")
                 if figure_asset.type not in {"model", "geometry", "mesh"}:
                     raise _invalid(f"anomaly figure Asset {figure_asset_id!r} has wrong type {figure_asset.type!r}")
-        for location in scenes:
+        all_locations: dict[str, Location] = dict(locations)
+        for reuse_id in sorted(reuse_ids):
+            try:
+                reused = store.load(Location, reuse_id)
+            except RecordNotFound as exc:
+                raise _invalid(
+                    f"Script explicitly reuses missing Location {reuse_id!r}; create it "
+                    "first or choose a new blueprint ID",
+                    cause=exc,
+                ) from exc
+            _validate_location_assets(store, reused)
+            all_locations[reuse_id] = reused
+        for location in locations.values():
             _validate_location_assets(store, location)
-            from orchestrator.adapters.blender.scene import american_living_room
-            room_materials = {material.name for material in american_living_room(look=location.scene_look).materials}
-            unknown_targets = set(location.material_overrides) - room_materials
-            if unknown_targets:
-                raise _invalid(f"Location {location.location_id!r} material overrides target unknown room material(s): {sorted(unknown_targets)}")
-
         current_locations: dict[str, tuple[Location | None, int]] = {}
         for location_id in location_ids:
             token_expected = expected_location_versions[location_id]
@@ -139,7 +156,7 @@ def derive_script_scene_plan(
                 raise VersionConflict(f"locations/{location_id}", token_expected, token, current)  # type: ignore[arg-type]
             current_locations[location_id] = (current, token)
             if current is not None:
-                _check_location_ownership(store, script, episode_id, current, location)
+                _check_location_ownership(script, episode_id, current)
 
         changed_location_ids = {
             location_id for location_id, (current, _token) in current_locations.items()
@@ -164,20 +181,10 @@ def derive_script_scene_plan(
             ):
                 raise _invalid(f"Shot {shot_id!r} is not owned by mapped beat {beat.beat_id!r}")
             direction = directions[beat.beat_id]
-            proposed = _shot_direction_values(beat, direction, locations[direction.location_id])
+            location = all_locations[direction.location_id]
+            proposed = _shot_direction_values(beat, direction, location)
             if current is None or current.camera_profile != direction.camera_profile:
                 proposed["camera_profile_version"] = None
-            validation_values = {
-                **proposed,
-                "production_method": ProductionMethod.BLENDER,
-                "fallback_method": ProductionMethod.BLENDER,
-            }
-            validation_shot = (
-                Shot(shot_id=shot_id, episode_id=episode_id, **validation_values)
-                if current is None
-                else Shot.model_validate(current.model_copy(update=validation_values).model_dump(mode="python"))
-            )
-            _validate_actual_scene_plan(store, validation_shot, locations[direction.location_id])
             if current is not None:
                 overwrite = agent_overwrites_creator_fields(current, proposed)
                 if overwrite:
@@ -266,7 +273,7 @@ def derive_script_scene_plan(
         store._root.write_text(journal_relative, json.dumps(journal, sort_keys=True) + "\n")
         try:
             for location in new_locations:
-                create_location(store, location)
+                create_location(store, location, owned_by_script=(script.script_id, episode_id))
                 committed.append(f"location:{location.location_id}:v{location.version}")
                 _journal_event(store, journal_relative, "committed", committed)
             for location, token in revised_locations:
@@ -355,35 +362,6 @@ def _project_episode_ids(store: ProjectStore) -> list[str]:
     return ids
 
 
-def _validate_actual_scene_plan(store: ProjectStore, shot: Shot, location: Location) -> None:
-    """Run the production composer and pure Blender plan builder before any writes."""
-    try:
-        scene = compose_scene_for_location(location)
-        camera_profile = camera_profile_for_render(store, shot)
-        bindings = _asset_bindings_for_scene(
-            store, scene, figure_asset_id=getattr(shot.anomaly, "figure_asset_id", None),
-            location=location,
-        )
-        request = RenderRequest(
-            shot_id=shot.shot_id, shot_version=shot.version, run_id="derive-validation",
-            degrade_seed=shot.degrade_seed, motion_seed=shot.motion_seed,
-            motion_model_semver=shot.motion_model_semver, duration_sec=shot.duration_sec,
-            camera_profile=camera_profile, scene=scene, asset_bindings=bindings,
-            event_sec=shot.event_sec, anomaly=shot.anomaly, mode="master", engine="eevee",
-        )
-        validate_camera_placement(request)
-        # This is the real pure plan builder; it validates anomaly object/light names,
-        # figure bounds, camera geometry and the asset-binding envelope without rendering.
-        build_scene_plan(request)
-    except JobError:
-        raise
-    except (ValueError, TypeError, ValidationError) as exc:
-        raise _invalid(
-            f"Shot {shot.shot_id!r} (Beat {shot.beat_id!r}) cannot build a valid master scene plan: {exc}",
-            cause=exc,
-        ) from exc
-
-
 def _timing_summary(script: Script, episode: Episode) -> dict[str, Any]:
     derived_duration = sum(beat.target_sec for beat in script.beats)
     return {
@@ -403,7 +381,7 @@ def _shot_direction_values(beat: Beat, direction: Any, location: Location) -> di
         "duration_sec": beat.target_sec, "camera_profile": direction.camera_profile,
         "framing": direction.framing, "event_sec": direction.event_sec,
         "anomaly": direction.anomaly, "location_id": location.location_id,
-        "dependencies": list(dict.fromkeys([location.location_id, *location.asset_ids,
+        "dependencies": list(dict.fromkeys([location.location_id, *location.structure_asset_ids,
             *(p.asset_id for p in location.placements),
             *(p.surface_detail.material_asset_id for p in location.placements
               if p.surface_detail is not None),
@@ -413,69 +391,18 @@ def _shot_direction_values(beat: Beat, direction: Any, location: Location) -> di
     return values
 
 
-def _validate_location_assets(store: ProjectStore, location: Location) -> None:
-    from orchestrator.service.props import validate_surface_detail
-
-    for placement in location.placements:
-        asset = store.verify_asset(placement.asset_id, usage="geometry")
-        if asset.type not in {"model", "geometry", "mesh"}:
-            raise _invalid(f"Location geometry binding {placement.asset_id!r} has wrong type {asset.type!r}")
-        if placement.surface_detail is not None:
-            try:
-                validate_surface_detail(store, placement.surface_detail)
-            except (OSError, TypeError, ValueError, RecordNotFound) as exc:
-                raise _invalid(
-                    f"Location surface-detail binding for {placement.asset_id!r} is invalid: {exc}",
-                    cause=exc,
-                ) from exc
-    for textures in location.material_overrides.values():
-        for asset_id in textures.maps.values():
-            asset = store.verify_asset(asset_id, usage="texture")
-            if asset.type != "texture":
-                raise _invalid(f"Location map binding {asset_id!r} has wrong type {asset.type!r}")
-    if location.environment is not None:
-        asset = store.verify_asset(location.environment.asset_id, usage="environment")
-        if asset.type != "hdri":
-            raise _invalid(f"Location environment {asset.asset_id!r} has wrong type {asset.type!r}")
-    for asset_id in location.asset_ids:
-        asset = store.load(Asset, asset_id)
-        if asset.type == "texture":
-            asset = store.verify_asset(asset_id, usage="texture")
-        elif asset.type == "hdri":
-            asset = store.verify_asset(asset_id, usage="environment")
-        elif asset.type in {"model", "geometry", "mesh"}:
-            asset = store.verify_asset(asset_id, usage="geometry")
-        elif asset.type in {"audio", "image"}:
-            _verify_nonrender_asset(store, asset)
-        else:
-            raise _invalid(f"Location asset {asset_id!r} has unsupported type {asset.type!r}")
-
-
-def _verify_nonrender_asset(store: ProjectStore, asset: Asset) -> None:
-    import hashlib
-    if not asset.file_path or not asset.checksum:
-        raise _invalid(f"Location asset {asset.asset_id!r} has incomplete file/checksum identity")
-    try:
-        data = store._root.read_bytes(asset.file_path)
-    except (OSError, ValueError) as exc:
-        raise _invalid(f"Location asset {asset.asset_id!r} cannot be read through ProjectRoot", cause=exc) from exc
-    if hashlib.sha256(data).hexdigest() != asset.checksum:
-        raise _invalid(f"Location asset {asset.asset_id!r} checksum does not match registered bytes")
-
-
-def _check_location_ownership(store: ProjectStore, script: Script, episode_id: str, current: Location, blueprint: Location) -> None:
-    mapped = set(script.beat_to_shot.values())
-    referenced = False
-    for shot_id in mapped:
-        try:
-            shot = store.load(Shot, shot_id, episode_id=episode_id)
-        except RecordNotFound:
-            continue
-        if shot.location_id == current.location_id:
-            referenced = True
-            break
-    if not referenced and (current.approval_review_id is not None or _location_content(current) != _location_content(blueprint)):
-        raise _invalid(f"Location {current.location_id!r} is unrelated and does not match an unapproved embedded blueprint")
+def _check_location_ownership(script: Script, episode_id: str, current: Location) -> None:
+    if current.owner_script_id is None and current.owner_episode_id is None:
+        raise _invalid(
+            f"Location {current.location_id!r} is standalone; use an explicit "
+            "reuse_location_id reference in Script.scenes or choose a new blueprint ID"
+        )
+    if current.owner_script_id != script.script_id or current.owner_episode_id != episode_id:
+        raise _invalid(
+            f"Location {current.location_id!r} belongs to Script {current.owner_script_id!r} "
+            f"in Episode {current.owner_episode_id!r}; "
+            "use an explicit reuse_location_id reference in Script.scenes or choose a new ID"
+        )
 
 
 def _location_content(location: Location) -> dict[str, Any]:

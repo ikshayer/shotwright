@@ -30,7 +30,6 @@ from orchestrator.domain.entities import (
     Project,
     Reference,
     ReviewTargetKind,
-    Script,
     Shot,
     ShotOutputKind,
     StyleBible,
@@ -258,31 +257,21 @@ def _revision_field_summary(
 
 
 _DRAFT_SCRIPT_SUMMARY = (
-    "Save an agent-written Script as version 1 for an existing Episode; generates and "
-    "invalidates nothing. Send `script` with `episode_id` matching the path (`400` on "
-    "mismatch; `404` if Episode missing; `409` if `script_id` exists — use "
-    "`revise_script` afterwards). Checks cut-wide `on_playback` overlay fit against "
-    "first-shot cut resolution. "
-    + _creation_field_summary(Script, _SCRIPT_CREATION_EXCLUDED_FIELDS)
-    + " Server-managed `version=1`, `supersedes=null`, `approval_review_id=null` are "
-    "enforced. Read "
-    + _SCRIPT_FIELDS_RESOURCE_URI
-    + " for nested Beat, BeatSceneDirection, Location blueprint, and validation rules."
+    "Draft a Script for an existing Episode. Its blueprints can describe any interior or "
+    "exterior; `build_script` makes the structure and asset tools supply props. Each "
+    "blueprint belongs to this Script; use an explicit reuse reference for a shared "
+    "Location. Run build_location before build_scene. Read "
+    "shotwright://references/script-fields and "
+    "shotwright://references/location-scripts for the field rules."
 )
 
 _REVISE_SCRIPT_SUMMARY = (
-    "Revise the named Script (`script_id`) by merging non-empty `changes` onto the head "
-    "(`expected_version` CAS token; `409` on conflict, `404` if Episode or Script missing). "
-    + _PATCH_MERGE_RULE
-    + ". Server-managed keys (`script_id`, `episode_id`, `version`, `supersedes`, "
-    "`schema_version`, `approval_review_id`) are refused. "
-    + _revision_field_summary(Script, _SCRIPT_SERVER_MANAGED_FIELDS)
-    + " Approved Shots affected by changed `beats`, `beat_to_shot`, or `scenes` become "
-    "`stale` and Episodes with affected Shots lose cut approval; `logline`-only edits "
-    "invalidate nothing. Checks cut-wide `on_playback` overlay fit. Returns `{script, "
-    "invalidated}`. Read "
-    + _SCRIPT_FIELDS_RESOURCE_URI
-    + " for nested Beat, BeatSceneDirection, Location blueprint, and validation rules."
+    "Revise a Script with `changes` and its current `expected_version`. Scenes remain "
+    "Script-owned blueprints for any interior or exterior, with structure from `build_script` "
+    "and props from asset tools. Use explicit reuse references for shared Locations; "
+    "derivation never revises them. Run build_location before build_scene. Read "
+    "shotwright://references/script-fields and "
+    "shotwright://references/location-scripts for details."
 )
 
 _PROPOSE_SHOTS_SUMMARY = (
@@ -314,6 +303,35 @@ _REVISE_SHOT_SUMMARY = (
     + _SHOT_FIELDS_RESOURCE_URI
     + " for field semantics, AnomalySpec variants, and validation rules."
 )
+
+
+class LocationPreviewView(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    name: str | None = Field(default=None, max_length=64)
+    position: tuple[float, float, float]
+    target: tuple[float, float, float]
+    lens_mm: float = Field(gt=0, le=300)
+
+    @field_validator("name")
+    @classmethod
+    def valid_preview_name(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("preview view name must be nonblank")
+        return value
+
+    @model_validator(mode="after")
+    def non_degenerate_view(self) -> LocationPreviewView:
+        if sum((a - b) ** 2 for a, b in zip(self.position, self.target)) <= 1e-18:
+            raise ValueError("preview position and target must not coincide")
+        return self
+
+
+class LocationBuildBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1)
+    preview_views: list[LocationPreviewView] = Field(default_factory=list, max_length=6)
 
 
 class ScriptDraft(BaseModel):
@@ -743,14 +761,14 @@ OPERATIONS = (
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned CCTV video degradation chain (FFmpeg stages, pinned binaries, overlay, encode quality: preset, crf, pix_fmt, threads). Frame rate, resolution, aspect ratio, artifact schedule, and codec live on CameraProfile. payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
     Operation("create_audio_post_profile", "POST", "/projects/{project_id}/audio-post-profiles/{profile_name}", "Create an audio post profile: a versioned, seeded voice degradation chain, pinned to the installed FFmpeg", True, "service.audiopost", AudioPostProfileCreation, _call("create_audio_post_profile"), requires_stages=("ffmpeg",)),
     Operation("create_episode", "POST", "/projects/{project_id}/episodes", "Create an episode in an existing project. payload {episode: Episode}: episode_id, project_id (must match the path), number (1 or more) and duration_target_sec (the authoritative runtime). Shots are added later by propose_shots or derive_script_scene_plan. An existing episode_id answers 409.", True, "service.dependencies.create_episode", EpisodeCreation, _call("create_episode")),
-    Operation("create_location", "POST", "/projects/{project_id}/locations/{location_id}", "Create a project Location (version 1): the room a shot is set in, with its base shell and asset placements. payload {location: Location}: location_id must match the path; base_shell is american_living_room, scene_look is bright or low_key, and placements position assets by asset_id. An existing location_id answers 409. derive_script_scene_plan creates Locations from Script.scenes itself, so use this only for a standalone room.", True, "service.dependencies.create_location", LocationCreation, _call("create_location")),
-    Operation("revise_location", "POST", "/projects/{project_id}/locations/{location_id}/revise", "Revise a Location and invalidate the shots built on it. payload {location, expected_version}: location is the full successor (version + 1, supersedes = the current version, no approval), expected_version is the current mutation token (a 409 version_conflict reports it as actual), and every episode in the project is checked. A rebuild-relevant change marks affected approved shots stale and clears the episode's approved cut. Returns the location and the shot_ids invalidated.", True, "service.dependencies.revise_location", LocationRevision, _call("revise_location")),
+    Operation("create_location", "POST", "/projects/{project_id}/locations/{location_id}", "Create a standalone Location, indoors or outdoors. Its structure comes from build_script; source or generate props separately and place them with placements. Use a Script blueprint for Script-owned Locations. Read shotwright://references/location-scripts.", True, "service.dependencies.create_location", LocationCreation, _call("create_location")),
+    Operation("revise_location", "POST", "/projects/{project_id}/locations/{location_id}/revise", "Revise a script-built Location with the full successor and expected_version. Revisions invalidate dependent Shots in every Episode. Read shotwright://references/location-scripts.", True, "service.dependencies.revise_location", LocationRevision, _call("revise_location")),
     Operation("list_projects", "GET", "/projects", "List every project as its full Project record (read-only). Start here to find a project_id.", False, "store", None, _call("list_projects")),
     Operation("load_project", "GET", "/projects/{project_id}", "Load one project's Project record (read-only); answers 404 if it does not exist.", False, "store", None, _call("load_project")),
     Operation("install_default_overlay_font", "POST", "/projects/{project_id}/assets/fonts/install-default", "Install the pinned DejaVu Sans Mono font and licence into an existing project at assets/fonts/overlay.ttf and assets/fonts/LICENSE-DejaVu.txt. Send an empty object. Never overwrites; if a target already exists it refuses and names the existing file's SHA-256. Returns the installed relative paths and font digest. Use this when a project-local overlay font is missing.", True, "service.dependencies.install_default_overlay_font", EmptyRequest, _call("install_default_overlay_font")),
     Operation("draft_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/draft", _DRAFT_SCRIPT_SUMMARY, True, "service.dependencies.draft_script", ScriptDraft, _call("draft_script")),
     Operation("revise_script", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/revise", _REVISE_SCRIPT_SUMMARY, True, "service.dependencies.revise_script_fields", ScriptRevision, _call("revise_script")),
-    Operation("derive_script_scene_plan", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/derive", "Turn a structured Script into production records: a Location for each of Script.scenes and one Shot per beat (duration from target_sec; location_id, camera_profile, framing, event_sec and anomaly from the beat's scene_direction), checking each shot's scene plan without rendering. Missing records are created (new shots are draft Blender shots), changed ones get a new version (shots return to draft), and unchanged ones, including approved shots, are kept as they are. Every beat needs a scene_direction and a beat_to_shot entry. payload {expected_version, expected_episode_version, expected_shot_versions, expected_location_versions}: the script and episode mutation tokens, then maps of tokens covering exactly the beat_to_shot shot ids and the Script.scenes location ids (0 for records that do not exist yet). It proposes and revises shots itself, so there is no need to call propose_shots afterwards. Returns what changed, the new tokens and a timing summary against the episode target.", True, "service.script_authoring.derive_script_scene_plan", ScriptDerivationRequest, _call("derive_script_scene_plan")),
+    Operation("derive_script_scene_plan", "POST", "/projects/{project_id}/episodes/{episode_id}/scripts/{script_id}/derive", "Turn Script beats into Shots and create or revise only this Script's Location blueprints. Each can be any interior or exterior: build_script creates its structure and asset tools supply props. Use an explicit reuse reference for shared Locations; derivation never revises them. Build the Location before build_scene. Read shotwright://references/location-scripts.", True, "service.script_authoring.derive_script_scene_plan", ScriptDerivationRequest, _call("derive_script_scene_plan")),
     Operation("list_episode_credits", "GET", "/projects/{project_id}/episodes/{episode_id}/credits", "List the licence credits for every asset in an episode's built scenes, plus publication blockers (a licence other than CC0 or CC-BY-4.0, or an unsuitable reuse scope). Read-only, but it fails unless every shot in the episode already has a build_scene output.", False, "service.credits.collect_episode_credits", None, _call("list_episode_credits")),
     Operation("propose_shots", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/propose", _PROPOSE_SHOTS_SUMMARY, True, "service.dependencies.propose_shots", ShotProposal, _call("propose_shots")),
     Operation("revise_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/revise", _REVISE_SHOT_SUMMARY, True, "service.dependencies.revise_shot_fields", ShotRevision, _call("revise_shot")),
@@ -762,7 +780,9 @@ OPERATIONS = (
     Operation("search_freesound", "GET", "/projects/{project_id}/assets/freesound/search", "Search Freesound for audio effects and ambience. Returns only supported CC0 and CC-BY metadata and a safe preview URL; the search writes nothing. Configure [freesound].api_terms_basis for the applicable API terms.", False, "service.freesound.search_freesound", FreesoundSearchRequest, _call("search_freesound"), requires_stages=("freesound",)),
     Operation("acquire_freesound_sound", "POST", "/projects/{project_id}/assets/freesound/acquire", "Fetch fresh Freesound metadata, refuse unsupported licences or channel counts, download and normalize the original to a contained WAV, then register its licence, attribution and source hashes. Send sound_id and expected_version=0; asset_id defaults to freesound-{sound_id}.", True, "service.freesound.acquire_freesound_sound", FreesoundAcquireRequest, _call("acquire_freesound_sound"), requires_stages=("freesound", "ffmpeg")),
     Operation("create_asset", "POST", "/projects/{project_id}/assets", "Register a project-local asset file", True, "service.assets.register_asset", AssetRegistration, _call("create_asset"), upload=True),
-    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the shot's Blender scene from its Shot, CameraProfile and Location, without rendering. payload {} (the shot comes from the path). The shot needs a positive duration_sec and a resolvable camera_profile; a draft shot moves to blocking on success (a rebuild of a shot already building stays building). Run this before render_preview, render_master and list_episode_credits.", True, "scene builder adapter", OpenRequest, _call("build_scene"), requires_stages=("blender",)),
+    Operation("build_location", "POST", "/projects/{project_id}/locations/{location_id}/build", "Queue the current Location build_script inside the Windows AppContainer sandbox. Send expected_version and up to six preview_views. Poll report_jobs, then inspect the hash-verified report and images with get_location_build_report. Run this before build_scene. Read shotwright://references/location-scripts.", True, "script-built Location adapter", LocationBuildBody, _call("build_location"), requires_stages=("blender", "location_sandbox")),
+    Operation("get_location_build_report", "GET", "/projects/{project_id}/locations/{location_id}/builds/{run_id}", "Read the hash-verified Location build report, bounded logs, and sandbox-rendered previews.", False, "service.runner", None, _call("get_location_build_report"), returns_images=True),
+    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the Shot scene on the current script-built interior or exterior Location. Add asset-tool props through placements, then materials, environment, anomaly/figure, and camera. Run build_location first. Read shotwright://references/location-scripts.", True, "scene builder adapter", OpenRequest, _call("build_scene"), requires_stages=("blender",)),
     Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick framing preview (Blender Workbench, flat grey) from the built scene, so framing can be checked before the full render. payload {}. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", OpenRequest, _call("render_preview"), requires_stages=("blender",)),
     Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. payload {}. Requires shot status blocking (or building, or failed for a retry), a build_scene output that still matches the shot's Location version, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", OpenRequest, _call("render_master"), requires_stages=("blender", "ffmpeg")),
     Operation("register_external_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register", "Register a contained, hash-verified external Blender master and retain its .blend source as provenance. Provide expected_version as the ShotOutput ledger token (0 when empty), shot_version, project-relative video_path and source_scene_path, their lowercase SHA-256 digests, blender_version, and rights_basis. The video must be one readable MKV, MP4, or MOV video stream. This appends a MASTER receipt without changing Shot lifecycle state.", True, "service.master_import.register_external_master", MasterImportBody, _call("register_external_master"), requires_stages=("ffmpeg",)),
@@ -828,6 +848,7 @@ OPERATIONS = (
 #: the submission gate but not to the two status sites produced a route that queued the
 #: job correctly and then reported 200, and only a conformance test caught it.
 ASYNC_ADAPTER_OPERATIONS = frozenset({
+    "build_location",
     "build_scene",
     "render_preview",
     "render_master",

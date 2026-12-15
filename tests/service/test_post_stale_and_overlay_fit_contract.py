@@ -94,6 +94,7 @@ from orchestrator.service.runner import (
 from orchestrator.store.json_store import ProjectStore
 from orchestrator.service.timeline import _shot_output_binding
 from tests.service.conftest import bind_cut_receipt
+from tests.location_support import make_location
 
 S = ShotStatus
 EPISODE = "ep1"
@@ -1545,7 +1546,7 @@ def test_fix2_item6_unchanged_script_derivation_leaves_a_post_staled_shot_alone(
     store.create(Script(
         script_id="script1", episode_id=EPISODE, logline="A quiet room",
         beats=[beat.model_copy(update={"narration_text": "The night clerk notices a shape."})],
-        beat_to_shot={"b1": "shot1"}, scenes=[Location(location_id="room1")],
+        beat_to_shot={"b1": "shot1"}, scenes=[make_location(location_id="room1")],
     ))
 
     def derive() -> dict[str, Any]:

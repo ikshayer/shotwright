@@ -19,7 +19,13 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings, parse_settings
 from orchestrator.store.json_store import ProjectStore
-from tests.adapters.blender.test_scene_contract import request
+from tests.adapters.blender.test_scene_contract import request as scene_request
+from tests.location_support import saved_scene_fields, seed_saved_scene
+
+
+def request(**changes: Any):
+    """A render request that opens the saved shot scene ``setup`` seeds."""
+    return scene_request(**{**saved_scene_fields(), **changes})
 
 
 class Nvml:
@@ -196,6 +202,7 @@ def setup(tmp_path: Path, *, floor: float = 0.0, wall: float = 900.0,
           queue_clock: Any | None = None):
     root = ProjectRoot(tmp_path)
     exe = root.write_bytes("fake-blender.exe", b"executable")
+    seed_saved_scene(root)
     settings = parse_settings({"resources": {"throughput_floor_per_second": floor,
                                                "vram_release_timeout_seconds": 0.05},
                                "budget": {"per_shot_wall_clock_seconds": wall},

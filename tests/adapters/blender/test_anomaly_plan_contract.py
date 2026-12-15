@@ -14,10 +14,15 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.anomaly import AnomalySpec, AnomalyTiming
 from orchestrator.domain.entities import CameraProfile
+from tests.location_support import (
+    STATIC_PLAN_SHA256,
+    inject_composed_scene,
+    primitive_scene,
+    structure_binding,
+)
 
 _ANOMALY_KINDS = (
     "static_silhouette",
@@ -32,7 +37,7 @@ _ANOMALY_KINDS = (
 # This digest freezes today's canonical worker payload for the same fixture
 # used in tests/adapters/blender/test_scene_contract.py. Canonical JSON is the
 # serialization under comparison; the digest avoids a large inline snapshot.
-_STATIC_PLAN_SHA256 = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
+_STATIC_PLAN_SHA256 = STATIC_PLAN_SHA256
 
 _TEST_OCCLUDER = "AnomalyTestOccluder"
 _TEST_TARGET = "AnomalyTestTarget"
@@ -46,7 +51,8 @@ def _request() -> RenderRequest:
         degrade_seed=9,
         duration_sec=1.01,
         camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
-        scene=synthetic_interior(),
+        scene=primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -102,7 +108,7 @@ def _valid_anomaly(kind: str, **changes: object) -> AnomalySpec:
 
 def _scene_with_anomaly_targets() -> SceneSpec:
     """Return an owned room fixture with objects for the object-bound anomalies."""
-    scene = synthetic_interior()
+    scene = primitive_scene()
     targets = (
         ObjectSpec(
             name=_TEST_OCCLUDER,
@@ -462,9 +468,7 @@ def test_each_fr20_primitive_validates_and_reaches_worker_plan(
     if kind in object_bound_kinds:
         # Keep this composer-to-worker test independent of the composer's room choice.
         # These cases need named objects, so supply a scene that belongs to this test.
-        from orchestrator.service import compose as compose_service
-
-        monkeypatch.setattr(compose_service, "american_living_room", _scene_with_anomaly_targets)
+        inject_composed_scene(monkeypatch, _scene_with_anomaly_targets())
 
     anomaly = _valid_anomaly(kind)
     plan = _compose_plan(tmp_path, anomaly, event_sec=1.0)

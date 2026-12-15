@@ -33,6 +33,7 @@ from orchestrator.service.dependencies import revise_camera_profile
 from orchestrator.service.runner import AdapterKind, AdapterRegistry, JobRunner, _AdapterShim
 from orchestrator.store.json_store import ProjectStore
 from tests.adapters.blender.test_supervision_contract import FakePopen, setup
+from tests.location_support import FakeSceneWorkerPopen, make_location, seed_structure_build
 
 _EPISODE_ID = "ep1"
 _ROOM_ID = "shared-room"
@@ -41,39 +42,23 @@ _TOKEN = "at18-test-token"
 
 
 class _WorkerBoundary(FakePopen):
-    """Simulate only the documented shared-base plan at the Blender process seam."""
+    """Route the two Blender process seams: build_scene (shared base) and render (open it)."""
 
     def __init__(self, root: ProjectRoot) -> None:
         super().__init__()
         self.root = root
         self.plans: list[dict[str, Any]] = []
+        self.scene_worker = FakeSceneWorkerPopen()
 
     def __call__(self, argv: list[str], **kwargs: Any):
         plan_path = Path(argv[-1]).resolve().relative_to(self.root.path).as_posix()
         plan = json.loads(self.root.read_text(plan_path))
+        if plan.get("operation") == "build_scene":
+            return self.scene_worker(argv, **kwargs)
         self.plans.append(plan)
-        child = super().__call__(argv, **kwargs)
-        base = plan.get("shared_base")
-        if base is None:
-            return child
-
         assert "--disable-autoexec" in argv
-        if base["input"] is None:
-            assert base["output"]
-            blend_path = Path(base["output"]).resolve().relative_to(self.root.path).as_posix()
-            self.root.write_bytes(blend_path, f"BLENDER-v300 fixture {base['key']}".encode())
-            action = "built"
-        else:
-            assert base["output"] is None
-            blend_path = Path(base["input"]["path"]).resolve().relative_to(self.root.path).as_posix()
-            assert _digest(self.root.read_bytes(blend_path)) == base["input"]["sha256"]
-            action = "reused"
-
-        metadata_path = Path(plan["outputs"]["metadata"]).resolve().relative_to(self.root.path).as_posix()
-        metadata = json.loads(self.root.read_text(metadata_path))
-        metadata["shared_base"] = {"key": base["key"], "action": action}
-        self.root.write_text(metadata_path, json.dumps(metadata))
-        return child
+        assert "shared_base" not in plan, "a render opens the saved scene; it never rebuilds the base"
+        return super().__call__(argv, **kwargs)
 
 
 def _digest(content: bytes) -> str:
@@ -103,6 +88,16 @@ class _Pipeline:
         assert plan["shot_id"] == shot_id
         return plan
 
+    def scene_plan(self) -> dict[str, Any]:
+        """The last build_scene worker plan, which carries the shared-base identity."""
+        return self.worker.scene_worker.plans[-1]
+
+    def scene_receipt(self, shot_id: str) -> dict[str, Any]:
+        output = self.store.list_shot_outputs(
+            shot_id, episode_id=_EPISODE_ID, kind=ShotOutputKind.SCENE,
+        )[-1]
+        return json.loads(self.root.read_text(output.relative_path))
+
     def relative_path(self, path: str) -> str:
         return Path(path).resolve().relative_to(self.root.path).as_posix()
 
@@ -117,7 +112,8 @@ def pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     store = queue.store
     store.save(Project(project_id="p1", title="AT-18 reuse"), expected_version=0)
     store.save(Episode(episode_id=_EPISODE_ID, project_id="p1", number=1, duration_target_sec=60), expected_version=0)
-    store.create(Location(location_id=_ROOM_ID, camera_rigs=[_RIG_ID]))
+    store.create(make_location(location_id=_ROOM_ID, camera_rigs=[_RIG_ID]))
+    seed_structure_build(store, store.load(Location, _ROOM_ID))
     store.create(CameraProfile(camera_id=_RIG_ID, profile_name="Living room fixed camera"))
     store.create(Shot(
         shot_id="first", episode_id=_EPISODE_ID, location_id=_ROOM_ID,
@@ -132,7 +128,8 @@ def pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             frequency_hz=8, timing=AnomalyTiming(duration_sec=0.1),
         ),
     ))
-    store.create(Location(location_id="other-room"))
+    store.create(make_location(location_id="other-room"))
+    seed_structure_build(store, store.load(Location, "other-room"))
     store.create(Shot(
         shot_id="control", episode_id=_EPISODE_ID, location_id="other-room",
         camera_id=_RIG_ID, camera_profile=_RIG_ID, duration_sec=0.1,
@@ -181,24 +178,26 @@ def _approve_fixture_shot(store: ProjectStore, shot_id: str) -> Shot:
     return approve_shot(store, shot_id, episode_id=_EPISODE_ID, review_id=review.review_id, expected_version=token)
 
 
-def _assert_reuse_evidence(pipeline: _Pipeline, plan: dict[str, Any], action: str, base_path: str, digest: str) -> None:
-    metadata = json.loads(pipeline.root.read_text(pipeline.relative_path(plan["outputs"]["metadata"])))
-    assert metadata["shared_base"]["key"] == plan["shared_base"]["key"]
-    assert metadata["shared_base"]["action"] == action
-    assert {action, base_path, digest}.issubset(pipeline.generations[-1].settings.values())
+def _assert_reuse_evidence(
+    pipeline: _Pipeline, shot_id: str, action: str, base_path: str, digest: str,
+) -> None:
+    evidence = pipeline.scene_receipt(shot_id)["static_base"]
+    assert evidence["action"] == action
+    assert evidence["blend_path"] == base_path
+    assert evidence["sha256"] == digest
+    assert evidence["key"] == pipeline.scene_plan()["shared_base"]["key"]
 
 
-def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
+def test_episode_reuses_the_hashed_structure_base_then_invalidates_both_shots(
     pipeline: _Pipeline,
 ) -> None:
-    first = pipeline.render("first")
-    assert "shared_base" in first, "first location-bound master never planned a shared blend"
-    built = first["shared_base"]
-    assert built["input"] is None and built["output"]
-    base_path = pipeline.relative_path(built["output"])
+    pipeline.render("first")
+    built = pipeline.scene_plan()["shared_base"]
+    assert built["action"] == "built" and built["input"] is None and built["output"]
+    base_path = f"scenes/shared/{built['key']}.blend"
     base_bytes = pipeline.root.read_bytes(base_path)
     digest = _digest(base_bytes)
-    _assert_reuse_evidence(pipeline, first, "built", base_path, digest)
+    _assert_reuse_evidence(pipeline, "first", "built", base_path, digest)
 
     camera, camera_token = pipeline.store.load_with_version(CameraProfile, _RIG_ID)
     post_only = camera.model_copy(update={
@@ -208,20 +207,21 @@ def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
         pipeline.store, post_only, expected_version=camera_token,
     ) == ()
 
+    first = pipeline.worker.plans[-1]
     second = pipeline.render("second")
-    reopened = second["shared_base"]
+    reopened = pipeline.scene_plan()["shared_base"]
     assert second["frame_end"] != first["frame_end"] and second["seed"] != first["seed"]
     assert reopened["key"] == built["key"]
-    assert reopened["output"] is None
+    assert reopened["action"] == "reused" and reopened["output"] is None
     assert pipeline.relative_path(reopened["input"]["path"]) == base_path
     assert reopened["input"]["sha256"] == digest
     assert reopened["scene"] == built["scene"]
-    animated_light = next(light for light in second["scene"]["lights"] if light["name"] == "Panel0")
-    base_light = next(light for light in reopened["scene"]["lights"] if light["name"] == "Panel0")
-    assert animated_light["energy_keyframes"]
-    assert not base_light.get("energy_keyframes")
+    # The anomaly is shot-owned animation: it rides the shot plan, never the shared base.
+    assert pipeline.scene_plan()["anomaly"]["kind"] == "light_flicker"
+    assert "anomaly" not in reopened["scene"] and "light_flicker" not in json.dumps(reopened["scene"])
     assert first["outputs"]["blend"] != second["outputs"]["blend"]
-    _assert_reuse_evidence(pipeline, second, "reused", base_path, digest)
+    assert second["scene_blend"]["path"] != first["scene_blend"]["path"]
+    _assert_reuse_evidence(pipeline, "second", "reused", base_path, digest)
 
     for shot_id in ("first", "second", "control"):
         _approve_fixture_shot(pipeline.store, shot_id)
@@ -234,7 +234,9 @@ def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
     assert all(len(outputs) == 1 for outputs in old_masters.values())
 
     location, token = pipeline.store.load_with_version(Location, _ROOM_ID)
-    revised = location.model_copy(update={**location.next_version(), "scene_look": "low_key"})
+    revised = location.model_copy(update={
+        **location.next_version(), "build_script": location.build_script + "# moodier\n",
+    })
     revision = pipeline.client.post(f"/projects/p1/locations/{_ROOM_ID}/revise", json={
         "location": revised.model_dump(mode="json"),
         "expected_version": token,
@@ -254,10 +256,15 @@ def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
         "expected_version": shot_token,
     })
     assert response.status_code == 200, response.text
+    # The revised Location version has no structure build yet: the scene is refused.
+    refused = pipeline.client.post("/projects/p1/episodes/ep1/shots/first/scene", json={})
+    assert refused.status_code != 202, "build_scene accepted a Location version with no build"
+    assert "build_location" in refused.text
+    seed_structure_build(pipeline.store, pipeline.store.load(Location, _ROOM_ID), run_id="build-room-v2")
     next_plan = pipeline.render("first")
     assert next_plan["shot_version"] == 2
-    assert next_plan["shared_base"]["key"] != built["key"]
-    assert next_plan["shared_base"]["input"] is None
+    assert pipeline.scene_plan()["shared_base"]["key"] != built["key"]
+    assert pipeline.scene_plan()["shared_base"]["input"] is None
     assert pipeline.root.read_bytes(base_path) == base_bytes
     assert pipeline.store.list_shot_outputs(
         "first", episode_id=_EPISODE_ID, record_version=1, kind=ShotOutputKind.MASTER,
@@ -265,29 +272,17 @@ def test_episode_reuses_the_hashed_room_and_rig_then_invalidates_both_shots(
 
 
 def test_changed_shared_blend_fails_before_launch_instead_of_rebuilding(pipeline: _Pipeline) -> None:
-    first = pipeline.render("first")
-    assert "shared_base" in first, "location-bound render did not create a shared blend"
-    base_path = pipeline.relative_path(first["shared_base"]["output"])
+    pipeline.render("first")
+    built = pipeline.scene_plan()["shared_base"]
+    base_path = f"scenes/shared/{built['key']}.blend"
     pipeline.root.write_bytes(base_path, b"BLENDER-v300 changed fixture")
+    launches = len(pipeline.worker.scene_worker.launches)
 
-    built_scene = pipeline.submit("second", "scene")
-    assert built_scene.state == "completed", built_scene.model_dump()
-    launches = len(pipeline.worker.plans)
-    failed = pipeline.submit("second", "master")
+    failed = pipeline.submit("second", "scene")
 
     assert failed.state == "failed", failed.model_dump()
     assert failed.error_kind == JobErrorKind.CORRUPT_ARTIFACT
-    assert failed.attempts == 2
-    assert failed.run_id
-    run_path = f"renders/second/v0001/{failed.run_id}"
-    attempts = sorted(path.name for path in pipeline.root.resolve(run_path).iterdir() if path.is_dir())
-    assert attempts == ["attempt-0001", "attempt-0002"]
-    for attempt in attempts:
-        failure = json.loads(pipeline.root.read_text(f"{run_path}/{attempt}/failure.json"))
-        assert failure["error_kind"] == JobErrorKind.CORRUPT_ARTIFACT.value
-        assert failure["retryable"] is True
-        assert failure["job_id"] == failed.job_id
-        assert failure["run_id"] == failed.run_id
-    assert len(pipeline.worker.plans) == launches
-    assert pipeline.store.list_shot_outputs("second", episode_id=_EPISODE_ID, kind=ShotOutputKind.MASTER) == ()
+    assert len(pipeline.worker.scene_worker.launches) == launches, "Blender launched on a corrupt base"
     assert pipeline.root.read_bytes(base_path) == b"BLENDER-v300 changed fixture"
+    assert pipeline.store.list_shot_outputs("second", episode_id=_EPISODE_ID, kind=ShotOutputKind.SCENE) == ()
+    assert pipeline.store.list_shot_outputs("second", episode_id=_EPISODE_ID, kind=ShotOutputKind.MASTER) == ()

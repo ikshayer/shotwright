@@ -25,12 +25,12 @@ from orchestrator.adapters.blender.scene import (
     ObjectSpec,
     RenderRequest,
     SceneSpec,
-    synthetic_interior,
 )
 from orchestrator.domain.entities import (
     CameraProfile,
     Episode,
     Job,
+    Location,
     Project,
     Shot,
     ShotOutput,
@@ -38,8 +38,13 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.settings import parse_settings
-from orchestrator.service.compose import compose_render_request
+from orchestrator.service.compose import compose_render_request, compose_scene_for_location
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import (
+    DEFAULT_BOUNDS,
+    FakeSceneWorkerPopen,
+    create_built_location,
+)
 
 
 def _store_with_shot(
@@ -47,7 +52,6 @@ def _store_with_shot(
     *,
     camera_profile: str = "cam-profile-1",
     create_camera_profile: bool = True,
-    scene_look: str | None = None,
 ) -> tuple[ProjectStore, Shot, int]:
     store = ProjectStore(ProjectRoot(root))
     store.save(Project(project_id="p1", title="Composition fixture"), expected_version=0)
@@ -62,13 +66,14 @@ def _store_with_shot(
             field_of_view_mm=21.25,
         ))
 
+    create_built_location(store)
     original = Shot(
         shot_id="shot-1",
         episode_id="ep1",
         camera_profile=camera_profile,
+        location_id="loc-test",
         duration_sec=4.0,
         degrade_seed=11,
-        scene_look=scene_look,
     )
     store.create(original)
 
@@ -121,28 +126,36 @@ def test_render_composition_uses_shot_values_and_content_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, shot, mutation_token = _store_with_shot(tmp_path)
-    expected_scene = SceneSpec(
-        materials=(MaterialSpec(name="TestMaterial", color=(0.2, 0.3, 0.4, 1.0)),),
-        objects=(ObjectSpec(
+    location_scene = compose_scene_for_location(
+        store.load(Location, "loc-test"), bounds=DEFAULT_BOUNDS,
+    )
+    # A persisted shot scene is its Location scene plus shot-owned additions.
+    expected_scene = location_scene.model_copy(update={
+        "materials": (MaterialSpec(name="TestMaterial", color=(0.2, 0.3, 0.4, 1.0)),),
+        "objects": (ObjectSpec(
             name="CompositionMarker",
             kind="box",
             location=(0.0, 0.0, 0.0),
             dimensions=(1.0, 1.0, 1.0),
             material="TestMaterial",
         ),),
-        lights=(LightSpec(
+        "lights": (LightSpec(
             name="TestKey",
             location=(0.0, -3.0, 4.0),
             energy=400.0,
             color=(1.0, 1.0, 1.0),
             target=(0.0, 0.0, 0.0),
         ),),
-        camera_location=(0.0, -5.0, 2.0),
-        camera_target=(0.0, 0.0, 1.0),
-    )
+    })
     monkeypatch.setattr(
         "orchestrator.service.compose._load_scene_spec",
         lambda _store, _shot: (expected_scene, False),
+    )
+    monkeypatch.setattr(
+        "orchestrator.service.compose._load_scene_blend_binding",
+        lambda *_args, **_kwargs: (
+            "scenes/shot-1/v0002/scene-run/scene.blend", "d" * 64,
+        ),
     )
 
     assert shot.version == 2
@@ -200,35 +213,6 @@ def test_render_preview_and_master_compose_different_modes(tmp_path: Path) -> No
     assert preview.mode == "preview"
 
 
-def test_render_composition_passes_the_shot_scene_look(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, shot, _ = _store_with_shot(tmp_path, scene_look="low_key")
-    expected_scene = synthetic_interior()
-    received: list[str] = []
-
-    def select_room(*, look: str) -> SceneSpec:
-        received.append(look)
-        return expected_scene
-
-    monkeypatch.setattr("orchestrator.service.compose.american_living_room", select_room)
-    request = _compose_render(store, shot)
-
-    assert received == ["low_key"]
-    assert request.scene == expected_scene
-
-
-def test_render_composition_rejects_a_missing_scene_look_with_shot_context(
-    tmp_path: Path,
-) -> None:
-    store, shot, _ = _store_with_shot(tmp_path, scene_look="moonlit")
-
-    with pytest.raises(ValueError) as caught:
-        _compose_render(store, shot)
-
-    assert str(caught.value) == "Shot 'shot-1' references missing scene look 'moonlit'"
-
-
 def test_missing_camera_profile_names_the_missing_record(tmp_path: Path) -> None:
     store, shot, _ = _store_with_shot(
         tmp_path,
@@ -261,11 +245,8 @@ def test_render_consumes_the_scene_artifact_build_scene_actually_wrote(tmp_path:
         "binaries": {"blender_exe": str(blender_exe)},
     })
 
-    def forbidden_popen(argv: list[str], **_kwargs: Any) -> Any:
-        raise AssertionError(f"scene assembly must not launch a subprocess: {argv!r}")
-
     request = _compose_render(store, shot, run_id="run-scene")
-    adapter = BlenderAdapter(root, settings, popen=forbidden_popen)
+    adapter = BlenderAdapter(root, settings, popen=FakeSceneWorkerPopen())
     result = adapter.assemble_scene(
         request, Job(job_id="job-scene", type="scene", shot_id=shot.shot_id, run_id="run-scene"),
     )

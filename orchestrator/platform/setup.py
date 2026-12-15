@@ -380,7 +380,7 @@ def _huggingface_repository_page(source: str) -> str:
 def _license_terms(pin: WeightPinSpec):
     try:
         return LICENSE_TERMS[pin.license_id]
-    except KeyError as exc:
+    except KeyError:
         raise SetupInstallError(
             f"Pinned file {pin.label} has no recorded licence metadata; refusing to install it."
         ) from None
@@ -395,7 +395,7 @@ def _target_path_if_present(target: InstallTarget) -> Path | None:
     try:
         root = ProjectRoot(target.root)
         resolved = root.resolve(target.relative_path)
-    except (ContainmentError, OSError) as exc:
+    except (ContainmentError, OSError):
         raise SetupInstallError(
             f"Destination for {target.pin.label} is outside its configured root or invalid."
         ) from None
@@ -992,6 +992,116 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
         )
     return _stage_status(spec, "ready", f"Blender executable found at {resolved}.", next_step="None.")
+
+
+def _location_sandbox_readiness(settings: Settings) -> tuple[bool, str, str]:
+    """Read-only capability and ACL check. Never creates a profile or edits an ACL."""
+    if os.name != "nt":
+        return (
+            False,
+            "Windows AppContainer sandbox unavailable on this platform.",
+            "Run build_location on Windows with AppContainer support.",
+        )
+    try:
+        import ctypes
+
+        userenv = ctypes.WinDLL("userenv", use_last_error=True)
+        required = (
+            "CreateAppContainerProfile",
+            "DeriveAppContainerSidFromAppContainerName",
+            "DeleteAppContainerProfile",
+        )
+        missing = [name for name in required if not hasattr(userenv, name)]
+    except (AttributeError, OSError) as exc:
+        return (
+            False,
+            f"Windows AppContainer APIs are unavailable: {type(exc).__name__}: {exc}",
+            "Use a supported Windows installation with AppContainer APIs.",
+        )
+    if missing:
+        return (
+            False,
+            f"Windows AppContainer APIs are unavailable: {', '.join(missing)}.",
+            "Use a supported Windows installation with AppContainer APIs.",
+        )
+
+    blender_exe = doctor.resolve_executable(settings.binaries.blender_exe)
+    if blender_exe is None:
+        return (
+            False,
+            f"Blender executable not found at {settings.binaries.blender_exe}.",
+            "Configure binaries.blender_exe and run setup_status again.",
+        )
+    blender_dir = blender_exe.parent
+    try:
+        checked = subprocess.run(
+            ["icacls", str(blender_dir)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (
+            False,
+            f"Could not inspect AppContainer read access on Blender directory {blender_dir}: {exc}",
+            f'Check the ACL for "{blender_dir}" and allow ALL APPLICATION PACKAGES read and execute.',
+        )
+    if checked.returncode != 0:
+        detail = (checked.stderr or checked.stdout).strip()
+        return (
+            False,
+            f"Could not inspect AppContainer read access on Blender directory {blender_dir}: {detail}",
+            f'Check the ACL for "{blender_dir}" and allow ALL APPLICATION PACKAGES read and execute.',
+        )
+    has_appcontainer_read = re.search(
+        r"(?:S-1-15-2-1|ALL APPLICATION PACKAGES):[^\r\n]*\(RX\)",
+        checked.stdout,
+        re.IGNORECASE,
+    )
+    if has_appcontainer_read is None:
+        command = f'icacls "{blender_dir}" /grant *S-1-15-2-1:(OI)(CI)(RX)'
+        return (
+            False,
+            f"Blender directory {blender_dir} is not readable by AppContainers.",
+            f"Run once from an elevated terminal: {command}",
+        )
+    return (
+        True,
+        f"Windows AppContainer APIs are available and ALL APPLICATION PACKAGES can read and execute {blender_dir}.",
+        "None.",
+    )
+
+
+def _detect_location_sandbox(ctx: SetupContext) -> StageCandidate | None:
+    ready, reason, _next_step = _location_sandbox_readiness(ctx.settings)
+    return StageCandidate(value=True, summary=reason) if ready else None
+
+
+def _validate_location_sandbox(ctx: SetupContext, raw: Any) -> StageValidation:
+    if raw is not True:
+        return StageValidation(ok=False, message="Location sandbox readiness must be true.")
+    ready, reason, _next_step = _location_sandbox_readiness(ctx.settings)
+    return StageValidation(ok=ready, message=reason, normalized=True if ready else None)
+
+
+def _apply_location_sandbox(settings: Settings, _value: Any) -> Settings:
+    return _with_skipped(settings, "location_sandbox", skipped=False)
+
+
+def _status_location_sandbox(settings: Settings, ctx: SetupContext) -> StageStatus:
+    spec = STAGE_BY_ID["location_sandbox"]
+    if "location_sandbox" in _skipped_set(settings):
+        return _stage_status(
+            spec, "skipped", "Location sandbox was skipped during setup.",
+            next_step="Run setup to re-enable the Location sandbox stage.",
+        )
+    ready, reason, next_step = _location_sandbox_readiness(settings)
+    return _stage_status(
+        spec, "ready" if ready else ("missing" if os.name != "nt" else "misconfigured"),
+        reason, next_step=next_step,
+    )
 
 
 def _detect_ffmpeg(ctx: SetupContext) -> StageCandidate | None:
@@ -2942,6 +3052,20 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         disable_fn=_skip_stage_flag("ntsc_pipe"),
         status_fn=_status_ntsc_pipe,
     ),
+    StageSpec(
+        stage_id="location_sandbox",
+        label="Windows AppContainer for Location builds",
+        optional=True,
+        has_enabled_flag=False,
+        settings_paths=("location_sandbox.profile_name", "binaries.blender_exe"),
+        sources=("Windows AppContainer API",),
+        prompt_hint="Windows AppContainer support and Blender directory ACL",
+        detect_fn=_detect_location_sandbox,
+        validate_fn=_validate_location_sandbox,
+        apply_fn=_apply_location_sandbox,
+        disable_fn=_skip_stage_flag("location_sandbox"),
+        status_fn=_status_location_sandbox,
+    ),
 )
 
 STAGE_BY_ID: dict[str, StageSpec] = {spec.stage_id: spec for spec in STAGE_REGISTRY}
@@ -3509,6 +3633,21 @@ def run_setup(
             current = spec.apply_fn(current, applied_val)
             outcomes.append(_wizard_outcome_from_status(
                 spec, current, ctx, success_status="pointed", detail=validation.message,
+            ))
+            continue
+
+        if spec.stage_id == "location_sandbox":
+            # This stage is a read-only readiness check. It does not install anything,
+            # request consent, create a profile, or change ACLs, so keep it out of the
+            # positional setup prompt flow and report its current status directly.
+            status = spec.status_fn(current, ctx)
+            outcomes.append(_WizardStepOutcome(
+                stage=spec.stage_id,
+                label=spec.label,
+                status=status.status,
+                optional=spec.optional,
+                next_action=status.next_step,
+                detail=status.reason,
             ))
             continue
 

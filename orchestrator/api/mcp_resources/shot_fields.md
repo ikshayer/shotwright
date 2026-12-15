@@ -42,11 +42,12 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 ### Scene, Camera & Post Binding
 
 - `location_id` (`str | null`, default `null`): project `Location.location_id`.
+- Build the selected Location with `pipeline_build_location` before `pipeline_build_scene`;
+  the Shot scene opens that Location's verified structure `.blend`.
 - `camera_id` (`str | null`, default `null`): descriptive camera identifier.
 - `camera_profile` (`str`, default `"dvr-2005"`): `CameraProfile.camera_id` used for scene rendering and degradation.
 - `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from FR-29 framing approval.
 - `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (defaults to `Project.output_profile` or matching profile).
-- `scene_look` (`str | null`, default `null`): legacy look (`"bright"` or `"low_key"`) used only when `location_id` is `null`; a bound `Location` owns its own `scene_look`.
 - `camera_motion` (`str | null`, default `null`): FR-30 camera motion setting (non-CCTV profiles only).
 - `framing` (`str`, default `""`): framing and composition notes.
 

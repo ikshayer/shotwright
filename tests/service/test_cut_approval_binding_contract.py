@@ -63,6 +63,7 @@ from tests.service.test_approval_integrity_contract import approved_shot
 from tests.service.test_approval_integrity_contract import swap_first_two_shots
 from tests.service.test_timeline_assembly_contract import _FakeEncoder
 from tests.service.test_timeline_assembly_contract import _fixture as _assembly_fixture
+from tests.location_support import make_location
 
 EP = "episode-1"
 PROJECT = "project-1"
@@ -343,10 +344,10 @@ def test_r1_revise_location_cascade_clears_all_three_fields(tmp_path: Path) -> N
     store.save(episode.model_copy(update={
         "approved_cut_version": 1, "approved_cut_output_id": "cut-a",
         "approval_review_id": "gate"}), expected_version=token)
-    location = Location(location_id="loc1", geometry_provenance="initial")
+    location = make_location(location_id="loc1", build_script="initial")
     store.create(location)
     revise_location(store, location.model_copy(update={
-        **location.next_version(), "geometry_provenance": "revised"}), expected_version=1)
+        **location.next_version(), "build_script": "revised"}), expected_version=1)
     assert_approval_cleared(store.load(Episode, "ep1"))
 
 

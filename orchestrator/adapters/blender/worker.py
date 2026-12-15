@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import sys
 import time
+import traceback
 
 
 def asset_fit_factors(source_min, source_max, desired, *, fit_mode="exact") -> tuple[float, float, float]:
@@ -335,11 +337,6 @@ def _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, mode):
     obj.name = spec["name"]
     if mode == "master" and not imported_objects:
         obj.data.materials.append(materials[spec["material"]])
-    if spec["name"] == "RoomShell" and not imported_objects:
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="SELECT")
-        bpy.ops.mesh.flip_normals()
-        bpy.ops.object.mode_set(mode="OBJECT")
     return obj, imported_objects
 
 
@@ -437,8 +434,8 @@ def _animate_light(light, spec, energy_scale):
 
 
 def _create_camera(bpy, Vector, scene, scene_data, camera_settings):
-    camera_data = bpy.data.cameras.new("CCTV Camera")
-    camera = bpy.data.objects.new("CCTV Camera", camera_data)
+    camera_data = bpy.data.cameras.new("Shotwright Camera")
+    camera = bpy.data.objects.new("Shotwright Camera", camera_data)
     position = camera_settings["camera_position"] or tuple(scene_data["camera_location"])
     camera.location = position
     target = Vector(scene_data["camera_target"])
@@ -488,18 +485,14 @@ def _animate_camera(Vector, camera, scene_data):
 
 def _configure_scene_view(bpy, scene, scene_data, camera_settings, mode, metadata):
     monochrome_master = mode == "master" and camera_settings["monochrome_night"]
-    if (
-        camera_settings["barrel_distortion"]
-        or camera_settings["exposure_ev"]
-        or monochrome_master
-    ):
-        _configure_compositor(
-            bpy,
-            scene,
-            camera_settings["barrel_distortion"],
-            camera_settings["exposure_ev"],
-            monochrome=monochrome_master,
-        )
+    _rebuild_compositor(bpy, scene)
+    _configure_compositor(
+        bpy,
+        scene,
+        camera_settings["barrel_distortion"],
+        camera_settings["exposure_ev"],
+        monochrome=monochrome_master,
+    )
     scene.view_settings.view_transform = "Standard"
     # Blender's view exposure is display-referred; apply through compositor so
     # scene-linear EXR masters carry the rebuild-triggering exposure change.
@@ -511,24 +504,6 @@ def _configure_scene_view(bpy, scene, scene_data, camera_settings, mode, metadat
         if background:
             background.inputs["Color"].default_value = (0.55, 0.55, 0.55, 1.0)
             background.inputs["Strength"].default_value = 0.5
-        scene.world = world
-    elif camera_settings["monochrome_night"]:
-        world = bpy.data.worlds.new("Monochrome Night World")
-        world.use_nodes = True
-        background = world.node_tree.nodes.get("Background")
-        if background:
-            background.inputs["Color"].default_value = (0.12, 0.12, 0.12, 1)
-            background.inputs["Strength"].default_value = 0.2
-        scene.world = world
-    else:
-        # Spike 02 measured this world illumination for the synthetic
-        # interior; retain it as the neutral baseline for generated scenes.
-        world = bpy.data.worlds.new("CCTV Neutral World")
-        world.use_nodes = True
-        background = world.node_tree.nodes.get("Background")
-        if background:
-            background.inputs["Color"].default_value = (0.08, 0.082, 0.09, 1.0)
-            background.inputs["Strength"].default_value = 1.6
         scene.world = world
     if mode == "master" and scene_data.get("world_strength") is not None and not scene_data.get("environment"):
         background = scene.world.node_tree.nodes.get("Background") if scene.world and scene.world.use_nodes else None
@@ -570,69 +545,233 @@ def _environment_metadata(scene_data):
             "strength": env["strength"], "rotation_rad": env["rotation_rad"]}
 
 
-def _open_shared_base(bpy, shared):
-    binding = shared["input"]
+def _open_verified_blend(bpy, binding, label, project_root, *, compositor_settings=None):
     path = binding["path"]
-    if not os.path.isabs(path):
-        raise RuntimeError("shared blend input is not an authorized absolute path")
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise RuntimeError(f"{label} blend path is not an authorized absolute path")
+    expected = binding.get("sha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise RuntimeError(f"{label} blend hash is invalid")
     with open(path, "rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != binding["sha256"]:
-            raise RuntimeError("shared blend input does not match its SHA-256")
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise RuntimeError(f"{label} blend does not match its SHA-256")
     result = bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False)
     if "FINISHED" not in result:
-        raise RuntimeError("could not open the worker-generated shared blend")
-    if bpy.context.scene.get("cctv_shared_base") != shared["key"]:
-        raise RuntimeError("shared blend identity does not match the current plan")
-    _verify_shared_base_dependencies(bpy)
+        raise RuntimeError(f"could not open the verified {label} blend")
+    _sanitize_opened_blend(
+        bpy, project_root, label, compositor_settings=compositor_settings,
+    )
     bpy.context.view_layer.update()
 
 
-def _verify_shared_base_dependencies(bpy):
-    if bpy.data.libraries:
-        raise RuntimeError("shared blend depends on an external Blender library")
-    for image in bpy.data.images:
-        if image.source in {"FILE", "TILED", "SEQUENCE", "MOVIE"} and not image.packed_files:
-            raise RuntimeError(f"shared blend depends on unpacked image {image.name!r}")
+def _open_shared_base(bpy, shared, project_root):
+    binding = shared["input"]
+    _open_verified_blend(
+        bpy,
+        binding,
+        "shared Location base",
+        project_root,
+        compositor_settings=(
+            {"barrel_distortion": 0.0, "exposure_ev": 0.0, "monochrome_night": False},
+            "master",
+        ),
+    )
+    if bpy.context.scene.get("shotwright_shared_base") != shared["key"]:
+        raise RuntimeError("shared Location base identity does not match the current plan")
 
 
-def _prepare_shared_base(bpy, Matrix, Euler, Vector, scene, shared, camera_settings, mode, metadata):
+def _contained_path(root, child):
+    root_path = os.path.normcase(os.path.realpath(root))
+    child_path = os.path.normcase(os.path.realpath(child))
+    try:
+        return os.path.commonpath((root_path, child_path)) == root_path
+    except ValueError:
+        return False
+
+
+def _shared_safety_policy():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "location_safety.py")
+    spec = importlib.util.spec_from_file_location("_shotwright_location_safety", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("shared Location safety policy is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _all_node_trees(bpy):
+    return _shared_safety_policy().all_node_trees(bpy)
+
+
+def _verify_shared_base_dependencies(bpy, project_root):
+    rejected = _shared_safety_policy().collect_safety_rejections(bpy, project_root)
+    if rejected:
+        first = rejected[0]
+        raise RuntimeError(
+            f"shared blend safety policy rejected {first.get('kind', 'unknown')}: {first}"
+        )
+
+
+def _rebuild_compositor(bpy, scene):
+    compositor = getattr(scene, "compositing_node_group", None)
+    if compositor is None:
+        return
+
+    def _pointer(block):
+        try:
+            return int(block.as_pointer())
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+            return None
+
+    scene_pointer = _pointer(scene)
+    compositor_pointer = _pointer(compositor)
+    shared_elsewhere = False
+    for other_scene in bpy.data.scenes:
+        if other_scene is scene or (
+            scene_pointer is not None and _pointer(other_scene) == scene_pointer
+        ):
+            continue
+        other_compositor = getattr(other_scene, "compositing_node_group", None)
+        if other_compositor is compositor or (
+            compositor_pointer is not None
+            and _pointer(other_compositor) == compositor_pointer
+        ):
+            shared_elsewhere = True
+            break
+
+    # Do not mutate a tree still assigned to another scene. It stays visible
+    # to the shared safety policy after this scene is detached from it.
+    if not shared_elsewhere:
+        compositor.nodes.clear()
+    scene.compositing_node_group = None
+
+
+def _sanitize_opened_blend(bpy, project_root, label, *, compositor_settings=None):
+    if compositor_settings is None:
+        # Untrusted structure blends are checked first so their own compositor
+        # and writer nodes are rejected before any clearing takes place.
+        _verify_shared_base_dependencies(bpy, project_root)
+    else:
+        camera_settings, mode = compositor_settings
+        _verify_rebuilt_compositor_dependencies(
+            bpy, project_root, bpy.context.scene, camera_settings, mode,
+        )
+    for text in getattr(bpy.data, "texts", ()):
+        if getattr(text, "use_module", False):
+            raise RuntimeError(f"{label} contains run-marked text block {text.name!r}")
+    if compositor_settings is None:
+        _rebuild_compositor(bpy, bpy.context.scene)
+
+
+def _verify_rebuilt_compositor_dependencies(bpy, project_root, scene, camera_settings, mode):
+    """Rebuild Shotwright's graph, then run the strict policy without its scene assignment."""
+    _rebuild_compositor(bpy, scene)
+    _configure_compositor(
+        bpy,
+        scene,
+        camera_settings["barrel_distortion"],
+        camera_settings["exposure_ev"],
+        monochrome=(mode == "master" and camera_settings["monochrome_night"]),
+    )
+    compositor = scene.compositing_node_group
+    scene.compositing_node_group = None
+    try:
+        _verify_shared_base_dependencies(bpy, project_root)
+    finally:
+        scene.compositing_node_group = compositor
+
+
+def _apply_location_material_overrides(bpy, overrides):
+    for name, textures in overrides.items():
+        material = bpy.data.materials.get(name)
+        if material is None:
+            raise RuntimeError(f"Location material override targets missing structure material {name!r}")
+        _configure_pbr_material(
+            bpy,
+            material,
+            {
+                "name": name,
+                "color": list(material.diffuse_color),
+                "roughness": 0.7,
+                "metallic": 0.0,
+                "textures": textures,
+            },
+        )
+
+
+def _build_shared_base(
+    bpy, Matrix, Euler, Vector, shared, camera_settings, metadata, project_root, attempt_dir,
+):
     static = shared["scene"]
-    if mode != "master":
-        raise RuntimeError("only master renders can use a shared blend")
     if shared["input"] is not None:
-        if static.get("environment") is not None:
-            metadata["applied_environment"] = _environment_metadata(static)
         action = "reused"
     else:
-        materials = _create_materials(bpy, static["materials"])
-        for material in materials.values():
-            material.use_fake_user = True
-        # Blender suffixes a datablock name on collision. Imported glTF objects can
-        # choose any name, so preserve the mapping rather than looking up a plan name.
+        scene = bpy.context.scene
+        static_scene_data = static["scene"]
+        structure_meshes = sorted(obj.name for obj in scene.objects if obj.type == "MESH")
+        if not structure_meshes:
+            raise RuntimeError("built Location structure contains no mesh surface")
+        existing_object_names = {obj.name for obj in scene.objects}
+        existing_material_names = {mat.name for mat in bpy.data.materials}
+        object_collisions = existing_object_names & {item["name"] for item in static_scene_data["objects"]}
+        material_collisions = existing_material_names & {item["name"] for item in static_scene_data["materials"]}
+        if object_collisions:
+            raise RuntimeError(f"Location placement name collides with structure object {sorted(object_collisions)[0]!r}")
+        if material_collisions:
+            raise RuntimeError(f"Location placement material collides with structure material {sorted(material_collisions)[0]!r}")
+        materials = _create_materials(bpy, static_scene_data["materials"])
         object_names = {}
-        for spec in static["objects"]:
-            obj, _ = _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, mode)
+        for spec in static_scene_data["objects"]:
+            obj, _ = _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, "master")
             object_names[spec["name"]] = obj.name
         light_names = {}
-        energy_scale = _light_energy_scale(camera_settings)
-        for spec in static["lights"]:
-            obj = _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale)
+        neutral_camera = {
+            "practical_light_intensity": 1.0,
+            "practical_light_color_k": 6500,
+            "monochrome_night": False,
+        }
+        for spec in static_scene_data["lights"]:
+            obj = _create_light(bpy, Vector, scene, spec, neutral_camera, "master", 1.0)
             light_names[spec["name"]] = obj.name
-        _create_camera(bpy, Vector, scene, static, camera_settings)
-        _configure_scene_view(bpy, scene, static, camera_settings, mode, metadata)
-        _finish_materials(materials, static["materials"], camera_settings, mode)
-        _verify_shared_base_dependencies(bpy)
-        scene["cctv_shared_base"] = shared["key"]
-        scene["cctv_shared_materials"] = {name: material.name for name, material in materials.items()}
-        scene["cctv_shared_objects"] = object_names
-        scene["cctv_shared_lights"] = light_names
-        scene.render.filepath = "//frames/"
+        if static_scene_data.get("environment") is not None:
+            _configure_environment(bpy, scene, static_scene_data["environment"])
+            metadata["applied_environment"] = _environment_metadata(static_scene_data)
+        _apply_location_material_overrides(bpy, static["location_material_overrides"])
+        _finish_materials(materials, static_scene_data["materials"], neutral_camera, "master")
+        _verify_shared_base_dependencies(bpy, project_root)
+        scene["shotwright_shared_base"] = shared["key"]
+        scene["shotwright_structure_meshes"] = structure_meshes
+        scene["shotwright_shared_materials"] = {name: material.name for name, material in materials.items()}
+        scene["shotwright_shared_objects"] = object_names
+        scene["shotwright_shared_lights"] = light_names
+        _rebuild_compositor(bpy, scene)
+        scene.render.filepath = _force_output_path(
+            os.path.join(attempt_dir, "base-frames", "frame_"), attempt_dir,
+        )
+        bpy.ops.file.pack_all()
+        _verify_rebuilt_compositor_dependencies(
+            bpy,
+            project_root,
+            scene,
+            {"barrel_distortion": 0.0, "exposure_ev": 0.0, "monochrome_night": False},
+            "master",
+        )
+        scene.render.use_compositing = True
         result = bpy.ops.wm.save_as_mainfile(filepath=shared["output"], compress=False, copy=True)
         if "FINISHED" not in result:
-            raise RuntimeError("could not save the shared blend")
+            raise RuntimeError("could not save the immutable static Location base")
         action = "built"
-    metadata["shared_base"] = {"key": shared["key"], "action": action}
-    return (scene["cctv_shared_materials"], scene["cctv_shared_objects"], scene["cctv_shared_lights"])
+    scene = bpy.context.scene
+    metadata["shared_base"] = {
+        "key": shared["key"],
+        "action": action,
+        "sha256": _sha256_file(shared["output"] if action == "built" else shared["input"]["path"]),
+    }
+    return (
+        scene["shotwright_shared_materials"],
+        scene["shotwright_shared_objects"],
+        scene["shotwright_shared_lights"],
+    )
 
 
 def _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata):
@@ -640,9 +779,9 @@ def _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata):
     shared = plan.get("shared_base")
     static_materials, static_objects, static_lights = {}, {}, {}
     if shared is not None:
-        static_materials, static_objects, static_lights = _prepare_shared_base(
-            bpy, Matrix, Euler, Vector, scene, shared, camera_settings, mode, metadata,
-        )
+        static_materials = scene["shotwright_shared_materials"]
+        static_objects = scene["shotwright_shared_objects"]
+        static_lights = scene["shotwright_shared_lights"]
     materials = {name: bpy.data.materials[actual_name] for name, actual_name in static_materials.items()}
     new_specs = [spec for spec in scene_data["materials"] if spec["name"] not in static_materials]
     new_materials = _create_materials(bpy, new_specs) if mode == "master" else {}
@@ -663,18 +802,611 @@ def _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata):
         else:
             obj = _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale)
         _animate_light(obj.data, spec, energy_scale)
-    if shared is None:
+    if shared is None or plan.get("operation") == "build_scene":
         _create_camera(bpy, Vector, scene, scene_data, camera_settings)
-        _configure_scene_view(bpy, scene, scene_data, camera_settings, mode, metadata)
+        shot_view = dict(scene_data)
+        shot_view.pop("environment", None)
+        _configure_scene_view(bpy, scene, shot_view, camera_settings, mode, metadata)
     _animate_camera(Vector, scene.camera, scene_data)
     _finish_materials(new_materials, new_specs, camera_settings, mode)
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _force_output_path(path, attempt_dir):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise RuntimeError("render output path must be absolute")
+    if not _contained_path(attempt_dir, path):
+        raise RuntimeError(f"render output path escapes Shotwright's attempt folder: {path!r}")
+    return os.path.realpath(path)
+
+
+def _mesh_bvhs(bpy, BVHTree, Vector):
+    """Create world-space object and connected-component BVHs."""
+    scene = bpy.context.scene
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    safety_policy = _shared_safety_policy()
+    structure_names = set(scene.get("shotwright_structure_meshes", []))
+    result = []
+    for obj in scene.objects:
+        if obj.type != "MESH" or obj.hide_render:
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            mesh.calc_loop_triangles()
+            vertices = [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices]
+            triangles = [tuple(triangle.vertices) for triangle in mesh.loop_triangles]
+            if not vertices or not triangles:
+                continue
+            bvh = BVHTree.FromPolygons(vertices, triangles, all_triangles=True, epsilon=0.0)
+
+            # Partition the evaluated surface by shared vertices. This deliberately
+            # does not require a manifold mesh: each disconnected component gets its
+            # own oriented first-hit containment vote.
+            parents = list(range(len(vertices)))
+
+            def find(index):
+                while parents[index] != index:
+                    parents[index] = parents[parents[index]]
+                    index = parents[index]
+                return index
+
+            def union(left, right):
+                left_root, right_root = find(left), find(right)
+                if left_root != right_root:
+                    parents[right_root] = left_root
+
+            for polygon in mesh.polygons:
+                polygon_vertices = tuple(polygon.vertices)
+                for vertex_index in polygon_vertices[1:]:
+                    union(polygon_vertices[0], vertex_index)
+
+            component_triangles = {}
+            for triangle in triangles:
+                component_triangles.setdefault(find(triangle[0]), []).append(triangle)
+            components = []
+            for component in component_triangles.values():
+                original_indices = sorted({vertex for triangle in component for vertex in triangle})
+                remap = {original: local for local, original in enumerate(original_indices)}
+                component_vertices = [vertices[index] for index in original_indices]
+                local_triangles = [tuple(remap[index] for index in triangle) for triangle in component]
+                components.append({
+                    "bvh": BVHTree.FromPolygons(
+                        component_vertices, local_triangles, all_triangles=True, epsilon=0.0,
+                    ),
+                })
+
+            owner = obj
+            while owner.parent is not None:
+                owner = owner.parent
+            is_figure = _is_figure_object(obj)
+            is_structure = obj.name in structure_names
+            transparent_faces = set()
+            if not is_structure and not is_figure:
+                materials = tuple(getattr(mesh, "materials", ()))
+                for triangle_index, triangle in enumerate(mesh.loop_triangles):
+                    material_index = int(getattr(triangle, "material_index", 0))
+                    if 0 <= material_index < len(materials) and safety_policy.material_is_transparent_or_transmissive(
+                        materials[material_index]
+                    ):
+                        transparent_faces.add(triangle_index)
+            result.append({
+                "object": obj,
+                "bvh": bvh,
+                "components": components,
+                "transparent_face_indices": transparent_faces,
+                "figure": is_figure,
+                "structure": is_structure,
+                "owner_name": owner.name,
+                "sample_points": (
+                    [vertices[index] for index in range(0, len(vertices), max(1, len(vertices) // 32))][:32]
+                    if _is_figure_object(obj) else []
+                ),
+            })
+        finally:
+            evaluated.to_mesh_clear()
+    return result
+
+
+def _is_figure_object(obj):
+    current = obj
+    while current is not None:
+        if current.name.startswith("FR20AnomalyFigure"):
+            return True
+        current = current.parent
+    return False
+
+
+def _ray_hits(bvh, origin, direction, max_distance, Vector, *, epsilon=1e-5):
+    hits = []
+    start = Vector(origin)
+    direction = Vector(direction).normalized()
+    travelled = 0.0
+    while travelled < max_distance:
+        location, normal, index, distance = bvh.ray_cast(start, direction, max_distance - travelled)
+        if location is None:
+            break
+        total_distance = travelled + float(distance)
+        hits.append((location, normal, index, total_distance))
+        step = max(float(distance), 0.0) + epsilon
+        travelled += step
+        start = location + direction * epsilon
+        if step <= epsilon:
+            break
+    return hits
+
+
+def _containment_directions(Vector, count=16):
+    """Deterministic Fibonacci-sphere ray directions with full-sphere coverage."""
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    directions = []
+    for index in range(count):
+        z = 1.0 - 2.0 * (index + 0.5) / count
+        radius = math.sqrt(max(0.0, 1.0 - z * z))
+        angle = golden_angle * index
+        directions.append(Vector((radius * math.cos(angle), radius * math.sin(angle), z)))
+    return directions
+
+
+def _inside_material_component(component, point, max_distance, Vector):
+    """A component contains material when most first hits are back faces.
+
+    A back face has a normal pointing along the ray, away from its origin.
+    Misses and front-face hits count against the vote. Open components that do
+    not reach a strict majority are ambiguous and do not count as solid material.
+    """
+    directions = _containment_directions(Vector)
+    back_face_votes = 0
+    for direction in directions:
+        location, normal, _index, _distance = component["bvh"].ray_cast(
+            Vector(point), direction, max_distance,
+        )
+        if location is not None and normal.dot(direction) > 1e-6:
+            back_face_votes += 1
+    return back_face_votes > len(directions) // 2
+
+
+def _inside_material(entry, point, max_distance, Vector):
+    """Return true when any connected component contains this point in material."""
+    return any(
+        _inside_material_component(component, point, max_distance, Vector)
+        for component in entry.get("components", ())
+    )
+
+
+def _camera_pose_geometry(bpy, Vector, mesh_entries, frame, metadata, *, max_distance):
+    scene = bpy.context.scene
+    scene.frame_set(int(frame))
+    bpy.context.view_layer.update()
+    camera = scene.camera
+    if camera is None:
+        raise RuntimeError("shot scene has no camera for geometry validation")
+    position = camera.matrix_world.translation.copy()
+    scale = camera.matrix_world.to_3x3()
+    forward = (scale @ Vector((0.0, 0.0, -1.0))).normalized()
+    right = (scale @ Vector((1.0, 0.0, 0.0))).normalized()
+    up = (scale @ Vector((0.0, 1.0, 0.0))).normalized()
+
+    nearest = None
+    for entry in mesh_entries:
+        obj, bvh = entry["object"], entry["bvh"]
+        if _inside_material(entry, position, max_distance, Vector):
+            raise RuntimeError(
+                f"camera is inside solid material in {obj.name!r} at frame {frame}; "
+                "cameras must not be embedded in structure or placed geometry"
+            )
+        closest = bvh.find_nearest(position)
+        if closest[0] is not None:
+            distance = float(closest[3])
+            if nearest is None or distance < nearest["distance"]:
+                nearest = {
+                    "name": obj.name,
+                    "distance": distance,
+                    "connected_surface_components": len(entry["components"]),
+                }
+            if distance <= 1e-4:
+                raise RuntimeError(
+                    f"camera intersects structure or a placed mesh at frame {frame} near {obj.name!r} "
+                    f"({distance:.6f} m from its evaluated surface)"
+                )
+
+    lens = max(float(camera.data.lens), 1e-6)
+    width, height = scene.render.resolution_x, scene.render.resolution_y
+    aspect = float(width) / max(float(height), 1.0)
+    half_x = float(camera.data.sensor_width) / (2.0 * lens)
+    half_y = half_x / aspect
+    visible_names = set()
+    visible_structure_names = set()
+    visible_placed_names = set()
+    visible_figure_names = set()
+    ray_hits = []
+    ray_count = 0
+    for x in (-0.72, 0.0, 0.72):
+        for y in (-0.72, 0.0, 0.72):
+            direction = (forward + right * (x * half_x) + up * (y * half_y)).normalized()
+            ray_count += 1
+            nearest_hit = None
+            transparent_hits = []
+            for entry in mesh_entries:
+                hits = _ray_hits(entry["bvh"], position, direction, max_distance, Vector)
+                for hit in hits:
+                    face_index = int(hit[2])
+                    if face_index in entry["transparent_face_indices"]:
+                        transparent_hits.append((float(hit[3]), entry["object"].name, entry))
+                        continue
+                    candidate = (float(hit[3]), entry["object"].name, entry)
+                    if nearest_hit is None or candidate[:2] < nearest_hit[:2]:
+                        nearest_hit = candidate
+                    break
+            if nearest_hit is not None:
+                transparent_hits = [
+                    hit for hit in transparent_hits
+                    if hit[0] <= nearest_hit[0] + 1e-6
+                ]
+            for _distance, name, _entry in transparent_hits:
+                visible_names.add(name)
+                visible_placed_names.add(name)
+            if nearest_hit is not None:
+                distance, name, entry = nearest_hit
+                visible_names.add(name)
+                if entry["figure"]:
+                    visible_figure_names.add(name)
+                elif entry["structure"]:
+                    visible_structure_names.add(name)
+                else:
+                    visible_placed_names.add(name)
+                ray_hits.append({
+                    "sample": [x, y],
+                    "object_name": name,
+                    "distance_m": distance,
+                    "structure": bool(entry["structure"]),
+                    "figure": bool(entry["figure"]),
+                    "owner_name": entry["owner_name"],
+                    "transparent": False,
+                    "blocks_structure_visibility": True,
+                    "transparent_placed_hits": [
+                        {"object_name": hit_name, "distance_m": hit_distance,
+                         "owner_name": transparent_entry["owner_name"]}
+                        for hit_distance, hit_name, transparent_entry in transparent_hits
+                    ],
+                })
+            else:
+                ray_hits.append({
+                    "sample": [x, y], "object_name": None, "distance_m": None,
+                    "transparent_placed_hits": [
+                        {"object_name": hit_name, "distance_m": hit_distance,
+                         "owner_name": transparent_entry["owner_name"]}
+                        for hit_distance, hit_name, transparent_entry in transparent_hits
+                    ],
+                })
+    if not visible_structure_names:
+        raise RuntimeError(f"camera sees no Location structure surface at frame {frame}")
+    metadata.setdefault("geometry_checks", []).append({
+        "frame": int(frame),
+        "camera_position": [float(value) for value in position],
+        "camera_collision": False,
+        "visible_mesh_names": sorted(visible_names),
+        "visible_structure_mesh_names": sorted(visible_structure_names),
+        "visible_placed_mesh_names": sorted(visible_placed_names),
+        "visible_figure_mesh_names": sorted(visible_figure_names),
+        "nearest_frustum_ray_hits": ray_hits,
+        "nearest_camera_surface": nearest,
+        "frustum_rays": ray_count,
+    })
+    return position, forward
+
+
+def _check_figure_intersections(mesh_entries, frame, metadata, Vector, *, max_distance):
+    figures = [entry for entry in mesh_entries if entry["figure"]]
+    if not figures:
+        return
+    structures = [entry for entry in mesh_entries if not entry["figure"]]
+    for figure in figures:
+        for structure in structures:
+            if figure["bvh"].overlap(structure["bvh"]):
+                raise RuntimeError(
+                    f"anomaly figure mesh {figure['object'].name!r} intersects structure or placed mesh "
+                    f"{structure['object'].name!r} at frame {frame}"
+                )
+            for point in figure["sample_points"]:
+                if _inside_material(structure, point, max_distance, Vector):
+                    raise RuntimeError(
+                        f"anomaly figure mesh {figure['object'].name!r} is contained inside placed solid "
+                        f"{structure['object'].name!r} at frame {frame}"
+                    )
+    metadata.setdefault("geometry_checks", []).append({
+        "frame": int(frame),
+        "figure_intersection": False,
+        "figure_mesh_names": sorted(entry["object"].name for entry in figures),
+    })
+
+
+def _anomaly_check_frames(plan):
+    scene_data = plan["scene"]
+    frame_end = int(plan.get("frame_end", 1))
+    # Camera transforms are interpolated between authored keyframes. Validate each
+    # rendered integer-frame pose so a clear endpoint cannot hide a path through a wall.
+    frames = set(range(int(plan.get("frame_start", 1)), frame_end + 1))
+    for key in scene_data.get("camera_keyframes", []):
+        frames.add(int(key["frame"]))
+    for obj in scene_data.get("objects", []):
+        for key in (*obj.get("keyframes", []), *obj.get("visibility_keyframes", [])):
+            frames.add(int(key["frame"]))
+    for light in scene_data.get("lights", []):
+        for key in light.get("energy_keyframes", []):
+            frames.add(int(key["frame"]))
+    if plan.get("event_sec") is not None:
+        frames.add(max(1, round(float(plan["event_sec"]) * float(plan.get("fps", 60))) + 1))
+    return sorted(frame for frame in frames if frame <= frame_end)
+
+
+def _check_partial_occlusion(bpy, Vector, mesh_entries, plan, camera_position, max_distance, metadata):
+    anomaly = plan.get("anomaly")
+    if not isinstance(anomaly, dict) or anomaly.get("kind") != "partial_occlusion":
+        return
+    event_frame = max(1, round(float(plan.get("event_sec", 0.0)) * float(plan.get("fps", 60))) + 1)
+    if int(bpy.context.scene.frame_current) != event_frame:
+        return
+    position = anomaly.get("position")
+    height = float(anomaly.get("height_m", 0.0))
+    if not isinstance(position, (list, tuple)) or len(position) != 3:
+        raise RuntimeError("PartialOcclusion report has no valid figure target position")
+    target = Vector((float(position[0]), float(position[1]), float(position[2]) + height / 2.0))
+    offset = target - Vector(camera_position)
+    distance = offset.length
+    if distance <= 1e-8:
+        raise RuntimeError("PartialOcclusion camera coincides with the declared figure target")
+    direction = offset.normalized()
+    named = str(anomaly.get("occluder", ""))
+    nearest_hit = None
+    for entry in mesh_entries:
+        if entry["figure"]:
+            continue
+        hits = _ray_hits(entry["bvh"], camera_position, direction, min(distance, max_distance), Vector)
+        if hits:
+            candidate = (float(hits[0][3]), entry["object"].name, entry)
+            if nearest_hit is None or candidate[:2] < nearest_hit[:2]:
+                nearest_hit = candidate
+    ray_hits = []
+    intersects = False
+    if nearest_hit is not None:
+        hit_distance, hit_name, hit_entry = nearest_hit
+        ray_hits.append({"object_name": hit_name, "distance_m": hit_distance})
+        intersects = named in {hit_name, hit_entry["owner_name"]}
+    occluder_exists = any(named in {entry["object"].name, entry["owner_name"]} for entry in mesh_entries)
+    metadata.setdefault("partial_occlusion", []).append({
+        "occluder": named,
+        "occluder_exists": occluder_exists,
+        "occluder_intersects_camera_to_figure_ray": intersects,
+        "ray_hits": ray_hits,
+    })
+    if not occluder_exists:
+        raise RuntimeError(f"PartialOcclusion names no structure or placed mesh {named!r}")
+    if not intersects:
+        raise RuntimeError(f"PartialOcclusion occluder {named!r} does not intersect the camera-to-figure ray")
+
+
+def _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata):
+    scene = bpy.context.scene
+    radius = 100.0
+    for obj in scene.objects:
+        if obj.type == "MESH":
+            radius = max(radius, float(obj.dimensions.length) * 3.0)
+    frames = _anomaly_check_frames(plan)
+    for frame in frames:
+        scene.frame_set(frame)
+        bpy.context.view_layer.update()
+        mesh_entries = _mesh_bvhs(bpy, BVHTree, Vector)
+        camera_position, _ = _camera_pose_geometry(
+            bpy, Vector, mesh_entries, frame, metadata, max_distance=radius,
+        )
+        _check_figure_intersections(mesh_entries, frame, metadata, Vector, max_distance=radius)
+        _check_partial_occlusion(
+            bpy, Vector, mesh_entries, plan, camera_position, radius, metadata,
+        )
+
+
+def _named_light_object(bpy, name):
+    direct = bpy.data.objects.get(name)
+    if direct is not None and direct.type == "LIGHT":
+        return direct
+    matches = [obj for obj in bpy.data.objects if obj.type == "LIGHT" and obj.data.name == name]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _apply_worker_anomaly(bpy, plan):
+    anomaly = plan.get("anomaly")
+    if not isinstance(anomaly, dict):
+        return
+    kind = anomaly.get("kind")
+    event_sec = float(plan.get("event_sec", 0.0))
+    frame_end = int(plan.get("frame_end", 1))
+    start_frame = min(frame_end, max(1, math.ceil(event_sec * 60 - 1e-9) + 1))
+    duration = float(anomaly.get("timing", {}).get("duration_sec", 1.0))
+    end_frame = min(frame_end, max(1, math.ceil((event_sec + duration) * 60 - 1e-9) + 1))
+
+    if kind == "light_flicker":
+        light_obj = _named_light_object(bpy, anomaly["light_name"])
+        if light_obj is None:
+            raise RuntimeError(f"light_flicker references missing structure or placed light {anomaly['light_name']!r}")
+        base_energy = float(light_obj.data.energy)
+        if base_energy <= 0:
+            raise RuntimeError(f"light_flicker target {anomaly['light_name']!r} has zero energy")
+        span = end_frame - start_frame
+        if span < 2:
+            raise RuntimeError("light_flicker timing must span at least two rendered frames")
+        intervals = min(span, max(2, round(span / 60.0 * float(anomaly["frequency_hz"]) * 2)))
+        if intervals % 2:
+            intervals = intervals - 1 if intervals > 2 else 2
+        for index in range(intervals + 1):
+            frame = start_frame + round(span * index / intervals)
+            energy = base_energy * (1 - float(anomaly["flicker_fraction"])) if index % 2 else base_energy
+            light_obj.data.energy = energy
+            light_obj.data.keyframe_insert(data_path="energy", frame=frame)
+        _linearize_action(light_obj.data)
+    elif kind == "door_or_object_movement":
+        target_name = anomaly["target_object"]
+        target = bpy.data.objects.get(target_name)
+        if target is None:
+            raise RuntimeError(f"door_or_object_movement references missing structure or placed object {target_name!r}")
+        path = anomaly["path"]
+        available = end_frame - start_frame + 1
+        if available < len(path):
+            raise RuntimeError(f"door_or_object_movement timing provides {available} frames for {len(path)} path points")
+        for index, point in enumerate(path):
+            frame = start_frame + round((end_frame - start_frame) * index / (len(path) - 1))
+            if target.parent is None:
+                target.location = tuple(point)
+            else:
+                matrix = target.matrix_world.copy()
+                matrix.translation = tuple(point)
+                target.matrix_world = matrix
+            target.keyframe_insert(data_path="location", frame=frame)
+        _linearize_action(target)
+    elif kind == "object_appearing_disappearing":
+        target_name = anomaly["target_object"]
+        target = bpy.data.objects.get(target_name)
+        if target is None:
+            raise RuntimeError(f"object_appearing_disappearing references missing structure or placed object {target_name!r}")
+        if start_frame > 1:
+            target.hide_render = True
+            target.keyframe_insert(data_path="hide_render", frame=1)
+        target.hide_render = False
+        target.keyframe_insert(data_path="hide_render", frame=start_frame)
+        if end_frame > start_frame:
+            target.hide_render = True
+            target.keyframe_insert(data_path="hide_render", frame=end_frame)
+        _constantize_action_path(target, "hide_render")
+
+
+def _configure_filepaths_for_project(bpy):
+    filepaths = bpy.context.preferences.filepaths
+    filepaths.use_auto_save_temporary_files = False
+    if filepaths.use_auto_save_temporary_files:
+        raise RuntimeError("Blender temporary autosaves could not be disabled")
+    if hasattr(filepaths, "use_auto_save"):
+        filepaths.use_auto_save = False
+        if filepaths.use_auto_save:
+            raise RuntimeError("Blender autosave could not be disabled")
+    filepaths.save_version = 0
+    filepaths.file_preview_type = "NONE"
+    if filepaths.file_preview_type != "NONE":
+        raise RuntimeError("Blender scene preview generation could not be disabled")
+    if hasattr(filepaths, "use_file_compression"):
+        filepaths.use_file_compression = False
+        if filepaths.use_file_compression:
+            raise RuntimeError("Blender .blend compression could not be disabled")
+
+
+def _run_build_scene(plan, bpy, Euler, Matrix, Vector):
+    output = plan["outputs"]
+    started = time.monotonic()
+    metadata = {
+        "schema_version": 1,
+        "operation": "build_scene",
+        "shot_id": plan["shot_id"],
+        "shot_version": plan["shot_version"],
+        "run_id": plan["run_id"],
+        "tool_version": bpy.app.version_string,
+        "build_hash": getattr(bpy.app, "build_hash", b"").decode("utf-8", "replace")
+        if isinstance(getattr(bpy.app, "build_hash", b""), bytes)
+        else str(getattr(bpy.app, "build_hash", "")),
+        "geometry_checks": [],
+        "asset_bounds": [],
+        "status": "running",
+        "traceback": None,
+        "child_pid": os.getpid(),
+    }
+    _write_json(output["metadata"], metadata)
+    try:
+        project_root = plan.get("runtime", {}).get("project_root")
+        attempt_dir = plan.get("runtime", {}).get("attempt_dir")
+        if (
+            not isinstance(project_root, str) or not os.path.isabs(project_root)
+            or not isinstance(attempt_dir, str) or not os.path.isabs(attempt_dir)
+            or not _contained_path(project_root, attempt_dir)
+        ):
+            raise RuntimeError("build_scene runtime paths are not contained absolute paths")
+        shared = plan["shared_base"]
+        if shared.get("input") is not None:
+            _open_shared_base(bpy, shared, project_root)
+        else:
+            _open_verified_blend(bpy, shared["structure"], "Location structure", project_root)
+        _configure_filepaths_for_project(bpy)
+        _build_shared_base(
+            bpy, Matrix, Euler, Vector, shared, plan["camera"], metadata,
+            project_root, attempt_dir,
+        )
+
+        # The immutable base has no shot camera or anomaly. These are added only to
+        # the shot copy, after reopening the base or finishing its cache miss build.
+        _populate_shot(bpy, Matrix, Euler, Vector, bpy.context.scene, plan, metadata)
+        _apply_worker_anomaly(bpy, plan)
+        scene = bpy.context.scene
+        scene.frame_start = int(plan["frame_start"])
+        scene.frame_end = int(plan["frame_end"])
+        scene.render.fps = int(plan["fps"])
+        scene.render.resolution_x = int(plan["width"])
+        scene.render.resolution_y = int(plan["height"])
+        scene.render.resolution_percentage = 100
+        scene.render.filepath = _force_output_path(
+            os.path.join(attempt_dir, "frames", "frame_000001.exr"), attempt_dir,
+        )
+        scene.frame_set(int(plan["frame_start"]))
+        bpy.context.view_layer.update()
+        from mathutils.bvhtree import BVHTree
+
+        _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata)
+        location_structure = plan["location_structure"]
+        scene["shotwright_location_structure"] = {
+            "location_id": location_structure["location_id"],
+            "location_version": location_structure["location_version"],
+            "build_run_id": location_structure["build_run_id"],
+            "sha256": location_structure["sha256"],
+        }
+        scene["shotwright_shared_base"] = shared["key"]
+        _verify_rebuilt_compositor_dependencies(
+            bpy, project_root, scene, plan["camera"], plan["mode"],
+        )
+        bpy.ops.file.pack_all()
+        _verify_rebuilt_compositor_dependencies(
+            bpy, project_root, scene, plan["camera"], plan["mode"],
+        )
+        scene.render.filepath = _force_output_path(
+            os.path.join(attempt_dir, "frames", "frame_000001.exr"), attempt_dir,
+        )
+        result = bpy.ops.wm.save_as_mainfile(filepath=output["blend"], compress=False)
+        if "FINISHED" not in result or not os.path.isfile(output["blend"]):
+            raise RuntimeError("could not save the built shot scene .blend")
+        metadata["scene_blend_sha256"] = _sha256_file(output["blend"])
+        metadata["status"] = "completed"
+    except BaseException as exc:
+        metadata["status"] = "failed"
+        metadata["error"] = f"{type(exc).__name__}: {exc}"
+        metadata["traceback"] = traceback.format_exc()[-16384:]
+        print("BUILD_SCENE_TRACEBACK " + str(metadata["traceback"]), file=sys.stderr, flush=True)
+        raise
+    finally:
+        metadata["elapsed_seconds"] = time.monotonic() - started
+        _write_json(output["metadata"], metadata)
+        print("BUILD_SCENE_METADATA " + json.dumps(metadata, sort_keys=True), flush=True)
 
 
 def _run(plan_path: str) -> None:
     with open(plan_path, encoding="utf-8") as stream:
         plan = json.load(stream)
-    # Blender's OS temporary-file consumers inherit these values. The supervisor
-    # creates and authorizes this directory before launching us.
+    # The runner passes this path before Blender starts, and we reapply it before
+    # job-specific imports so later Python and OS temp consumers stay inside the
+    # supervisor-created, authorized attempt directory.
     temp_dir = plan.get("runtime", {}).get("temp_dir")
     if not isinstance(temp_dir, str) or not os.path.isabs(temp_dir) or not os.path.isdir(temp_dir):
         raise RuntimeError(
@@ -688,6 +1420,18 @@ def _run(plan_path: str) -> None:
     if plan.get("operation") == "prop_turntable":
         _run_turntable(plan, bpy, Euler, Matrix, Vector)
         return
+    if plan.get("operation") == "build_scene":
+        _run_build_scene(plan, bpy, Euler, Matrix, Vector)
+        return
+
+    project_root = plan.get("runtime", {}).get("project_root")
+    attempt_dir = plan.get("runtime", {}).get("attempt_dir")
+    if (
+        not isinstance(project_root, str) or not os.path.isabs(project_root)
+        or not isinstance(attempt_dir, str) or not os.path.isabs(attempt_dir)
+        or not _contained_path(project_root, attempt_dir)
+    ):
+        raise RuntimeError("render runtime paths are not contained absolute paths")
 
     started = time.monotonic()
     output = plan["outputs"]
@@ -720,8 +1464,17 @@ def _run(plan_path: str) -> None:
     _write_json(output["metadata"], metadata)
     try:
         shared = plan.get("shared_base")
-        if shared is not None and shared["input"] is not None:
-            _open_shared_base(bpy, shared)
+        scene_blend = plan.get("scene_blend")
+        if isinstance(scene_blend, dict):
+            _open_verified_blend(
+                bpy,
+                scene_blend,
+                "saved shot scene",
+                project_root,
+                compositor_settings=(camera_settings, plan["mode"]),
+            )
+        elif shared is not None and shared["input"] is not None:
+            _open_shared_base(bpy, shared, project_root)
         else:
             bpy.ops.wm.read_factory_settings(use_empty=True)
         scene = bpy.context.scene
@@ -797,7 +1550,12 @@ def _run(plan_path: str) -> None:
                 )
         metadata["applied_settings"]["engine"] = selected
 
-        _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata)
+        if not isinstance(scene_blend, dict):
+            _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata)
+        else:
+            _configure_scene_view(
+                bpy, scene, plan["scene"], camera_settings, plan["mode"], metadata,
+            )
         monochrome_master = plan["mode"] == "master" and camera_settings["monochrome_night"]
         scene.render.engine = selected
         scene.render.resolution_x, scene.render.resolution_y = plan["width"], plan["height"]
@@ -882,8 +1640,8 @@ def _run(plan_path: str) -> None:
             scene.render.image_settings.color_depth = "16"
             scene.render.image_settings.exr_codec = "ZIP"
         scene.render.use_file_extension = True
-        scene.render.filepath = "//frames/frame_000001." + (
-            "png" if plan["mode"] == "preview" else "exr"
+        scene.render.filepath = _force_output_path(
+            output["frames"][0], attempt_dir,
         )
         scene.render.use_overwrite = False
         scene.render.use_placeholder = False
@@ -896,12 +1654,13 @@ def _run(plan_path: str) -> None:
         scene.camera.data.lens = camera_settings["field_of_view_mm"]
         scene.frame_set(plan["frame_start"])
         metadata["geometry_fingerprint"] = _fingerprint(scene)
+        scene.render.filepath = _force_output_path(output["frames"][0], attempt_dir)
         bpy.ops.wm.save_as_mainfile(filepath=output["blend"], compress=False)
         for index, frame in enumerate(range(plan["frame_start"], plan["frame_end"] + 1), 1):
             if index > len(output["frames"]):
                 raise RuntimeError("plan did not enumerate enough frame paths")
             scene.frame_set(frame)
-            scene.render.filepath = output["frames"][index - 1]
+            scene.render.filepath = _force_output_path(output["frames"][index - 1], attempt_dir)
             bpy.ops.render.render(write_still=True)
             print("CCTV_PROGRESS %.8f" % (index / len(output["frames"])), flush=True)
         metadata["status"] = "completed"
@@ -1338,14 +2097,11 @@ def _configure_compositor(
     output = tree.nodes.new("NodeGroupOutput")
     output.is_active_output = True
     tree.links.new(current, output.inputs[0])
-    if hasattr(scene, "compositing_node_group"):
-        scene.compositing_node_group = tree
-        scene.use_nodes = True
-    elif hasattr(scene, "node_tree"):
-        scene.node_tree = tree
-        scene.use_nodes = True
-    else:
+    if not hasattr(scene, "compositing_node_group"):
         raise RuntimeError("this Blender version exposes no compositor node group property")
+    scene.compositing_node_group = tree
+    if scene.compositing_node_group is not tree:
+        raise RuntimeError("Blender did not retain the compositor node group")
 
 
 def _select_cycles_device(bpy: object, scene: object, requested: str) -> None:

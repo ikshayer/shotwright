@@ -74,6 +74,7 @@ def test_registry_holds_craft_resources_in_contract_order() -> None:
         *CRAFT_RESOURCES,
         "camera-profile-fields",
         "script-fields",
+        "location-scripts",
         "shot-fields",
     ]
     entries = {r.slug: r for r in mcp.REFERENCE_RESOURCES}

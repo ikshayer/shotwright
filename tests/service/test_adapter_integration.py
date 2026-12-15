@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.adapters.blender.scene import build_scene_plan
+from tests.location_support import create_built_location, render_request
 from orchestrator.adapters.postprofile.runner import DegradeRequest
 from orchestrator.adapters.timeline.runner import (
     MediaInfo,
@@ -65,6 +66,29 @@ def _advance_shot(store: ProjectStore, shot: Shot, target: ShotStatus) -> Shot:
     return shot
 
 
+@pytest.fixture(autouse=True)
+def _render_payloads(env) -> None:
+    """Scene and render jobs now carry a real RenderRequest bound to a built Location.
+
+    Recording re-validates the payload and re-checks the Location structure it names, so
+    a default ``{}`` payload no longer describes a job the runner can record.
+    """
+    base_request = env.request
+
+    def request(kind=None, *, payload=None, **kwargs):
+        effective = kind or env.AdapterKind.RENDER
+        if payload is None and effective in (env.AdapterKind.SCENE, env.AdapterKind.RENDER):
+            payload = render_request(
+                shot_id=kwargs.get("record_id", "s1"),
+                shot_version=kwargs.get("record_version", 1),
+                run_id="run-payload", duration_sec=5, mode="master",
+                camera_profile=CameraProfile(camera_id="dvr-2005", profile_name="Fixture DVR camera"),
+            )
+        return base_request(kind, payload=payload, **kwargs)
+
+    env.request = request
+
+
 def _shot(
     store: ProjectStore,
     shot_id: str = "s1",
@@ -79,7 +103,8 @@ def _shot(
         camera_id="dvr-2005", profile_name="Fixture DVR camera",
         frame_drop_schedule=list(frame_drop_schedule),
     ))
-    shot = Shot(shot_id=shot_id, episode_id="ep1", duration_sec=5)
+    create_built_location(store)
+    shot = Shot(shot_id=shot_id, episode_id="ep1", location_id="loc-test", duration_sec=5)
     store.create(shot)
     return _advance_shot(store, shot, status)
 
@@ -95,12 +120,11 @@ def _seed_degrade_inputs(
     root = store._root
     output_token = 0
     if with_scene:
-        request = compose_render_request(
-            store,
-            shot_id=shot.shot_id,
-            episode_id=shot.episode_id,
-            run_id="seed-scene",
-            mode="preview",
+        # The shot carries no Location here, so build the plan from a primitive scene.
+        request = render_request(
+            shot_id=shot.shot_id, shot_version=shot.version, run_id="seed-scene",
+            degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
+            camera_profile=store.load(CameraProfile, shot.camera_profile), mode="preview",
         )
         plan = build_scene_plan(request)
         scene_relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/seed-scene/scene.json"

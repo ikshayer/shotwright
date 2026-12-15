@@ -16,7 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestrator.domain.entities import GenerationRun, Job
+from orchestrator.domain.entities import GenerationRun, Job, Location
 from orchestrator.jobs.lease import WorkerControl
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
@@ -24,8 +24,8 @@ from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
-from .scene import RenderRequest, build_scene_plan
-from .shared_base import SharedBase, static_scene
+from .scene import LocationStructureBinding, RenderRequest, build_scene_plan
+from .shared_base import SharedBase
 from .turntable import (
     TURN_TABLE_ENGINE,
     TURN_TABLE_SHEET_SIZE,
@@ -54,6 +54,10 @@ class RenderResult:
 @dataclass(frozen=True)
 class SceneAssemblyResult:
     scene_path: str
+    blend_path: str
+    blend_sha256: str
+    metadata_path: str
+    log_path: str
 
 
 def build_command(blender_exe: Path, script_path: Path, plan_path: Path, *,
@@ -276,29 +280,197 @@ class BlenderAdapter:
     def worker(self) -> WorkerControl:
         return self._control
 
-    def assemble_scene(self, request: RenderRequest, job: Job) -> SceneAssemblyResult:
-        """Persist a contained scene plan without launching Blender or acquiring a lease."""
+    def assemble_scene(
+        self, request: RenderRequest, job: Job, *, cancel: Callable[[], bool] | None = None,
+    ) -> SceneAssemblyResult:
+        """Build a shot scene from the verified static Location base and real geometry."""
         request = RenderRequest.model_validate(request.model_dump(mode="python"))
         Job.model_validate(job.model_dump(mode="python"))
         if job.shot_id != request.shot_id or job.run_id != request.run_id:
             raise ValueError("job shot_id/run_id must match the scene request")
+        if request.location_structure is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Shot has no successful structure build for its current Location version; run build_location first",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        if not self._render_lock.acquire(blocking=False):
+            raise JobError(JobErrorKind.WORKER_UNREACHABLE, "this BlenderAdapter already has an active Blender worker")
+        epoch = None
+        process = None
+        log_stream = None
+        try:
+            scene_dir = f"scenes/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
+            scene_rel = f"{scene_dir}/scene.json"
+            blend_rel = f"{scene_dir}/scene.blend"
+            static_rel = f"{scene_dir}/static-base.blend"
+            metadata_rel = f"{scene_dir}/build-metadata.json"
+            log_rel = f"{scene_dir}/blender.log"
+            if self.root.resolve(scene_dir).exists():
+                raise JobError(JobErrorKind.INVALID_MANIFEST, f"scene run already exists: {scene_dir}",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+            for directory in (scene_dir, f"{scene_dir}/temp", f"{scene_dir}/config",
+                              f"{scene_dir}/config/scripts", f"{scene_dir}/config/datafiles",
+                              f"{scene_dir}/config/extensions"):
+                self.root.make_dir(directory)
+            for relative in (blend_rel, metadata_rel, log_rel):
+                self.root.write_with(relative, lambda _path: None)
 
-        plan = build_scene_plan(request)
-        self._verify_plan_assets(plan, job=job)
-        scene_rel = (
-            f"scenes/{request.shot_id}/v{request.shot_version:04d}/"
-            f"{request.run_id}/scene.json"
-        )
-        scene_dir = f"scenes/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
-        self.root.make_dir(scene_dir)
-        # No scene_spec key: plan["scene"] already holds the SceneSpec, and carrying it
-        # twice in one artifact would be two sources of truth for the same data.
-        artifact = {"schema_version": 1, "plan": plan}
-        self.root.write_text(
-            scene_rel,
-            json.dumps(artifact, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False),
-        )
-        return SceneAssemblyResult(scene_path=scene_rel)
+            plan_base = build_scene_plan(request)
+            plan_base["operation"] = "build_scene"
+            self._verify_plan_assets(plan_base, job=job, bind_paths=True)
+            worker_source = Path(__file__).with_name("worker.py").read_bytes()
+            safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
+            worker_sha = hashlib.sha256(
+                worker_source + b"\0location_safety.py\0" + safety_source
+            ).hexdigest()
+            blender_sha = _file_sha256(self.settings.binaries.blender_exe)
+            shared_base = SharedBase.prepare(
+                self.root, request, plan_base,
+                worker_sha256=worker_sha, blender_sha256=blender_sha,
+                staged_blend=static_rel,
+            )
+            plan = deepcopy(plan_base)
+            plan["shared_base"] = shared_base.worker_payload(self.root, plan)
+            plan["outputs"] = {
+                "blend": _forward(self.root.resolve(blend_rel)),
+                "metadata": _forward(self.root.resolve(metadata_rel)),
+            }
+            temp_abs = _forward(self.root.resolve(f"{scene_dir}/temp"))
+            config_abs = _forward(self.root.resolve(f"{scene_dir}/config"))
+            runtime_cache_abs = _forward(self.root.resolve(f"runtime/blender/{worker_sha}"))
+            self.root.make_dir(f"runtime/blender/{worker_sha}")
+            plan["runtime"] = {
+                "attempt_dir": _forward(self.root.resolve(scene_dir)),
+                "temp_dir": temp_abs,
+                "cache_dir": runtime_cache_abs,
+                "project_root": _forward(self.root.path),
+            }
+            plan_rel = f"{scene_dir}/plan.json"
+            plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            self.root.write_bytes(plan_rel, plan_bytes)
+            worker_rel = f"{scene_dir}/worker.py"
+            self.root.write_bytes(worker_rel, worker_source)
+            self.root.write_bytes(f"{scene_dir}/location_safety.py", safety_source)
+            argv = build_command(
+                self.settings.binaries.blender_exe,
+                self.root.resolve(worker_rel), self.root.resolve(plan_rel),
+            )
+            environment = os.environ.copy()
+            # This unsandboxed worker inherits TEMP/TMP before Blender starts. Keep
+            # transient files under the contained scene run; AppContainer builds use
+            # Blender's per-profile temp plus the preferences API instead.
+            environment.update({
+                "TEMP": temp_abs, "TMP": temp_abs, "TMPDIR": temp_abs,
+                "BLENDER_USER_RESOURCES": config_abs,
+                "BLENDER_USER_CONFIG": config_abs,
+                "BLENDER_USER_SCRIPTS": _forward(self.root.resolve(f"{scene_dir}/config/scripts")),
+                "BLENDER_USER_DATAFILES": _forward(self.root.resolve(f"{scene_dir}/config/datafiles")),
+                "BLENDER_USER_EXTENSIONS": _forward(self.root.resolve(f"{scene_dir}/config/extensions")),
+                "CUDA_CACHE_PATH": runtime_cache_abs,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            })
+            log_stream = self.root.resolve(log_rel).open("ab", buffering=0)
+            epoch = self._control.activate()
+            if cancel and cancel():
+                raise JobError(
+                    JobErrorKind.CANCELLED, "Blender build_scene cancelled before launch",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            process = self._control.launch(
+                argv, cwd=str(self.root.path), stdin=subprocess.DEVNULL,
+                stdout=log_stream, stderr=subprocess.STDOUT, env=environment, shell=False,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            hard_deadline = time.monotonic() + float(self.settings.budget.per_shot_wall_clock_seconds)
+            while process.poll() is None:
+                if cancel and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
+                    raise JobError(
+                        JobErrorKind.CANCELLED, "Blender build_scene cancelled",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                if time.monotonic() >= hard_deadline:
+                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
+                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Blender build_scene deadline exceeded",
+                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+                job.progress = min(0.9, job.progress + 0.001)
+                time.sleep(0.1)
+            exit_code = process.wait()
+            self._control.clear_process(process)
+            log_stream.close()
+            log_stream = None
+            if exit_code != 0:
+                raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), exit_code, job)
+            try:
+                metadata = json.loads(self.root.read_text(metadata_rel, encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"build_scene metadata missing or malformed: {exc}",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc) from exc
+            if not isinstance(metadata, dict) or metadata.get("status") != "completed":
+                raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Blender did not confirm successful build_scene",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+            _validate_scene_blend(self.root, blend_rel, job)
+            blend_sha = _file_sha256(self.root.resolve(blend_rel))
+            shared_receipt = shared_base.verify(self.root, metadata.get("shared_base"))
+            scene_store = ProjectStore(self.root)
+            current_location = scene_store.load(Location, request.location_structure.location_id)
+            location_current = current_location.version == request.location_structure.location_version
+            if not location_current:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "rebuild the scene: the Location structure changed",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            from orchestrator.service.compose import load_current_location_build, _structure_blend_sha256
+
+            current_structure_run = load_current_location_build(scene_store, current_location)
+            if _structure_blend_sha256(current_structure_run) != request.location_structure.sha256:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "rebuild the scene: the Location structure changed",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            shared_evidence = shared_base.publish(self.root, shared_receipt)
+            metadata.update({
+                "location_current_at_completion": location_current,
+                "shared_base_receipt": shared_evidence,
+                "scene_blend_path": blend_rel,
+                "scene_blend_sha256": blend_sha,
+            })
+            self.root.write_text(metadata_rel, json.dumps(metadata, sort_keys=True, indent=2, allow_nan=False))
+            metadata_sha = _file_sha256(self.root.resolve(metadata_rel))
+            artifact = {
+                "schema_version": 2,
+                "plan": plan_base,
+                "blend_path": blend_rel,
+                "blend_sha256": blend_sha,
+                "location_structure": request.location_structure.model_dump(mode="json"),
+                "static_base": shared_evidence,
+                "location_current_at_completion": location_current,
+                "build_metadata_path": metadata_rel,
+                "build_metadata_sha256": metadata_sha,
+            }
+            self.root.write_text(scene_rel, json.dumps(artifact, sort_keys=True, indent=2, allow_nan=False))
+            job.progress = 1.0
+            return SceneAssemblyResult(
+                scene_path=scene_rel, blend_path=blend_rel, blend_sha256=blend_sha,
+                metadata_path=metadata_rel, log_path=log_rel,
+            )
+        except JobError:
+            raise
+        except Exception as exc:
+            raise JobError.from_exception(exc, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id) from exc
+        finally:
+            if process is not None and process.poll() is None:
+                self._control.stop_for(JobErrorKind.CANCELLED)
+            if process is not None:
+                self._control.clear_process(process)
+            if log_stream is not None:
+                log_stream.close()
+            if epoch is not None:
+                self._control.deactivate(epoch)
+            self._render_lock.release()
 
     def render(self, request: RenderRequest, job: Job, *, queue: JobQueue,
                cancel: Callable[[], bool] | None = None,
@@ -440,8 +612,10 @@ class BlenderAdapter:
                         job_id=job.job_id, run_id=job.run_id, cause=exc,
                     ) from exc
                 source = Path(__file__).with_name("worker.py").read_bytes()
+                safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
                 script_rel = f"{attempt_rel}/worker.py"
                 self.root.write_bytes(script_rel, source)
+                self.root.write_bytes(f"{attempt_rel}/location_safety.py", safety_source)
                 script_sha = hashlib.sha256(source).hexdigest()
                 view_rels = tuple(
                     f"{attempt_rel}/views/view_{yaw:03d}.png"
@@ -799,6 +973,23 @@ class BlenderAdapter:
         if job.shot_id != request.shot_id or job.run_id != request.run_id:
             raise ValueError("job shot_id/run_id must match the render request")
         plan_base = build_scene_plan(request)
+        if request.scene_blend_path is None or request.scene_blend_sha256 is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Shot has no saved scene for this Location build; run build_scene first",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        scene_path = _verify_scene_receipt(
+            self.root,
+            request.scene_blend_path,
+            request.scene_blend_sha256,
+            request.location_structure,
+            job=job,
+        )
+        plan_base["scene_blend"] = {
+            "path": _forward(scene_path),
+            "sha256": request.scene_blend_sha256,
+        }
         self._verify_plan_assets(plan_base, job=job)
         frame_end = plan_base.get("frame_end")
         if isinstance(frame_end, bool) or not isinstance(frame_end, int) or frame_end <= 0:
@@ -852,8 +1043,10 @@ class BlenderAdapter:
                     return
                 attempt_rel = pending_attempt
                 source = Path(__file__).with_name("worker.py").read_bytes()
+                safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
                 script_rel = f"{attempt_rel}/worker.py"
                 self.root.write_bytes(script_rel, source)
+                self.root.write_bytes(f"{attempt_rel}/location_safety.py", safety_source)
                 script_sha = hashlib.sha256(source).hexdigest()
                 count = plan_base["frame_end"]
                 ext = "png" if request.mode == "preview" else "exr"
@@ -894,17 +1087,6 @@ class BlenderAdapter:
                     self.root.write_with(rel, lambda path: None)
                 plan = deepcopy(plan_base)
                 self._verify_plan_assets(plan, job=job, bind_paths=True)
-                shared_base = None
-                # JobRunner owns retention for public renders. The standalone adapter
-                # path may quarantine the whole run directory on a queue failure.
-                if queue_managed and request.mode == "master" and request.shared_location is not None:
-                    shared_base = SharedBase.prepare(
-                        self.root, request, plan_base, worker_sha256=worker_identity,
-                        blender_sha256=executable_identity, attempt=attempt_rel,
-                    )
-                    plan["shared_base"] = shared_base.worker_payload(
-                        self.root, static_scene(plan, request.shared_location),
-                    )
                 plan["outputs"] = {
                     "blend": _forward(self.root.resolve(blend_rel)),
                     "frames": [_forward(self.root.resolve(rel)) for rel in frame_rels],
@@ -912,7 +1094,8 @@ class BlenderAdapter:
                 }
                 plan["runtime"] = {"attempt_dir": _forward(self.root.resolve(attempt_rel)),
                                     "temp_dir": _forward(self.root.resolve(temp_rel)),
-                                    "cache_dir": _forward(self.root.resolve(cache_rel))}
+                                    "cache_dir": _forward(self.root.resolve(cache_rel)),
+                                    "project_root": _forward(self.root.path)}
                 plan_path_rel = f"{attempt_rel}/plan.json"
                 plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
                 plan_digest = hashlib.sha256(plan_bytes).hexdigest()
@@ -986,9 +1169,6 @@ class BlenderAdapter:
                 engine_id, engine_build = _verify_outputs(
                     self.root, metadata, request, frame_rels, blend_rel, metadata_rel, child_pid
                 )
-                shared_receipt = None
-                if shared_base is not None:
-                    shared_receipt = shared_base.verify(self.root, metadata.get("shared_base"))
                 if self._control.stopped():
                     raise _stopped_error(self._control, job)
                 render_elapsed = time.monotonic() - start_time
@@ -1072,20 +1252,21 @@ class BlenderAdapter:
                     assembly_outputs.extend((master_path, assembly_log_path))
                 if self._control.stopped():
                     raise _stopped_error(self._control, job)
-                input_paths = [script_rel, plan_path_rel]
-                if shared_base is not None and shared_receipt is not None:
-                    if cancel is not None and cancel():
-                        self._control.stop_for(JobErrorKind.CANCELLED)
-                        raise _stopped_error(self._control, job)
-                    evidence = shared_base.publish(self.root, shared_receipt)
-                    metadata["shared_base"] = evidence
-                    run_settings.update({f"shared_base_{key}": value for key, value in evidence.items()})
-                    if shared_base.cached is None:
-                        assembly_outputs.append(shared_receipt.blend_path)
-                        if "cache_blend_path" not in evidence:
-                            assembly_outputs.append(shared_base.receipt_path)
-                    else:
-                        input_paths.extend((shared_receipt.blend_path, shared_base.receipt_path))
+                if request.location_structure is not None:
+                    current_location = ProjectStore(self.root).load(
+                        Location, request.location_structure.location_id,
+                    )
+                    from orchestrator.service.compose import load_current_location_build, _structure_blend_sha256
+
+                    current_build = load_current_location_build(ProjectStore(self.root), current_location)
+                    if _structure_blend_sha256(current_build) != request.location_structure.sha256:
+                        raise JobError(
+                            JobErrorKind.INVALID_MANIFEST,
+                            "rebuild the scene: the Location structure changed",
+                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                        )
+                scene_sidecar = request.scene_blend_path.rsplit("/", 1)[0] + "/scene.json"
+                input_paths = [script_rel, plan_path_rel, request.scene_blend_path, scene_sidecar]
                 elapsed = time.monotonic() - start_time
                 metadata["elapsed_seconds"] = elapsed
                 metadata["status"] = "completed"
@@ -1351,6 +1532,49 @@ class BlenderAdapter:
                 if bind_paths:
                     binding["asset_path"] = path
 
+        overrides = plan.get("location_material_overrides", {})
+        if not isinstance(overrides, dict):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Location material overrides must be an object",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        for material_name, textures in overrides.items():
+            if not isinstance(material_name, str) or not isinstance(textures, dict):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Location material override has a malformed name or texture set",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            maps, bindings = textures.get("maps"), textures.get("bindings")
+            if not isinstance(maps, dict) or not isinstance(bindings, dict) or set(maps) != set(bindings):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Location material override {material_name!r} map roles and bindings do not agree",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            for role, asset_id in maps.items():
+                if asset_id in geometry_asset_ids:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"Location material override {material_name!r} map role {role!r} reuses a geometry asset id",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                binding = bindings.get(role)
+                if not isinstance(binding, dict) or binding.get("asset_id") != asset_id:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"Location material override {material_name!r} map role {role!r} has a conflicting binding",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                path = verify_identity(
+                    asset_id, binding.get("asset_checksum"), binding.get("asset_file_path"),
+                    context=f"Location material override {material_name!r} map role {role!r}",
+                    texture=True,
+                )
+                if bind_paths:
+                    binding["asset_path"] = path
+
         environment = scene.get("environment")
         if environment is not None:
             if not isinstance(environment, dict) or not isinstance(environment.get("binding"), dict):
@@ -1601,6 +1825,100 @@ def _file_sha256(path: Path) -> str:
         while block := stream.read(1024 * 1024):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _validate_scene_blend(
+    root: ProjectRoot,
+    relative: str,
+    job: Job,
+    *,
+    expected_sha256: str | None = None,
+) -> Path:
+    """Require one retained shot-scene blend below its project-local scene run."""
+    if not re.fullmatch(
+        r"scenes/[A-Za-z0-9_-]{1,64}/v[0-9]{4,}/[A-Za-z0-9_-]{1,64}/scene\.blend",
+        relative,
+    ):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"shot scene blend path is not an authorized scene output: {relative!r}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
+    try:
+        path = root.resolve(relative)
+        with path.open("rb") as stream:
+            header = stream.read(12)
+        if len(header) < 12 or not header.startswith(b"BLENDER") or path.stat().st_size <= 12:
+            raise ValueError("Blender file signature is missing or file is empty")
+        if expected_sha256 is not None and _file_sha256(path) != expected_sha256:
+            raise ValueError("SHA-256 does not match the scene receipt")
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"shot scene blend {relative!r} is missing or invalid: {exc}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
+        ) from exc
+    return path
+
+
+def _verify_scene_receipt(
+    root: ProjectRoot,
+    blend_relative: str,
+    expected_sha256: str,
+    structure: LocationStructureBinding | None,
+    *,
+    job: Job,
+) -> Path:
+    """Verify the saved scene sidecar, Location binding and bytes before rendering."""
+    if structure is None or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            "saved scene request has no valid Location structure identity or blend hash",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
+    try:
+        blend_path = _validate_scene_blend(
+            root, blend_relative, job, expected_sha256=expected_sha256,
+        )
+        sidecar_relative = blend_relative.rsplit("/", 1)[0] + "/scene.json"
+        artifact = json.loads(root.read_text(sidecar_relative, encoding="utf-8"))
+        if not isinstance(artifact, dict):
+            raise ValueError("scene receipt root must be an object")
+        plan = artifact.get("plan")
+        bound_structure = artifact.get("location_structure")
+        plan_structure = plan.get("location_structure") if isinstance(plan, dict) else None
+        expected_identity = {
+            "location_id": structure.location_id,
+            "location_version": structure.location_version,
+            "sha256": structure.sha256,
+        }
+        def structure_identity(value):
+            if not isinstance(value, dict):
+                return None
+            return {
+                "location_id": value.get("location_id"),
+                "location_version": value.get("location_version"),
+                "sha256": value.get("sha256"),
+            }
+        if (
+            artifact.get("schema_version") != 2
+            or artifact.get("location_current_at_completion") is not True
+            or artifact.get("blend_path") != blend_relative
+            or artifact.get("blend_sha256") != expected_sha256
+            or not isinstance(plan, dict)
+            or structure_identity(bound_structure) != expected_identity
+            or structure_identity(plan_structure) != structure_identity(bound_structure)
+        ):
+            raise ValueError("scene receipt identity, currentness, or output binding mismatch")
+        return blend_path
+    except JobError:
+        raise
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"saved shot scene {blend_relative!r} has no valid current scene receipt: {exc}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
+        ) from exc
 
 
 def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: RenderRequest,

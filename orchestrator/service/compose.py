@@ -1,8 +1,8 @@
 """Compose adapter requests from project-local domain records.
 
-The default Phase 1 scene is a deterministic procedural domestic living-room fixture.
-It does not interpret the Shot Script as scene geometry. Previously built scene
-artifacts continue to load from their persisted plans when ``require_built_scene`` is set.
+Location structure comes from the current hash-verified Blender build receipt. Props,
+materials, environment, and shot direction are composed as separate bindings. Previously
+built shot artifacts load from their persisted plans when ``require_built_scene`` is set.
 
 These functions accept an already-generated run id and only read through ProjectStore.
 They do not acquire the service command lock, mutate records, write files, or derive
@@ -13,18 +13,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from orchestrator.adapters.blender.scene import (
     AssetBinding,
+    LocationStructureBinding,
     ObjectSpec,
     RenderRequest,
     SceneSpec,
-    SharedLocation,
     SurfaceDetailBinding,
-    american_living_room,
     placement_binding_key,
     validate_camera_placement,
 )
@@ -44,6 +44,7 @@ from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
     Asset,
     CameraProfile,
+    GenerationRun,
     Location,
     PostProfile,
     Project,
@@ -57,6 +58,9 @@ from orchestrator.platform.containment import ContainmentError
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
 
+LOCATION_STRUCTURE_CHANGED_MESSAGE = "rebuild the scene: the Location structure changed"
+
+
 def compose_render_request(
     store: ProjectStore,
     *,
@@ -68,28 +72,46 @@ def compose_render_request(
 ) -> RenderRequest:
     """Build the typed Blender request from the current Shot and referenced profile."""
     shot, _mutation_token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
-    camera_profile = camera_profile_for_render(store, shot)
-    if (
-        shot.location_id is None
-        and shot.scene_look is not None
-        and shot.scene_look not in {"bright", "low_key"}
-    ):
-        raise ValueError(
-            f"Shot {shot.shot_id!r} references missing scene look {shot.scene_look!r}"
+    if shot.location_id is None:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} has no Location; create a script-built Location and "
+            "run build_location before building the scene",
+            shot_id=shot.shot_id,
         )
-    location = None
-    location_scene = None
-    if shot.location_id is not None:
-        location = _load_location_for_shot(store, shot)
-        location_scene = compose_scene_for_location(location)
+    location = _load_location_for_shot(store, shot)
+    structure_run = load_current_location_build(store, location)
+    structure_report = _location_build_report(store, structure_run)
+    _validate_location_material_overrides(location, structure_report, structure_run)
+    bounds = _overall_bounds(structure_report, location_id=location.location_id)
+    camera_profile = camera_profile_for_render(store, shot)
+    location_scene = compose_scene_for_location(location, bounds=bounds)
+    scene_blend_path = None
+    scene_blend_sha256 = None
     if require_built_scene:
         loaded_scene = _load_scene_spec(store, shot)
         # Retain compatibility with callers and test doubles written before the
         # persisted scene artifact began carrying asset bindings.
         scene, anomaly_precomposed = loaded_scene[:2]
         saved_asset_bindings = loaded_scene[2] if len(loaded_scene) > 2 else {}
+        scene_blend_path, scene_blend_sha256 = _load_scene_blend_binding(
+            store, shot, expected_structure=LocationStructureBinding(
+                blend_path=_structure_blend_path(structure_run),
+                sha256=_structure_blend_sha256(structure_run),
+                location_id=location.location_id,
+                location_version=location.version,
+                build_run_id=structure_run.run_id,
+            ),
+        )
+        if not _matches_location_scene(scene, location_scene):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"built scene for Shot {shot.shot_id!r} no longer matches Location "
+                f"{location.location_id!r} version {location.version}; rebuild the scene",
+                shot_id=shot.shot_id,
+            )
     else:
-        scene = location_scene if location_scene is not None else _legacy_scene_for_shot(shot)
+        scene = location_scene
         anomaly_precomposed = False
         saved_asset_bindings = {}
     asset_bindings = _asset_bindings_for_scene(
@@ -109,24 +131,13 @@ def compose_render_request(
                 f"built scene for Shot {shot.shot_id!r} has asset identities, facing, or surface maps "
                 "that no longer match the project registry; rebuild the scene",
             )
-    shared_location = None
-    if mode == "master" and location is not None and location_scene is not None:
-        if require_built_scene and not _matches_location_scene(scene, location_scene):
-            raise JobError(
-                JobErrorKind.INVALID_MANIFEST,
-                f"built scene for Shot {shot.shot_id!r} no longer matches "
-                f"Location {location.location_id!r} version {location.version}; rebuild the scene",
-                shot_id=shot.shot_id,
-            )
-        shared_location = SharedLocation(
-            episode_id=shot.episode_id,
-            location_id=location.location_id,
-            location_version=location.version,
-            camera_id=shot.camera_id or camera_profile.camera_id,
-            object_names=tuple(item.name for item in location_scene.objects),
-            light_names=tuple(item.name for item in location_scene.lights),
-            material_names=tuple(item.name for item in location_scene.materials),
-        )
+    structure_binding = LocationStructureBinding(
+        blend_path=_structure_blend_path(structure_run),
+        sha256=_structure_blend_sha256(structure_run),
+        location_id=location.location_id,
+        location_version=location.version,
+        build_run_id=structure_run.run_id,
+    )
     request = RenderRequest(
         shot_id=shot.shot_id,
         shot_version=shot.version,
@@ -137,8 +148,11 @@ def compose_render_request(
         duration_sec=shot.duration_sec,
         camera_profile=camera_profile,
         scene=scene,
-        shared_location=shared_location,
+        location_structure=structure_binding,
+        location_material_overrides=location.material_overrides,
         asset_bindings=asset_bindings,
+        scene_blend_path=scene_blend_path,
+        scene_blend_sha256=scene_blend_sha256,
         event_sec=shot.event_sec,
         anomaly=shot.anomaly,
         anomaly_precomposed=anomaly_precomposed,
@@ -150,7 +164,7 @@ def compose_render_request(
 
 
 def _matches_location_scene(scene: SceneSpec, location_scene: SceneSpec) -> bool:
-    """A persisted shot may add figure geometry and animation to the current room."""
+    """A persisted shot may add figure geometry and animation to its Location scene."""
     scene_fields = {"objects", "lights", "materials", "camera_keyframes"}
     if scene.model_dump(exclude=scene_fields) != location_scene.model_dump(exclude=scene_fields):
         return False
@@ -167,16 +181,12 @@ def _matches_location_scene(scene: SceneSpec, location_scene: SceneSpec) -> bool
     return True
 
 
-def compose_scene_for_location(location: Location) -> SceneSpec:
-    """Build the existing Location shell/placement/material SceneSpec without store access."""
-    if location.base_shell != "american_living_room":
-        raise JobError(
-            JobErrorKind.INVALID_MANIFEST,
-            f"Location {location.location_id!r} has unsupported base shell {location.base_shell!r}",
-        )
-    scene = american_living_room(look=location.scene_look)
-    objects = list(scene.objects)
-    names = {item.name for item in objects} | {item.name for item in scene.lights}
+def compose_scene_for_location(
+    location: Location, *, bounds: tuple[tuple[float, float, float], tuple[float, float, float]],
+) -> SceneSpec:
+    """Compose only placed props and the camera framing derived from built bounds."""
+    objects: list[ObjectSpec] = []
+    names: set[str] = set()
     for index, placement in enumerate(location.placements, start=1):
         name = f"LocationPlacement{index:03d}"
         suffix = 2
@@ -195,31 +205,19 @@ def compose_scene_for_location(location: Location) -> SceneSpec:
             rotation=placement.rotation,
             fit_mode=placement.fit_mode,
         ))
-    materials = list(scene.materials)
-    known_materials = {material.name for material in materials}
-    for material_name, texture_set in location.material_overrides.items():
-        if material_name not in known_materials:
-            raise JobError(
-                JobErrorKind.INVALID_MANIFEST,
-                f"Location {location.location_id!r} material override targets unknown room material "
-                f"{material_name!r}",
-            )
-        materials = [
-            material.model_copy(update={"textures": texture_set})
-            if material.name == material_name else material
-            for material in materials
-        ]
-    return SceneSpec.model_validate(scene.model_dump(mode="python") | {
-        "objects": tuple(objects), "materials": tuple(materials),
-        "environment": location.environment,
-    })
-
-
-def _legacy_scene_for_shot(shot: Shot) -> SceneSpec:
-    """Preserve the procedural shell for shots that predate Location binding."""
-    if shot.scene_look is None:
-        return american_living_room()
-    return american_living_room(look=cast(Literal["bright", "low_key"], shot.scene_look))
+    low, high = bounds
+    center = tuple((low[index] + high[index]) / 2 for index in range(3))
+    span = max(high[index] - low[index] for index in range(3))
+    distance = max(span, 1.0) * 1.5
+    camera_location = (center[0], low[1] - distance, center[2] + max(span * 0.15, 0.25))
+    return SceneSpec(
+        materials=(),
+        objects=tuple(objects),
+        lights=(),
+        camera_location=camera_location,
+        camera_target=center,
+        environment=location.environment,
+    )
 
 
 def _load_location_for_shot(store: ProjectStore, shot: Shot) -> Location:
@@ -232,6 +230,191 @@ def _load_location_for_shot(store: ProjectStore, shot: Shot) -> Location:
             f"Shot {shot.shot_id!r} references missing Location {shot.location_id!r}",
             cause=exc,
         ) from exc
+
+
+def location_build_input_hashes(store: ProjectStore, location: Location) -> dict[str, str]:
+    """Return the current, verified hash identity expected by a Location build receipt."""
+    hashes = {"script": hashlib.sha256(location.build_script.encode("utf-8")).hexdigest()}
+    for asset_id in location.structure_asset_ids:
+        asset = store.load(Asset, asset_id)
+        usage = {
+            "model": "geometry", "geometry": "geometry", "mesh": "geometry",
+            "texture": "texture", "hdri": "environment",
+        }.get(asset.type)
+        if usage is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location structure Asset {asset_id!r} has unsupported type {asset.type!r}",
+            )
+        verified = store.verify_asset(asset_id, usage=usage)
+        if verified.checksum is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location structure Asset {asset_id!r} has no registered checksum",
+            )
+        hashes[f"asset:{asset_id}"] = verified.checksum
+    return hashes
+
+
+def load_current_location_build(store: ProjectStore, location: Location) -> GenerationRun:
+    """Resolve one successful GenerationRun receipt for the exact Location content."""
+    expected_inputs = location_build_input_hashes(store, location)
+    candidates = [
+        run for run in store.list_generation_runs()
+        if run.target_kind == "location"
+        and run.target_id == location.location_id
+        and run.target_version == location.version
+        and run.status == "completed"
+        and run.input_hashes == expected_inputs
+    ]
+    if not candidates:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Location {location.location_id!r} version {location.version} has no successful "
+            "structure build for its current script and assets; run build_location first",
+        )
+    ordered = [run for run in candidates if run.completion_order is not None]
+    if len(ordered) != len(candidates):
+        if len(candidates) == 1:
+            # A single pre-ordering receipt is unambiguous. Once there is another
+            # successful build, every candidate must carry an explicit order.
+            run = candidates[0]
+        else:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location {location.location_id!r} has multiple successful builds and at least one has no persisted completion order; run build_location again",
+            )
+    else:
+        latest_order = max(run.completion_order for run in ordered)
+        latest = [run for run in ordered if run.completion_order == latest_order]
+        if len(latest) != 1:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location {location.location_id!r} has multiple successful builds at completion order {latest_order}",
+            )
+        run = latest[0]
+    blend_path = _structure_blend_path(run)
+    _verified_generation_output(store, run, blend_path)
+    return run
+
+
+def _structure_blend_path(run: GenerationRun) -> str:
+    paths = [path for path in run.output_paths if path.replace("\\", "/").rsplit("/", 1)[-1] == "structure.blend"]
+    if len(paths) != 1:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build GenerationRun {run.run_id!r} must receipt exactly one structure.blend",
+        )
+    return paths[0]
+
+
+def _structure_blend_sha256(run: GenerationRun) -> str:
+    path = _structure_blend_path(run)
+    digest = run.output_hashes.get(path)
+    if digest is None:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build GenerationRun {run.run_id!r} has no structure.blend output hash",
+        )
+    return digest
+
+
+def _verified_generation_output(store: ProjectStore, run: GenerationRun, path: str) -> bytes:
+    expected = run.output_hashes.get(path)
+    if path not in run.output_paths or expected is None:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build GenerationRun {run.run_id!r} has no hash receipt for {path!r}",
+        )
+    try:
+        data = store._root.read_bytes(path)
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build output {path!r} cannot be read through ProjectRoot",
+            cause=exc,
+        ) from exc
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build output {path!r} does not match its SHA-256 receipt",
+        )
+    return data
+
+
+def _location_build_report(store: ProjectStore, run: GenerationRun) -> dict[str, Any]:
+    candidates = [
+        path for path in run.output_paths
+        if path.replace("\\", "/").rsplit("/", 1)[-1] in {"report.json", "build_report.json"}
+    ]
+    if len(candidates) != 1:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build GenerationRun {run.run_id!r} must receipt exactly one build report",
+        )
+    path = candidates[0]
+    try:
+        report = json.loads(_verified_generation_output(store, run, path).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build report {path!r} is not valid UTF-8 JSON",
+            cause=exc,
+        ) from exc
+    if not isinstance(report, dict) or report.get("success") is not True:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build GenerationRun {run.run_id!r} is completed but its report is not successful",
+        )
+    return report
+
+
+def _validate_location_material_overrides(
+    location: Location,
+    report: dict[str, Any],
+    run: GenerationRun,
+) -> None:
+    materials = report.get("materials")
+    if not isinstance(materials, list) or any(
+        not isinstance(material, dict) or not isinstance(material.get("name"), str)
+        for material in materials
+    ):
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location {location.location_id!r} build report for version "
+            f"{location.version} has a malformed materials list",
+        )
+    available = {material["name"] for material in materials}
+    unknown = sorted(set(location.material_overrides) - available)
+    if unknown:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Location {location.location_id!r} version {location.version} build "
+            f"{run.run_id!r} has no structure material named {unknown[0]!r}; "
+            "update material_overrides or rebuild the Location structure",
+        )
+
+
+def _overall_bounds(
+    report: dict[str, Any], *, location_id: str,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    bounds = report.get("overall_bounds")
+    if not isinstance(bounds, dict):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"Location {location_id!r} build report has no overall_bounds")
+    low, high = bounds.get("min"), bounds.get("max")
+    if not isinstance(low, list) or not isinstance(high, list) or len(low) != 3 or len(high) != 3:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"Location {location_id!r} build report has malformed overall_bounds")
+    try:
+        low_vec = tuple(float(value) for value in low)
+        high_vec = tuple(float(value) for value in high)
+    except (TypeError, ValueError) as exc:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"Location {location_id!r} build report bounds are not numeric", cause=exc) from exc
+    if any(not math.isfinite(value) for value in (*low_vec, *high_vec)) or any(
+        low_vec[index] > high_vec[index] for index in range(3)
+    ):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"Location {location_id!r} build report bounds are invalid")
+    return low_vec, high_vec  # type: ignore[return-value]
 
 
 def camera_profile_for_render(store: ProjectStore, shot: Shot) -> CameraProfile:
@@ -345,16 +528,12 @@ def current_degraded_output(store: ProjectStore, shot: Shot) -> ShotOutput:
 def _load_scene_spec(
     store: ProjectStore, shot: Shot
 ) -> tuple[SceneSpec, bool, dict[str, tuple[object, ...]]]:
-    outputs = store.list_shot_outputs(
-        shot.shot_id, episode_id=shot.episode_id,
-        record_version=shot.version, kind=ShotOutputKind.SCENE,
-    )
-    if not outputs:
+    output = selected_scene_output(store, shot)
+    if output is None:
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
             f"Shot {shot.shot_id!r} version {shot.version} has no scene output; run build_scene first",
         )
-    output = outputs[-1]
     try:
         artifact = json.loads(store._root.read_text(output.relative_path, encoding="utf-8"))
         if not isinstance(artifact, dict):
@@ -427,6 +606,23 @@ def _load_scene_spec(
                     remember_binding(asset_id, binding.get("asset_checksum"), binding.get("asset_file_path"))
                 textures.pop("bindings")
                 textures.pop("asset_path", None)
+            override_payloads = plan.get("location_material_overrides", {})
+            if not isinstance(override_payloads, dict):
+                raise TypeError("scene plan location_material_overrides must be an object")
+            for material_name, override in override_payloads.items():
+                if not isinstance(override, dict):
+                    raise TypeError(f"Location material override {material_name!r} must be an object")
+                maps = override.get("maps")
+                bindings = override.get("bindings")
+                if not isinstance(maps, dict) or not isinstance(bindings, dict) or set(maps) != set(bindings):
+                    raise ValueError(f"Location material override {material_name!r} has missing or conflicting map bindings")
+                for role, asset_id in maps.items():
+                    binding = bindings.get(role)
+                    if not isinstance(binding, dict) or binding.get("asset_id") != asset_id:
+                        raise ValueError(f"Location material override {material_name!r} map {role!r} binding disagrees with maps")
+                    remember_binding(asset_id, binding.get("asset_checksum"), binding.get("asset_file_path"))
+                override.pop("bindings")
+                override.pop("asset_path", None)
             environment_payload = scene_payload.get("environment")
             if environment_payload is not None:
                 if not isinstance(environment_payload, dict):
@@ -473,6 +669,84 @@ def _load_scene_spec(
         ) from exc
 
 
+def selected_scene_output(store: ProjectStore, shot: Shot) -> ShotOutput | None:
+    """Return the latest append-ordered SCENE receipt for the current Shot version."""
+    outputs = store.list_shot_outputs(
+        shot.shot_id,
+        episode_id=shot.episode_id,
+        record_version=shot.version,
+        kind=ShotOutputKind.SCENE,
+    )
+    return outputs[-1] if outputs else None
+
+
+def _load_scene_blend_binding(
+    store: ProjectStore,
+    shot: Shot,
+    *,
+    expected_structure: LocationStructureBinding,
+) -> tuple[str, str]:
+    output = selected_scene_output(store, shot)
+    if output is None:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} version {shot.version} has no built scene; run build_scene first",
+        )
+    try:
+        artifact = json.loads(store._root.read_text(output.relative_path, encoding="utf-8"))
+        if not isinstance(artifact, dict):
+            raise TypeError("scene artifact root must be an object")
+        plan = artifact.get("plan")
+        structure = artifact.get("location_structure")
+        if structure is None and isinstance(plan, dict):
+            structure = plan.get("location_structure")
+        if not isinstance(structure, dict):
+            raise ValueError("scene receipt has no Location structure binding")
+        identity = {
+            "location_id": structure.get("location_id"),
+            "location_version": structure.get("location_version"),
+            "sha256": structure.get("sha256"),
+        }
+        expected = {
+            "location_id": expected_structure.location_id,
+            "location_version": expected_structure.location_version,
+            "sha256": expected_structure.sha256,
+        }
+        if identity != expected:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                LOCATION_STRUCTURE_CHANGED_MESSAGE,
+                shot_id=shot.shot_id,
+            )
+        blend_path = artifact.get("blend_path")
+        blend_sha256 = artifact.get("blend_sha256")
+        if not isinstance(blend_path, str) or not isinstance(blend_sha256, str):
+            raise TypeError("scene receipt is missing its shot .blend path or SHA-256")
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            LOCATION_STRUCTURE_CHANGED_MESSAGE,
+            shot_id=shot.shot_id,
+            cause=exc,
+        ) from exc
+    try:
+        blend_bytes = store._root.read_bytes(blend_path)
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"shot scene .blend {blend_path!r} cannot be read through ProjectRoot",
+            shot_id=shot.shot_id,
+            cause=exc,
+        ) from exc
+    if hashlib.sha256(blend_bytes).hexdigest() != blend_sha256:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"shot scene .blend {blend_path!r} does not match its SHA-256 receipt",
+            shot_id=shot.shot_id,
+        )
+    return blend_path, blend_sha256
+
+
 def _asset_bindings_for_scene(
     store: ProjectStore,
     scene: SceneSpec,
@@ -489,6 +763,12 @@ def _asset_bindings_for_scene(
         if material.textures is not None
         for asset_id in material.textures.maps.values()
     }
+    if location is not None:
+        map_ids.update(
+            asset_id
+            for textures in location.material_overrides.values()
+            for asset_id in textures.maps.values()
+        )
     geometry_ids = {item.asset_id for item in scene.objects if item.asset_id is not None}
     if figure_asset_id is not None:
         geometry_ids.add(figure_asset_id)

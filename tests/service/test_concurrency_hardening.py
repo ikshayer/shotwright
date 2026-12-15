@@ -44,6 +44,7 @@ from tests.service.test_concurrency_contract import (
     token,
     tree_bytes,
 )
+from tests.location_support import make_location
 
 
 @pytest.fixture
@@ -130,7 +131,7 @@ def test_unchanged_script_mapping_stales_approved_and_fences_review_in_actual_st
     {"approval_review_id": "inherited"},
 ])
 def test_domain_revision_guard_owns_identity_successor_and_approval_reset(change):
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     valid = before.model_copy(update=before.next_version())
     original = before.model_dump(), valid.model_dump()
     assert check_revision(before, valid) is None
@@ -159,7 +160,7 @@ def revision_setup(store, kind):
     approve(store)
     gate(store)
     if kind == "Location":
-        before = Location(location_id="hall")
+        before = make_location(location_id="hall")
         store.create(before)
         after = before.model_copy(update=before.next_version())
         call = lambda entity, expected: revise_location(
@@ -174,7 +175,7 @@ def revision_setup(store, kind):
 
 
 @pytest.mark.parametrize("kind,field", [
-    ("Location", "blend_path"), ("Shot", "audio_refs"), ("Shot", "framing_panel_ref"),
+    ("Shot", "audio_refs"), ("Shot", "framing_panel_ref"),
 ])
 @pytest.mark.parametrize("unsafe", ["../escape.bin", "C:/escape.bin", "NUL"])
 def test_unsafe_successor_paths_fail_before_any_journal_or_gate_write(project, kind, field, unsafe):
@@ -193,7 +194,7 @@ def test_unsafe_successor_paths_fail_before_any_journal_or_gate_write(project, k
 
 
 @pytest.mark.parametrize("kind,damage", [
-    ("Location", {"asset_ids": 42}), ("Shot", {"duration_sec": -1}),
+    ("Location", {"structure_asset_ids": 42}), ("Shot", {"duration_sec": -1}),
     ("Shot", {"event_sec": 6}), ("Location", {"version": 4}),
     ("Shot", {"status": ShotStatus.REVIEW}),
 ])
@@ -221,7 +222,7 @@ def test_shot_with_both_links_recovers_its_own_successor_and_reapproves(project,
     reviewable(store, location_id="hall", camera_id="cam", audio_refs=["audio/master.wav"])
     approve(store)
     gate(store)
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     store.create(CameraProfile(camera_id="cam", profile_name="CCTV"))
     before, expected = store.load_with_version(Shot, "s1", episode_id="ep1")
     retained = tree_bytes(root)
@@ -273,7 +274,7 @@ def metadata_keys(payload):
 @pytest.mark.parametrize("damage", ["version", "identity", "predecessor", "token"])
 def test_lifecycle_corruption_rejects_reopen_and_cannot_revive_stale_token(project, damage):
     root, store = project
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     store.create(before)
     base = tree_bytes(root)
     store.update(before, expected_version=1)
@@ -305,12 +306,12 @@ def test_lifecycle_corruption_rejects_reopen_and_cannot_revive_stale_token(proje
 @pytest.mark.parametrize("damage", ["regressed-token", "skipped-token", "predecessor", "version"])
 def test_cross_content_history_cannot_regress_tokens_or_mismatch_filename(project, damage):
     root, store = project
-    old = Location(location_id="hall", geometry_provenance="before")
+    old = make_location(location_id="hall", build_script="before")
     store.create(old)
     store.update(old, expected_version=1)
     store.update(old, expected_version=2)
     prior = tree_bytes(root)
-    successor = old.model_copy(update={**old.next_version(), "geometry_provenance": "after"})
+    successor = old.model_copy(update={**old.next_version(), "build_script": "after"})
     store.revise(successor, expected_version=3)
     assert store.load_with_version(Location, "hall") == (successor, 4)
     added, = set(tree_bytes(root)) - set(prior)
@@ -339,13 +340,13 @@ def test_cross_content_history_cannot_regress_tokens_or_mismatch_filename(projec
 
 def test_valid_cross_content_and_lifecycle_writes_preserve_all_prior_bytes(project):
     root, store = project
-    old = Location(location_id="hall", geometry_provenance="before")
+    old = make_location(location_id="hall", build_script="before")
     store.create(old)
     retained = tree_bytes(root)
     store.update(old, expected_version=1)
     assert all(tree_bytes(root)[path] == data for path, data in retained.items())
     retained = tree_bytes(root)
-    successor = old.model_copy(update={**old.next_version(), "geometry_provenance": "after"})
+    successor = old.model_copy(update={**old.next_version(), "build_script": "after"})
     store.revise(successor, expected_version=2)
     assert all(tree_bytes(root)[path] == data for path, data in retained.items())
     retained = tree_bytes(root)
@@ -375,7 +376,7 @@ def plan_path(root, cascade_id):
 @pytest.mark.parametrize("entity_type", [[], {}])
 def test_unhashable_journal_type_is_invalid_manifest_with_no_writes(project, entity_type):
     root, store = project
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     plan = make_plan(before, before.model_copy(update=before.next_version()))
     store.record_cascade(plan)
     relative = plan_path(root, plan["cascade_id"])
@@ -392,7 +393,7 @@ def test_unhashable_journal_type_is_invalid_manifest_with_no_writes(project, ent
 @pytest.mark.parametrize("damage", ["id-mismatch", "truncated-json"])
 def test_completion_marker_must_match_filename_and_parse_with_cause(project, damage):
     root, store = project
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     plan = make_plan(before, before.model_copy(update=before.next_version()))
     store.record_cascade(plan)
     retained = tree_bytes(root)
@@ -411,7 +412,7 @@ def test_completion_marker_must_match_filename_and_parse_with_cause(project, dam
 
 @pytest.mark.parametrize("damage", [
     "before-payload", "after-payload", "wrong-identity", "unknown-type",
-    "impossible-version", "wrong-supersedes", "unsafe-path",
+    "impossible-version", "wrong-supersedes",
 ])
 def test_all_approvals_validate_completed_plan_domain_payloads_without_writes(project, damage):
     root, store = project
@@ -420,7 +421,7 @@ def test_all_approvals_validate_completed_plan_domain_payloads_without_writes(pr
     persist_review(store, "cut", "ep1", 3)
     store.create(StyleBible(project_id="p1"))
     persist_review(store, "style", "p1")
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     after = before.model_copy(update=before.next_version())
     store.create(before)
     store.revise(after, expected_version=1)
@@ -431,17 +432,16 @@ def test_all_approvals_validate_completed_plan_domain_payloads_without_writes(pr
     if damage == "before-payload":
         plan["before"] = {"schema_version": 1}
     elif damage == "after-payload":
-        plan["after"]["asset_ids"] = 42
+        plan["after"]["structure_asset_ids"] = 42
     elif damage == "wrong-identity":
         plan["after"]["location_id"] = "other"
     elif damage == "unknown-type":
         plan["entity_type"] = "UnknownEntity"
     elif damage == "impossible-version":
         plan["after"]["version"] = 4
-    elif damage == "wrong-supersedes":
-        plan["after"]["supersedes"] = None
     else:
-        plan["after"]["blend_path"] = "../escape.blend"
+        assert damage == "wrong-supersedes"
+        plan["after"]["supersedes"] = None
     root.write_text(relative, json.dumps(plan))
     reopened = ProjectStore(root)
     # Structurally valid opaque plans remain the store's responsibility boundary.
@@ -521,9 +521,9 @@ def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kin
     unchanged = {name: store.load_with_version(Shot, name, episode_id="ep1")
                  for name in ("review", "stale", "draft")}
     if kind == "Location":
-        before = Location(location_id="hall")
+        before = make_location(location_id="hall")
         store.create(before)
-        changed = revise_location(store, before.model_copy(update={**before.next_version(), "geometry_provenance": "new"}),
+        changed = revise_location(store, before.model_copy(update={**before.next_version(), "build_script": "new"}),
                                   expected_version=1)
     elif kind == "CameraProfile":
         before = CameraProfile(camera_id="cam", profile_name="CCTV")

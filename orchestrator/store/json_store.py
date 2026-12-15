@@ -62,6 +62,7 @@ from orchestrator.domain.entities import (
     GenerationRun,
     H3Candidate,
     Location,
+    LocationSchemaError,
     PostProfile,
     Project,
     Reference,
@@ -101,7 +102,7 @@ _LIFECYCLE_FIELDS = frozenset({
 # Only declared filesystem references are paths; prose and identifiers are not.
 _PATH_FIELDS: dict[type[Entity], tuple[str, ...]] = {
     Asset: ("file_path",),
-    Location: ("blend_path",),
+    Location: (),
     Shot: ("audio_refs", "framing_panel_ref"),
     Timeline: ("audio_tracks",),
     EpisodeOutput: ("relative_path", "credit_manifest_path", "input_manifest_path"),
@@ -354,6 +355,27 @@ class ProjectStore:
             if not parent.is_dir():
                 return []
             return sorted(p.name for p in parent.iterdir() if self._versions_in_path(p))
+
+    def list_generation_runs(self) -> tuple[GenerationRun, ...]:
+        """Read and validate all immutable GenerationRun receipts in stable order."""
+        with self._lock:
+            directory = self._resolve("generations")
+            if not directory.is_dir():
+                return ()
+            try:
+                entries = tuple(directory.iterdir())
+            except OSError as exc:
+                raise JobError.from_exception(exc) from exc
+            runs: list[GenerationRun] = []
+            for entry in sorted(entries, key=lambda item: item.name):
+                if entry.suffix != ".json":
+                    continue
+                relative = f"generations/{entry.name}"
+                run, _version = self._read_record(GenerationRun, relative)
+                if run.run_id != entry.stem:
+                    raise _invalid(f"{relative} GenerationRun identity does not match its filename")
+                runs.append(run)
+            return tuple(runs)
 
     def episode_ids(self) -> list[str]:
         """Sorted ids for Episodes with a project-local episode.json manifest."""
@@ -785,6 +807,34 @@ class ProjectStore:
             raise _invalid("cascade before/after payloads must be objects")
         if type(plan.get("expected_version")) is not int or plan["expected_version"] < 1:
             raise _invalid("cascade expected_version must be a positive token")
+        location_structure = plan["entity_type"] == "LocationStructure"
+        if location_structure:
+            before, after = plan["before"], plan["after"]
+            if (
+                set(before) != {"location_id", "location_version", "prior_structure_sha256s"}
+                or set(after) != {
+                    "location_id", "location_version", "build_run_id", "blend_path", "structure_sha256",
+                }
+                or not isinstance(before.get("location_id"), str) or not before["location_id"]
+                or type(before.get("location_version")) is not int or before["location_version"] < 1
+                or after.get("location_id") != before["location_id"]
+                or after.get("location_version") != before["location_version"]
+                or not isinstance(after.get("build_run_id"), str) or not after["build_run_id"]
+                or not isinstance(after.get("blend_path"), str) or not after["blend_path"]
+                or "\\" in after["blend_path"] or after["blend_path"].startswith("/")
+                or any(part in {"", ".", ".."} for part in after["blend_path"].split("/"))
+                or not isinstance(after.get("structure_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", after["structure_sha256"]) is None
+            ):
+                raise _invalid("malformed LocationStructure cascade identity")
+            prior_hashes = before.get("prior_structure_sha256s")
+            if (
+                not isinstance(prior_hashes, list) or not prior_hashes
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in prior_hashes)
+                or prior_hashes != sorted(set(prior_hashes))
+            ):
+                raise _invalid("malformed LocationStructure prior structure hashes")
         if (not isinstance(plan.get("episode_ids"), list)
                 or any(not isinstance(x, str) or not x for x in plan["episode_ids"])):
             raise _invalid("cascade episode_ids must be strings")
@@ -792,6 +842,9 @@ class ProjectStore:
             raise _invalid("cascade episode_ids must be sorted and unique")
         if not isinstance(plan.get("affected"), list):
             raise _invalid("cascade affected must be a list")
+        if location_structure and not plan["affected"]:
+            raise _invalid("LocationStructure cascade must affect at least one Shot")
+        allowed_scopes = {"location_structure"} if location_structure else {"post"}
         seen: set[tuple[str, str]] = set()
         for row in plan["affected"]:
             required_row_fields = {"episode_id", "shot_id", "version"}
@@ -802,7 +855,9 @@ class ProjectStore:
                     or not isinstance(row["episode_id"], str) or not row["episode_id"]
                     or not isinstance(row["shot_id"], str) or not row["shot_id"]
                     or type(row["version"]) is not int or row["version"] < 1
-                    or ("scope" in row and row["scope"] != "post")):
+                    or ("scope" in row and row["scope"] not in allowed_scopes)
+                    or (location_structure and row.get("scope") != "location_structure")
+                    ):
                 raise _invalid("malformed affected Shot reference in cascade plan")
             key = (row["episode_id"], row["shot_id"])
             if key in seen or row["episode_id"] not in plan["episode_ids"]:
@@ -1322,6 +1377,15 @@ class ProjectStore:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise _invalid(f"{relative} is not valid JSON: {exc}", cause=exc) from exc
+        if cls is Location and isinstance(data, dict):
+            removed_fields = sorted({"base_shell", "scene_look"} & set(data))
+            if removed_fields:
+                raise LocationSchemaError(
+                    f"{relative} uses removed built-in room american_living_room fields "
+                    f"{removed_fields}; replace them with build_script and "
+                    "structure_asset_ids. Create a new Location ID and relink its Script "
+                    "and Shots; legacy Location records are not migrated."
+                )
         self._require_readable_schema(relative, data, entity_type=cls)
         # Also on load: a project folder can be hand-edited or arrive from an
         # export, so a stored path is untrusted input until containment says so.

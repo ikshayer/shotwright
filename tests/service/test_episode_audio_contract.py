@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.adapters.timeline.runner import TimelineAssembler
 from orchestrator.domain.entities import (
     Asset,
@@ -44,6 +44,7 @@ from orchestrator.service.compose import derive_postprofile_spec_for_shot, postp
 from orchestrator.service.timeline import assemble_episode, compose_timeline, validate_cut_input_manifest
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot, _fixture
+from tests.location_support import primitive_scene, structure_binding
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -197,7 +198,8 @@ def _real_project(directory: Path) -> tuple[ProjectStore, ProjectRoot, Settings]
     shot = _approve_fixture_shot(store, shot)
     request = RenderRequest(
         shot_id="s1", shot_version=1, run_id="scene-audio", degrade_seed=shot.degrade_seed,
-        duration_sec=6, camera_profile=camera, scene=synthetic_interior(),
+        duration_sec=6, camera_profile=camera, scene=primitive_scene(),
+        location_structure=structure_binding(),
     )
     scene_path = "scenes/s1/v0001/audio-fixture/scene.json"
     scene = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},

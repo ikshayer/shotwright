@@ -9,21 +9,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
-from orchestrator.adapters.blender.scene import (
-    SceneSpec,
-    american_living_room,
-    build_scene_plan,
-)
+from orchestrator.adapters.blender.scene import SceneSpec, build_scene_plan
 from orchestrator.domain import entities
 from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import CameraProfile, Location, Review, Shot
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.approval import approve_shot
-from orchestrator.service.compose import compose_render_request
+from orchestrator.service.compose import compose_render_request, compose_scene_for_location
 from orchestrator.service.dependencies import revise_location
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import make_location, seed_structure_build
 from tests.service.test_asset_contract import (
     _asset,
     _asset_fit_function,
@@ -75,35 +71,14 @@ def _placement(
 
 def _location(
     *,
-    scene_look: str = "bright",
-    base_shell: str = "american_living_room",
     placements: list[Any] | None = None,
-    asset_ids: list[str] | None = None,
     location_id: str = _ROOM_ID,
 ) -> Location:
-    """Build a Location and identify any missing contract fields clearly."""
-    required_fields = {
-        "location_id",
-        "base_shell",
-        "scene_look",
-        "placements",
-        "asset_ids",
-    }
-    for field in sorted(required_fields):
-        assert field in Location.model_fields, (
-            f"Location did not expose the required {field!r} field; "
-            f"observed Location fields {sorted(Location.model_fields)!r}"
-        )
-    values: dict[str, object] = {
-        "location_id": location_id,
-        "base_shell": base_shell,
-        "scene_look": scene_look,
-    }
+    """A script-built Location; ``placements`` are the only dressing it carries here."""
+    values: dict[str, object] = {}
     if placements is not None:
         values["placements"] = placements
-    if asset_ids is not None:
-        values["asset_ids"] = asset_ids
-    return Location.model_validate(values)
+    return make_location(location_id, **values)
 
 
 def _put_location_and_link_shot(
@@ -114,6 +89,7 @@ def _put_location_and_link_shot(
     episode_id: str = "ep1",
 ) -> None:
     store.create(location)
+    seed_structure_build(store, store.load(Location, location.location_id))
     current = store.load(Shot, shot_id, episode_id=episode_id)
     successor = current.model_copy(update={
         **current.next_version(),
@@ -161,24 +137,23 @@ def _location_asset_plan(
     return plan, registered.checksum
 
 
-@pytest.mark.parametrize("scene_look", ["bright", "low_key"])
-def test_empty_location_composes_the_direct_procedural_room_byte_for_byte(
+def test_empty_location_composes_no_builtin_geometry_and_frames_the_built_bounds(
     tmp_path: Path,
-    scene_look: str,
 ) -> None:
-    _root, store = _project_store(tmp_path / scene_look)
-    location = _location(scene_look=scene_look)
+    _root, store = _project_store(tmp_path / "empty")
+    location = _location()
     _put_location_and_link_shot(store, location)
 
-    observed = _canonical_scene_bytes(_compose(store).scene)
-    expected = _canonical_scene_bytes(american_living_room(look=scene_look))
-
-    assert observed == expected, (
-        f"empty Location scene bytes differed from "
-        f"american_living_room(look={scene_look!r}); "
-        f"observed SHA-256 {hashlib.sha256(observed).hexdigest()}, "
-        f"expected {hashlib.sha256(expected).hexdigest()}"
+    scene = _compose(store).scene
+    expected = compose_scene_for_location(
+        store.load(Location, _ROOM_ID), bounds=((-3.0, -2.0, 0.0), (3.0, 2.0, 2.7)),
     )
+
+    # Structure, materials and lights come from the Location's build, never from the
+    # composer: an empty Location contributes only the camera derived from its bounds.
+    assert scene.objects == () and scene.lights == () and scene.materials == ()
+    assert scene == expected
+    assert scene.camera_target == pytest.approx((0.0, 0.0, 1.35))
 
 
 def test_shared_location_composes_identical_room_scene_for_two_shots(
@@ -331,7 +306,10 @@ def test_unregistered_location_placement_is_refused_and_names_asset(
 def test_placement_revision_stales_only_approved_shots_using_that_location(
     tmp_path: Path,
 ) -> None:
-    _root, store = _project_store(tmp_path / "invalidation")
+    root, store = _project_store(tmp_path / "invalidation")
+    # revise_location verifies every registered file a Location binds.
+    root.write_bytes("incoming/location-prop.glb", _tiny_glb(_AUTHORED_BOUNDS))
+    _register_asset(root, _asset(asset_id=_PROP_ID), root.resolve("incoming/location-prop.glb"))
     before = _location(placements=[_placement()])
     store.create(before)
 
@@ -429,21 +407,6 @@ def test_placement_revision_stales_only_approved_shots_using_that_location(
     assert unrelated.status is ShotStatus.APPROVED, (
         "placement edit invalidated an unrelated approved shot; "
         f"observed status {unrelated.status!r}"
-    )
-
-
-def test_asset_ids_and_placements_cannot_both_claim_the_same_geometry() -> None:
-    asset_id = "duplicate-source-of-truth-prop"
-    with pytest.raises(ValidationError) as caught:
-        _location(
-            location_id="duplicate-source-of-truth",
-            asset_ids=[asset_id],
-            placements=[_placement(asset_id=asset_id)],
-        )
-    observed = str(caught.value)
-    assert any(term in observed.lower() for term in (asset_id, "asset_ids", "placement")), (
-        "Location validator rejected the duplicate without identifying the conflicting "
-        f"asset/field; observed {observed!r}"
     )
 
 

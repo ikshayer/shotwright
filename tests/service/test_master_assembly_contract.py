@@ -37,7 +37,7 @@ from orchestrator.service.runner import (
     JobRunner,
     _AdapterShim,
 )
-from tests.adapters.blender.test_scene_contract import request as render_request
+from tests.adapters.blender.test_supervision_contract import request as render_request
 from tests.adapters.blender.test_supervision_contract import FakePopen, setup
 
 _FAKE_FFMPEG_VERSION = b"ffmpeg version fake-assembly-build\n"

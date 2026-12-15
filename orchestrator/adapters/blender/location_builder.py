@@ -1,0 +1,1828 @@
+"""Two-process sandboxed build and trusted inspection for script-authored Locations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import ntpath
+import os
+import re
+import stat
+import threading
+import time
+import traceback
+import uuid
+from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from orchestrator.adapters.worker_supervision import PerJobWorkerControl
+from orchestrator.domain.entities import Asset, GenerationRun, Job, Location
+from orchestrator.jobs.journal import job_record_lock, read_job
+from orchestrator.jobs.lease import process_identity_status
+from orchestrator.jobs.queue import JobQueue
+from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.platform.settings import Settings
+from orchestrator.store.json_store import ProjectStore, RecordNotFound
+
+from .appcontainer import (
+    AppContainerIdentity,
+    AppContainerProcess,
+    check_blender_appcontainer_readiness,
+    ensure_appcontainer_profile,
+    grant_run_access,
+    launch_appcontainer_process,
+    prepare_profile_caches,
+)
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_STAGING_RELATIVE = re.compile(r"^tmp/location-build-staging/[a-f0-9]{32}$")
+_STAGING_JOURNAL = "tmp/location-build-staging/journal.json"
+_LOG_TAIL_BYTES = 64 * 1024
+_TERMINAL_MESSAGE_LIMIT = 4096
+_TERMINAL_REPORT_LIMIT = 1024 * 1024
+_STAGING_LOCK_JOB_ID = "_location_staging_sweep_"
+_REPARSE_POINT_ATTRIBUTE = 0x400
+_AUTHOR_REPARSE_POLICY = "Reject the build if the author folder contains any reparse point."
+
+
+class _FrozenModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+class LocationPreviewView(_FrozenModel):
+    name: str | None = None
+    position: tuple[float, float, float]
+    target: tuple[float, float, float]
+    lens_mm: float = Field(gt=0, le=300)
+
+    @field_validator("position", "target")
+    @classmethod
+    def finite_vector(cls, value: tuple[float, float, float]) -> tuple[float, float, float]:
+        if any(
+            isinstance(component, bool) or not isinstance(component, (int, float))
+            or not float("-inf") < component < float("inf")
+            for component in value
+        ):
+            raise ValueError("preview position and target must contain finite coordinates")
+        return tuple(float(component) for component in value)
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or len(value) > 64):
+            raise ValueError("preview view name must be nonblank and at most 64 characters")
+        return value
+
+    @model_validator(mode="after")
+    def non_degenerate_view(self) -> LocationPreviewView:
+        if sum((a - b) ** 2 for a, b in zip(self.position, self.target)) <= 1e-18:
+            raise ValueError("preview position and target must not coincide")
+        return self
+
+
+class LocationBuildRequest(_FrozenModel):
+    location_id: str
+    location_version: int = Field(ge=1)
+    run_id: str
+    preview_views: tuple[LocationPreviewView, ...] = ()
+
+    @field_validator("location_id", "run_id")
+    @classmethod
+    def safe_ids(cls, value: str) -> str:
+        if not _SAFE_ID.fullmatch(value):
+            raise ValueError("Location and run IDs must match [A-Za-z0-9_-]{1,64}")
+        return value
+
+    @field_validator("preview_views")
+    @classmethod
+    def at_most_six_views(cls, value: tuple[LocationPreviewView, ...]) -> tuple[LocationPreviewView, ...]:
+        if len(value) > 6:
+            raise ValueError("a Location build accepts at most six preview views")
+        return value
+
+
+@dataclass(frozen=True)
+class LocationBuildResult:
+    success: bool
+    location_id: str
+    location_version: int
+    run_id: str
+    script_sha256: str
+    input_hashes: dict[str, str]
+    blend_path: str
+    report_path: str
+    preview_paths: tuple[str, ...]
+    log_path: str
+    exit_code: int | None
+    stdout_tail: str
+    stderr_tail: str
+    traceback: str | None
+    report: dict[str, Any]
+    error_kind: str | None = None
+    error_message: str | None = None
+    staging_relative: str | None = None
+
+
+def recover_location_staging(root: ProjectRoot) -> None:
+    """Persist recovered run diagnostics and delete only provably abandoned staging."""
+    entries = _read_staging_journal(root)
+    if not entries:
+        return
+    with _location_staging_lock(root):
+        _sweep_stale_staging(root, lock_held=True)
+
+
+def _read_staging_journal(root: ProjectRoot) -> list[dict[str, Any]]:
+    path = root.resolve(_STAGING_JOURNAL)
+    if not path.is_file():
+        return []
+    try:
+        value = json.loads(root.read_text(_STAGING_JOURNAL, encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location staging recovery journal is unreadable: {exc}",
+            cause=exc,
+        ) from exc
+    if not isinstance(value, dict) or value.get("schema_version") != 1 or not isinstance(value.get("entries"), list):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Location staging recovery journal has an invalid schema")
+    entries = value["entries"]
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("stage_relative"), str):
+            raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Location staging recovery journal contains an invalid entry")
+        if not _STAGING_RELATIVE.fullmatch(entry["stage_relative"]):
+            raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Location staging recovery journal contains an unsafe path")
+    return entries
+
+
+def _write_staging_journal(root: ProjectRoot, entries: list[dict[str, Any]]) -> None:
+    root.make_dir("tmp/location-build-staging")
+    root.write_text(
+        _STAGING_JOURNAL,
+        json.dumps({"schema_version": 1, "entries": entries}, sort_keys=True, indent=2) + "\n",
+    )
+
+
+def _sweep_stale_staging(root: ProjectRoot, *, lock_held: bool = False) -> None:
+    """Sweep only entries whose matching job owner is proven dead.
+
+    The same cross-process lock covers staging registration, so a sweep cannot race
+    a runner that is about to create a fresh staging directory.
+    """
+    if not lock_held:
+        with _location_staging_lock(root):
+            return _sweep_stale_staging(root, lock_held=True)
+    entries = _read_staging_journal(root)
+    if not entries:
+        return
+    kept: list[dict[str, Any]] = []
+    for entry in entries:
+        relative = entry["stage_relative"]
+        job_id = entry.get("job_id")
+        run_id = entry.get("run_id")
+        if not isinstance(job_id, str) or not job_id or not isinstance(run_id, str) or not run_id:
+            kept.append(entry)
+            continue
+        try:
+            with job_record_lock(root, job_id):
+                raw_job = read_job(root, job_id)
+                if raw_job is None:
+                    kept.append(entry)
+                    continue
+                job = Job.model_validate(raw_job)
+                if (
+                    job.job_id != job_id
+                    or job.run_id != run_id
+                    or job.type != "location_build"
+                    or job.target_id != entry.get("location_id")
+                    or not _staging_request_matches(root, job_id, entry)
+                ):
+                    kept.append(entry)
+                    continue
+                owner_state = process_identity_status(job.owner_pid, job.owner_create_time)
+                # An owner must be proven dead. In particular, alive self-owned jobs,
+                # untracked jobs, absent identities and ambiguous identities remain.
+                if owner_state != "dead":
+                    kept.append(entry)
+                    continue
+                target = _staging_entry_path(root, relative)
+                _persist_recovered_location_run(root, job, entry, target)
+                cleanup_report_error: str | None = None
+                removal_failed = False
+                prior_cleanup_error = entry.get("staging_cleanup_error")
+                if isinstance(prior_cleanup_error, str):
+                    try:
+                        _record_staging_cleanup_failure(root, job, prior_cleanup_error)
+                    except Exception as report_exc:
+                        cleanup_report_error = _bounded(
+                            f"{type(report_exc).__name__}: {report_exc}", 4096,
+                        )
+                    else:
+                        entry.pop("staging_cleanup_error", None)
+                        entry.pop("staging_cleanup_report_error", None)
+                try:
+                    if _is_reparse_point(target) or target.exists():
+                        _safe_remove_tree(target)
+                except (OSError, ValueError) as cleanup_exc:
+                    removal_failed = True
+                    cleanup_error = _bounded(
+                        f"{type(cleanup_exc).__name__}: {cleanup_exc}", 4096,
+                    )
+                    try:
+                        _record_staging_cleanup_failure(root, job, cleanup_error)
+                    except Exception as report_exc:
+                        entry["staging_cleanup_error"] = cleanup_error
+                        cleanup_report_error = _bounded(
+                            f"{type(report_exc).__name__}: {report_exc}", 4096,
+                        )
+                    else:
+                        entry.pop("staging_cleanup_error", None)
+                        entry.pop("staging_cleanup_report_error", None)
+                        cleanup_report_error = None
+                if removal_failed or cleanup_report_error is not None:
+                    if cleanup_report_error is None:
+                        entry.pop("staging_cleanup_report_error", None)
+                    else:
+                        entry["staging_cleanup_report_error"] = cleanup_report_error
+                    kept.append(entry)
+                elif entry.get("staging_cleanup_error") is not None:
+                    # The report update itself failed. Keep the retry marker even if
+                    # removal succeeded so a later sweep can repair the report hash.
+                    kept.append(entry)
+        except JobError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise JobError(
+                JobErrorKind.WORKER_UNREACHABLE,
+                f"could not recover or remove abandoned Location staging {relative}: {exc}",
+                cause=exc,
+            ) from exc
+        # NVIDIA OptiX/CUDA caches live outside this journal and are deliberately retained.
+    _write_staging_journal(root, kept)
+
+
+def _register_staging(root: ProjectRoot, entry: dict[str, Any], *, lock_held: bool = False) -> str:
+    if not lock_held:
+        with _location_staging_lock(root):
+            return _register_staging(root, entry, lock_held=True)
+    relative = f"tmp/location-build-staging/{uuid.uuid4().hex}"
+    entries = _read_staging_journal(root)
+    entries.append({**entry, "stage_relative": relative})
+    _write_staging_journal(root, entries)
+    root.make_dir(relative)
+    return relative
+
+
+@contextmanager
+def _location_staging_lock(root: ProjectRoot) -> Iterator[None]:
+    """Cross-process lock shared by sweeps and staging-directory creation."""
+    with job_record_lock(root, _STAGING_LOCK_JOB_ID):
+        yield
+
+
+def _persist_recovered_location_run(
+    root: ProjectRoot,
+    job: Job,
+    entry: dict[str, Any],
+    stage_path: Path | None,
+    *,
+    recovered_from_durable_artifacts: bool = False,
+) -> None:
+    """Write the run's bounded failed receipt and any captured logs before staging deletion."""
+    run_id = job.run_id
+    location_id = entry.get("location_id")
+    location_version = entry.get("location_version")
+    if (
+        not isinstance(run_id, str)
+        or not _SAFE_ID.fullmatch(run_id)
+        or not isinstance(location_id, str)
+        or not _SAFE_ID.fullmatch(location_id)
+        or type(location_version) is not int
+    ):
+        raise ValueError("staging journal does not contain a valid Location run identity")
+    input_hashes = entry.get("input_hashes")
+    if (
+        not isinstance(input_hashes, dict)
+        or not isinstance(entry.get("script_sha256"), str)
+        or input_hashes.get("script") != entry.get("script_sha256")
+        or any(
+            not isinstance(key, str)
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value)
+            for key, value in input_hashes.items()
+        )
+    ):
+        raise ValueError("staging journal does not contain valid Location input hashes")
+
+    store = ProjectStore(root)
+    try:
+        existing = store.load(GenerationRun, run_id)
+        if (
+            existing.target_kind != "location"
+            or existing.target_id != location_id
+            or existing.target_version != location_version
+        ):
+            raise ValueError("staging journal run_id maps to a different GenerationRun")
+        return
+    except RecordNotFound:
+        pass
+
+    staging_root = (
+        ProjectRoot(stage_path)
+        if stage_path is not None and not _is_reparse_point(stage_path) and stage_path.is_dir()
+        else None
+    )
+    report = _read_diagnostic_json(root, f"generations/{run_id}/report.json")
+    if report is None and staging_root is not None:
+        report = _read_diagnostic_json(staging_root, "work/inspection/report.json")
+    recovered_inspection_report_available = report is not None
+    report = report or {}
+    report = _bounded_location_report(report)
+    error_message = (
+        "Location build owner exited after staging cleanup but before its GenerationRun was saved; "
+        "durable run diagnostics were recovered as failed."
+        if recovered_from_durable_artifacts
+        else "Location build owner exited before staging cleanup; the run was recovered as failed."
+    )
+    report.update({
+        "schema_version": 1,
+        "success": False,
+        "failure_phase": "recovery",
+        "failure_kind": JobErrorKind.WORKER_UNREACHABLE.value,
+        "error": error_message,
+        "terminal_error_kind": JobErrorKind.WORKER_UNREACHABLE.value,
+        "terminal_error_message": error_message,
+        "location_id": location_id,
+        "location_version": location_version,
+        "run_id": run_id,
+        "job_id": job.job_id,
+        "recovered_after_owner_exit": True,
+        "recovered_from_durable_run_artifacts": recovered_from_durable_artifacts,
+        "recovered_inspection_report_available": recovered_inspection_report_available,
+        "structure_blend_path": None,
+    })
+    if not recovered_inspection_report_available:
+        report["recovery_diagnostic_note"] = (
+            "No bounded, regular Location inspection report was available in staging or the run directory."
+        )
+    report.setdefault("author_folder_reparse_policy", _AUTHOR_REPARSE_POLICY)
+    report.setdefault("author_folder_reparse_found", None)
+    report = _bounded_location_report(report)
+
+    tails = {
+        "author_stdout_tail": _read_tail(stage_path / "work" / "hostlogs" / "author.stdout.log") if staging_root else "",
+        "author_stderr_tail": _read_tail(stage_path / "work" / "hostlogs" / "author.stderr.log") if staging_root else "",
+        "inspection_stdout_tail": _read_tail(stage_path / "work" / "hostlogs" / "inspection.stdout.log") if staging_root else "",
+        "inspection_stderr_tail": _read_tail(stage_path / "work" / "hostlogs" / "inspection.stderr.log") if staging_root else "",
+    }
+    for name, content in tails.items():
+        if content or name not in report:
+            report[name] = content
+    staging_log_available = any(tails.values())
+    prior_log = _read_diagnostic_tail(root, f"generations/{run_id}/build.log")
+    report["recovered_log_sections"] = (
+        [name for name, content in tails.items() if content]
+        + (["existing_run_build_log"] if prior_log else [])
+        if staging_log_available
+        else ["existing_run_build_log"] if prior_log else []
+    )
+    if staging_log_available:
+        recovered_stdout = _combined_logs(tails["author_stdout_tail"], tails["inspection_stdout_tail"])
+        recovered_stderr = _combined_logs(tails["author_stderr_tail"], tails["inspection_stderr_tail"])
+        if recovered_stdout:
+            report["stdout_tail"] = _bounded(recovered_stdout, _LOG_TAIL_BYTES)
+        else:
+            report.setdefault("stdout_tail", "")
+        if recovered_stderr:
+            report["stderr_tail"] = _bounded(recovered_stderr, _LOG_TAIL_BYTES)
+        else:
+            report.setdefault("stderr_tail", "")
+    else:
+        report.setdefault("stdout_tail", "")
+        report.setdefault("stderr_tail", "")
+    staging_log_text = _combined_log(
+        tails["author_stdout_tail"], tails["author_stderr_tail"],
+        tails["inspection_stdout_tail"], tails["inspection_stderr_tail"],
+    )
+    if staging_log_available and prior_log:
+        log_text = _bounded(
+            f"=== existing run log tail ===\n{prior_log}\n=== recovered staging logs ===\n{staging_log_text}",
+            5 * _LOG_TAIL_BYTES,
+        )
+    else:
+        log_text = staging_log_text if staging_log_available else prior_log
+
+    report_relative = f"generations/{run_id}/report.json"
+    log_relative = f"generations/{run_id}/build.log"
+    report = _bounded_location_report(report)
+    with store.command():
+        try:
+            existing = store.load(GenerationRun, run_id)
+            if (
+                existing.target_kind != "location"
+                or existing.target_id != location_id
+                or existing.target_version != location_version
+            ):
+                raise ValueError("staging journal run_id maps to a different GenerationRun")
+            return
+        except RecordNotFound:
+            pass
+        _project_path_no_reparse(root, f"generations/{run_id}")
+        root.make_dir(f"generations/{run_id}")
+        _project_path_no_reparse(root, report_relative)
+        _project_path_no_reparse(root, log_relative)
+        root.write_text(
+            report_relative,
+            json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n",
+        )
+        root.write_text(log_relative, log_text)
+        report_hash = _sha256(root.resolve(report_relative))
+        log_hash = _sha256(root.resolve(log_relative))
+        hashes = {report_relative: report_hash, log_relative: log_hash}
+        generation = GenerationRun(
+            run_id=run_id,
+            tool="blender_location_build",
+            tool_version="recovered",
+            invocation=f"recovered Location build {location_id}@{location_version}",
+            settings={
+                "location_id": location_id,
+                "location_version": location_version,
+                "script_sha256": str(entry.get("script_sha256") or ""),
+                "success": False,
+                "report_path": report_relative,
+                "blend_path": "",
+                "recovered_after_owner_exit": True,
+                "failure_kind": JobErrorKind.WORKER_UNREACHABLE.value,
+            },
+            output_paths=list(hashes),
+            output_hashes=hashes,
+            log_path=log_relative,
+            status="failed",
+            resource_metrics={key: float(value) for key, value in job.resource_metrics.items()},
+            target_kind="location",
+            target_id=location_id,
+            target_version=location_version,
+            input_hashes=dict(input_hashes),
+        )
+        store.save(generation, expected_version=0)
+
+
+def _record_staging_cleanup_failure(
+    root: ProjectRoot,
+    job: Job,
+    cleanup_error: str,
+) -> None:
+    """Add cleanup diagnostics to the recovered report and refresh its receipt hash."""
+    report_relative = f"generations/{job.run_id}/report.json"
+    report_path = _project_path_no_reparse(root, report_relative)
+    store = ProjectStore(root)
+    with store.command():
+        generation, token = store.load_with_version(GenerationRun, job.run_id)
+        if (
+            generation.target_kind != "location"
+            or generation.target_id != job.target_id
+            or generation.run_id != job.run_id
+        ):
+            raise ValueError("recovered GenerationRun identity does not match the staging cleanup")
+        old_report_text = report_path.read_text(encoding="utf-8")
+        report = _read_diagnostic_json(root, report_relative)
+        if report is None:
+            raise ValueError("recovered Location report is unavailable for staging cleanup diagnostics")
+        attempts = report.get("staging_cleanup_attempts", 0)
+        if type(attempts) is not int or attempts < 0:
+            attempts = 0
+        report["staging_cleanup_error"] = _bounded(cleanup_error, 4096)
+        report["staging_cleanup_attempts"] = attempts + 1
+        report_text = json.dumps(
+            _bounded_location_report(report), ensure_ascii=False, sort_keys=True,
+            indent=2, allow_nan=False,
+        ) + "\n"
+        try:
+            root.write_text(report_relative, report_text)
+            hashes = dict(generation.output_hashes)
+            output_paths = list(generation.output_paths)
+            if report_relative not in output_paths:
+                output_paths.append(report_relative)
+            hashes[report_relative] = _sha256(root.resolve(report_relative))
+            updated = GenerationRun.model_validate(generation.model_copy(update={
+                "output_paths": output_paths,
+                "output_hashes": hashes,
+            }).model_dump(mode="python"))
+            store.save(updated, expected_version=token)
+        except Exception as update_exc:
+            # Keep the existing receipt and report in sync if the metadata update is
+            # rejected; a subsequent sweep can retry the cleanup diagnostic update.
+            try:
+                root.write_text(report_relative, old_report_text)
+            except Exception as rollback_exc:
+                raise OSError(
+                    "could not update the recovered GenerationRun cleanup report or restore its prior report: "
+                    f"{type(update_exc).__name__}: {update_exc}; "
+                    f"{type(rollback_exc).__name__}: {rollback_exc}"
+                ) from update_exc
+            raise
+
+
+def recover_location_run_from_durable_artifacts(
+    store: ProjectStore,
+    job: Job,
+    request: Any,
+) -> bool:
+    """Recover a Location run after its staging journal entry was already removed.
+
+    The caller must have proven the job owner dead. If a matching journal entry still
+    exists, return false so the staging sweep can retain its richer host logs.
+    """
+    root = store._root
+    run_id = job.run_id
+    location_id = getattr(request, "record_id", None)
+    location_version = getattr(request, "record_version", None)
+    payload = getattr(request, "payload", None)
+    if (
+        job.type != "location_build"
+        or not isinstance(run_id, str)
+        or not _SAFE_ID.fullmatch(run_id)
+        or getattr(getattr(request, "kind", None), "value", None) != "location_build"
+        or getattr(request, "binding", None) != "location"
+        or not isinstance(location_id, str)
+        or not _SAFE_ID.fullmatch(location_id)
+        or type(location_version) is not int
+        or location_version < 1
+        or job.target_id != location_id
+        or not isinstance(payload, dict)
+        or payload.get("run_id") != run_id
+    ):
+        raise ValueError("recovered Location request does not match its job and run identity")
+
+    entries = _read_staging_journal(root)
+    if any(
+        entry.get("job_id") == job.job_id or entry.get("run_id") == run_id
+        for entry in entries
+    ):
+        return False
+
+    try:
+        existing = store.load(GenerationRun, run_id)
+    except RecordNotFound:
+        existing = None
+    if existing is not None:
+        if (
+            existing.target_kind != "location"
+            or existing.target_id != location_id
+            or existing.target_version != location_version
+        ):
+            raise ValueError("recovered Location run_id maps to a different GenerationRun")
+        return True
+
+    report_relative = f"generations/{run_id}/report.json"
+    log_relative = f"generations/{run_id}/build.log"
+    report_path = _project_path_no_reparse(root, report_relative)
+    log_path = _project_path_no_reparse(root, log_relative)
+    report_info = _optional_regular_artifact_info(report_path)
+    log_info = _optional_regular_artifact_info(log_path)
+    if report_info is None and log_info is None:
+        return False
+
+    prior_report = _read_diagnostic_json(root, report_relative)
+    input_hashes = prior_report.get("input_hashes") if isinstance(prior_report, dict) else None
+    if not _valid_location_input_hashes(input_hashes):
+        try:
+            location = store.load(Location, location_id, version=location_version)
+            from orchestrator.service.compose import location_build_input_hashes
+
+            input_hashes = location_build_input_hashes(store, location)
+        except Exception as exc:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"could not recover Location build input hashes from version {location_version}: {exc}",
+                job_id=job.job_id,
+                run_id=run_id,
+                cause=exc,
+            ) from exc
+    entry = {
+        "job_id": job.job_id,
+        "run_id": run_id,
+        "location_id": location_id,
+        "location_version": location_version,
+        "script_sha256": input_hashes["script"],
+        "input_hashes": input_hashes,
+    }
+    _persist_recovered_location_run(
+        root,
+        job,
+        entry,
+        None,
+        recovered_from_durable_artifacts=True,
+    )
+    return True
+
+
+def _optional_regular_artifact_info(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"recovered Location artifact is not a regular single-link file: {path.name}")
+    return info
+
+
+def _valid_location_input_hashes(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if not isinstance(value.get("script"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["script"]):
+        return False
+    return all(
+        isinstance(key, str)
+        and (key == "script" or re.fullmatch(r"asset:[A-Za-z0-9_-]{1,64}", key))
+        and isinstance(digest, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
+        for key, digest in value.items()
+    )
+
+
+def _read_diagnostic_json(root: ProjectRoot, relative: str) -> dict[str, Any] | None:
+    try:
+        path = _project_path_no_reparse(root, relative)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _TERMINAL_REPORT_LIMIT:
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _read_diagnostic_tail(root: ProjectRoot, relative: str) -> str:
+    try:
+        path = _project_path_no_reparse(root, relative)
+    except (OSError, ValueError):
+        return ""
+    return _read_tail(path)
+
+
+def _staging_request_matches(root: ProjectRoot, job_id: str, entry: dict[str, Any]) -> bool:
+    if not _SAFE_ID.fullmatch(job_id):
+        return False
+    request = _read_diagnostic_json(root, f"state/jobs/requests/{job_id}.json")
+    if request is None:
+        return False
+    payload = request.get("payload")
+    return bool(
+        request.get("schema_version") == 1
+        and request.get("kind") == "location_build"
+        and request.get("binding") == "location"
+        and request.get("record_id") == entry.get("location_id")
+        and request.get("record_version") == entry.get("location_version")
+        and isinstance(payload, dict)
+        and payload.get("run_id") == entry.get("run_id")
+    )
+
+
+def _project_path_no_reparse(root: ProjectRoot, relative: str) -> Path:
+    """Resolve a project-relative path only after rejecting reparse-point components."""
+    components = relative.replace("\\", "/").split("/")
+    if not components or any(part in {"", ".", ".."} for part in components):
+        raise ValueError(f"unsafe contained path {relative!r}")
+    candidate = root.path
+    partial: list[str] = []
+    for component in components:
+        partial.append(component)
+        candidate = candidate / component
+        if _is_reparse_point(candidate):
+            raise ValueError(f"reparse point is not allowed in contained path {relative!r}")
+    root.resolve(relative)
+    return candidate
+
+
+def _staging_entry_path(root: ProjectRoot, relative: str) -> Path:
+    if not _STAGING_RELATIVE.fullmatch(relative):
+        raise ValueError(f"unsafe staging journal path {relative!r}")
+    parent = _project_path_no_reparse(root, "tmp/location-build-staging")
+    target = parent / relative.rsplit("/", 1)[-1]
+    if target.parent != parent:
+        raise ValueError(f"staging journal target escaped its parent: {relative!r}")
+    return target
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    attributes = getattr(info, "st_file_attributes", 0)
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(attributes & _REPARSE_POINT_ATTRIBUTE)
+        or bool(getattr(info, "st_reparse_tag", 0))
+    )
+
+
+def _find_reparse_points(root: Path, *, limit: int = 256) -> list[Path]:
+    """List author-folder reparse points without ever descending into one."""
+    if _is_reparse_point(root):
+        return [root]
+    found: list[Path] = []
+    pending = [root]
+    scanned = 0
+    while pending and len(found) < limit:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > 100_000:
+                    raise OSError("author folder reparse scan exceeded 100000 entries; build rejected")
+                path = Path(entry.path)
+                info = entry.stat(follow_symlinks=False)
+                attributes = getattr(info, "st_file_attributes", 0)
+                is_reparse = (
+                    stat.S_ISLNK(info.st_mode)
+                    or bool(attributes & _REPARSE_POINT_ATTRIBUTE)
+                    or bool(getattr(info, "st_reparse_tag", 0))
+                )
+                if is_reparse:
+                    found.append(path)
+                elif stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                if len(found) >= limit:
+                    break
+    return found
+
+
+def _safe_remove_tree(path: Path) -> None:
+    """Delete a tree without traversing symlinks, junctions, or other reparse points."""
+    pending = [(path, False)]
+    while pending:
+        current, visited = pending.pop()
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        attributes = getattr(info, "st_file_attributes", 0)
+        is_reparse = (
+            stat.S_ISLNK(info.st_mode)
+            or bool(attributes & _REPARSE_POINT_ATTRIBUTE)
+            or bool(getattr(info, "st_reparse_tag", 0))
+        )
+        is_directory = stat.S_ISDIR(info.st_mode) or bool(attributes & 0x10)
+        if is_reparse:
+            if is_directory:
+                os.rmdir(current)
+            else:
+                os.unlink(current)
+        elif is_directory and not visited:
+            pending.append((current, True))
+            with os.scandir(current) as entries:
+                pending.extend((Path(entry.path), False) for entry in entries)
+        elif is_directory:
+            os.rmdir(current)
+        else:
+            os.unlink(current)
+
+
+def _copy_author_structure_blend(
+    source: Path,
+    author_root: Path,
+    destination: Path,
+    destination_root: ProjectRoot,
+    destination_relative: str,
+) -> None:
+    """Open the single accepted author output without following links and copy it."""
+    stream = _open_regular_file_no_follow(source, author_root)
+    with stream:
+        destination_root.write_stream(destination_relative, stream)
+    copied = _project_path_no_reparse(destination_root, destination_relative)
+    info = copied.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("copied inspection input is not a regular single-link file")
+
+
+def _open_regular_file_no_follow(path: Path, allowed_root: Path) -> BinaryIO:
+    """Return a binary stream for one regular file after a no-follow, handle-based check."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        class _FileTime(ctypes.Structure):
+            _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+        class _ByHandleFileInformation(ctypes.Structure):
+            _fields_ = [
+                ("attributes", wintypes.DWORD),
+                ("creation", _FileTime),
+                ("access", _FileTime),
+                ("write", _FileTime),
+                ("volume_serial", wintypes.DWORD),
+                ("size_high", wintypes.DWORD),
+                ("size_low", wintypes.DWORD),
+                ("link_count", wintypes.DWORD),
+                ("file_index_high", wintypes.DWORD),
+                ("file_index_low", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.GetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation),
+        ]
+        kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+        kernel32.GetFinalPathNameByHandleW.argtypes = [
+            wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ]
+        kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        generic_read = 0x80000000
+        file_read_attributes = 0x0080
+        share_read = 0x00000001
+        open_existing = 3
+        open_reparse_point = 0x00200000
+        sequential_scan = 0x08000000
+        handle = kernel32.CreateFileW(
+            str(path), generic_read | file_read_attributes, share_read,
+            None, open_existing, open_reparse_point | sequential_scan, None,
+        )
+        invalid = wintypes.HANDLE(-1).value
+        if handle == invalid:
+            raise ctypes.WinError(ctypes.get_last_error())
+        transferred = False
+        try:
+            information = _ByHandleFileInformation()
+            if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(information)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if information.attributes & (_REPARSE_POINT_ATTRIBUTE | 0x10):
+                raise OSError("Location author output is a reparse point or directory")
+            if information.link_count != 1:
+                raise OSError("Location author output has more than one hard link")
+            size = 32768
+            buffer = ctypes.create_unicode_buffer(size)
+            length = kernel32.GetFinalPathNameByHandleW(handle, buffer, size, 0)
+            if not length:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if length >= size:
+                buffer = ctypes.create_unicode_buffer(length + 1)
+                length = kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+                if not length or length >= len(buffer):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            final_name = buffer.value
+            if final_name.startswith("\\\\?\\UNC\\"):
+                final_name = "\\\\" + final_name[8:]
+            elif final_name.startswith("\\\\?\\"):
+                final_name = final_name[4:]
+            final_norm = ntpath.normcase(ntpath.normpath(final_name))
+            root_norm = ntpath.normcase(ntpath.normpath(str(allowed_root.resolve(strict=True))))
+            if ntpath.commonpath((root_norm, final_norm)) != root_norm:
+                raise OSError("Location author output final path is outside its author folder")
+            expected_norm = ntpath.normcase(ntpath.normpath(str((allowed_root / path.name).resolve(strict=False))))
+            if final_norm != expected_norm:
+                raise OSError("Location author output final path does not identify structure.blend")
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            transferred = True
+            stream = os.fdopen(fd, "rb")
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                stream.close()
+                raise OSError("Location author output is not a regular single-link file")
+            return stream
+        finally:
+            if not transferred:
+                kernel32.CloseHandle(handle)
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Location author output is not a regular single-link file")
+        final_path = Path(f"/proc/self/fd/{fd}").resolve(strict=True) if Path(f"/proc/self/fd/{fd}").exists() else path.resolve(strict=True)
+        root_resolved = allowed_root.resolve(strict=True)
+        if not final_path.is_relative_to(root_resolved):
+            raise OSError("Location author output final path is outside its author folder")
+        if final_path != (root_resolved / path.name):
+            raise OSError("Location author output final path does not identify structure.blend")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _remove_staging_record(root: ProjectRoot, relative: str) -> None:
+    entries = [entry for entry in _read_staging_journal(root) if entry["stage_relative"] != relative]
+    _write_staging_journal(root, entries)
+
+
+class LocationBuildAdapter:
+    """Run the agent author stage and trusted inspection in separate AppContainer processes."""
+
+    def __init__(self, root: ProjectRoot, settings: Settings, *, store: ProjectStore | None = None) -> None:
+        self.root = root
+        self.settings = settings
+        self.store = store or ProjectStore(root)
+        self._control = PerJobWorkerControl("Blender Location build")
+        self._run_lock = threading.Lock()
+
+    @property
+    def worker(self) -> PerJobWorkerControl:
+        return self._control
+
+    def build_managed(
+        self,
+        request: LocationBuildRequest,
+        job: Job,
+        *,
+        queue: JobQueue,
+        cancel: Callable[[], bool] | None = None,
+    ) -> LocationBuildResult:
+        request = LocationBuildRequest.model_validate(request.model_dump(mode="python"))
+        job = Job.model_validate(job.model_dump(mode="python"))
+        if not self._run_lock.acquire(blocking=False):
+            raise self._error(
+                JobErrorKind.WORKER_UNREACHABLE,
+                f"a Location build is already active (run_id {request.run_id!r})",
+                job,
+            )
+
+        identity: AppContainerIdentity | None = None
+        process: AppContainerProcess | None = None
+        attempt = None
+        stage_rel: str | None = None
+        stage_root: ProjectRoot | None = None
+        report_directory_owned = False
+        run_rel = f"generations/{request.run_id}"
+        report_rel = f"{run_rel}/report.json"
+        log_rel = f"{run_rel}/build.log"
+        script_hash: str | None = None
+        input_hashes: dict[str, str] = {}
+        phase = "preflight"
+        inspector_report: dict[str, Any] = {}
+        author_stdout = author_stderr = inspect_stdout = inspect_stderr = ""
+        report: dict[str, Any] = {
+            "schema_version": 1,
+            "success": False,
+            "failure_phase": phase,
+            "location_id": request.location_id,
+            "location_version": request.location_version,
+            "run_id": request.run_id,
+            "objects": [], "lights": [], "materials": [],
+            "overall_bounds": None, "content_bounds": None, "previews": [],
+            "opened_structure": False,
+            "author_folder_reparse_policy": _AUTHOR_REPARSE_POLICY,
+            "author_folder_reparse_found": None,
+        }
+        preview_paths: list[str] = []
+        expected_blend_path = f"{run_rel}/structure.blend"
+        result: LocationBuildResult | None = None
+        try:
+            if (
+                queue.root.path != self.root.path
+                or queue.lease.worker is not self.worker
+                or queue.settings is not self.settings
+            ):
+                raise ValueError("queue must share the Location build ProjectRoot, settings, and worker lease")
+            if request.run_id != job.run_id or request.location_id != job.target_id:
+                raise self._error(JobErrorKind.INVALID_MANIFEST, "Location build request does not match its job", job)
+            location = self._load_location(request)
+            script_bytes = location.build_script.encode("utf-8")
+            script_hash = hashlib.sha256(script_bytes).hexdigest()
+            input_hashes = {"script": script_hash}
+            if self.root.resolve(run_rel).exists():
+                raise self._error(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Location build run {request.run_id!r} already has output files; submit a new run",
+                    job,
+                )
+            self.root.make_dir(run_rel)
+            report_directory_owned = True
+            self.root.make_dir(f"{run_rel}/previews")
+            staged_asset_sources: dict[str, tuple[Path, str]] = {}
+            for asset_id in sorted(location.structure_asset_ids):
+                asset = self._load_asset(asset_id, job)
+                source_path = self.root.resolve(asset.file_path or "")
+                if source_path.is_symlink() or not source_path.is_file() or source_path.stat().st_nlink > 1:
+                    raise self._error(JobErrorKind.INVALID_MANIFEST, f"structure Asset {asset_id!r} file is missing or unsafe", job)
+                digest = _sha256(source_path)
+                if not asset.checksum or digest != asset.checksum:
+                    raise self._error(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        f"declared structure Asset {asset_id!r} does not match its registered checksum",
+                        job,
+                    )
+                input_hashes[f"asset:{asset_id}"] = digest
+                staged_asset_sources[asset_id] = (source_path, asset.file_path or "")
+
+            identity = ensure_appcontainer_profile(self.settings.location_sandbox.profile_name)
+            cache_path = prepare_profile_caches(self.settings.location_sandbox.profile_name)
+            with _location_staging_lock(self.root):
+                _sweep_stale_staging(self.root, lock_held=True)
+                stage_rel = _register_staging(self.root, {
+                    "job_id": job.job_id,
+                    "run_id": request.run_id,
+                    "location_id": request.location_id,
+                    "location_version": request.location_version,
+                    "script_sha256": script_hash,
+                    "input_hashes": input_hashes,
+                }, lock_held=True)
+            stage_root = ProjectRoot(self.root.resolve(stage_rel))
+            for directory in (
+                "input", "input/assets", "work", "work/author", "work/author/config",
+                "work/author/config/scripts", "work/author/config/datafiles", "work/author/config/extensions",
+                "work/author/temp", "work/inspection", "work/inspection/config",
+                "work/inspection/config/scripts", "work/inspection/config/datafiles",
+                "work/inspection/config/extensions", "work/inspection/temp", "work/inspection/previews",
+                "work/hostlogs",
+            ):
+                stage_root.make_dir(directory)
+            stage_root.write_bytes("input/structure_script.py", script_bytes)
+            stage_root.write_bytes("input/location_worker.py", Path(__file__).with_name("location_worker.py").read_bytes())
+            stage_root.write_bytes("input/location_inspector.py", Path(__file__).with_name("location_inspector.py").read_bytes())
+            stage_root.write_bytes("input/location_safety.py", Path(__file__).with_name("location_safety.py").read_bytes())
+
+            staged_assets: dict[str, str] = {}
+            for asset_id, (source_path, source_relative) in staged_asset_sources.items():
+                suffix = Path(source_relative).suffix.lower()
+                if not re.fullmatch(r"\.[a-z0-9]{1,12}", suffix):
+                    suffix = ".asset"
+                relative = f"input/assets/{asset_id}{suffix}"
+                with source_path.open("rb") as source:
+                    stage_root.write_stream(relative, source)
+                staged_assets[asset_id] = str(stage_root.resolve(relative))
+            stage_root.write_text("input/shotwright_location.py", self._asset_helper_source(staged_assets))
+
+            author_dir = str(stage_root.resolve("work/author"))
+            author_blend = stage_root.resolve("work/author/structure.blend")
+            inspection_dir = str(stage_root.resolve("work/inspection"))
+            input_dir = str(stage_root.resolve("input"))
+            inspection_input_dir = stage_root.path / "work" / "inspection_input"
+            inspection_blend = inspection_input_dir / "structure.blend"
+            custom_views = [view.model_dump(mode="json") for view in request.preview_views]
+            view_count = len(custom_views) if custom_views else 5
+            staged_preview_paths = [
+                str(stage_root.resolve(f"work/inspection/previews/view_{index:02d}.png"))
+                for index in range(1, view_count + 1)
+            ]
+            flat_plan_path = str(stage_root.resolve("work/inspection/previews/plan_flatlit.png"))
+            author_payload = {
+                "seed": int.from_bytes(hashlib.sha256(
+                    json.dumps(input_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).digest()[:4], "big"),
+                "input_dir": input_dir,
+                "author_dir": author_dir,
+                "script_path": str(stage_root.resolve("input/structure_script.py")),
+                "temp_dir": str(stage_root.resolve("work/author/temp")),
+                "blend_path": str(author_blend),
+            }
+            stage_root.write_text("input/author_payload.json", json.dumps(author_payload, sort_keys=True, indent=2))
+            inspection_payload = {
+                "inspection_dir": inspection_dir,
+                "temp_dir": str(stage_root.resolve("work/inspection/temp")),
+                "blend_path": str(inspection_blend),
+                "report_path": str(stage_root.resolve("work/inspection/report.json")),
+                "preview_paths": staged_preview_paths,
+                "flat_plan_path": flat_plan_path,
+                "preview_views": custom_views,
+                "author_folder_reparse_found": False,
+                "project_root": str(self.root.path),
+            }
+            stage_root.write_text("input/inspection_payload.json", json.dumps(inspection_payload, sort_keys=True, indent=2))
+
+            check_blender_appcontainer_readiness(self.settings.binaries.blender_exe)
+            deadline = time.monotonic() + float(self.settings.location_sandbox.wall_clock_seconds)
+            author_environment = self._sandbox_environment(
+                stage_root=stage_root, cache_path=cache_path, phase="author",
+            )
+
+            grant_run_access(stage_root.resolve("input"), identity.sid_text, writable=False)
+            grant_run_access(stage_root.resolve("work/author"), identity.sid_text, writable=True)
+            phase = "author_run"
+            report["failure_phase"] = phase
+            author_stdout_path = stage_root.resolve("work/hostlogs/author.stdout.log")
+            author_stderr_path = stage_root.resolve("work/hostlogs/author.stderr.log")
+            author_argv = self._blender_command(
+                stage_root.resolve("input/location_worker.py"),
+                stage_root.resolve("input/author_payload.json"),
+            )
+            exit_author = self._run_phase(
+                author_argv, stage_root.resolve("work/author"), author_environment,
+                author_stdout_path, author_stderr_path, identity, queue, job, cancel, deadline,
+            )
+            author_stdout, author_stderr = _read_tail(author_stdout_path), _read_tail(author_stderr_path)
+            report["author_exit_code"] = exit_author
+            if exit_author != 0:
+                error = "Location author script failed inside Blender"
+                if author_stderr.strip():
+                    error += ": " + _bounded(author_stderr.strip(), _TERMINAL_MESSAGE_LIMIT - len(error) - 2)
+                raise self._error(JobErrorKind.INTERNAL, error, job)
+            # Reuse the pre-authoring path; do not resolve through anything the
+            # author process may have placed in its writable tree.
+            author_folder = Path(author_dir)
+            try:
+                reparse_points = _find_reparse_points(author_folder)
+            except OSError as scan_error:
+                report["author_folder_reparse_found"] = None
+                report["author_folder_reparse_scan_error"] = _bounded(str(scan_error), _TERMINAL_MESSAGE_LIMIT)
+                raise self._error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "could not verify the Location author folder for reparse points; build rejected",
+                    job,
+                    cause=scan_error,
+                ) from scan_error
+            report["author_folder_reparse_found"] = bool(reparse_points)
+            report["author_folder_reparse_paths"] = [
+                str(path.relative_to(author_folder)).replace("\\", "/")
+                for path in reparse_points[:32]
+            ]
+            if reparse_points:
+                report["author_folder_reparse_rejected"] = True
+                raise self._error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "Location author folder contained a reparse point; build rejected",
+                    job,
+                )
+
+            if not author_blend.exists():
+                raise self._error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    "Location author stage did not create a regular, single-link structure.blend",
+                    job,
+                )
+            stage_root.make_dir("work/inspection_input")
+            _copy_author_structure_blend(
+                author_blend,
+                author_folder,
+                inspection_blend,
+                stage_root,
+                "work/inspection_input/structure.blend",
+            )
+            grant_run_access(inspection_input_dir, identity.sid_text, writable=False)
+            # The host has copied the sole accepted author output. Delete the author tree
+            # without following any reparse points; its ACL is never changed after authoring.
+            _safe_remove_tree(author_folder)
+            grant_run_access(stage_root.resolve("work/inspection"), identity.sid_text, writable=True)
+            inspection_environment = self._sandbox_environment(
+                stage_root=stage_root, cache_path=cache_path, phase="inspection",
+            )
+            phase = "inspection_run"
+            report["failure_phase"] = phase
+            inspect_stdout_path = stage_root.resolve("work/hostlogs/inspection.stdout.log")
+            inspect_stderr_path = stage_root.resolve("work/hostlogs/inspection.stderr.log")
+            inspect_argv = self._blender_command(
+                stage_root.resolve("input/location_inspector.py"),
+                stage_root.resolve("input/inspection_payload.json"),
+            )
+            exit_inspect = self._run_phase(
+                inspect_argv, stage_root.resolve("work/inspection"), inspection_environment,
+                inspect_stdout_path, inspect_stderr_path, identity, queue, job, cancel, deadline,
+            )
+            inspect_stdout, inspect_stderr = _read_tail(inspect_stdout_path), _read_tail(inspect_stderr_path)
+            inspector_report = self._read_inspection_report(stage_root, job)
+            if inspector_report:
+                report = inspector_report
+            report["author_folder_reparse_policy"] = _AUTHOR_REPARSE_POLICY
+            report.setdefault("author_folder_reparse_found", False)
+            report.setdefault("author_folder_reparse_rejected", False)
+            report["worker_report_available"] = bool(inspector_report)
+            report["author_exit_code"] = exit_author
+            report["inspection_exit_code"] = exit_inspect
+            report["failure_phase"] = report.get("failure_phase") or phase
+            if self._cancelled(cancel):
+                raise self._error(JobErrorKind.CANCELLED, "Location build cancelled after trusted inspection", job)
+
+            report_rel = f"{run_rel}/report.json"
+            log_rel = f"{run_rel}/build.log"
+            error_kind: JobErrorKind | None = None
+            error_message = None
+            previews_to_copy: list[tuple[str, str, dict[str, Any]]] = []
+            reported_previews = report.get("previews") if isinstance(report.get("previews"), list) else []
+            by_staged_path = {
+                item.get("path"): item for item in reported_previews if isinstance(item, dict)
+            }
+            for index, staged_path in enumerate(staged_preview_paths, start=1):
+                staged_relative = f"work/inspection/previews/view_{index:02d}.png"
+                try:
+                    staged_file = _project_path_no_reparse(stage_root, staged_relative)
+                    staged_info = staged_file.lstat()
+                except (OSError, ValueError):
+                    continue
+                if not stat.S_ISREG(staged_info.st_mode) or staged_info.st_nlink != 1:
+                    continue
+                _validate_preview_png(staged_file, job)
+                output_relative = f"{run_rel}/previews/view_{index:02d}.png"
+                metadata = by_staged_path.get(staged_path, {})
+                metadata.update({"path": output_relative, "sha256": _sha256(staged_file)})
+                previews_to_copy.append((staged_relative, output_relative, metadata))
+            try:
+                flat_plan_file = _project_path_no_reparse(stage_root, "work/inspection/previews/plan_flatlit.png")
+                flat_plan_info = flat_plan_file.lstat()
+            except (OSError, ValueError):
+                flat_plan_info = None
+                flat_plan_file = None
+            if flat_plan_file is not None and stat.S_ISREG(flat_plan_info.st_mode) and flat_plan_info.st_nlink == 1:
+                _validate_preview_png(flat_plan_file, job)
+                flat_relative = f"{run_rel}/previews/plan_flatlit.png"
+                metadata = next((item for item in reported_previews if isinstance(item, dict) and item.get("name") == "plan_flatlit"), {})
+                metadata.update({"path": flat_relative, "sha256": _sha256(flat_plan_file)})
+                previews_to_copy.append(("work/inspection/previews/plan_flatlit.png", flat_relative, metadata))
+
+            inspect_success = bool(
+                exit_inspect == 0
+                and report.get("success") is True
+                and report.get("opened_structure") is True
+                and report.get("author_folder_reparse_found") is False
+            )
+            staged_blend = inspection_blend
+            blend_hash: str | None = None
+            if inspect_success:
+                blend_info = staged_blend.lstat()
+                if _is_reparse_point(staged_blend) or not stat.S_ISREG(blend_info.st_mode) or blend_info.st_nlink != 1:
+                    raise self._error(JobErrorKind.CORRUPT_ARTIFACT, "inspected structure.blend is no longer a regular file", job)
+                blend_hash = _sha256(staged_blend)
+                inspector_hash = report.get("structure_blend_sha256")
+                if inspector_hash != blend_hash:
+                    raise self._error(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        "trusted inspection report hash does not match the authored structure.blend",
+                        job,
+                    )
+            success = bool(inspect_success and len(previews_to_copy) == view_count + 1 and blend_hash)
+            if not inspect_success:
+                error_kind = (
+                    JobErrorKind.INTERNAL
+                    if report.get("rejections") or exit_inspect != 0
+                    else JobErrorKind.CORRUPT_ARTIFACT
+                )
+                error_message = str(report.get("error") or "trusted Location inspection did not accept the structure")
+            elif not success:
+                error_kind = JobErrorKind.CORRUPT_ARTIFACT
+                error_message = "trusted Location inspection did not produce every complete preview image"
+
+            for staged_relative, output_relative, _metadata in previews_to_copy:
+                _copy_contained(stage_root, staged_relative, self.root, output_relative)
+                preview_paths.append(output_relative)
+            if success:
+                _copy_contained(stage_root, "work/inspection_input/structure.blend", self.root, expected_blend_path)
+
+            stdout_tail = _bounded(_combined_logs(author_stdout, inspect_stdout), _LOG_TAIL_BYTES)
+            stderr_tail = _bounded(_combined_logs(author_stderr, inspect_stderr), _LOG_TAIL_BYTES)
+            report.update({
+                "success": success,
+                "failure_kind": error_kind.value if error_kind else None,
+                "error": error_message or report.get("error"),
+                "exit_code": exit_inspect,
+                "author_exit_code": exit_author,
+                "inspection_exit_code": exit_inspect,
+                "location_id": request.location_id,
+                "location_version": request.location_version,
+                "run_id": request.run_id,
+                "script_sha256": script_hash,
+                "input_hashes": input_hashes,
+                "structure_blend_path": expected_blend_path if success else None,
+                "structure_blend_sha256": blend_hash if success else None,
+                "stdout_tail": stdout_tail,
+                "stderr_tail": stderr_tail,
+                "author_stdout_tail": author_stdout,
+                "author_stderr_tail": author_stderr,
+                "inspection_stdout_tail": inspect_stdout,
+                "inspection_stderr_tail": inspect_stderr,
+                "traceback": report.get("traceback"),
+                "previews": [item[2] for item in previews_to_copy],
+                "current_at_completion": self._current_location_version(request.location_id) == request.location_version,
+                "seed": author_payload["seed"],
+            })
+            report["failure_phase"] = None if success else report.get("failure_phase") or phase
+            if not success:
+                report = _bounded_location_report(report)
+            self.root.write_text(report_rel, json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n")
+            self.root.write_text(log_rel, _combined_log(author_stdout, author_stderr, inspect_stdout, inspect_stderr))
+            result = LocationBuildResult(
+                success=success,
+                location_id=request.location_id,
+                location_version=request.location_version,
+                run_id=request.run_id,
+                script_sha256=script_hash,
+                input_hashes=input_hashes,
+                blend_path=expected_blend_path if success else "",
+                report_path=report_rel,
+                preview_paths=tuple(preview_paths),
+                log_path=log_rel,
+                exit_code=exit_inspect,
+                stdout_tail=stdout_tail,
+                stderr_tail=stderr_tail,
+                traceback=report.get("traceback"),
+                report=report,
+                error_kind=error_kind.value if error_kind else None,
+                error_message=error_message,
+                staging_relative=stage_rel,
+            )
+            if success:
+                job.progress = 1.0
+            return result
+        except JobError as exc:
+            if report_directory_owned and script_hash is not None:
+                result = self._persist_exception_report(
+                    exc, request, job, stage_root, report, report_rel, log_rel,
+                    script_hash, input_hashes, phase,
+                    author_stdout, author_stderr, inspect_stdout, inspect_stderr,
+                    preview_paths, stage_rel,
+                )
+                setattr(exc, "location_build_result", result)
+            raise
+        except RecordNotFound as exc:
+            mapped = self._error(JobErrorKind.INVALID_MANIFEST, str(exc), job, cause=exc)
+            if report_directory_owned and script_hash is not None:
+                result = self._persist_exception_report(
+                    mapped, request, job, stage_root, report, report_rel, log_rel,
+                    script_hash, input_hashes, phase,
+                    author_stdout, author_stderr, inspect_stdout, inspect_stderr,
+                    preview_paths, stage_rel,
+                )
+                setattr(mapped, "location_build_result", result)
+            raise mapped from exc
+        except OSError as exc:
+            kind = JobErrorKind.DISK_EXHAUSTED if getattr(exc, "errno", None) == 28 else JobErrorKind.WORKER_UNREACHABLE
+            mapped = self._error(kind, f"Location build adapter I/O failed: {exc}", job, cause=exc)
+            if report_directory_owned and script_hash is not None:
+                result = self._persist_exception_report(
+                    mapped, request, job, stage_root, report, report_rel, log_rel,
+                    script_hash, input_hashes, phase,
+                    author_stdout, author_stderr, inspect_stdout, inspect_stderr,
+                    preview_paths, stage_rel,
+                )
+                setattr(mapped, "location_build_result", result)
+            raise mapped from exc
+        except Exception as exc:
+            mapped = JobError.from_exception(exc, job_id=job.job_id, run_id=job.run_id)
+            if report_directory_owned and script_hash is not None:
+                result = self._persist_exception_report(
+                    mapped, request, job, stage_root, report, report_rel, log_rel,
+                    script_hash, input_hashes, phase,
+                    author_stdout, author_stderr, inspect_stdout, inspect_stderr,
+                    preview_paths, stage_rel,
+                )
+                setattr(mapped, "location_build_result", result)
+            raise mapped from exc
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    self._control.terminate()
+                process.close()
+            if attempt is not None:
+                attempt.finished.set()
+            if identity is not None:
+                identity.close()
+            self._run_lock.release()
+
+    def _run_phase(
+        self,
+        argv: list[str],
+        cwd: Path,
+        environment: dict[str, str],
+        stdout_path: Path,
+        stderr_path: Path,
+        identity: AppContainerIdentity,
+        queue: JobQueue,
+        job: Job,
+        cancel: Callable[[], bool] | None,
+        deadline: float,
+    ) -> int:
+        attempt = self._control.begin()
+        process: AppContainerProcess | None = None
+        try:
+            try:
+                process = self._control.launch(
+                    attempt,
+                    lambda: launch_appcontainer_process(
+                        argv,
+                        profile_sid=identity.sid_handle,
+                        cwd=cwd,
+                        environment=environment,
+                        stdout_path=stdout_path,
+                        stderr_path=stderr_path,
+                    ),
+                    lease_owned=lambda: bool(queue.lease._owned),
+                    cancelled=lambda: self._cancelled(cancel),
+                )
+            except JobError:
+                raise
+            except Exception as exc:
+                raise self._error(
+                    JobErrorKind.WORKER_UNREACHABLE,
+                    f"AppContainer Blender process launch failed: {exc}", job, cause=exc,
+                ) from exc
+            while process.poll() is None:
+                if self._cancelled(cancel) or attempt.stopped:
+                    self._control.terminate()
+                    raise self._error(JobErrorKind.CANCELLED, "Location build cancelled", job)
+                if not queue.lease._owned:
+                    self._control.terminate()
+                    raise self._error(JobErrorKind.CANCELLED, "GPU lease was lost during Location build", job)
+                if time.monotonic() >= deadline:
+                    self._control.terminate()
+                    raise self._error(
+                        JobErrorKind.BUDGET_EXCEEDED,
+                        f"Location build exceeded the {self.settings.location_sandbox.wall_clock_seconds:g} second wall-clock limit",
+                        job,
+                    )
+                time.sleep(0.1)
+            return process.wait()
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    self._control.terminate()
+                process.close()
+            attempt.finished.set()
+
+    def _persist_exception_report(
+        self,
+        error: JobError,
+        request: LocationBuildRequest,
+        job: Job,
+        stage_root: ProjectRoot | None,
+        prior_report: dict[str, Any],
+        report_rel: str,
+        log_rel: str,
+        script_hash: str,
+        input_hashes: dict[str, str],
+        phase: str,
+        author_stdout: str,
+        author_stderr: str,
+        inspect_stdout: str,
+        inspect_stderr: str,
+        preview_paths: list[str],
+        staging_relative: str | None,
+    ) -> LocationBuildResult:
+        tails = {
+            "author_stdout_tail": author_stdout or (
+                _read_tail(stage_root.resolve("work/hostlogs/author.stdout.log")) if stage_root else ""
+            ),
+            "author_stderr_tail": author_stderr or (
+                _read_tail(stage_root.resolve("work/hostlogs/author.stderr.log")) if stage_root else ""
+            ),
+            "inspection_stdout_tail": inspect_stdout or (
+                _read_tail(stage_root.resolve("work/hostlogs/inspection.stdout.log")) if stage_root else ""
+            ),
+            "inspection_stderr_tail": inspect_stderr or (
+                _read_tail(stage_root.resolve("work/hostlogs/inspection.stderr.log")) if stage_root else ""
+            ),
+        }
+        stdout_tail = _bounded(_combined_logs(tails["author_stdout_tail"], tails["inspection_stdout_tail"]), _LOG_TAIL_BYTES)
+        stderr_tail = _bounded(_combined_logs(tails["author_stderr_tail"], tails["inspection_stderr_tail"]), _LOG_TAIL_BYTES)
+        report = dict(prior_report)
+        report.update({
+            "success": False,
+            "failure_phase": phase,
+            "failure_kind": error.kind.value,
+            "error": _bounded(error.message, _TERMINAL_MESSAGE_LIMIT),
+            "exit_code": None,
+            "location_id": request.location_id,
+            "location_version": request.location_version,
+            "run_id": request.run_id,
+            "script_sha256": script_hash,
+            "input_hashes": input_hashes,
+            "structure_blend_path": None,
+            "structure_blend_sha256": None,
+            "stdout_tail": stdout_tail,
+            "stderr_tail": stderr_tail,
+            **tails,
+            "traceback": report.get("traceback") or "".join(traceback.format_exception(error))[-16384:] or None,
+            "terminal_error_kind": error.kind.value,
+            "terminal_error_message": _bounded(error.message, _TERMINAL_MESSAGE_LIMIT),
+        })
+        report = _bounded_location_report(report)
+        self.root.make_dir(f"generations/{request.run_id}")
+        log_text = _combined_log(
+            tails["author_stdout_tail"], tails["author_stderr_tail"],
+            tails["inspection_stdout_tail"], tails["inspection_stderr_tail"],
+        )
+        self.root.write_text(report_rel, json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n")
+        self.root.write_text(log_rel, log_text)
+        return LocationBuildResult(
+            success=False,
+            location_id=request.location_id,
+            location_version=request.location_version,
+            run_id=request.run_id,
+            script_sha256=script_hash,
+            input_hashes=dict(input_hashes),
+            blend_path="",
+            report_path=report_rel,
+            preview_paths=tuple(preview_paths),
+            log_path=log_rel,
+            exit_code=None,
+            stdout_tail=stdout_tail,
+            stderr_tail=stderr_tail,
+            traceback=report.get("traceback"),
+            report=report,
+            error_kind=error.kind.value,
+            error_message=error.message,
+            staging_relative=staging_relative,
+        )
+
+    def _blender_command(self, script_path: Path, payload_path: Path) -> list[str]:
+        return [
+            str(self.settings.binaries.blender_exe), "--background", "--factory-startup",
+            "--disable-autoexec", "--python-exit-code", "1", "--python", str(script_path),
+            "--", str(payload_path),
+        ]
+
+    def _load_location(self, request: LocationBuildRequest) -> Location:
+        try:
+            location = self.store.load(Location, request.location_id, version=request.location_version)
+        except RecordNotFound as exc:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location {request.location_id!r} version {request.location_version} does not exist",
+                cause=exc,
+            ) from exc
+        if location.location_id != request.location_id or location.version != request.location_version:
+            raise JobError(JobErrorKind.INVALID_MANIFEST, "Location identity does not match the build request")
+        return location
+
+    def _load_asset(self, asset_id: str, job: Job) -> Asset:
+        try:
+            asset = self.store.load(Asset, asset_id)
+        except RecordNotFound as exc:
+            raise self._error(JobErrorKind.INVALID_MANIFEST, f"Location structure references missing Asset {asset_id!r}", job, cause=exc) from exc
+        if asset.type not in {"model", "geometry", "mesh", "texture", "hdri"}:
+            raise self._error(JobErrorKind.INVALID_MANIFEST, f"Asset {asset_id!r} is not a permitted structure input", job)
+        if not asset.file_path or not asset.checksum:
+            raise self._error(JobErrorKind.INVALID_MANIFEST, f"structure Asset {asset_id!r} lacks a registered file and checksum", job)
+        return asset
+
+    def _current_location_version(self, location_id: str) -> int | None:
+        try:
+            return self.store.load(Location, location_id).version
+        except RecordNotFound:
+            return None
+
+    @staticmethod
+    def _asset_helper_source(paths: dict[str, str]) -> str:
+        return (
+            "# Shotwright supplies only the registered structure assets.\n"
+            f"_ASSET_PATHS = {paths!r}\n"
+            "def asset_path(asset_id):\n"
+            "    try:\n"
+            "        return _ASSET_PATHS[asset_id]\n"
+            "    except KeyError as exc:\n"
+            "        raise ValueError('asset is not declared in structure_asset_ids: %r' % (asset_id,)) from exc\n"
+        )
+
+    def _sandbox_environment(
+        self, *, stage_root: ProjectRoot, cache_path: Path, phase: str,
+    ) -> dict[str, str]:
+        source = os.environ
+        allowed = ("PATH", "SystemRoot", "WINDIR", "LOCALAPPDATA", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
+        environment = {key: source[key] for key in allowed if source.get(key)}
+        if phase not in {"author", "inspection"}:
+            raise ValueError(f"unknown Location sandbox phase {phase!r}")
+        resources = str(stage_root.resolve(f"work/{phase}"))
+        config = str(stage_root.resolve(f"work/{phase}/config"))
+        temp_dir = str(stage_root.resolve(f"work/{phase}/temp"))
+        environment.update({
+            "CUDA_CACHE_PATH": str(cache_path),
+            "BLENDER_USER_RESOURCES": resources,
+            "BLENDER_USER_CONFIG": config,
+            "BLENDER_USER_SCRIPTS": str(stage_root.resolve(f"work/{phase}/config/scripts")),
+            "BLENDER_USER_DATAFILES": str(stage_root.resolve(f"work/{phase}/config/datafiles")),
+            "BLENDER_USER_EXTENSIONS": str(stage_root.resolve(f"work/{phase}/config/extensions")),
+            "TEMP": temp_dir,
+            "TMP": temp_dir,
+            "TMPDIR": temp_dir,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        if environment.get("LOCALAPPDATA") != source.get("LOCALAPPDATA"):
+            raise JobError(JobErrorKind.WORKER_UNREACHABLE, "AppContainer must retain the real LOCALAPPDATA value")
+        return environment
+
+    def _read_inspection_report(self, stage_root: ProjectRoot, job: Job) -> dict[str, Any]:
+        relative = "work/inspection/report.json"
+        try:
+            path = _project_path_no_reparse(stage_root, relative)
+            info = path.lstat()
+        except (OSError, ValueError):
+            return {}
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return {}
+        if info.st_size > _TERMINAL_REPORT_LIMIT:
+            raise self._error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "trusted Location inspection report exceeds the 1 MiB receipt limit",
+                job,
+            )
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(report, dict) or report.get("schema_version") != 1:
+            raise self._error(JobErrorKind.CORRUPT_ARTIFACT, "trusted Location inspection report schema is invalid", job)
+        report["worker_report_available"] = True
+        return report
+
+    @staticmethod
+    def _cancelled(cancel: Callable[[], bool] | None) -> bool:
+        return bool(cancel and cancel())
+
+    @staticmethod
+    def _error(
+        kind: JobErrorKind,
+        message: str,
+        job: Job,
+        *,
+        cause: BaseException | None = None,
+    ) -> JobError:
+        return JobError(kind, message, job_id=job.job_id, run_id=job.run_id, cause=cause)
+
+
+def cleanup_location_staging_after_receipt(
+    root: ProjectRoot,
+    relative: str,
+    *,
+    job_id: str,
+    run_id: str,
+) -> None:
+    """Delete this job's contained staging tree after its GenerationRun is durable."""
+    if not isinstance(job_id, str) or not job_id or not isinstance(run_id, str) or not _SAFE_ID.fullmatch(run_id):
+        raise ValueError("Location staging cleanup requires a valid job and run identity")
+    with _location_staging_lock(root):
+        entries = _read_staging_journal(root)
+        matching = [entry for entry in entries if entry.get("stage_relative") == relative]
+        target = _staging_entry_path(root, relative)
+        if not matching:
+            if _is_reparse_point(target) or target.exists():
+                raise ValueError("Location staging tree exists without its matching journal entry")
+            return
+        if len(matching) != 1 or (
+            matching[0].get("job_id") != job_id
+            or matching[0].get("run_id") != run_id
+        ):
+            raise ValueError("Location staging journal identity does not match its terminal receipt")
+        try:
+            _safe_remove_tree(target)
+            _remove_staging_record(root, relative)
+        except OSError as exc:
+            raise JobError(
+                JobErrorKind.WORKER_UNREACHABLE,
+                f"could not safely remove Location staging directory {relative}: {exc}",
+                cause=exc,
+            ) from exc
+
+
+def _read_tail(path: Path) -> str:
+    try:
+        info = path.lstat()
+    except OSError:
+        return ""
+    if _is_reparse_point(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        stream.seek(max(0, size - _LOG_TAIL_BYTES))
+        return stream.read(_LOG_TAIL_BYTES).decode("utf-8", "replace")
+
+
+def _bounded(value: str, limit: int) -> str:
+    return value if len(value) <= limit else value[-limit:]
+
+
+def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
+    def clip(item: Any, depth: int = 0) -> Any:
+        if isinstance(item, str):
+            return item if len(item) <= 8192 else item[:4096] + "...[truncated]..." + item[-4096:]
+        if isinstance(item, list):
+            return [clip(row, depth + 1) for row in item[:200]]
+        if isinstance(item, dict):
+            return {str(key)[:128]: clip(row, depth + 1) for key, row in list(item.items())[:200]}
+        if depth > 12:
+            return "[truncated]"
+        if item is None or isinstance(item, (bool, int, float)):
+            return item
+        return str(item)[:1024]
+
+    report = clip(value)
+    encoded = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    if len(encoded.encode("utf-8")) <= _TERMINAL_REPORT_LIMIT:
+        return report
+    compact = {
+        key: report.get(key) for key in (
+            "schema_version", "success", "failure_phase", "failure_kind", "error",
+            "terminal_error_kind", "terminal_error_message", "location_id",
+            "location_version", "run_id", "script_sha256", "input_hashes",
+            "opened_structure", "structure_blend_sha256", "current_at_completion",
+        "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
+        "recovered_log_sections", "author_folder_reparse_policy",
+            "author_folder_reparse_found", "recovery_diagnostic_note",
+            "staging_cleanup_error", "staging_cleanup_attempts",
+        ) if key in report
+    }
+    for key in ("rejections", "objects", "lights", "materials", "previews"):
+        rows = report.get(key)
+        if isinstance(rows, list):
+            compact[key] = rows[:25]
+            compact[f"{key}_total"] = len(rows)
+    for key in (
+        "stdout_tail", "stderr_tail", "author_stdout_tail", "author_stderr_tail",
+        "inspection_stdout_tail", "inspection_stderr_tail", "traceback",
+    ):
+        text = report.get(key)
+        if isinstance(text, str):
+            compact[key] = _bounded(text, 4096)
+    compact["report_truncated"] = True
+    if len(json.dumps(compact, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")) > _TERMINAL_REPORT_LIMIT:
+        minimal = {
+            key: compact.get(key) for key in (
+                "schema_version", "success", "failure_phase", "failure_kind", "error",
+                "terminal_error_kind", "terminal_error_message", "location_id",
+                "location_version", "run_id", "script_sha256", "opened_structure",
+                "structure_blend_sha256", "current_at_completion",
+                "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
+                "recovered_log_sections", "author_folder_reparse_policy",
+                "author_folder_reparse_found", "recovery_diagnostic_note",
+                "staging_cleanup_error", "staging_cleanup_attempts",
+            ) if key in compact
+        }
+        minimal["input_hashes"] = dict(list(report.get("input_hashes", {}).items())[:32])
+        minimal["report_truncated"] = True
+        for key in ("rejections", "objects", "lights", "materials", "previews"):
+            rows = report.get(key)
+            if isinstance(rows, list):
+                summaries = []
+                for row in rows[:25]:
+                    if isinstance(row, dict):
+                        summaries.append({
+                            name: str(row[name])[:512]
+                            for name in ("kind", "name", "path", "scene", "node_tree", "node", "owner", "message")
+                            if name in row
+                        })
+                minimal[key] = summaries
+                minimal[f"{key}_total"] = len(rows)
+        for key in ("stdout_tail", "stderr_tail", "author_stderr_tail", "inspection_stderr_tail", "traceback"):
+            text = report.get(key)
+            if isinstance(text, str):
+                minimal[key] = _bounded(text, 2048)
+        compact = minimal
+    return compact
+
+
+def _combined_logs(*parts: str) -> str:
+    return "\n".join(part for part in parts if part)
+
+
+def _combined_log(author_stdout: str, author_stderr: str, inspect_stdout: str, inspect_stderr: str) -> str:
+    sections = (
+        ("author stdout", author_stdout), ("author stderr", author_stderr),
+        ("inspection stdout", inspect_stdout), ("inspection stderr", inspect_stderr),
+    )
+    return "".join(f"=== {label} ===\n{content}{'' if content.endswith(chr(10)) else chr(10)}" for label, content in sections)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _validate_preview_png(path: Path, job: Job) -> None:
+    try:
+        from PIL import Image, ImageFile
+
+        prior_truncated_setting = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        try:
+            with Image.open(path) as image:
+                if image.format != "PNG" or image.size != (640, 360):
+                    raise ValueError(f"preview is {image.format} {image.width}x{image.height}, expected PNG 640x360")
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+                if image.format != "PNG" or image.size != (640, 360):
+                    raise ValueError("preview changed or was incomplete during full decode")
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = prior_truncated_setting
+    except Exception as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location preview {path.name!r} is not a completely decodable 640x360 PNG: {exc}",
+            job_id=job.job_id, run_id=job.run_id, cause=exc,
+        ) from exc
+
+
+def _copy_contained(source_root: ProjectRoot, source_relative: str, destination_root: ProjectRoot, destination_relative: str) -> None:
+    source_path = _project_path_no_reparse(source_root, source_relative)
+    info = source_path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"Location output is not a regular single-link file: {source_relative}")
+    with source_path.open("rb") as source:
+        destination_root.write_stream(destination_relative, source)

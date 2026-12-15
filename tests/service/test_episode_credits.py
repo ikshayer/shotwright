@@ -12,14 +12,13 @@ from orchestrator.adapters.blender.scene import (
     AssetBinding,
     ObjectSpec,
     RenderRequest,
-    synthetic_interior,
+    build_scene_plan,
 )
 from orchestrator.domain.entities import (
     Asset,
     CameraProfile,
     Episode,
     EpisodeOutput,
-    Job,
     Project,
     Shot,
     ShotOutput,
@@ -28,8 +27,8 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.settings import parse_settings
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import primitive_scene, structure_binding
 
 
 def _store():
@@ -58,11 +57,10 @@ def _register(store, asset_id, *, license_name, provider, attribution, flag=Fals
 
 def _make_built_scene(store):
     """Persist an actual scene plan and exact-version SCENE receipt; no fake registry."""
-    from orchestrator.adapters.blender.runner import BlenderAdapter
     root = store._root
     shot = store.load(Shot, "shot1", episode_id="ep1")
     assets = [store.load(Asset, key) for key in ("used-by", "used-cc0")]
-    base = synthetic_interior()
+    base = primitive_scene()
     objects = list(base.objects)
     bindings = {}
     for index, asset in enumerate(assets):
@@ -73,16 +71,16 @@ def _make_built_scene(store):
     request = RenderRequest(shot_id=shot.shot_id, shot_version=shot.version, run_id="credit-scene",
                             degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
                             camera_profile=CameraProfile(camera_id="cam1", profile_name="Credit camera"),
-                            scene=scene, asset_bindings=bindings)
-    settings = parse_settings({"project_root": str(root.path)})
-    result = BlenderAdapter(root, settings).assemble_scene(request, Job(
-        job_id="credit-scene-job", type="build_scene", shot_id=shot.shot_id,
-        episode_id=shot.episode_id, run_id=request.run_id,
-    ))
-    artifact = root.read_bytes(result.scene_path)
+                            scene=scene, asset_bindings=bindings,
+                            location_structure=structure_binding())
+    # build_scene itself now runs Blender; credits only read the persisted plan.
+    scene_path = f"scenes/{shot.shot_id}/v{shot.version:04d}/{request.run_id}/scene.json"
+    artifact = json.dumps({"schema_version": 2, "plan": build_scene_plan(request)},
+                          sort_keys=True).encode("utf-8")
+    root.write_bytes(scene_path, artifact)
     store.append_shot_output(ShotOutput(
         output_id="credit-scene-receipt", episode_id=shot.episode_id, shot_id=shot.shot_id,
-        record_version=shot.version, kind=ShotOutputKind.SCENE, relative_path=result.scene_path,
+        record_version=shot.version, kind=ShotOutputKind.SCENE, relative_path=scene_path,
         content_sha256=hashlib.sha256(artifact).hexdigest(),
     ), expected_version=0)
 

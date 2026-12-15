@@ -294,16 +294,14 @@ def placement_binding_key(asset_id: str, object_name: str) -> str:
     return f"{asset_id}::placement::{object_name}"
 
 
-class SharedLocation(_FrozenModel):
-    """The versioned room and camera rig this shot can reuse within an Episode."""
+class LocationStructureBinding(_FrozenModel):
+    """Hash-verified structure output for one exact Location build version."""
 
-    episode_id: str = Field(min_length=1)
+    blend_path: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     location_id: str = Field(min_length=1)
     location_version: int = Field(ge=1)
-    camera_id: str = Field(min_length=1)
-    object_names: tuple[str, ...]
-    light_names: tuple[str, ...]
-    material_names: tuple[str, ...]
+    build_run_id: str = Field(min_length=1)
 
 
 class RenderRequest(_FrozenModel):
@@ -317,7 +315,10 @@ class RenderRequest(_FrozenModel):
     master_resolution: tuple[StrictInt, StrictInt] = (1280, 960)
     camera_profile: CameraProfile
     scene: SceneSpec
-    shared_location: SharedLocation | None = None
+    location_structure: LocationStructureBinding | None = None
+    location_material_overrides: dict[str, PBRTextureSet] = Field(default_factory=dict)
+    scene_blend_path: str | None = None
+    scene_blend_sha256: str | None = None
     asset_bindings: dict[str, AssetBinding] = Field(default_factory=dict)
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None
@@ -406,6 +407,12 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError(
             "handheld camera keyframes are profile-derived; caller-supplied camera keyframes are unsupported"
         )
+    if request.location_structure is None:
+        raise ValueError("Location has no successful structure build for its current version; run build_location first")
+    if (request.scene_blend_path is None) != (request.scene_blend_sha256 is None):
+        raise ValueError("scene_blend_path and scene_blend_sha256 must be supplied together")
+    if request.scene_blend_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", request.scene_blend_sha256):
+        raise ValueError("scene_blend_sha256 must be a lowercase SHA-256 digest")
     width, height = (640, 480) if request.mode == "preview" else request.master_resolution
     camera = _rebuild_camera_fields(profile)
     if (
@@ -438,7 +445,32 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         "gpu_device": request.gpu_device,
         "scene": scene_data,
         "camera": camera,
+        "location_structure": request.location_structure.model_dump(mode="json"),
     }
+    location_overrides: dict[str, object] = {}
+    for material_name, texture_set in sorted(request.location_material_overrides.items()):
+        textures = texture_set.model_dump(mode="json")
+        bindings = {}
+        for role, asset_id in textures["maps"].items():
+            binding = request.asset_bindings.get(asset_id)
+            if binding is None or binding.asset_id != asset_id:
+                raise ValueError(
+                    f"Location material override {material_name!r} map {role!r} "
+                    f"references unregistered asset {asset_id!r}"
+                )
+            bindings[role] = {
+                "asset_id": asset_id,
+                "asset_checksum": binding.checksum,
+                "asset_file_path": binding.file_path,
+            }
+        textures["bindings"] = bindings
+        location_overrides[material_name] = textures
+    plan["location_material_overrides"] = location_overrides
+    if request.scene_blend_path is not None:
+        plan["scene_blend"] = {
+            "path": request.scene_blend_path,
+            "sha256": request.scene_blend_sha256,
+        }
     if request.anomaly is not None:
         assert request.event_sec is not None
         if not request.anomaly_precomposed:
@@ -453,7 +485,11 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         plan["event_sec"] = request.event_sec
         plan["anomaly"] = request.anomaly.model_dump(mode="json")
 
-    referenced_bindings: set[str] = set()
+    referenced_bindings: set[str] = {
+        asset_id
+        for textures in location_overrides.values()
+        for asset_id in textures["maps"].values()
+    }
     for item in scene_data["objects"]:
         asset_id = item.get("asset_id")
         if asset_id is None:
@@ -519,11 +555,10 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
 
 
 def validate_camera_placement(request: RenderRequest) -> None:
-    """Reject a lens embedded in scene geometry or a view with no visible volume.
+    """Check analytic envelopes for placed assets at every camera pose.
 
-    Primitive bounds are evaluated in their object-local coordinates. The room
-    shell is an inward-facing enclosure, so it is a valid visible surface but
-    does not count as solid geometry surrounding the camera.
+    Script-built structure clearance and visibility are checked against evaluated
+    Blender geometry. ObjectSpec bounds cannot stand in for arbitrary structure meshes.
     """
     camera = _rebuild_camera_fields(request.camera_profile)
     position = camera["camera_position"] or request.scene.camera_location
@@ -564,11 +599,12 @@ def _validate_camera_pose(
     forward = basis[0]
     nearest_name: str | None = None
     nearest_distance: float | None = None
-    visible_objects: list[str] = []
 
     for obj in scene.objects:
+        if obj.asset_id is None:
+            continue
         local_position = _world_to_object_local(camera_position, obj)
-        if obj.name.casefold() != "roomshell" and _point_inside_object(local_position, obj):
+        if _point_inside_object(local_position, obj):
             interval = _ray_object_interval(
                 local_position,
                 _world_direction_to_object_local(forward, obj),
@@ -593,47 +629,10 @@ def _validate_camera_pose(
                 nearest_name = obj.name
                 nearest_distance = surface_distance
 
-        surface_points = _object_world_surface_samples(obj)
-        projected = [
-            _project_camera_point(
-                point,
-                camera_position=camera_position,
-                basis=basis,
-                lens_mm=lens_mm,
-                image_width=image_width,
-                image_height=image_height,
-            )
-            for point in surface_points
-        ]
-        in_frame = [
-            point for point in projected
-            if point is not None
-            and 0 <= point[0] <= image_width
-            and 0 <= point[1] <= image_height
-        ]
-        if len(in_frame) < 3:
-            continue
-        left = min(point[0] for point in in_frame)
-        right = max(point[0] for point in in_frame)
-        top = min(point[1] for point in in_frame)
-        bottom = max(point[1] for point in in_frame)
-        if right - left > 1.0 and bottom - top > 1.0:
-            visible_objects.append(obj.name)
-
     if nearest_distance is not None and nearest_distance <= _PLACEMENT_EPSILON_M:
         raise ValueError(
             f"camera is touching object {nearest_name!r}; nearest surface along the "
             f"view vector is {nearest_distance:.6f} m away"
-        )
-    if not visible_objects:
-        nearest = (
-            f"{nearest_name!r} at {nearest_distance:.3f} m"
-            if nearest_name is not None and nearest_distance is not None
-            else "no scene surface"
-        )
-        raise ValueError(
-            "camera view has no non-degenerate visible object volume; nearest surface "
-            f"along the view vector is {nearest}"
         )
 
 
@@ -1144,8 +1143,6 @@ def _apply_anomaly(
             width=width,
             height=height,
         )
-        if isinstance(anomaly, PartialOcclusion):
-            _find_named_item(scene_data["objects"], anomaly.occluder, "occluder")
         if isinstance(anomaly, LinearWalkPath):
             visibility = _visibility_window(event_frame, frame_end, hide_at_end=False)
         else:
@@ -1163,39 +1160,17 @@ def _apply_anomaly(
         return
 
     if isinstance(anomaly, LightFlicker):
-        target = _find_named_item(scene_data["lights"], anomaly.light_name, "light")
-        base_energy = float(target["energy"])
-        if base_energy <= 0:
-            raise ValueError(f"light_flicker target {anomaly.light_name!r} has zero energy")
-        target["energy_keyframes"] = (
-            _flicker_keyframes(
-                base_energy=base_energy,
-                fraction=anomaly.flicker_fraction,
-                frequency_hz=anomaly.frequency_hz,
-                start_frame=event_frame,
-                end_frame=end_frame,
-            )
-            if frame_end > 1
-            else []
-        )
+        # A practical light may be authored inside the Blender structure, so its
+        # name and energy are checked against the opened .blend in the worker.
         return
 
     if isinstance(anomaly, DoorOrObjectMovement):
-        target = _find_named_item(scene_data["objects"], anomaly.target_object, "object")
-        keys = (
-            _path_keyframes(
-                anomaly.path, event_frame, end_frame, z_offset=0.0, label="door_or_object_movement"
-            )
-            if frame_end > 1
-            else [{"frame": 1, "location": list(anomaly.path[0])}]
-        )
-        _merge_keyframes(target, "keyframes", keys, anomaly.target_object)
+        # Structure objects are not present in SceneSpec; the worker validates and
+        # animates this target after loading the bound Location build.
         return
 
     if isinstance(anomaly, ObjectAppearingDisappearing):
-        target = _find_named_item(scene_data["objects"], anomaly.target_object, "object")
-        keys = _visibility_window(event_frame, end_frame, hide_at_end=True)
-        _merge_keyframes(target, "visibility_keyframes", keys, anomaly.target_object)
+        # The named target can be a structure object, so resolve it in Blender.
         return
 
     raise TypeError(f"unsupported anomaly type {type(anomaly).__name__}")
@@ -1620,395 +1595,3 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     if position is not None and any(not math.isfinite(v) for v in position):
         raise ValueError("camera_position must contain only finite coordinates")
     return result
-
-
-def synthetic_interior() -> SceneSpec:
-    """Measured spike-02 fixture, with the documented unit-cube half-size correction.
-
-    The spike scaled a size=1 cube by (W/2,D/2,H/2), yielding a room half the
-    stated 6x4x2.7m dimensions. Here explicit dimensions are full extents.
-    """
-    import random
-
-    rng = random.Random(1977)
-    mats = (
-        MaterialSpec(name="Plaster", color=(0.52, 0.5, 0.47, 1), roughness=0.78),
-        MaterialSpec(name="Lino", color=(0.3, 0.29, 0.28, 1), roughness=0.42),
-        MaterialSpec(name="Clutter", color=(0.36, 0.33, 0.3, 1), roughness=0.65),
-    )
-    objs: list[ObjectSpec] = [
-        ObjectSpec(name="RoomShell", kind="box", location=(0, 0, 1.35), dimensions=(6, 4, 2.7), material="Plaster"),
-        ObjectSpec(name="Floor", kind="box", location=(0, 0, -0.025), dimensions=(6, 4, 0.05), material="Lino"),
-    ]
-    cam = (-2.75, -1.75, 2.52)
-    count = 0
-    tries = 0
-    while count < 22 and tries < 400:
-        tries += 1
-        kind_idx = count % 3
-        x, y = rng.uniform(-2.5, 2.5), rng.uniform(-1.5, 1.5)
-        if math.dist((x, y, 0.5), cam) < 1.6:
-            continue
-        if kind_idx == 0:
-            side = rng.uniform(0.25, 0.7)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="box", location=(x, y, 0.3),
-                              dimensions=(side, side, side), material="Clutter")
-        elif kind_idx == 1:
-            radius, depth = rng.uniform(0.1, 0.25), rng.uniform(0.4, 1.1)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="cylinder", location=(x, y, 0.45),
-                              dimensions=(radius * 2, radius * 2, depth), material="Clutter")
-        else:
-            side = rng.uniform(0.4, 1.0)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="box", location=(x, y, 0.5),
-                              dimensions=(side, side, side), material="Clutter")
-        objs.append(item)
-        count += 1
-    if count != 22:
-        raise ValueError("could not place all 22 seeded props with camera clearance")
-    lights = (
-        LightSpec(name="Panel0", location=(-1.6, 0.1, 2.62), energy=120, color=(1, 0.86, 0.68), size=1.1),
-        LightSpec(name="Panel1", location=(1.7, 0.1, 2.62), energy=120, color=(0.80, 0.88, 1), size=1.1),
-        LightSpec(name="PanelFar", location=(0.2, 1.1, 2.62), energy=110, color=(1, 0.9, 0.75), size=1.1),
-    )
-    return SceneSpec(materials=mats, objects=tuple(objs), lights=lights,
-                     camera_location=cam, camera_target=(0.3, 0.2, 1.15))
-
-
-def american_living_room(*, look: Literal["bright", "low_key"] = "bright") -> SceneSpec:
-    """Deterministic 5.4 x 4.2 m American timber-house living room."""
-    if look not in ("bright", "low_key"):
-        raise ValueError(f"unsupported living-room look {look!r}")
-    low_key = look == "low_key"
-    mats = (
-        MaterialSpec(
-            name="Warm drywall",
-            color=(0.70, 0.65, 0.57, 1),
-            roughness=0.88,
-            surface="plaster",
-            variation=0.06,
-            bump_strength=0.012,
-        ),
-        MaterialSpec(
-            name="Ceiling paint",
-            color=(0.77, 0.74, 0.67, 1),
-            roughness=0.9,
-            surface="plaster",
-            variation=0.03,
-            bump_strength=0.008,
-        ),
-        MaterialSpec(
-            name="Oak planks",
-            color=(0.30, 0.16, 0.075, 1),
-            roughness=0.4,
-            surface="wood",
-            texture_scale=(0.15, 7.0, 0.4),
-            variation=0.13,
-            bump_strength=0.025,
-        ),
-        MaterialSpec(name="Oak plank variation", color=(0.34, 0.19, 0.09, 1), roughness=0.42, surface="wood", texture_scale=(0.15, 7.0, 0.4), variation=0.1, bump_strength=0.02),
-        MaterialSpec(
-            name="Honey oak",
-            color=(0.34, 0.20, 0.10, 1),
-            roughness=0.43,
-            surface="wood",
-            texture_scale=(0.25, 5.0, 0.5),
-            variation=0.1,
-            bump_strength=0.02,
-        ),
-        MaterialSpec(
-            name="White trim",
-            color=(0.83, 0.80, 0.73, 1),
-            roughness=0.68,
-            surface="plaster",
-            variation=0.02,
-        ),
-        MaterialSpec(
-            name="Sofa fabric",
-            color=(0.12, 0.12, 0.12, 1) if low_key else (0.31, 0.32, 0.29, 1),
-            roughness=0.93,
-            surface="fabric",
-            texture_scale=(55, 55, 55),
-            variation=0.06,
-            bump_strength=0.07,
-        ),
-        MaterialSpec(
-            name="Pillow fabric",
-            color=(0.47, 0.39, 0.30, 1),
-            roughness=0.94,
-            surface="fabric",
-            texture_scale=(55, 55, 55),
-            variation=0.08,
-            bump_strength=0.07,
-        ),
-        MaterialSpec(
-            name="Rug weave",
-            color=(0.28, 0.18, 0.14, 1),
-            roughness=0.97,
-            surface="rug",
-            texture_scale=(24, 24, 24),
-            variation=0.12,
-            bump_strength=0.09,
-        ),
-        MaterialSpec(
-            name="Walnut",
-            color=(0.095, 0.056, 0.032, 1),
-            roughness=0.34,
-            surface="wood",
-            variation=0.08,
-            bump_strength=0.015,
-        ),
-        MaterialSpec(
-            name="Lamp shade",
-            color=(0.065, 0.055, 0.045, 1) if low_key else (1.0, 0.92, 0.8, 1),
-            roughness=0.86 if low_key else 0.8,
-            emission_strength=0.0 if low_key else 0.65,
-        ),
-        # Low key makes the window itself the second source rather than placing a lamp
-        # behind it: the rear wall is solid and the glass is opaque, so an exterior light
-        # is simply occluded -- the same trap that rendered spike 09's first iteration
-        # black. Reference 134126's window glows behind its blinds, so an emissive pane
-        # is also the faithful model.
-        MaterialSpec(
-            name="Window glass",
-            color=(0.46, 0.52, 0.68, 1) if low_key else (0.35, 0.6, 0.82, 1),
-            roughness=1.0 if low_key else 0.2,
-            emission_strength=0.28 if low_key else 0.0,
-        ),
-        MaterialSpec(name="TV screen", color=(0.008, 0.009, 0.012, 1), roughness=0.22),
-        MaterialSpec(name="Ceramic", color=(0.42, 0.38, 0.32, 1), roughness=0.3),
-    )
-    if low_key:
-        mats += (
-            MaterialSpec(name="Lamp bulb", color=(1.0, 0.92, 0.8, 1), roughness=0.25, emission_strength=4.0),
-            MaterialSpec(name="Dark wood panel", color=(0.16, 0.14, 0.12, 1), roughness=0.82, surface="wood_panel", panel_width=0.18, seam_width=0.003, texture_scale=(10.0, 10.0, 0.3), variation=0.12, bump_strength=0.025),
-            MaterialSpec(name="Silhouette", color=(0.002, 0.002, 0.002, 1), roughness=1.0),
-        )
-    o = []
-    names = {}
-
-    def unique(n):
-        names[n] = names.get(n, 0) + 1
-        return n if names[n] == 1 else f"{n} {names[n]:02d}"
-
-    def b(n, location, d, m, v=0, r=(0, 0, 0)):
-        o.append(
-            ObjectSpec(
-                name=unique(n),
-                kind="box",
-                location=location,
-                dimensions=d,
-                material=m,
-                bevel=v,
-                rotation=r,
-            )
-        )
-
-    def c(n, location, d, m):
-        o.append(ObjectSpec(name=unique(n), kind="cylinder", location=location, dimensions=d, material=m))
-
-    # Shell leaves a cased rear hall doorway and a framed window opening.
-    # Individual staggered oak boards, with small dark seams between runs.
-    for row in range(24):
-        y = -2.0125 + row * 0.175
-        offset = 0.0 if row % 2 == 0 else 0.9
-        for segment in range(-1, 4):
-            start = -2.7 + offset + segment * 1.8
-            end = start + 1.795
-            left, right = max(-2.7, start), min(2.7, end)
-            if right > left:
-                plank_material = "Oak plank variation" if (row + segment) % 4 == 0 else "Oak planks"
-                b("Floor plank", ((left + right) / 2, y, -0.024), (right - left, 0.1735, 0.048), plank_material, 0.001)
-    # Rear wall partitions leave exactly x=-1.62..0.08 for the window and
-    # x=0.20..1.12 for the hall opening.
-    b("Rear wall left", (-2.16, 2.07, 1.22), (1.08, 0.16, 2.44), "Warm drywall")
-    b("Rear wall between openings", (0.14, 2.07, 1.22), (0.12, 0.16, 2.44), "Warm drywall")
-    b("Rear wall right", (1.94, 2.07, 1.22), (1.52, 0.16, 2.44), "Warm drywall")
-    b("Wall below window", (-0.77, 2.07, 0.44), (1.70, 0.16, 0.88), "Warm drywall")
-    b("Wall above window", (-0.77, 2.07, 2.30), (1.70, 0.16, 0.28), "Warm drywall")
-    b("Hallway header", (0.66, 2.07, 2.18), (1.04, 0.16, 0.52), "Warm drywall")
-    b("Left wall", (-2.67, 0, 1.22), (0.16, 4.2, 2.44), "Warm drywall")
-    b("Right wall", (2.67, 0, 1.22), (0.16, 4.2, 2.44), "Warm drywall")
-    b("Ceiling", (0, 0, 2.43), (5.4, 4.2, 0.10), "Ceiling paint")
-    for x in (-2.57, 2.57):
-        b("Side baseboard", (x, 0, 0.075), (0.055, 4, 0.15), "White trim", 0.012)
-    for x, w in ((-2.16, 1.08), (-0.77, 1.70), (0.14, 0.12), (1.94, 1.52)):
-        b("Rear baseboard", (x, 1.975, 0.075), (w, 0.055, 0.15), "White trim", 0.012)
-    b("Window glass", (-0.77, 2, 1.48), (1.52, 0.025, 1.12), "Window glass")
-    for x in (-1.57, 0.03):
-        b("Window casing", (x, 1.91, 1.48), (0.09, 0.13, 1.30), "White trim", 0.015)
-    b("Window head casing", (-0.77, 1.91, 2.1), (1.69, 0.13, 0.1), "White trim", 0.015)
-    b("Window sill", (-0.77, 1.82, 0.89), (1.78, 0.28, 0.09), "Honey oak", 0.025)
-    b("Window muntin", (-0.77, 1.965, 1.48), (0.035, 0.04, 1.12), "White trim")
-    b("Window muntin", (-0.77, 1.965, 1.48), (1.52, 0.04, 0.035), "White trim")
-    for x in (-1.78, 0.24):
-        b("Curtain panel", (x, 1.82, 1.47), (0.34, 0.12, 1.34), "Pillow fabric", 0.06)
-        for pleat in range(4):
-            b("Curtain fold", (x - 0.12 + pleat * 0.08, 1.745, 1.47), (0.025, 0.035, 1.28), "Pillow fabric", 0.01)
-    o.append(ObjectSpec(name=unique("Curtain rod"), kind="cylinder", location=(-0.77, 1.78, 2.17), dimensions=(0.035, 0.035, 2.14), material="Walnut", rotation=(0, 1.5708, 0)))
-    for x in (0.17, 1.15):
-        b("Hall door casing", (x, 1.91, 1.04), (0.085, 0.13, 2.08), "White trim", 0.012)
-    b("Hall casing header", (0.66, 1.91, 2.11), (1.06, 0.13, 0.09), "White trim", 0.012)
-    b("Hall floor", (0.66, 2.82, 0.01), (0.92, 1.55, 0.04), "Honey oak")
-    b("Hall left return", (0.14, 2.78, 1.22), (0.12, 1.42, 2.44), "Warm drywall")
-    b("Hall right return", (1.18, 2.78, 1.22), (0.12, 1.42, 2.44), "Warm drywall")
-    b("Hall end wall", (0.66, 3.52, 1.22), (0.92, 0.12, 2.44), "Warm drywall")
-    # Sofa, rounded cushions, grounded feet.
-    for x in (-1.96, -0.43):
-        for y in (0.72, 1.68):
-            c("Sofa foot", (x, y, 0.05), (0.09, 0.09, 0.10), "Walnut")
-    b("Sofa frame", (-1.19, 1.2, 0.24), (1.95, 1.12, 0.28), "Walnut", 0.08)
-    for x in (-1.77, -1.19, -0.61):
-        b("Sofa seat cushion", (x, 1.06, 0.43), (0.56, 0.91, 0.18), "Sofa fabric", 0.07)
-        b("Sofa back cushion", (x, 1.68, 0.75), (0.56, 0.24, 0.72), "Sofa fabric", 0.09)
-    for x in (-1.96, -0.43):
-        b("Sofa arm", (x, 1.18, 0.57), (0.32, 1.12, 0.46), "Sofa fabric", 0.10)
-    b(
-        "Sofa throw pillow",
-        (-1.62, 1.36, 0.73),
-        (0.49, 0.24, 0.40),
-        "Pillow fabric",
-        0.12,
-        (0.08, -0.1, -0.08),
-    )
-    b(
-        "Sofa throw pillow",
-        (-0.91, 1.36, 0.73),
-        (0.49, 0.24, 0.40),
-        "Pillow fabric",
-        0.12,
-        (-0.05, 0.09, 0.05),
-    )
-    b("Living room rug", (0, -0.15, 0.025), (2.65, 1.85, 0.045), "Rug weave", 0.008)
-    b("Rug border long", (0, -1.0, 0.050), (2.58, 0.035, 0.005), "Pillow fabric", 0.001)
-    b("Rug border long", (0, 0.70, 0.050), (2.58, 0.035, 0.005), "Pillow fabric", 0.001)
-    b("Rug border short", (-1.28, -0.15, 0.050), (0.035, 1.70, 0.005), "Pillow fabric", 0.001)
-    b("Rug border short", (1.28, -0.15, 0.050), (0.035, 1.70, 0.005), "Pillow fabric", 0.001)
-    for x in (-0.60, 0.60):
-        for y in (-0.45, 0.15):
-            c("Coffee table leg", (x, y, 0.2975), (0.075, 0.075, 0.5), "Walnut")
-    b("Coffee table top", (0, -0.15, 0.55), (1.48, 0.92, 0.12), "Honey oak", 0.05)
-    b("Coffee table shelf", (0, -0.15, 0.32), (1.18, 0.7, 0.055), "Walnut", 0.02)
-    b("Remote control", (-0.42, -0.15, 0.6275), (0.2, 0.075, 0.035), "Walnut", 0.01)
-    for index in range(3):
-        b("Remote button", (-0.48 + index * 0.045, -0.15, 0.6495), (0.018, 0.035, 0.008), "Ceramic", 0.002)
-    c("Coffee mug", (0.35, -0.18, 0.68), (0.12, 0.12, 0.15), "Ceramic")
-    o.append(ObjectSpec(name=unique("Coffee mug handle"), kind="torus", location=(0.43, -0.18, 0.68), dimensions=(0.075, 0.06, 0.06), material="Ceramic", rotation=(1.5708, 0, 0)))
-    b("TV stand cabinet", (2.34, 0.48, 0.24), (0.48, 1.68, 0.48), "Walnut", 0.07)
-    b("TV console top", (2.30, 0.48, 0.49), (0.61, 1.78, 0.075), "Honey oak", 0.025)
-    b("Television foot", (2.39, 0.48, 0.72), (0.12, 0.30, 0.40), "Walnut", 0.035)
-    b("Television screen", (2.43, 0.48, 1.29), (0.10, 1.42, 0.82), "Walnut", 0.025, (0, 0, -0.07))
-    b(
-        "Television glass",
-        (2.365, 0.48, 1.29),
-        (0.018, 1.31, 0.70),
-        "TV screen",
-        0.008,
-        (0, 0, -0.07),
-    )
-    b("Side table pedestal", (0.10, 1.05, 0.31), (0.42, 0.42, 0.62), "Walnut", 0.04)
-    b("Side table top", (0.10, 1.05, 0.66), (0.54, 0.54, 0.08), "Honey oak", 0.03)
-    c("Lamp base", (0.10, 1.05, 0.73), (0.22, 0.22, 0.07), "Walnut")
-    c("Lamp stem", (0.10, 1.05, 0.94), (0.055, 0.055, 0.36), "Walnut")
-    o.append(
-        ObjectSpec(
-            name=unique("Lamp shade"),
-            kind="cone",
-            location=(0.10, 1.05, 1.18),
-            dimensions=(0.36, 0.36, 0.32),
-            material="Lamp shade",
-        )
-    )
-    o.append(ObjectSpec(name=unique("Lamp bulb"), kind="sphere", location=(0.17, 1.05, 0.99), dimensions=(0.055, 0.055, 0.055) if low_key else (0.085, 0.085, 0.085), material="Lamp bulb" if low_key else "Lamp shade"))
-    # Open-backed bookcase faces into the room from the rear-right wall.
-    for x in (1.35, 2.45):
-        b("Bookcase side panel", (x, 1.76, 1.01), (0.055, 0.36, 2.02), "Honey oak", 0.012)
-    b("Bookcase back", (1.90, 1.93, 1.01), (1.10, 0.045, 2.02), "Honey oak", 0.008)
-    b("Bookcase top", (1.90, 1.76, 2.01), (1.12, 0.36, 0.06), "Honey oak", 0.012)
-    b("Bookcase bottom", (1.90, 1.76, 0.03), (1.12, 0.36, 0.06), "Honey oak", 0.012)
-    for z in (0.43, 0.91, 1.39, 1.87):
-        b("Bookcase shelf", (1.90, 1.76, z), (1.04, 0.32, 0.055), "Walnut", 0.01)
-    for n in range(5):
-        b("Bookshelf book", (1.52 + n * 0.17, 1.69, 0.6075), (0.12, 0.15, 0.30), "Pillow fabric", 0.012, (0, 0, (n - 2) * 0.035))
-    b("Side table book", (-0.07, 0.86, 0.7125), (0.18, 0.14, 0.025), "Pillow fabric", 0.006, (0, 0, -0.08))
-    b("Picture frame", (-2.57, -0.15, 1.62), (0.05, 0.82, 0.58), "Honey oak", 0.025)
-    b("Framed picture", (-2.535, -0.15, 1.62), (0.012, 0.70, 0.46), "Pillow fabric", 0.008)
-    b("Wall outlet plate", (-2.57, 0.72, 0.30), (0.05, 0.12, 0.16), "White trim", 0.01)
-    b("Ceiling light canopy", (0, 0.1, 2.35), (0.2, 0.2, 0.035), "Walnut", 0.01)
-    c("Ceiling light stem", (0, 0.1, 2.28), (0.035, 0.035, 0.15), "Walnut")
-    c("Ceiling light diffuser", (0, 0.1, 2.20), (0.44, 0.44, 0.10), "Lamp shade")
-    lights = (
-        LightSpec(
-            name="Panel0",
-            location=(0.22, 1.05, 0.99),
-            energy=70,
-            color=(1.0, 0.92, 0.8),
-            size=0.08,
-            kind="point",
-        ),
-        LightSpec(
-            name="Panel1", location=(0, 0.1, 2.11), energy=75, color=(1.0, 0.92, 0.8), size=1.1
-        ),
-        LightSpec(
-            name="Window daylight",
-            location=(-0.77, 1.65, 1.65),
-            energy=38,
-            color=(0.35, 0.6, 1.0),
-            size=1.45,
-            target=(0, -0.3, 0.9),
-        ),
-    )
-    if low_key:
-        # Refinish the room-facing shell as boards. The same material evaluates its
-        # board axis from the surface normal, so the rear and side walls both run vertically.
-        panel_names = {"Rear wall left", "Rear wall between openings", "Rear wall right", "Wall below window", "Wall above window", "Hallway header", "Left wall", "Right wall", "Hall left return", "Hall right return", "Hall end wall"}
-        o = [item.model_copy(update={"material": "Dark wood panel"}) if item.name in panel_names else item for item in o]
-        # Hang the existing table lamp over the coffee table, where the bulb and pool
-        # are inside the camera's room-facing view. Remove both old fixture assemblies.
-        fixture_parts = {"Lamp base", "Lamp stem", "Ceiling light canopy", "Ceiling light stem", "Ceiling light diffuser"}
-        adjusted = []
-        for item in o:
-            if item.name in fixture_parts:
-                continue
-            if item.name == "Lamp shade":
-                item = item.model_copy(update={"location": (-0.55, 0.6, 1.85), "dimensions": (0.38, 0.38, 0.28)})
-            elif item.name == "Lamp bulb":
-                item = item.model_copy(update={"location": (-0.55, 0.6, 1.65)})
-            adjusted.append(item)
-        adjusted.extend((
-            ObjectSpec(name="Pendant canopy", kind="cylinder", location=(-0.55, 0.6, 2.37), dimensions=(0.16, 0.16, 0.03), material="Walnut"),
-            ObjectSpec(name="Pendant cord", kind="cylinder", location=(-0.55, 0.6, 2.1725), dimensions=(0.018, 0.018, 0.365), material="Walnut"),
-            ObjectSpec(name="Pendant bulb socket", kind="cylinder", location=(-0.55, 0.6, 1.735), dimensions=(0.022, 0.022, 0.16), material="Walnut"),
-        ))
-        o = adjusted
-        # A partial hunched figure stands inside the hall opening, just behind its right jamb.
-        o.extend((
-            ObjectSpec(name="Hall silhouette torso", kind="sphere", location=(0.93, 2.45, 1.22), dimensions=(0.28, 0.20, 0.80), material="Silhouette", rotation=(0, 0, -0.04)),
-            ObjectSpec(name="Hall silhouette head", kind="sphere", location=(0.94, 2.45, 1.72), dimensions=(0.22, 0.22, 0.22), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette left arm", kind="box", location=(0.78, 2.45, 1.20), dimensions=(0.10, 0.18, 0.62), material="Silhouette", rotation=(0, 0, -0.10)),
-            ObjectSpec(name="Hall silhouette right arm", kind="box", location=(1.05, 2.45, 1.20), dimensions=(0.10, 0.18, 0.62), material="Silhouette", rotation=(0, 0, 0.12)),
-            ObjectSpec(name="Hall silhouette left leg", kind="box", location=(0.87, 2.45, 0.45), dimensions=(0.11, 0.18, 0.84), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette right leg", kind="box", location=(0.98, 2.45, 0.45), dimensions=(0.11, 0.18, 0.84), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette left foot", kind="box", location=(0.87, 2.34, 0.06), dimensions=(0.16, 0.32, 0.06), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette right foot", kind="box", location=(0.98, 2.34, 0.06), dimensions=(0.16, 0.32, 0.06), material="Silhouette"),
-        ))
-        # Two motivated sources, not one. Measured against reference 134126: a single
-        # practical with world_strength 0 crushed 54.8% of the delivered frame to black
-        # where the reference crushes 32.0%, so the room lost its readable midtones. The
-        # reference has a second source -- its window is brightly backlit behind the
-        # blinds -- and restoring that as a real practical lifts the midtones without the
-        # flattening that ambient fill would cause. Clipping was never the shortfall: the
-        # delivered frame already clipped 0.256% against the reference's 0.068%.
-        lights = (
-            LightSpec(name="Panel0", location=(-0.50, 0.6, 1.65), energy=145,
-                      color=(1.0, 0.92, 0.8), size=0.025, kind="point"),
-            LightSpec(name="Window spill", location=(-0.77, 1.65, 1.65), energy=40,
-                      color=(0.60, 0.72, 1.0), size=1.45, target=(0, -0.3, 0.9)),
-        )
-    return SceneSpec(
-        materials=mats,
-        objects=tuple(o),
-        lights=lights,
-        camera_location=(-1.8, -1.85, 1.95) if low_key else (-2.48, -1.85, 2.25),
-        camera_target=(0.15, 1.4, 1.0) if low_key else (0.2, 0.5, 0.2),
-        world_strength=0.0 if low_key else None,
-    )

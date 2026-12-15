@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
 import math
+import re
 import threading
 import time
 import uuid
@@ -28,8 +30,11 @@ from orchestrator.domain.entities import (
     CameraProfile,
     Episode,
     EpisodeOutput,
+    GenerationRun,
     Job,
+    Location,
     PostStage,
+    Script,
     Shot,
     ShotOutput,
     ShotOutputKind,
@@ -66,6 +71,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class AdapterKind(StrEnum):
+    LOCATION_BUILD = "location_build"
     SCENE = "scene"
     RENDER = "render"
     GENERATE = "generate"
@@ -91,6 +97,7 @@ _CPU_KINDS = frozenset({
 })
 #: Kinds that run under the GPU lease, the budget ledger and the watchdog.
 _GPU_KINDS = frozenset({
+    AdapterKind.LOCATION_BUILD,
     AdapterKind.RENDER, AdapterKind.GENERATE, AdapterKind.H3_CANDIDATE,
     AdapterKind.TTS_INDEXTTS2, AdapterKind.AUDIO_REVIEW,
     AdapterKind.GENERATE_AUDIO,
@@ -128,7 +135,7 @@ class AdapterRequest:
     required_vram_gb: float = 0.0
     required_ram_gb: float = 0.0
     required_disk_gb: float = 0.0
-    binding: Literal["shot", "project"] = "shot"
+    binding: Literal["shot", "project", "location"] = "shot"
 
     @property
     def is_analog_degrade(self) -> bool:
@@ -185,6 +192,30 @@ class _AdapterShim:
 
     def invoke(self, request: AdapterRequest, job: Job, *, queue: JobQueue) -> AdapterResult:
         payload = request.payload
+        if self.kind is AdapterKind.LOCATION_BUILD:
+            from orchestrator.adapters.blender.location_builder import (
+                LocationBuildRequest,
+                LocationPreviewView,
+            )
+
+            if not isinstance(payload, dict):
+                raise JobError(JobErrorKind.INVALID_MANIFEST, "Location build payload must be an object")
+            views = tuple(
+                item if isinstance(item, LocationPreviewView)
+                else LocationPreviewView(**item)
+                for item in payload.get("preview_views", ())
+            )
+            model = LocationBuildRequest(
+                location_id=request.record_id,
+                location_version=request.record_version,
+                run_id=job.run_id or payload.get("run_id", ""),
+                preview_views=views,
+            )
+            result = self.adapter.build_managed(
+                model, job, queue=queue,
+                cancel=self.cancel_check or _cancel_callback(payload),
+            )
+            return AdapterResult(artifact_path=result.report_path, value=result)
         if self.kind is AdapterKind.H3_CANDIDATE:
             from orchestrator.adapters.minimax_h3 import H3Request
             model = H3Request.model_validate(payload.get("request") if isinstance(payload, dict) else payload)
@@ -246,7 +277,10 @@ class _AdapterShim:
             payload = payload.get("request", payload)
         if self.kind is AdapterKind.SCENE:
             model = RenderRequest.model_validate(payload)
-            result = self.adapter.assemble_scene(model, job)
+            result = self.adapter.assemble_scene(
+                model, job,
+                cancel=self.cancel_check or _cancel_callback(request.payload),
+            )
             artifact = result.scene_path
         elif self.kind is AdapterKind.RENDER:
             model = RenderRequest.model_validate(payload)
@@ -411,6 +445,14 @@ class JobRunner:
         try:
             saved_request = _read_recovery_request(root, job.job_id)
             recovered_request = _restore_adapter_request(saved_request)
+            if owner_status == "dead" and recovered_request.kind is AdapterKind.LOCATION_BUILD:
+                from orchestrator.adapters.blender.location_builder import (
+                    recover_location_run_from_durable_artifacts,
+                )
+
+                recover_location_run_from_durable_artifacts(
+                    project_store, job, recovered_request,
+                )
             if _recovery_applies_shot_failure(recovered_request):
                 shot_protectors = _other_jobs_protecting_shot(
                     root, job, recovered_request,
@@ -613,6 +655,18 @@ class JobRunner:
                         report["shot_failure_skipped"].append(skipped)
                     report["failed_jobs"].append(failed_report)
 
+        # Staging ownership is adjudicated only after the job pass above has applied
+        # the same process-identity rules. The staging lock also fences this sweep
+        # against another process registering a new Location build directory.
+        try:
+            from orchestrator.adapters.blender.location_builder import recover_location_staging
+
+            recover_location_staging(root)
+        except Exception as exc:  # noqa: BLE001 - staging recovery is reported and retried before the next build.
+            report["errors"].append({
+                "location_staging_recovery": f"{type(exc).__name__}: {exc}",
+            })
+
         runtime_report = cleanup_orphan_runtimes(root)
         report["runtime_removed"] = runtime_report["removed"]
         report["runtime_skipped"] = runtime_report["skipped"]
@@ -637,10 +691,18 @@ class JobRunner:
             required_ram_gb=request.required_ram_gb, required_disk_gb=request.required_disk_gb,
             binding=request.binding,
         )
-        if request.binding not in {"shot", "project"}:
-            raise ValueError("AdapterRequest.binding must be 'shot' or 'project'")
+        if request.binding not in {"shot", "project", "location"}:
+            raise ValueError("AdapterRequest.binding must be 'shot', 'project', or 'location'")
         if request.binding == "project" and request.kind not in _PROP_KINDS:
             raise ValueError("project binding is supported only for prop-generation jobs")
+        if request.binding == "location" and request.kind is not AdapterKind.LOCATION_BUILD:
+            raise ValueError("location binding is supported only for Location build jobs")
+        if request.kind is AdapterKind.LOCATION_BUILD and request.binding != "location":
+            raise ValueError("Location build jobs require binding='location'")
+        if request.kind is AdapterKind.LOCATION_BUILD:
+            run_id = request.payload.get("run_id") if isinstance(request.payload, dict) else None
+            if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+                raise ValueError("Location build payload requires a safe run_id")
         if request.binding == "shot" and request.kind in _PROP_KINDS:
             raise ValueError("prop-generation jobs require binding='project'")
         store = self.store_for(project_id)
@@ -741,6 +803,32 @@ class JobRunner:
                     required_ram_gb=request.required_ram_gb,
                     required_disk_gb=request.required_disk_gb,
                     shot_id=None, episode_id=None, target_id=request.record_id,
+                    run_id=_job_run_id(request),
+                )
+            elif request.binding == "location":
+                try:
+                    location, current_token = store.load_with_version(Location, request.record_id)
+                except RecordNotFound as exc:
+                    raise RecordNotFound(f"bound Location {request.record_id!r} does not exist") from exc
+                if request.record_version != current_token:
+                    raise VersionConflict(
+                        f"locations/{request.record_id}",
+                        request.record_version,
+                        current_token,
+                        location,
+                    )
+                episode_id = location_owner_episode_id(store, location)
+                if request.episode_id != episode_id:
+                    raise ValueError(
+                        "Location build episode_id must match its owner Script's Episode, "
+                        "or be absent for a standalone Location"
+                    )
+                job = Job(
+                    job_id=uuid.uuid4().hex, type=request.kind.value,
+                    required_vram_gb=request.required_vram_gb,
+                    required_ram_gb=request.required_ram_gb,
+                    required_disk_gb=request.required_disk_gb,
+                    shot_id=None, episode_id=episode_id, target_id=location.location_id,
                     run_id=_job_run_id(request),
                 )
             elif request.kind in _AUDIO_REVIEW_KINDS:
@@ -1369,6 +1457,7 @@ class JobRunner:
                 self._persist_job_success(store, root, request, job, value)
                 queue._transition(job, "completed")
         except JobError as exc:
+            self._persist_location_build_terminal(store, root, request, job, exc)
             if request.kind in _AUDIO_REVIEW_KINDS:
                 self._persist_audio_review_terminal(
                     store, request, job, exc,
@@ -1418,6 +1507,7 @@ class JobRunner:
             error = JobError.from_exception(
                 exc, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, origin="runner"
             )
+            self._persist_location_build_terminal(store, root, request, job, error)
             if request.kind in _AUDIO_REVIEW_KINDS:
                 self._persist_audio_review_terminal(
                     store, request, job, error,
@@ -1596,8 +1686,369 @@ class JobRunner:
             from orchestrator.service.props import persist_prop_success
 
             persist_prop_success(store, job, request, result.value)
+        elif request.kind is AdapterKind.LOCATION_BUILD:
+            receipt_success, inputs_verified = self._persist_location_build(
+                store, root, request, job, result.value,
+            )
+            if not receipt_success:
+                report = result.value.report if isinstance(result.value.report, dict) else {}
+                report_hint = (
+                    f"Inspect get_location_build_report using run_id {job.run_id!r}."
+                )
+                failure_kind = report.get("terminal_error_kind") or report.get("failure_kind")
+                failure_message = (
+                    report.get("terminal_error_message") or report.get("error")
+                    or f"Location build failed for {request.record_id!r}@{request.record_version}."
+                )
+                try:
+                    classified_failure = JobErrorKind(failure_kind) if failure_kind else None
+                except ValueError:
+                    classified_failure = None
+                failure_phase = report.get("failure_phase")
+                if (
+                    classified_failure is JobErrorKind.INTERNAL
+                    and failure_phase in {
+                        "location_script", "structure_validation", "structure_safety_inspection",
+                    }
+                ):
+                    raise JobError(
+                        JobErrorKind.INTERNAL,
+                        f"Location build script failed for {request.record_id!r}@{request.record_version}; "
+                        f"{failure_message} {report_hint}",
+                        job_id=job.job_id, run_id=job.run_id,
+                        remediation=(
+                            "Read the Location build report and traceback, correct the build_script or its "
+                            "structure output, then submit a new build_location run."
+                        ),
+                    )
+                if classified_failure is not None:
+                    raise JobError(
+                        classified_failure,
+                        f"{failure_message} {report_hint}",
+                        job_id=job.job_id, run_id=job.run_id,
+                    )
+                if not inputs_verified:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"Location inputs for {request.record_id!r}@{request.record_version} "
+                        f"changed or could not be verified; {report_hint}",
+                        job_id=job.job_id, run_id=job.run_id,
+                        remediation=(
+                            "Review the Location build report, confirm the current Location and its "
+                            "asset hashes, then submit a build for the current version."
+                        ),
+                    )
+                if (
+                    report.get("worker_report_available") is False
+                    or report.get("failure_phase") == "worker_startup"
+                ):
+                    startup_detail = (
+                        "exited without a readable build report"
+                        if report.get("worker_report_available") is False
+                        else "failed during worker startup"
+                    )
+                    raise JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"Blender or its AppContainer worker {startup_detail} "
+                        f"for Location {request.record_id!r}; {report_hint}",
+                        job_id=job.job_id, run_id=job.run_id,
+                    )
+                if failure_phase in {"location_script", "structure_validation", "structure_safety_inspection"}:
+                    raise JobError(
+                        JobErrorKind.INTERNAL,
+                        f"Location build script failed for {request.record_id!r}@{request.record_version}; "
+                        f"{report_hint}",
+                        job_id=job.job_id, run_id=job.run_id,
+                        remediation=(
+                            "Read the Location build report and traceback, correct the build_script or its "
+                            "structure output, then submit a new build_location run."
+                        ),
+                    )
+                raise JobError(
+                    JobErrorKind.INTERNAL,
+                    f"Location build worker failed during {report.get('failure_phase') or 'completion'} "
+                    f"for {request.record_id!r}@{request.record_version}; {report_hint}",
+                    job_id=job.job_id, run_id=job.run_id,
+                    remediation=(
+                        "Read the Location build report and logs to identify the failed output stage; "
+                        "correct the script if its output caused the failure, otherwise report the worker issue."
+                    ),
+                )
         elif request.kind not in _AUDIO_REVIEW_KINDS:
             self._record_result(store, root, request, job, result)
+
+    def _persist_location_build(
+        self,
+        store: ProjectStore,
+        root: ProjectRoot,
+        request: AdapterRequest,
+        job: Job,
+        result: Any,
+    ) -> tuple[bool, bool]:
+        """Save the immutable Location build report and output hashes before job terminal state."""
+        if request.kind is not AdapterKind.LOCATION_BUILD or request.binding != "location":
+            raise _job_error(JobErrorKind.INVALID_MANIFEST, "Location build result has the wrong binding", job)
+        if (
+            result.location_id != request.record_id
+            or result.location_version != request.record_version
+            or result.run_id != job.run_id
+            or job.target_id != request.record_id
+        ):
+            raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "Location build result identity does not match its job", job)
+        if not isinstance(result.input_hashes, dict):
+            raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "Location build input hashes must be an object", job)
+        if result.success and not result.blend_path:
+            raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "Successful Location build has no structure .blend", job)
+        run_prefix = f"generations/{job.run_id}"
+        if result.report_path != f"{run_prefix}/report.json":
+            raise _job_error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "Location build result report path does not match its run receipt path",
+                job,
+            )
+        if result.blend_path and result.blend_path != f"{run_prefix}/structure.blend":
+            raise _job_error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "Location build result structure path does not match its run receipt path",
+                job,
+            )
+        if result.log_path and result.log_path != f"{run_prefix}/build.log":
+            raise _job_error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "Location build result log path does not match its run receipt path",
+                job,
+            )
+        if any(
+            len(path.split("/")) != 4
+            or path.split("/")[:3] != ["generations", str(job.run_id), "previews"]
+            or Path(path).suffix.lower() != ".png"
+            or "\\" in path
+            for path in result.preview_paths
+        ):
+            raise _job_error(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "Location build previews must be PNG files under their run directory",
+                job,
+            )
+
+        declared_paths = [result.report_path]
+        if result.blend_path:
+            declared_paths.append(result.blend_path)
+        declared_paths.extend(result.preview_paths)
+        if result.log_path:
+            declared_paths.append(result.log_path)
+        if len(declared_paths) != len(set(declared_paths)):
+            raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "Location build output paths are not unique", job)
+
+        with store.command():
+            expected_input_hashes: dict[str, str] | None = None
+            input_hash_error: str | None = None
+            try:
+                _location, current_token = store.load_with_version(Location, request.record_id)
+                historical_location = store.load(Location, request.record_id, version=request.record_version)
+                from orchestrator.service.compose import location_build_input_hashes
+
+                expected_input_hashes = location_build_input_hashes(store, historical_location)
+            except RecordNotFound:
+                current_token = -1
+            except Exception as exc:
+                input_hash_error = f"Could not verify Location build inputs: {type(exc).__name__}: {exc}"
+            inputs_verified = (
+                expected_input_hashes is not None
+                and result.input_hashes == expected_input_hashes
+                and result.input_hashes.get("script") == result.script_sha256
+            )
+            valid_success = bool(result.success and inputs_verified)
+            current_at_completion = current_token == request.record_version and inputs_verified
+
+            prior_location_orders = [
+                run.completion_order for run in store.list_generation_runs()
+                if run.target_kind == "location" and run.target_id == request.record_id
+                and run.completion_order is not None
+            ]
+            completion_order = max(prior_location_orders, default=0) + 1
+
+            resolved_paths: dict[str, Path] = {}
+            for relative in declared_paths:
+                path = root.resolve(relative)
+                if path.is_file():
+                    resolved_paths[relative] = path
+            report_path = resolved_paths.get(result.report_path)
+            if report_path is None:
+                if not isinstance(result.report, dict):
+                    raise _job_error(
+                        JobErrorKind.CORRUPT_ARTIFACT,
+                        f"Location build report is missing: {result.report_path}",
+                        job,
+                    )
+                root.make_dir(run_prefix)
+                root.write_text(
+                    result.report_path,
+                    json.dumps(result.report, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + "\n",
+                )
+                report_path = root.resolve(result.report_path)
+                resolved_paths[result.report_path] = report_path
+            if result.success and result.blend_path not in resolved_paths:
+                raise _job_error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"Successful Location structure .blend is missing: {result.blend_path}",
+                    job,
+                )
+
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise _job_error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"Location build report is unreadable: {type(exc).__name__}: {exc}",
+                    job,
+                ) from exc
+            if not isinstance(report, dict):
+                raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "Location build report must be a JSON object", job)
+            report["success"] = valid_success
+            report["input_hashes_verified"] = inputs_verified
+            if input_hash_error:
+                report_errors = report.get("errors")
+                if not isinstance(report_errors, list):
+                    report_errors = []
+                    report["errors"] = report_errors
+                report_errors.append(input_hash_error)
+            if result.success and not inputs_verified:
+                report_errors = report.get("errors")
+                if not isinstance(report_errors, list):
+                    report_errors = []
+                    report["errors"] = report_errors
+                report_errors.append(
+                    "Location build input hashes differ from the submitted Location version."
+                )
+            report.setdefault("exit_code", result.exit_code)
+            report.setdefault("stdout_tail", result.stdout_tail)
+            report.setdefault("stderr_tail", result.stderr_tail)
+            report.setdefault("traceback", result.traceback)
+            report["current_at_completion"] = current_at_completion
+            report["completion_order"] = completion_order
+            root.write_text(
+                result.report_path,
+                json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2) + "\n",
+            )
+            hashes = {
+                relative: _sha256_file(path)
+                for relative, path in resolved_paths.items()
+            }
+            blender_version = result.report.get("blender_version", "unknown") if isinstance(result.report, dict) else "unknown"
+            generation = GenerationRun(
+                run_id=result.run_id,
+                tool="blender_location_build",
+                tool_version=str(blender_version),
+                invocation=(f"location={request.record_id}@{request.record_version} "
+                            f"script_sha256={result.script_sha256}"),
+                settings={
+                    "location_id": request.record_id,
+                    "location_version": request.record_version,
+                    "script_sha256": result.script_sha256,
+                    "success": valid_success,
+                    "report_path": result.report_path,
+                    "blend_path": result.blend_path or "",
+                    "current_at_completion": current_at_completion,
+                    "completion_order": completion_order,
+                    "failure_kind": result.error_kind or "",
+                    **({"exit_code": int(result.exit_code)} if result.exit_code is not None else {}),
+                },
+                output_paths=list(hashes),
+                output_hashes=hashes,
+                log_path=result.log_path if result.log_path in hashes else None,
+                status=(
+                    "completed" if valid_success
+                    else "cancelled" if result.error_kind == JobErrorKind.CANCELLED.value
+                    else "failed"
+                ),
+                resource_metrics={key: float(value) for key, value in job.resource_metrics.items()},
+                target_kind="location",
+                target_id=request.record_id,
+                target_version=request.record_version,
+                input_hashes=dict(result.input_hashes),
+                completion_order=completion_order,
+            )
+            cascade_id: str | None = None
+            if valid_success and current_at_completion:
+                from orchestrator.service.dependencies import prepare_location_structure_invalidation
+
+                structure_hash = generation.output_hashes.get(result.blend_path, "")
+                cascade_id = prepare_location_structure_invalidation(
+                    store,
+                    location_id=request.record_id,
+                    location_version=request.record_version,
+                    build_run_id=result.run_id,
+                    structure_blend_path=result.blend_path,
+                    structure_sha256=structure_hash,
+                )
+            try:
+                store.save(generation, expected_version=0)
+            except Exception as exc:
+                raise _job_error(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"Location build GenerationRun {result.run_id!r} could not be saved: {exc}",
+                    job,
+                    cause=exc,
+                ) from exc
+            if cascade_id is not None:
+                from orchestrator.service.dependencies import execute_location_structure_invalidation
+
+                execute_location_structure_invalidation(store, cascade_id)
+        self._cleanup_location_staging_after_receipt(root, job, result)
+        return valid_success, inputs_verified
+
+    @staticmethod
+    def _cleanup_location_staging_after_receipt(
+        root: ProjectRoot,
+        job: Job,
+        result: Any,
+    ) -> None:
+        staging_relative = getattr(result, "staging_relative", None)
+        if staging_relative is None:
+            return
+        try:
+            from orchestrator.adapters.blender.location_builder import (
+                cleanup_location_staging_after_receipt,
+            )
+
+            cleanup_location_staging_after_receipt(
+                root,
+                staging_relative,
+                job_id=job.job_id,
+                run_id=job.run_id or "",
+            )
+        except Exception as exc:  # noqa: BLE001 - receipt is durable; leave journal for recovery.
+            _LOGGER.warning(
+                "Location staging cleanup deferred after GenerationRun save "
+                "(job_id=%s run_id=%s stage=%s): %s: %s",
+                job.job_id,
+                job.run_id,
+                staging_relative,
+                type(exc).__name__,
+                exc,
+            )
+
+    def _persist_location_build_terminal(
+        self,
+        store: ProjectStore,
+        root: ProjectRoot,
+        request: AdapterRequest,
+        job: Job,
+        error: JobError,
+    ) -> None:
+        if request.kind is not AdapterKind.LOCATION_BUILD:
+            return
+        result = getattr(error, "location_build_result", None)
+        if result is None:
+            return
+        try:
+            self._persist_location_build(store, root, request, job, result)
+        except Exception as receipt_error:  # noqa: BLE001 - preserve the originating Blender failure.
+            error.add_note(
+                "Location terminal GenerationRun persistence failed: "
+                f"{type(receipt_error).__name__}: {receipt_error}"
+            )
 
     def _record_result(self, store: ProjectStore, root: ProjectRoot, request: AdapterRequest,
                        job: Job, result: AdapterResult) -> None:
@@ -1640,6 +2091,24 @@ class JobRunner:
                                  "bound Shot was deleted before recording; restore the Shot history", job,
                                  cause=exc) from exc
             kind = _output_kind(request.kind, request.payload)
+            if request.kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
+                render_request = RenderRequest.model_validate(_payload_body(request.payload))
+                structure = render_request.location_structure
+                if structure is not None:
+                    current_location = store.load(Location, structure.location_id)
+                    from orchestrator.service.compose import (
+                        LOCATION_STRUCTURE_CHANGED_MESSAGE,
+                        _structure_blend_sha256,
+                        load_current_location_build,
+                    )
+
+                    current_build = load_current_location_build(store, current_location)
+                    if _structure_blend_sha256(current_build) != structure.sha256:
+                        raise _job_error(
+                            JobErrorKind.INVALID_MANIFEST,
+                            LOCATION_STRUCTURE_CHANGED_MESSAGE,
+                            job,
+                        )
             provenance = _provenance(kind, result.value)
             if kind is ShotOutputKind.DEGRADED:
                 frame_count = provenance.get("frame_count")
@@ -1758,6 +2227,10 @@ def _job_run_id(request: AdapterRequest) -> str:
     ImageRequest from a pinned profile or passed an explicit request dict through.
     """
     payload = request.payload
+    if request.kind is AdapterKind.LOCATION_BUILD and isinstance(payload, dict):
+        run_id = payload.get("run_id")
+        if isinstance(run_id, str) and run_id.strip():
+            return run_id
     if request.kind in _PROP_KINDS:
         prop_request = _payload_body(payload)
         if request.kind is AdapterKind.PROP_REFERENCE:
@@ -1780,6 +2253,141 @@ def _job_run_id(request: AdapterRequest) -> str:
         if isinstance(run_id, str) and run_id.strip():
             return run_id
     return uuid.uuid4().hex
+
+
+def location_owner_episode_id(store: ProjectStore, location: Location) -> str | None:
+    """Resolve a Script-owned Location's Episode from its stored ownership pair."""
+    if location.owner_script_id is None and location.owner_episode_id is None:
+        return None
+    if location.owner_script_id is None or location.owner_episode_id is None:
+        raise ValueError(
+            f"Location {location.location_id!r} has an incomplete Script/Episode ownership pair"
+        )
+    try:
+        script = store.load(
+            Script, location.owner_script_id, episode_id=location.owner_episode_id,
+        )
+    except RecordNotFound as exc:
+        raise ValueError(
+            f"Location {location.location_id!r} owner pair "
+            f"({location.owner_script_id!r}, {location.owner_episode_id!r}) "
+            "does not resolve to a stored Script"
+        ) from exc
+    if script.script_id != location.owner_script_id or script.episode_id != location.owner_episode_id:
+        raise ValueError(
+            f"Location {location.location_id!r} owner pair does not match its stored Script"
+        )
+    return location.owner_episode_id
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def get_location_build_report(
+    store: ProjectStore,
+    *,
+    location_id: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """Return a verified Location build report and its preview image envelope."""
+    try:
+        generation = store.load(GenerationRun, run_id)
+    except RecordNotFound:
+        raise
+    if generation.target_kind != "location" or generation.target_id != location_id:
+        raise RecordNotFound(
+            f"Location build run {run_id!r} does not belong to Location {location_id!r}"
+        )
+    if not generation.output_hashes:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build run {run_id!r} has no output hash receipt",
+            run_id=run_id,
+        )
+    if set(generation.output_paths) != set(generation.output_hashes):
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build run {run_id!r} does not hash every declared output",
+            run_id=run_id,
+        )
+    root = store._root
+    for relative, expected in generation.output_hashes.items():
+        try:
+            artifact = root.resolve(relative)
+        except Exception as exc:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location build output path is invalid: {relative}",
+                run_id=run_id,
+                cause=exc,
+            ) from exc
+        if not artifact.is_file() or _sha256_file(artifact) != expected:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location build output failed hash verification: {relative}",
+                run_id=run_id,
+            )
+    report_path = generation.settings.get("report_path")
+    if not isinstance(report_path, str) or report_path not in generation.output_hashes:
+        report_path = next(
+            (item for item in generation.output_paths if item.endswith("report.json")),
+            None,
+        )
+    if not isinstance(report_path, str):
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build run {run_id!r} does not declare a report.json output",
+            run_id=run_id,
+        )
+    try:
+        report = json.loads(root.read_text(report_path, encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build report is unreadable: {type(exc).__name__}: {exc}",
+            run_id=run_id,
+            cause=exc,
+        ) from exc
+    if not isinstance(report, dict):
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build report for run {run_id!r} is not a JSON object",
+            run_id=run_id,
+        )
+    if generation.log_path is not None:
+        if generation.log_path not in generation.output_hashes:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location build log {generation.log_path!r} has no output hash receipt",
+                run_id=run_id,
+            )
+        log_bytes = root.read_bytes(generation.log_path)
+        if len(log_bytes) > 512 * 1024:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"Location build log {generation.log_path!r} exceeds the 512 KiB report limit",
+                run_id=run_id,
+            )
+        report["log_path"] = generation.log_path
+        report["log_text"] = log_bytes.decode("utf-8", "replace")
+    images: list[dict[str, str]] = []
+    mime_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    for relative in generation.output_paths:
+        mime_type = mime_types.get(Path(relative).suffix.lower())
+        if mime_type is None:
+            continue
+        images.append({
+            "name": Path(relative).name,
+            "mime_type": mime_type,
+            "data_base64": base64.b64encode(root.read_bytes(relative)).decode("ascii"),
+        })
+    report["images"] = images
+    return report
 
 
 def _payload_body(payload: Any) -> Any:
@@ -2492,7 +3100,12 @@ def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
         raise ValueError(
             f"recovery request kind {request.kind.value!r} does not match job type {job.type!r}"
         )
-    if request.kind in _PROP_KINDS:
+    if request.kind is AdapterKind.LOCATION_BUILD:
+        if (request.binding != "location" or request.record_id != job.target_id
+                or request.episode_id != job.episode_id or job.shot_id is not None):
+            raise ValueError("Location build recovery request does not match the job's Location binding")
+        expected_run_id = _job_run_id(request)
+    elif request.kind in _PROP_KINDS:
         if (request.binding != "project" or request.record_id != job.target_id
                 or request.record_version != 0 or request.episode_id is not None):
             raise ValueError("prop recovery request does not match the job's project binding")

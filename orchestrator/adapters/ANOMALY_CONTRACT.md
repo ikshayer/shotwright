@@ -7,9 +7,9 @@ file decides and the disagreement is reported, never patched away.
 ## Why this exists
 
 The first complete Phase 1 acceptance run rendered 900 frames in 294.8 s and **every frame
-was pixel-identical**. `synthetic_interior()` sets no keyframes, `SceneSpec` carries only a
-static `camera_location`/`camera_target`, and nothing in the plan varies with frame number.
-A master render currently costs `frame_end ×` the time to produce one distinct image.
+was pixel-identical**. The Blender plan and worker now carry typed camera and object
+keyframes, so frame-by-frame scene state can change during a shot built on a script-created
+Location structure.
 
 `ObjectSpec.keyframes` already exists and `adapters/blender/worker.py` already applies it
 with `keyframe_insert(data_path="location", frame=...)`. So the adapter can animate; the
@@ -139,3 +139,14 @@ frame) is still a validation failure.
 **Also noted for the PRD, not fixed here:** FR-20's section and §3.2 disagree in the
 shipped document. §3.2 wins, and FR-20's stale sentence should be struck when the PRD is
 next edited.
+
+## Current geometry checks
+
+`build_scene` evaluates the opened Location structure and placed meshes in Blender. The
+worker checks camera contact and structure visibility at every rendered camera pose,
+distinguishes visible structure meshes from placed props, and checks figure intersection
+against evaluated surfaces. A fully contained figure is also checked against closed
+placed solid meshes. `PartialOcclusion` casts a real camera-to-figure ray and requires
+the named structure or placed mesh to intersect that ray. Analytic checks remain for
+registered placement envelopes and figure projection/distance; they do not approximate
+arbitrary structure geometry.

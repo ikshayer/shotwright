@@ -83,6 +83,7 @@ transforms, and read-only status inspection.
 | Stage ID | Optional | Controlling settings | Phase 2 installable |
 |---|---|---|---|
 | `blender` | No | `binaries.blender_exe` | `False` |
+| `location_sandbox` | Yes | `location_sandbox.profile_name`, `binaries.blender_exe` | `False` |
 | `ffmpeg` | No | `binaries.ffmpeg_exe` | `False` |
 | `comfyui` | No | `binaries.comfyui_root`, `image_models.weights_dir`, `image_models.default_profile` | `True` |
 | `trellis` | Yes | `trellis.*` (`enabled` flag) | `True` |
@@ -177,6 +178,18 @@ transforms, and read-only status inspection.
   acceptance is a direct yes/no choice. Non-interactive setup requires
   `--accept-agy-upload-consent` or `accept_agy_upload_consent = true` in an answers file;
   `--accept-found` and a detected executable never imply consent.
+- **Location build sandbox:** `[location_sandbox]` has `profile_name` (default
+  `Shotwright.LocationBuilds`) and `wall_clock_seconds` (default `900`). There is no
+  memory-limit setting. This optional stage is separate from `blender`, so script-built
+  Locations can be unavailable without hiding existing unsandboxed Blender operations.
+  Setup and `setup_status` do not create or delete an AppContainer profile, change ACLs,
+  or ask for per-script consent. On Windows, read-only status checks for AppContainer API
+  exports and inspects the configured Blender directory ACL. If read/execute access for
+  ALL APPLICATION PACKAGES is absent, `next_step` gives the exact one-time command:
+  `icacls "<Blender directory>" /grant *S-1-15-2-1:(OI)(CI)(RX)`. The status check cannot
+  prove that a profile can be created without creating one; the first build creates and
+  retains the configured persistent profile. On other platforms this stage is `missing`
+  with a sandbox-unavailable reason, while the ordinary `blender` stage remains usable.
 - **H3 receipt compatibility:** existing receipts are immutable and contain legacy
   repo-relative paths. Verification maps recorded paths under the legacy H3 runtime to the
   configured runtime, checks model files relative to the configured models directory, and
@@ -277,8 +290,9 @@ Stable Audio additionally requires `HF_TOKEN` in the process environment.
 `OPERATIONS` (automatically published in OpenAPI, `/tool-manifest`, `pipeline_setup_status`
 in MCP, and `shotwright setup-status` in CLI).
 
-- Starts no workers. Except for agy's bounded `--help` check, it runs no subprocess probes
-  (CLI diagnostic operations skip `JobRunner` construction entirely), writes nothing (Freesound uses lock-free read-only token
+- Starts no workers. It runs only bounded read-only subprocess checks (agy's `--help` and,
+  on Windows, `icacls` to inspect the Blender ACL; CLI diagnostic operations skip
+  `JobRunner` construction entirely), writes nothing (Freesound uses lock-free read-only token
   inspection `inspect_token_file_readonly`, reporting concurrent/unreadable reads as
   `"misconfigured"` / cannot confirm without creating a `.lock` file), and triggers no
   job reconciliation.
@@ -300,6 +314,14 @@ in MCP, and `shotwright setup-status` in CLI).
     `comfyui_root` exists without `python_embeded/python.exe` or valid `weights_dir`, an
     enabled optional stage lacks required sub-paths/reservations/credentials, or
     `stable_audio` paths are set while `enabled = false`).
+- The optional `location_sandbox` status checks Windows, AppContainer API exports, the
+  configured Blender executable, and the Blender directory's existing read/execute ACL
+  for ALL APPLICATION PACKAGES. It runs `icacls` read-only and does not create or delete a
+  profile or change permissions. If the ACE is missing, `next_step` gives the exact
+  one-time `icacls "<Blender directory>" /grant *S-1-15-2-1:(OI)(CI)(RX)` command. It cannot
+  prove profile creation without creating a profile, so the first Location build creates
+  the persistent profile. On non-Windows platforms this stage is `missing`; normal
+  Blender operations remain available through the independent `blender` stage.
 - **Stable Audio's ComfyUI prerequisite:** when `stable_audio.enabled = true`, the
   `stable_audio` stage also checks the shared ComfyUI installation at
   `binaries.comfyui_root` with `doctor.check_comfyui_install` (portable root plus
@@ -417,6 +439,9 @@ reading on every probe:
     `tools/call` can return an `isError` tool result naming the tool and each blocking
     stage, and directing the caller to `pipeline_setup_status` for enablement steps.
     Genuinely unknown tool names remain JSON-RPC `-32602`.
+  - `build_location` requires both `blender` and `location_sandbox`. HTTP submission
+    checks both stages again before queueing, so registered HTTP routes fail closed even
+    when a client bypasses the filtered tool manifest.
 
 
 ## 6. Any-of stage gating

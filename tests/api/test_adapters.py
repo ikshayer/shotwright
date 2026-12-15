@@ -30,6 +30,7 @@ from orchestrator.jobs.lease import MemoryReading, ProcessUsage
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import assemble_scene_with_fake_worker, create_built_location
 
 from .asset_requests import create_asset_request_kwargs
 from .conftest import TOKEN, TOKEN_HEADER, find_key, operations, valid_request_kwargs
@@ -74,7 +75,8 @@ def _seed_wired_route_records(
         ),
         expected_version=0,
     )
-    shot = Shot(shot_id="x", episode_id="x", duration_sec=2)
+    create_built_location(store, "loc-x")
+    shot = Shot(shot_id="x", episode_id="x", location_id="loc-x", duration_sec=2)
     # Composition resolves the CameraProfile the Shot names, so a Shot without one is an
     # incomplete fixture rather than a routing failure: /scene and /preview answer
     # 404 "Shot 'x' references missing CameraProfile 'dvr-2005'" without it.
@@ -104,20 +106,15 @@ def _seed_wired_route_records(
     # "has no scene output; run build_scene first". Seed what build_scene would have
     # written, through the real producer rather than a hand-written plan: the consumer
     # checks the plan's shot identity, and the store checks the artifact's sha256.
-    scene_rel = f"scenes/{shot.shot_id}/v{shot.version:04d}/seed/scene.json"
-    plan = build_scene_plan(
+    assembled = assemble_scene_with_fake_worker(
+        project_root,
         compose_render_request(
             store, shot_id=shot.shot_id, episode_id=shot.episode_id,
             run_id="seed", mode="preview",
-        )
+        ),
     )
-    artifact = json.dumps(
-        {"schema_version": 1, "plan": plan},
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    project_root.make_dir(f"scenes/{shot.shot_id}/v{shot.version:04d}/seed")
-    project_root.write_text(scene_rel, artifact)
+    scene_rel = assembled.scene_path
+    artifact = project_root.read_text(scene_rel)
     store.append_shot_output(
         ShotOutput(
             output_id="seed-scene",

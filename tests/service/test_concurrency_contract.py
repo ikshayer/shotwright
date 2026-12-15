@@ -43,6 +43,7 @@ from orchestrator.service.dependencies import (
     revise_shot,
 )
 from orchestrator.store.json_store import CommandInProgress, ProjectStore, VersionConflict
+from tests.location_support import make_location
 
 
 @pytest.fixture
@@ -119,7 +120,7 @@ def gate(store, episode_id="ep1"):
 
 def location_successor(store):
     before = store.load(Location, "hall")
-    return before.model_copy(update={**before.next_version(), "geometry_provenance": "after"})
+    return before.model_copy(update={**before.next_version(), "build_script": "after"})
 
 
 def revise_hall(store, episodes=("ep1",)):
@@ -136,7 +137,7 @@ def setup_cascade(root, store, *, two_episodes=False):
             reviewable(store, name, ep, dependencies=["hall"], audio_refs=["audio/master.wav"])
             approve(store, name, ep)
         gate(store, ep)
-    store.create(Location(location_id="hall", geometry_provenance="before"))
+    store.create(make_location(location_id="hall", build_script="before"))
     return episodes
 
 
@@ -225,7 +226,7 @@ def test_failed_or_rejected_write_does_not_consume_token(project, monkeypatch):
 @pytest.mark.parametrize("bad", [0, -1, True, "1", None])
 def test_malformed_mutation_metadata_fails_closed(project, bad):
     root, store = project
-    payload = Location(location_id="hall").model_dump(mode="json")
+    payload = make_location(location_id="hall").model_dump(mode="json")
     payload["_store_version"] = bad
     root.write_text("locations/hall/v0001.json", json.dumps(payload))
     with pytest.raises(JobError) as caught:
@@ -235,8 +236,8 @@ def test_malformed_mutation_metadata_fails_closed(project, bad):
 
 @pytest.mark.parametrize("state", list(ShotStatus))
 def test_domain_impact_includes_all_states_and_deduplicates_by_episode_and_id(state):
-    before = Location(location_id="hall")
-    after = before.model_copy(update={**before.next_version(), "geometry_provenance": "changed"})
+    before = make_location(location_id="hall")
+    after = before.model_copy(update={**before.next_version(), "build_script": "changed"})
     fields = {"status": state, "approval_review_id": "r" if state is ShotStatus.APPROVED else None}
     direct = Shot(shot_id="same", episode_id="ep1", duration_sec=5, location_id="hall", **fields)
     dependency = Shot(shot_id="same", episode_id="ep2", duration_sec=5, dependencies=["hall"], **fields)
@@ -259,9 +260,9 @@ def test_domain_impact_script_mapping_profile_split_and_shot_revision():
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "bitrate_kbps": 900}), [linked]) == ()
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "exposure_ev": 2}), [linked]) == (linked,)
     assert revision_impact(old, old.model_copy(update=old.next_version()), [new, old, foreign, old]) == (old,)
-    for wrong in (Location(location_id="elsewhere"), camera):
+    for wrong in (make_location(location_id="elsewhere"), camera):
         with pytest.raises(ValueError):
-            revision_impact(Location(location_id="hall"), wrong, [])
+            revision_impact(make_location(location_id="hall"), wrong, [])
 
 
 def test_pure_dependency_fence_matches_exact_episode_shot_and_version():
@@ -345,8 +346,8 @@ def test_fault_each_cascade_phase_reopens_and_recovers_once(project, monkeypatch
     assert final.cascades(pending_only=True) == ()
     assert len(final.cascades()) == 1
     assert final.versions(Location, "hall") == [1, 2]
-    assert final.load(Location, "hall", version=1).geometry_provenance == "before"
-    assert final.load(Location, "hall").geometry_provenance == "after"
+    assert final.load(Location, "hall", version=1).build_script == "before"
+    assert final.load(Location, "hall").build_script == "after"
     for ep in episodes:
         for name in ("s1", "s2"):
             shot = final.load(Shot, name, episode_id=ep)
@@ -399,7 +400,7 @@ def test_completed_plan_fences_review_and_draft_until_successor_rebuild(project)
     reviewable(store, location_id="hall")
     draft = Shot(shot_id="draft", episode_id="ep1", duration_sec=5, location_id="hall")
     store.create(draft)
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     assert revise_hall(store) == ()
     reopened = ProjectStore(root)
     plan, = reopened.cascades()
@@ -492,7 +493,7 @@ def test_revision_validation_happens_before_plan_or_gate_write(project):
 def test_missing_affected_episode_rejects_before_recording_plan(project):
     root, store = project
     reviewable(store, dependencies=["hall"])
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     before = tree_bytes(root)
     with pytest.raises((JobError, LookupError)):
         revise_hall(store)
@@ -543,12 +544,12 @@ def make_plan(before, after, *, affected=()):
 
 def test_journal_detached_reads_and_append_only_completion(project):
     root, store = project
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     plan = make_plan(before, before.model_copy(update=before.next_version()))
     store.record_cascade(plan)
     recorded = tree_bytes(root)
     loaded, = store.cascades()
-    loaded["after"]["geometry_provenance"] = "caller mutation"
+    loaded["after"]["build_script"] = "caller mutation"
     assert store.cascades()[0] == plan
     store.complete_cascade(plan["cascade_id"])
     assert all(tree_bytes(root)[path] == data for path, data in recorded.items())
@@ -560,7 +561,7 @@ def test_journal_detached_reads_and_append_only_completion(project):
 @pytest.mark.parametrize("damage", ["truncated", "bad-id", "bad-affected", "bad-completion"])
 def test_corrupt_journal_fails_closed_on_reopen(project, damage):
     root, store = project
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     plan = make_plan(before, before.model_copy(update=before.next_version()))
     store.record_cascade(plan)
     candidates = [p for p in root.path.rglob("*.json") if json.loads(p.read_text())["cascade_id"] == plan["cascade_id"]]
@@ -584,7 +585,7 @@ def test_corrupt_journal_fails_closed_on_reopen(project, damage):
 @pytest.mark.parametrize("damage", ["unknown-type", "bad-payload"])
 def test_recovery_validates_opaque_plan_payload_without_skipping(project, damage):
     root, store = project
-    location = Location(location_id="hall")
+    location = make_location(location_id="hall")
     store.create(location)
     plan = make_plan(location, location.model_copy(update=location.next_version()))
     if damage == "unknown-type":
@@ -609,7 +610,7 @@ def test_recovery_refuses_divergent_content_and_keeps_plan(project, monkeypatch,
     pending = store.cascades(pending_only=True)
     if divergent == "upstream":
         before = store.load(Location, "hall")
-        store.revise(before.model_copy(update={**before.next_version(), "geometry_provenance": "unexpected divergent value"}), expected_version=token(store, Location, "hall"))
+        store.revise(before.model_copy(update={**before.next_version(), "build_script": "unexpected divergent value"}), expected_version=token(store, Location, "hall"))
     else:
         before = store.load(Shot, "s1", episode_id="ep1")
         store.revise(before.model_copy(update={**before.next_version(), "status": ShotStatus.DRAFT, "approval_review_id": None}), expected_version=token(store, Shot, "s1", "ep1"))
@@ -617,7 +618,7 @@ def test_recovery_refuses_divergent_content_and_keeps_plan(project, monkeypatch,
         resume_invalidations(ProjectStore(root))
     assert store.cascades(pending_only=True) == pending
     if divergent == "upstream":
-        assert store.load(Location, "hall").geometry_provenance == "unexpected divergent value"
+        assert store.load(Location, "hall").build_script == "unexpected divergent value"
     else:
         assert store.load(Shot, "s1", episode_id="ep1").version == 2
 
@@ -626,7 +627,7 @@ def test_approval_before_revision_is_selected_and_staled(project):
     _, store = project
     add_episode(store)
     reviewable(store, location_id="hall")
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     approve(store)
     assert revise_hall(store) == ("s1",)
     assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
@@ -636,7 +637,7 @@ def test_nested_approval_at_upstream_commit_is_rejected(project, monkeypatch):
     root, store = project
     add_episode(store)
     reviewable(store, dependencies=["hall"])
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     original = store.revise
     rejected = []
 
@@ -658,7 +659,7 @@ def test_nested_revision_during_approval_validation_is_rejected(project, monkeyp
     _, store = project
     add_episode(store)
     reviewable(store, dependencies=["hall"])
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     original = store.load
     rejected = []
 
@@ -679,7 +680,7 @@ def test_approval_rechecks_dependency_evidence_before_commit(project, monkeypatc
     _, store = project
     add_episode(store)
     reviewable(store, dependencies=["hall"])
-    before = Location(location_id="hall")
+    before = make_location(location_id="hall")
     store.create(before)
     original = store.cascades
     calls = 0
@@ -722,7 +723,7 @@ def test_two_root_alias_stores_serialize_revision_before_approval(project, monke
     root, store = project
     add_episode(store)
     reviewable(store, dependencies=["hall"])
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     other = ProjectStore(ProjectRoot(root.path / "."))
     at_commit, attempted, release, finished = (threading.Event() for _ in range(4))
     original = store.revise
@@ -784,7 +785,7 @@ def test_revision_commands_use_mutation_token_separately_from_content_version(pr
     add_episode(store)
     entities = {
         "Script": Script(script_id="sc", episode_id="ep1", logline="night"),
-        "Location": Location(location_id="hall"),
+        "Location": make_location(location_id="hall"),
         "CameraProfile": CameraProfile(camera_id="cam", profile_name="CCTV"),
         "Shot": Shot(shot_id="s1", episode_id="ep1", duration_sec=5),
     }
@@ -849,9 +850,9 @@ def test_multiple_pending_plans_roll_forward_in_reproducible_order(project):
     root, store = project
     plans = []
     for name in ("west", "east"):
-        before = Location(location_id=name)
+        before = make_location(location_id=name)
         store.create(before)
-        plan = make_plan(before, before.model_copy(update={**before.next_version(), "geometry_provenance": name}))
+        plan = make_plan(before, before.model_copy(update={**before.next_version(), "build_script": name}))
         store.record_cascade(plan)
         plans.append(plan)
     copied = ProjectRoot(root.make_dir("copy"))
@@ -892,7 +893,7 @@ def test_two_stores_serialize_approval_before_revision(project, monkeypatch):
     root, store = project
     add_episode(store)
     reviewable(store, dependencies=["hall"])
-    store.create(Location(location_id="hall"))
+    store.create(make_location(location_id="hall"))
     other = ProjectStore(root)
     entered, attempted, release, finished = (threading.Event() for _ in range(4))
     original = store.load

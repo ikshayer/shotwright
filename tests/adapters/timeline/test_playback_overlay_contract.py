@@ -50,7 +50,7 @@ from typing import Any
 
 import pytest
 
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.adapters.postprofile.runner import PostProfileAdapter
 from orchestrator.adapters.timeline.runner import TimelineAssembler
 from orchestrator.api.app import OperationContext, create_app
@@ -93,6 +93,7 @@ from orchestrator.service.dependencies import (
 from orchestrator.service.runner import postprofile_spec_from_camera
 from orchestrator.service.timeline import assemble_episode
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import primitive_scene, structure_binding
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -285,7 +286,7 @@ def _add_scene(studio_root: ProjectRoot, store: ProjectStore, shot: Shot, camera
     request = RenderRequest(
         shot_id=shot.shot_id, shot_version=shot.version, run_id=f"scene-{shot.shot_id}",
         degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec, camera_profile=camera,
-        scene=synthetic_interior(),
+        scene=primitive_scene(), location_structure=structure_binding(),
     )
     relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/playback-fixture/scene.json"
     payload = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},

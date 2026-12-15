@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from orchestrator.adapters.blender.shared_base import _read_receipt
+from orchestrator.adapters.blender.shared_base import BlendReceipt, _read_receipt
 from orchestrator.domain.base import Entity, VersionedEntity
 from orchestrator.domain.entities import (
     Asset,
@@ -54,7 +56,7 @@ _NATIVE_POST = re.compile(
     r"(post/[A-Za-z0-9_-]+/v\d{4,}/[A-Za-z0-9_-]+)/degraded\.mp4"
 )
 _SHARED_BLEND = re.compile(
-    r"renders/[A-Za-z0-9_-]+/v\d{4,}/[A-Za-z0-9_-]+/attempt-\d{4,}/base\.blend"
+    r"scenes/shared/([a-f0-9]{64})\.blend"
 )
 _SHARED_RECEIPT = re.compile(r"scenes/shared/([a-f0-9]{64})\.json")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -121,6 +123,8 @@ class _Snapshot:
         project = self.store.load(Project)
         assets = self.records(Asset, "assets/registry")
         self.assets = {asset.asset_id: asset for asset in assets}
+        for directory in self.directories("locations"):
+            self.history(Location, directory, directory.rsplit("/", 1)[-1])
         self.private.update(
             asset.file_path.replace("\\", "/").casefold()
             for asset in assets if asset.type.casefold() == "reference" and asset.file_path
@@ -181,10 +185,6 @@ class _Snapshot:
                 self.add(asset.file_path, asset.checksum)
         for shot in shots:
             stems.extend(shot.audio_refs)
-        for directory in self.directories("locations"):
-            for location in self.history(Location, directory, directory.rsplit("/", 1)[-1]):
-                if location.blend_path is not None:
-                    self.add(location.blend_path)
         for directory in self.directories("camera_profiles"):
             self.history(CameraProfile, directory, directory.rsplit("/", 1)[-1])
         self.history(StyleBible, "references/style_bible", project.project_id)
@@ -361,6 +361,7 @@ class _Snapshot:
     def add(
         self, relative: str, digest: str | None = None, *, optional: bool = False,
         skip_private: bool = False, cache_receipt: bool = False,
+        verified_shared_base: bool = False,
     ) -> str | None:
         normalized, path = self.resolve(relative)
         reason = self.reason_excluded(normalized)
@@ -372,8 +373,17 @@ class _Snapshot:
             if optional and not path.exists():
                 return None
             raise _invalid(f"required source package file is missing or not a file: {relative}")
-        if path.stat().st_nlink > 1 and not cache_receipt:
+        file_stat = path.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise _invalid(f"source package path {relative!r} is not a regular file")
+        if path.is_symlink() or getattr(file_stat, "st_reparse_tag", 0):
+            raise _invalid(f"source package path {relative!r} is a reparse point")
+        if file_stat.st_nlink > 1 and not (cache_receipt or verified_shared_base):
             raise _invalid(f"source package file {relative!r} is a hard-link alias")
+        if verified_shared_base:
+            match = _SHARED_BLEND.fullmatch(normalized)
+            if match is None or file_stat.st_nlink > 2:
+                raise _invalid(f"source package file {relative!r} is not a verified shared-base cache file")
         if digest is not None and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)):
             raise _invalid(f"invalid SHA-256 for source package file {relative!r}")
         key = normalized.casefold()
@@ -450,6 +460,22 @@ class _Snapshot:
 
     def scene_bindings(self, relative: str) -> None:
         artifact = self.capture_json(relative)
+        if artifact.get("schema_version") == 2:
+            blend_path = artifact.get("blend_path")
+            blend_hash = artifact.get("blend_sha256")
+            metadata_path = artifact.get("build_metadata_path")
+            metadata_hash = artifact.get("build_metadata_sha256")
+            if not all(isinstance(value, str) for value in (blend_path, blend_hash, metadata_path)):
+                raise _invalid(f"scene manifest {relative!r} is missing its retained build dependencies")
+            if not isinstance(metadata_hash, str):
+                metadata_hash = hashlib.sha256(self.root.read_bytes(metadata_path)).hexdigest()
+            self.add(blend_path, blend_hash)
+            self.add(metadata_path, metadata_hash)
+            self.shared_base(artifact.get("static_base"))
+            structure = artifact.get("location_structure")
+            if not isinstance(structure, dict):
+                raise _invalid(f"scene manifest {relative!r} has no Location structure receipt")
+            self.location_structure_files(structure, relative)
         if "plan" not in artifact:
             return  # Older JSON scene records may have no bound asset payloads.
         plan = artifact["plan"]
@@ -482,6 +508,38 @@ class _Snapshot:
                 raise _invalid(f"scene manifest {relative!r} has an invalid environment")
             self.scene_binding(environment.get("binding"), relative, asset_id=environment["asset_id"])
 
+    def location_structure_files(self, structure: dict, scene_path: str) -> None:
+        run_id = structure.get("build_run_id")
+        location_id = structure.get("location_id")
+        location_version = structure.get("location_version")
+        blend_path = structure.get("blend_path")
+        blend_hash = structure.get("sha256")
+        if (
+            not isinstance(run_id, str) or not isinstance(location_id, str)
+            or type(location_version) is not int or not isinstance(blend_path, str)
+            or not isinstance(blend_hash, str) or not _SHA256.fullmatch(blend_hash)
+        ):
+            raise _invalid(f"scene manifest {scene_path!r} has an invalid Location structure identity")
+        try:
+            run = self.store.load(GenerationRun, run_id)
+        except Exception as exc:
+            raise _invalid(f"scene manifest {scene_path!r} references missing Location build {run_id!r}", cause=exc) from exc
+        if (
+            run.target_kind != "location" or run.target_id != location_id
+            or run.target_version != location_version or run.status != "completed"
+        ):
+            raise _invalid(f"scene manifest {scene_path!r} references a mismatched or unsuccessful Location build")
+        if run.output_hashes.get(blend_path) != blend_hash or blend_path not in run.output_paths:
+            raise _invalid(f"Location build {run_id!r} does not receipt the bound structure blend")
+        report_path = run.settings.get("report_path")
+        if not isinstance(report_path, str) or report_path not in run.output_paths:
+            raise _invalid(f"Location build {run_id!r} does not receipt its inspection report")
+        report_hash = run.output_hashes.get(report_path)
+        if not isinstance(report_hash, str) or not _SHA256.fullmatch(report_hash):
+            raise _invalid(f"Location build {run_id!r} has no inspection report hash")
+        self.add(blend_path, blend_hash)
+        self.add(report_path, report_hash)
+
     def scene_binding(self, binding: object, relative: str, *, asset_id: str | None = None) -> None:
         if not isinstance(binding, dict):
             raise _invalid(f"scene manifest {relative!r} has an invalid asset binding")
@@ -507,17 +565,92 @@ class _Snapshot:
         match = _SHARED_RECEIPT.fullmatch(relative)
         if match is None or evidence.get("key") != match[1] or not _SHARED_BLEND.fullmatch(path):
             raise _invalid(f"invalid Blender shared base receipt {relative!r}")
-        self.add(path, digest)
-        self.cache_receipt(relative, match[1])
+        receipt = self.cache_receipt(relative, match[1])
+        if receipt.blend_path != path or receipt.sha256 != digest:
+            raise _invalid(f"Blender shared base evidence disagrees with receipt {relative!r}")
 
-    def cache_receipt(self, relative: str, key: str, *, digest: str | None = None) -> None:
+    def cache_receipt(
+        self, relative: str, key: str, *, digest: str | None = None,
+    ) -> BlendReceipt:
         self.resolve(relative)
         receipt = _read_receipt(self.root, relative, key)
         if receipt is None:
             raise _invalid(f"missing Blender shared base receipt {relative!r}")
         self.capture_json(relative, cache_receipt=True)
         self.add(relative, digest, cache_receipt=True)
-        self.add(receipt.blend_path, receipt.sha256)
+        self._add_verified_shared_base(receipt, key)
+        return receipt
+
+    def _add_verified_shared_base(self, receipt: BlendReceipt, key: str) -> None:
+        """Add only the receipt-bound cache file, allowing its known in-project hard link."""
+        expected_path = f"scenes/shared/{key}.blend"
+        match = _SHARED_BLEND.fullmatch(receipt.blend_path)
+        if match is None or match[1] != key or receipt.blend_path != expected_path:
+            raise _invalid(f"shared-base receipt for {key!r} names a noncanonical cache path")
+
+        relative, cache_path = self.resolve(receipt.blend_path)
+        try:
+            receipt_again = _read_receipt(
+                self.root, f"scenes/shared/{key}.json", key,
+            )
+        except Exception as exc:
+            raise _invalid(f"could not verify shared-base receipt for {key!r}: {exc}", cause=exc) from exc
+        if receipt_again is None or receipt_again != receipt:
+            raise _invalid(f"shared-base receipt for {key!r} changed during package collection")
+
+        file_stat = cache_path.stat()
+        if (
+            not stat.S_ISREG(file_stat.st_mode)
+            or cache_path.is_symlink()
+            or getattr(file_stat, "st_reparse_tag", 0)
+            or file_stat.st_nlink > 2
+        ):
+            raise _invalid(f"shared-base cache file {relative!r} has an unsafe file identity")
+
+        if file_stat.st_nlink == 2:
+            aliases = self._shared_base_source_aliases(cache_path)
+            if len(aliases) != 1:
+                raise _invalid(
+                    f"shared-base cache file {relative!r} is not linked to exactly one retained scene source"
+                )
+        elif file_stat.st_nlink != 1:
+            raise _invalid(f"shared-base cache file {relative!r} has an unsupported link count")
+
+        # _read_receipt verifies the complete file hash and Blender signature before
+        # this narrow exception to add()'s normal hard-link rejection.
+        self.add(relative, receipt.sha256, verified_shared_base=True)
+
+    def _shared_base_source_aliases(self, cache_path: Path) -> tuple[str, ...]:
+        """Find retained scene-run static bases that are the cache's one allowed alias."""
+        aliases: list[str] = []
+        for scene_dir in self.directories("scenes"):
+            if scene_dir.casefold() == "scenes/shared":
+                continue
+            for version_dir in self.directories(scene_dir):
+                if re.fullmatch(r"v\d{4,}", version_dir.rsplit("/", 1)[-1]) is None:
+                    continue
+                for run_dir in self.directories(version_dir):
+                    candidate_relative = f"{run_dir}/static-base.blend"
+                    _, candidate = self.resolve(candidate_relative)
+                    if not candidate.is_file():
+                        continue
+                    candidate_stat = candidate.stat()
+                    if (
+                        not stat.S_ISREG(candidate_stat.st_mode)
+                        or candidate.is_symlink()
+                        or getattr(candidate_stat, "st_reparse_tag", 0)
+                    ):
+                        raise _invalid(f"shared-base source path {candidate_relative!r} is not a regular file")
+                    try:
+                        same_file = os.path.samefile(cache_path, candidate)
+                    except OSError as exc:
+                        raise _invalid(
+                            f"could not verify shared-base source identity {candidate_relative!r}: {exc}",
+                            cause=exc,
+                        ) from exc
+                    if same_file:
+                        aliases.append(candidate_relative)
+        return tuple(aliases)
 
     def cut_output(self, cut: EpisodeOutput) -> None:
         self.add(cut.relative_path, cut.content_sha256)

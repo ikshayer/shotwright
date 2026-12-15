@@ -13,10 +13,10 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.entities import CameraProfile
 from orchestrator.domain.seeds import INT32_MAX, derive_seed
+from tests.location_support import structure_binding
 
 
 def profile(**changes: object) -> CameraProfile:
@@ -36,6 +36,7 @@ def request(**changes: object) -> RenderRequest:
         "shot_id": "shot-1", "shot_version": 2, "run_id": "run-1",
         "degrade_seed": 9, "duration_sec": 1.01,
         "camera_profile": profile(), "scene": scene,
+        "location_structure": structure_binding(),
     }
     defaults.update(changes)
     return RenderRequest(**defaults)
@@ -109,9 +110,3 @@ def test_request_rejects_invalid_identity_and_ranges(changes: dict[str, object])
     with pytest.raises(ValidationError):
         request(**changes)
 
-
-def test_synthetic_interior_has_explicit_room_scale_and_unique_names() -> None:
-    a, b = synthetic_interior(), synthetic_interior()
-    assert a == b
-    assert len({item.name for item in (*a.objects, *a.lights)}) == len(a.objects) + len(a.lights)
-    assert any(max(obj.dimensions) >= 6 for obj in a.objects)

@@ -132,10 +132,15 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "script-fields",
         "script_fields.md",
         "Script fields",
-        "Read this before drafting or revising a Script: field semantics, Beat and "
-        "BeatSceneDirection shapes, embedded Location blueprints, patch merge rules, "
-        "invalidation, and live JSON schema.",
+        "Read this before drafting or revising a Script: Beat directions, Script-owned "
+        "Location blueprints, explicit Location reuse, patch rules, and invalidation.",
         schema_model="Script",
+    ),
+    ReferenceResource(
+        "location-scripts",
+        "location_scripts.md",
+        "Location build scripts",
+        "Read this before creating or revising a Location build script or building its structure.",
     ),
     ReferenceResource(
         "shot-fields",

@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from orchestrator.adapters.assets.http import AssetHTTP
 from orchestrator.adapters.assets.models import AssetAcquireRequest, AssetSearchRequest
 from orchestrator.adapters.blender.scene import AssetBinding, ObjectSpec, RenderRequest, SceneSpec
+from tests.location_support import structure_binding
 from orchestrator.domain.entities import CameraProfile, Project
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError
@@ -194,7 +195,8 @@ def test_polyhaven_multifile_model_is_registered_standalone_and_bindable(project
     request = RenderRequest(
         shot_id="shot1", shot_version=1, run_id="sourcingtest", degrade_seed=0,
         duration_sec=1, camera_profile=CameraProfile(camera_id="cam1", profile_name="test"),
-        scene=scene, asset_bindings={asset.asset_id: AssetBinding(
+        scene=scene, location_structure=structure_binding(),
+        asset_bindings={asset.asset_id: AssetBinding(
             asset_id=asset.asset_id, file_path=reread.file_path, checksum=reread.checksum,
         )},
     )

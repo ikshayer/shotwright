@@ -1704,16 +1704,6 @@ def test_script_and_shot_tool_descriptions_list_all_settable_fields(server: mcp.
 
     cases = [
         (
-            "pipeline_draft_script",
-            set(Script.model_fields) - script_server_owned,
-            {"version", "supersedes", "schema_version", "approval_review_id"},
-        ),
-        (
-            "pipeline_revise_script",
-            set(Script.model_fields) - script_server_owned,
-            script_server_owned,
-        ),
-        (
             "pipeline_propose_shots",
             set(Shot.model_fields) - shot_server_owned,
             {"version", "supersedes", "schema_version", "status", "approval_review_id"},
@@ -1724,6 +1714,19 @@ def test_script_and_shot_tool_descriptions_list_all_settable_fields(server: mcp.
             shot_server_owned,
         ),
     ]
+
+    # The Script tool descriptions are deliberately short and point at the reference
+    # resource, which must therefore name every settable Script field.
+    script_reference = (
+        Path(mcp.__file__).with_name("mcp_resources") / "script_fields.md"
+    ).read_text(encoding="utf-8")
+    for tool_name in ("pipeline_draft_script", "pipeline_revise_script"):
+        assert "shotwright://references/script-fields" in tools[tool_name]["description"]
+        missing_fields = {
+            name for name in set(Script.model_fields) - script_server_owned
+            if f"`{name}`" not in script_reference
+        }
+        assert not missing_fields, f"script-fields resource omits {sorted(missing_fields)}"
 
     for tool_name, expected_settable, excluded_fields in cases:
         desc = tools[tool_name]["description"]

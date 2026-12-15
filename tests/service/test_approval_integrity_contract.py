@@ -61,6 +61,7 @@ from tests.adapters.export.test_portable_package import _setup as _export_setup
 from tests.service.test_h3_promotion import RUN as H3_RUN
 from tests.service.test_h3_promotion import _setup as _h3_setup
 from tests.service.test_timeline_assembly_contract import _assemble, _fixture as _assembly_fixture
+from tests.location_support import make_location
 
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 
@@ -670,7 +671,7 @@ def test_r3_location_target_must_exist_at_that_content_version(store: ProjectSto
     kwargs = dict(target_kind="location", target_id="loc1", episode_id=None)
     with pytest.raises(JobError):
         _record(store, target_version=1, **kwargs)
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     assert _record(store, target_version=1, **kwargs).target_kind == "location"
     with pytest.raises(JobError):
         _record(store, target_version=2, **kwargs)
@@ -1061,10 +1062,10 @@ def test_r8_revise_location_stales_shots_in_every_episode_without_being_told(
     approved_shot(store, "other", episode_id="ep3", dependencies=("loc-other",))
     for episode_id in ("ep1", "ep2", "ep3"):
         approve_cut_directly(store, episode_id)
-    location = Location(location_id="loc1", geometry_provenance="initial")
+    location = make_location(location_id="loc1", build_script="initial")
     store.create(location)
     revised = location.model_copy(update={**location.next_version(),
-                                          "geometry_provenance": "revised"})
+                                          "build_script": "revised"})
 
     changed = revise_location(store, revised, expected_version=1)
 
@@ -1084,10 +1085,10 @@ def test_r8_an_episode_not_named_anywhere_is_still_invalidated(store: ProjectSto
     approved_shot(store, "mine", episode_id="named", dependencies=("shared-loc",))
     approved_shot(store, "theirs", episode_id="unnamed", dependencies=("shared-loc",))
     approve_cut_directly(store, "unnamed")
-    location = Location(location_id="shared-loc", geometry_provenance="initial")
+    location = make_location(location_id="shared-loc", build_script="initial")
     store.create(location)
     revised = location.model_copy(update={**location.next_version(),
-                                          "geometry_provenance": "revised"})
+                                          "build_script": "revised"})
 
     changed = revise_location(store, revised, expected_version=1)
 
@@ -1098,7 +1099,7 @@ def test_r8_an_episode_not_named_anywhere_is_still_invalidated(store: ProjectSto
 
 def test_r8_revise_location_no_longer_accepts_episode_ids(store: ProjectStore) -> None:
     add_episode(store)
-    location = Location(location_id="loc1")
+    location = make_location(location_id="loc1")
     store.create(location)
     with pytest.raises(TypeError):
         revise_location(store, location.model_copy(update=location.next_version()),
@@ -1173,7 +1174,7 @@ def test_r8a_derive_script_scene_plan_refuses_before_any_write_for_a_folder_with
                                                    framing="wide", event_sec=2))
     store.create(Script(script_id="script1", episode_id="ep1", logline="A quiet room",
                         beats=[beat], beat_to_shot={"b1": "shot1"},
-                        scenes=[Location(location_id="room1")]))
+                        scenes=[make_location(location_id="room1")]))
     store.create(Shot(shot_id="stray", episode_id="ghost-ep", duration_sec=3))
     assert "ghost-ep" not in store.episode_ids()
     before = tree(store)
@@ -1205,13 +1206,13 @@ def _location_client(tmp_path: Path) -> tuple[TestClient, ProjectStore]:
 
 def _location_revision_body(**extra) -> dict:
     revised = {"location_id": "loc1", "version": 2, "supersedes": 1,
-               "geometry_provenance": "revised"}
+               "build_script": "revised"}
     return {"location": revised, "expected_version": 1, **extra}
 
 
 def test_r8_http_revision_with_episode_ids_is_a_422(tmp_path: Path) -> None:
     client, store = _location_client(tmp_path)
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     body = _location_revision_body(episode_ids=["ep1"])
     response = client.post("/projects/p1/locations/loc1/revise", headers=_HEADERS, json=body)
     assert response.status_code == 422, response.text
@@ -1225,7 +1226,7 @@ def test_r8_http_revision_without_episode_ids_invalidates_every_episode(
     add_episode(store, "ep1")
     approved_shot(store, "dependent", episode_id="ep1", dependencies=("loc1",))
     approve_cut_directly(store, "ep1")
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     body = _location_revision_body()
     response = client.post("/projects/p1/locations/loc1/revise", headers=_HEADERS, json=body)
     assert response.status_code == 200, response.text
@@ -1238,7 +1239,7 @@ def test_r8_http_revise_location_summary_describes_the_new_scope() -> None:
 
     operation = next(op for op in OPERATIONS if op.name == "revise_location")
     assert "episode_ids" not in operation.summary
-    assert "every episode in the project is checked" in operation.summary
+    assert "every episode" in operation.summary.casefold()
 
 
 # --------------------------------------------------------------------------

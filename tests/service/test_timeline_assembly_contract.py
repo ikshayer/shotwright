@@ -35,7 +35,6 @@ from orchestrator.adapters.blender.scene import (
     ObjectSpec,
     RenderRequest,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.adapters.postprofile.profile import PostProfileSpec
 from orchestrator.adapters.timeline.runner import (
@@ -68,6 +67,7 @@ from orchestrator.service.compose import derive_postprofile_spec_for_shot, postp
 from orchestrator.service.dependencies import propose_shots
 from orchestrator.service.timeline import compose_timeline
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from tests.location_support import primitive_scene, structure_binding
 
 
 @pytest.fixture
@@ -308,7 +308,7 @@ def _fixture(
             degrade_seed=shot.degrade_seed,
             duration_sec=shot.duration_sec,
             camera_profile=camera,
-            scene=synthetic_interior(),
+            scene=primitive_scene(), location_structure=structure_binding(),
         )
         scene_relative = f"scenes/{shot_id}/v{shot.version:04d}/timeline-fixture/scene.json"
         scene_bytes = json.dumps(
@@ -736,7 +736,7 @@ def test_two_shot_mixed_cameras_cut_and_credit_cards_follow_first_shot_and_switc
         )
         store.create(shot)
         shot = _approve_fixture_shot(store, shot)
-        scene = synthetic_interior()
+        scene = primitive_scene()
         scene = scene.model_copy(
             update={
                 "objects": (
@@ -760,6 +760,7 @@ def test_two_shot_mixed_cameras_cut_and_credit_cards_follow_first_shot_and_switc
             duration_sec=shot.duration_sec,
             camera_profile=cam,
             scene=scene,
+            location_structure=structure_binding(),
             asset_bindings={
                 "ccby-chair": AssetBinding(
                     asset_id="ccby-chair",
@@ -1007,7 +1008,7 @@ def test_persisted_timeline_does_not_override_current_script_order_in_default_as
         )
         store.create(shot)
         shot = _approve_fixture_shot(store, shot)
-        scene = synthetic_interior()
+        scene = primitive_scene()
         scene = scene.model_copy(
             update={
                 "objects": (
@@ -1031,6 +1032,7 @@ def test_persisted_timeline_does_not_override_current_script_order_in_default_as
             duration_sec=shot.duration_sec,
             camera_profile=cam,
             scene=scene,
+            location_structure=structure_binding(),
             asset_bindings={
                 "ccby-chair": AssetBinding(
                     asset_id="ccby-chair",

@@ -84,15 +84,16 @@ route at all to fail.
 Composition supplies the **base** `degrade_seed` only. Deriving it here would duplicate the
 derivation and break determinism's single source (invariant 5).
 
-### The `SceneSpec`, and the honest limit
+### SceneSpec and Location structure
 
-`blender/scene.py` exposes **`synthetic_interior()`**, the measured spike room. For a
-text-only Phase 1 shot that is the scene source: use it.
-
-Say plainly in your design note that this is **not** FR-04's "builds a believable hallway
-from a text brief" — a real procedural builder driven by the Script is later work. Wiring
-the measured room is what makes a shot reachable now; pretending it reads the brief would
-be a lie in the provenance.
+Every Shot requires a Location. Its current successful, hash-verified GenerationRun
+provides the structure .blend; composition binds that receipt to RenderRequest and
+places separately sourced props, materials, environment, and Shot direction in the typed
+request. build_scene opens the structure, applies those bindings, performs geometry
+checks against Blender's evaluated structure, and saves the shot scene. Rendering uses the
+saved shot scene. A missing or stale Location build fails with a request to run
+build_location first. Structure scripts and their asset helper are documented in
+shotwright://references/location-scripts.
 
 ### `PostProfileSpec` (FR-21, for degradation)
 
@@ -178,9 +179,9 @@ Suite after reconciliation: **1323 passed, 33 skipped**, ruff clean.
   format/cadence/schedule/codec fields directly from the `CameraProfile`.
 - `compose.py` performs no writes, takes no lock and derives no stage seeds; it supplies the
   base `Shot.degrade_seed` only, leaving `domain/seeds.py` the single source of derivation.
-- The design note states plainly that `synthetic_interior()` is **not** FR-04's "builds a
-  believable hallway from a text brief" — the Script and story brief do not drive its
-  geometry. That honesty belongs in the provenance.
+- Location structure is created by the owning Script's Blender build script and recorded
+  by a version-bound GenerationRun; Shot composition requires its matching verified
+  receipt and never supplies built-in geometry.
 
 ### Three test reconciliations, all toward the implementation
 

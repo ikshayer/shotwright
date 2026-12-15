@@ -20,6 +20,7 @@ from tests.service.test_figure_asset_contract import (
     _figure_anomaly,
     _register_figure_asset,
 )
+from tests.location_support import FakeSceneWorkerPopen, make_location, seed_structure_build
 
 
 def _minimal_object(**overrides: object) -> dict[str, object]:
@@ -69,11 +70,12 @@ def test_registered_asset_scene_persists_recomposes_and_revalidates_without_gpu(
     tmp_path: Path,
 ) -> None:
     root, store, asset = _register_figure_asset(tmp_path / "persisted-asset-roundtrip")
-    store.create(Location(location_id="loc-low-key", scene_look="low_key"))
+    store.create(make_location(location_id="loc-figure"))
+    seed_structure_build(store, store.load(Location, "loc-figure"))
 
     current = store.load(Shot, "shot-1", episode_id="ep1")
     successor = current.model_copy(update={
-        "location_id": "loc-low-key",
+        "location_id": "loc-figure",
         "event_sec": 0.5,
         "anomaly": _figure_anomaly(figure_asset_id=asset.asset_id),
     })
@@ -93,8 +95,12 @@ def test_registered_asset_scene_persists_recomposes_and_revalidates_without_gpu(
         f"observed {request.asset_bindings!r}, registered checksum={asset.checksum!r}"
     )
 
-    settings = parse_settings({"project_root": str(root.path)})
-    adapter = BlenderAdapter(root, settings)
+    blender_exe = root.write_bytes("fake-blender.exe", b"not an executable")
+    settings = parse_settings({
+        "project_root": str(root.path),
+        "binaries": {"blender_exe": str(blender_exe)},
+    })
+    adapter = BlenderAdapter(root, settings, popen=FakeSceneWorkerPopen())
     job = Job(
         job_id="asset-scene-build-job",
         type="build_scene",
@@ -102,7 +108,7 @@ def test_registered_asset_scene_persists_recomposes_and_revalidates_without_gpu(
         episode_id=shot.episode_id,
         run_id=request.run_id,
     )
-    # assemble_scene is the real persistence path and performs no Blender launch/GPU work.
+    # assemble_scene is the real persistence path; its Blender process is a fake worker.
     assembled = adapter.assemble_scene(request, job)
     artifact_path = root.resolve(assembled.scene_path)
     artifact = json.loads(root.read_text(assembled.scene_path, encoding="utf-8"))

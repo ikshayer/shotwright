@@ -32,8 +32,9 @@ from orchestrator.service.runner import (
     _AdapterShim,
 )
 from orchestrator.store.json_store import ProjectStore
-from tests.adapters.blender.test_scene_contract import request as render_request
+from tests.adapters.blender.test_supervision_contract import request as render_request
 from tests.adapters.blender.test_supervision_contract import setup
+from tests.location_support import FakeSceneWorkerPopen, create_built_location
 
 
 class _SlowRenderProcess:
@@ -319,7 +320,7 @@ class _Host:
         return 100.0
 
 
-def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
+def test_build_scene_persists_scene_output_without_a_gpu_lease(
     tmp_path: Path,
 ) -> None:
     root = ProjectRoot(tmp_path)
@@ -339,20 +340,18 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
                        duration_target_sec=10), expected_version=0)
     camera = CameraProfile(camera_id="cam", profile_name="Fixture camera")
     store.create(camera)
+    create_built_location(store)
     store.create(Shot(
         shot_id="shot-1",
         episode_id="ep1",
         camera_profile=camera.camera_id,
+        location_id="loc-test",
         duration_sec=1.01,
     ))
     nvml = _CountingNvml()
-    launches: list[list[str]] = []
+    popen = FakeSceneWorkerPopen()
 
-    def forbidden_popen(argv: list[str], **_kwargs: Any) -> Any:
-        launches.append(argv)
-        raise AssertionError("build_scene must not launch Blender")
-
-    adapter = BlenderAdapter(root, settings, popen=forbidden_popen)
+    adapter = BlenderAdapter(root, settings, popen=popen)
     lease = GpuLease(root, settings, nvml=nvml, worker=adapter.worker,
                      pid_alive=lambda _pid: True, ttl_seconds=30)
     queue = JobQueue(root, settings, lease, store, nvml=nvml, host=_Host(),
@@ -387,13 +386,13 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         )
         completed = runner.wait("p1", submitted.job_id)
 
-        assert launches == [], f"build_scene launched a subprocess: {launches!r}"
+        assert completed.state == "completed", (
+            f"build_scene did not complete: {completed.error_kind} {completed.error_message}"
+        )
+        assert len(popen.launches) == 1, "build_scene opens the structure in one Blender run"
         assert acquire_calls == [], f"build_scene acquired the GPU lease {len(acquire_calls)} time(s)"
         assert nvml.device_memory_calls == 0 and nvml.process_usage_calls == 0, (
             "CPU-only scene assembly queried GPU state instead of using CPU admission"
-        )
-        assert completed.state == "completed", (
-            f"build_scene did not complete: {completed.error_kind} {completed.error_message}"
         )
 
         outputs = store.list_shot_outputs("shot-1", episode_id="ep1")
@@ -405,7 +404,7 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         artifact_json = json.loads(root.read_text(output.relative_path, encoding="utf-8"))
         # The artifact is versioned like every other record here; the plan lives under
         # "plan", and plan["scene"] is the SceneSpec -- it is not duplicated alongside.
-        assert artifact_json["schema_version"] == 1
+        assert artifact_json["schema_version"] == 2
         persisted_plan = artifact_json["plan"]
         expected_plan = build_scene_plan(payload)
         assert persisted_plan["scene"] == expected_plan["scene"], (
@@ -414,5 +413,7 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         assert persisted_plan["frame_end"] == expected_plan["frame_end"], (
             "scene artifact did not persist the deterministic scene plan"
         )
+        assert artifact_json["location_structure"]["location_id"] == "loc-test"
+        assert root.resolve(artifact_json["blend_path"]).is_file()
     finally:
         runner.close()

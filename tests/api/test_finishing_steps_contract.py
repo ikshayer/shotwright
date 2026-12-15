@@ -60,6 +60,7 @@ from tests.service.test_h3_promotion import _setup as _h3_setup
 
 from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app, operations
 from .test_mcp_adapter import AppTransport, _rpc, _tool_result
+from tests.location_support import make_location
 
 PID = "p1"
 EP = "ep1"
@@ -576,7 +577,7 @@ def targets(world: World) -> World:
     add_shot(world.store)
     world.store.save(timeline(), expected_version=0)
     world.store.create(StyleBible(project_id=PID))
-    world.store.create(Location(location_id="loc1"))
+    world.store.create(make_location(location_id="loc1"))
     return world
 
 
@@ -923,9 +924,9 @@ def test_r4_only_approve_cut_takes_a_cut_output_id(permissive_client: TestClient
 
 
 def _pending_plan(store: ProjectStore, location_id: str = "hall") -> str:
-    before = Location(location_id=location_id)
+    before = make_location(location_id=location_id)
     store.create(before)
-    after = before.model_copy(update={**before.next_version(), "geometry_provenance": "revised"})
+    after = before.model_copy(update={**before.next_version(), "build_script": "revised"})
     plan = {
         "cascade_id": uuid.uuid4().hex,
         "entity_type": "Location", "before": before.model_dump(mode="json"),

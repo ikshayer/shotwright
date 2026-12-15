@@ -26,6 +26,7 @@ from orchestrator.service.dependencies import (
     validated_cascades,
 )
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import make_location
 
 
 def add_episode(store, episode_id="ep1"):
@@ -261,9 +262,9 @@ def test_location_change_stales_only_dependent_approved_shot(tmp_path):
     add_episode(store)
     approved_shot(store, "dependent", dependencies=["location-a"])
     approved_shot(store, "unrelated", dependencies=["location-b"])
-    location = Location(location_id="location-a", geometry_provenance="initial")
+    location = make_location(location_id="location-a", build_script="initial")
     store.create(location)
-    revised = location.model_copy(update={**location.next_version(), "geometry_provenance": "revised"})
+    revised = location.model_copy(update={**location.next_version(), "build_script": "revised"})
 
     changed = revise_location(store, revised, expected_version=1)
 
