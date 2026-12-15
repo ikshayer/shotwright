@@ -1,4 +1,4 @@
-# CCTV Analog Horror Production Pipeline — Claude
+# Shotwright — Claude
 
 **Read `AGENTS.md` first.** It is the shared contract for every agent in this repository:
 the non-negotiable invariants, this machine's measured facts, the working rules and the
