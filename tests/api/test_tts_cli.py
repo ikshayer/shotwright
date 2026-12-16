@@ -124,11 +124,11 @@ def successful_indextts2_cli(tmp_path: Path, monkeypatch):
     env.settings.indextts2.enabled = True
     for key, value in INDEX_RESERVATIONS.items():
         setattr(env.settings.indextts2, key, value)
-    env.store.save(Project(project_id="p1", title="TTS CLI wait"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="TTS CLI wait", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(
         episode_id="ep1", project_id="p1", number=1, duration_target_sec=30,
     ), expected_version=0)
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
 
     speaker_path = "assets/audio/speaker/source.wav"
     speaker_bytes = _wav_bytes()

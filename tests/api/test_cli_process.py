@@ -152,7 +152,7 @@ def test_well_formed_png_upload_registers_with_provenance(project_root: Path, tm
     base = ProjectRoot(project_root)
     base.make_dir("p1")
     store = ProjectStore(ProjectRoot(base.resolve("p1")))
-    store.save(Project(project_id="p1", title="CLI upload fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="CLI upload fixture", output_profile="dvr-2005"), expected_version=0)
     asset = Asset(
         asset_id="cli-frame",
         type="image",

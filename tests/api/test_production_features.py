@@ -34,7 +34,7 @@ def _seed(root: Path):
     parent = ProjectRoot(root)
     parent.make_dir("p1")
     store = ProjectStore(ProjectRoot(parent.resolve("p1")))
-    store.save(Project(project_id="p1", title="production feature api"), expected_version=0)
+    store.save(Project(project_id="p1", title="production feature api", output_profile="dvr-2005"), expected_version=0)
     return store
 
 

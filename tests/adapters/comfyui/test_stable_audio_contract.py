@@ -446,10 +446,10 @@ def audio_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pyte
             sa.execution_timeout_seconds = execution_timeout
         if max_audio_bytes is not None:
             s.upload = UploadLimits(max_audio_bytes=max_audio_bytes)
-        env.store.save(Project(project_id="p1", title="Stable Audio contract"), expected_version=0)
+        env.store.save(Project(project_id="p1", title="Stable Audio contract", output_profile="dvr-2005"), expected_version=0)
         env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                        expected_version=0)
-        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
 
         info = object_info()
         if info_edit is not None:

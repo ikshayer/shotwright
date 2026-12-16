@@ -75,7 +75,7 @@ def _seed_project(root: Path, project_id: str = "p1") -> ProjectStore:
     parent = ProjectRoot(root)
     parent.make_dir(project_id)
     store = ProjectStore(ProjectRoot(parent.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Provider tests"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Provider tests", output_profile="dvr-2005"), expected_version=0)
     return store
 
 
@@ -126,7 +126,7 @@ def test_browser_empty_sketchfab_view_still_shows_saved_credit_and_polyhaven_for
     store.save(Asset(
         asset_id="saved-credit", type="texture", generated=False,
         source_url="https://polyhaven.com/a/saved-credit", provider="polyhaven",
-        license="CC0-1.0", attribution="Saved Artist — Poly Haven",
+        license="CC0-1.0", attribution="Saved Artist â€” Poly Haven",
         attribution_surface_required=True,
     ), expected_version=0)
     fake_type = _fake_http(monkeypatch)
@@ -136,7 +136,7 @@ def test_browser_empty_sketchfab_view_still_shows_saved_credit_and_polyhaven_for
         params={"provider": "sketchfab", "asset_type": "model", "limit": 5, "page": 1},
     )
     assert response.status_code == 200, response.text
-    assert "Saved Artist — Poly Haven" in response.text
+    assert "Saved Artist â€” Poly Haven" in response.text
     assert "Assets from Poly Haven" in response.text
     assert fake_type.instances == []
 

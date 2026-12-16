@@ -30,7 +30,7 @@ def _store(tmp_path: Path) -> tuple[ProjectRoot, ProjectStore]:
     project_path.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Prop reference tests"), expected_version=0)
+    store.save(Project(project_id="p1", title="Prop reference tests", output_profile="dvr-2005"), expected_version=0)
     return root, store
 
 

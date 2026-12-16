@@ -61,7 +61,7 @@ def _camera(
 ) -> CameraProfile:
     return CameraProfile(
         camera_id="CAM03", profile_name="analog-contract", fps=fps,
-        storage_resolution=resolution, display_aspect_ratio=display_aspect_ratio, **fields,
+        storage_resolution=resolution, display_aspect_ratio=display_aspect_ratio, **fields, camera_mode="cctv",
     )
 
 

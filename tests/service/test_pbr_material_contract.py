@@ -129,7 +129,7 @@ def test_texture_override_rebuild_tag_and_scoped_invalidation(tmp_path: Path):
     store.create(unrelated_location)
 
     def approved(shot_id: str, location_id: str, review_id: str) -> None:
-        shot = Shot(shot_id=shot_id, episode_id="ep1", location_id=location_id, duration_sec=4.0)
+        shot = Shot(shot_id=shot_id, episode_id="ep1", location_id=location_id, duration_sec=4.0, camera_profile="dvr-2005")
         store.create(shot)
         for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
             values = {"status": status}
@@ -299,7 +299,7 @@ def test_empty_pbr_bindings_preserve_pinned_static_plan_hash():
     request = RenderRequest(
         shot_id="shot-1", shot_version=2, run_id="run-1", degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
         scene=primitive_scene(), location_structure=structure_binding(),
     )
     encoded = json.dumps(build_scene_plan(request), sort_keys=True, separators=(",", ":"),

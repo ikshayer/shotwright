@@ -33,7 +33,8 @@ NOW = datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC)
 
 
 def make_shot(**kw) -> Shot:
-    return Shot(shot_id="S1", episode_id="EP1", duration_sec=10.0, **kw)
+    return Shot(shot_id="S1", episode_id="EP1", duration_sec=10.0,
+                **({"camera_profile": "dvr-2005"} | kw))
 
 
 def make_ref(**kw) -> Reference:

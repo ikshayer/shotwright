@@ -249,7 +249,7 @@ def test_get_prop_turntable_returns_the_persisted_image_envelope(tmp_path: Path)
     base.make_dir("p1")
     root = ProjectRoot(base.resolve("p1"))
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="turntable read fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="turntable read fixture", output_profile="dvr-2005"), expected_version=0)
 
     mesh_rel = "props/meshes/mesh-read/mesh.glb"
     mesh_bytes = _textured_glb((0.5, 1.0, 2.0), face_count=10_000)

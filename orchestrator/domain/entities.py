@@ -56,9 +56,10 @@ from .base import (
     rebuild_triggering,
 )
 
-# Motion is currently gated on non_cctv, but camera class and handheld mount are
-# separate axes: a tripod-mounted camcorder is non_cctv and should not sway. If
-# one is added, use a separate mount/motion attribute rather than redefining this mode.
+# camera_mode distinguishes fixed-mount ('cctv', never moves) from operated
+# ('non_cctv', may move). Camera class and mount are separate axes: a tripod-mounted
+# operated camera is 'non_cctv' and should not sway; use a separate mount/motion
+# attribute when adding one rather than redefining camera_mode.
 CameraMode = Literal["cctv", "non_cctv"]
 CAMERA_MOTION_MODEL_SEMVER = "0.1.0"
 CAMERA_PROFILE_SCHEMA_VERSION = 4
@@ -297,10 +298,32 @@ class BeatSceneDirection(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     location_id: str
-    camera_profile: str = "dvr-2005"
+    camera_profile: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Required CameraProfile.camera_id (no default; e.g. 'consumer-2002', "
+            "'dvr-2005', 'low-light-bw', or a profile created via create_camera_profile)."
+        ),
+    )
     framing: str = ""
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_profile(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            profile = value.get("camera_profile")
+            if profile is None or (isinstance(profile, str) and not profile.strip()):
+                raise ValueError(
+                    "BeatSceneDirection.camera_profile is required (no default profile is assumed). "
+                    "Choose a project CameraProfile ID — create_project seeds 'consumer-2002', "
+                    "'dvr-2005', and 'low-light-bw' — or create one with create_camera_profile; "
+                    "see shotwright://references/camera-profile-fields and "
+                    "shotwright://references/script-fields."
+                )
+        return value
 
     @field_validator("location_id")
     @classmethod
@@ -386,7 +409,29 @@ class Project(Entity):
     style_defaults: dict[str, str] = Field(default_factory=dict)
     default_duration_sec: float = Field(180.0, gt=0)
     location_ids: list[str] = Field(default_factory=list)
-    output_profile: str = "dvr-2005"
+    output_profile: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Required PostProfile name for project output degradation (no default; e.g. "
+            "'consumer-2002', 'dvr-2005', 'low-light-bw', or a profile created via create_post_profile)."
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_output_profile(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            profile = value.get("output_profile")
+            if profile is None or (isinstance(profile, str) and not profile.strip()):
+                raise ValueError(
+                    "Project.output_profile is required (no default profile is assumed). "
+                    "Choose a PostProfile name — create_project seeds 'consumer-2002' "
+                    "(handheld consumer camcorder), 'dvr-2005' (colour DVR security camera), "
+                    "and 'low-light-bw' (night monochrome security camera) — or create one with "
+                    "create_post_profile; see shotwright://references/camera-profile-fields."
+                )
+        return value
 
 
 class Episode(Entity):
@@ -422,13 +467,17 @@ class Shot(VersionedEntity):
     episode_id: str
     location_id: str | None = None
     camera_id: str | None = None
-    camera_profile: str = "dvr-2005"
+    camera_profile: str = Field(
+        ...,
+        min_length=1,
+        description="Required CameraProfile.camera_id used for scene rendering and degradation (no default).",
+    )
     # FR-29 pins the rebuild-triggering values from this CameraProfile version
     # version whose rebuild-triggering values the creator accepted. Post-only
     # values still resolve from the latest profile for re-derivation.
     camera_profile_version: int | None = Field(None, ge=1)
     post_profile: str | None = None
-    camera_motion: str | None = None  # FR-30, non-CCTV profiles only
+    camera_motion: str | None = None  # FR-30, profiles with camera_mode='non_cctv' only
     beat_id: str | None = None
     narrative_beat: str = ""
     duration_sec: float = Field(gt=0)
@@ -455,6 +504,21 @@ class Shot(VersionedEntity):
     creator_authored: set[str] = Field(default_factory=set)
     framing_panel_ref: str | None = None
     framing_status: FramingStatus = FramingStatus.NONE
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_profile(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            profile = value.get("camera_profile")
+            if profile is None or (isinstance(profile, str) and not profile.strip()):
+                raise ValueError(
+                    "Shot.camera_profile is required (no default profile is assumed). "
+                    "Choose a project CameraProfile ID — create_project seeds 'consumer-2002', "
+                    "'dvr-2005', and 'low-light-bw' — or create one with create_camera_profile; "
+                    "see shotwright://references/camera-profile-fields and "
+                    "shotwright://references/shot-fields."
+                )
+        return value
 
     @model_validator(mode="after")
     def _event_within_duration(self) -> Shot:
@@ -832,7 +896,28 @@ class CameraProfile(VersionedEntity):
     schema_version: int = CAMERA_PROFILE_SCHEMA_VERSION
     camera_id: str
     profile_name: str
-    camera_mode: CameraMode = rebuild_triggering("cctv")
+    camera_mode: CameraMode = rebuild_triggering(
+        ...,
+        description=(
+            "Required camera class: 'cctv' (fixed-mount camera that never moves) or "
+            "'non_cctv' (operated camera that may move)."
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_mode(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            mode = value.get("camera_mode")
+            if mode is None or (isinstance(mode, str) and not mode.strip()):
+                raise ValueError(
+                    "CameraProfile.camera_mode is required (no default is assumed). "
+                    "Choose 'cctv' (fixed-mount camera that never moves) or 'non_cctv' "
+                    "(operated camera that may move), or clone a seeded base via "
+                    "create_camera_profile ('consumer-2002', 'dvr-2005', or 'low-light-bw'); "
+                    "see shotwright://references/camera-profile-fields."
+                )
+        return value
 
     # --- rebuild-triggering: requires a Blender re-render ---
     field_of_view_mm: float = rebuild_triggering(12.0, gt=0)

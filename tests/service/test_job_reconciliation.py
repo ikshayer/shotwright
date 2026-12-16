@@ -36,7 +36,7 @@ def _environment(tmp_path: Path) -> SimpleNamespace:
     project_path.mkdir(parents=True)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="reconciliation test"), expected_version=0)
+    store.save(Project(project_id="p1", title="reconciliation test", output_profile="dvr-2005"), expected_version=0)
     settings = Settings(project_root=project_path)
     runner = JobRunner(
         lambda _project_id: store,
@@ -267,7 +267,7 @@ def test_dead_shot_job_uses_the_existing_shot_failure_transition(tmp_path: Path)
     env = _environment(tmp_path)
     owner_pid, owner_created = _dead_process_identity()
     shot = Shot(
-        shot_id="s1", episode_id="ep1", duration_sec=5, status=ShotStatus.BUILDING,
+        shot_id="s1", episode_id="ep1", duration_sec=5, status=ShotStatus.BUILDING, camera_profile="dvr-2005",
     )
     shot = shot.model_copy(update={"status": ShotStatus.DRAFT})
     env.store.create(shot)
@@ -312,7 +312,7 @@ def test_dead_shot_job_does_not_fail_a_shot_with_another_live_job(
     env = _environment(tmp_path)
     dead_pid, dead_created = _dead_process_identity()
     live_owner, live_created = _live_process()
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     env.store.create(shot)
     for next_status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING):
         check_transition(
@@ -385,7 +385,7 @@ def test_dead_shot_job_does_not_protect_shot_for_live_tts_sidecar(
     env = _environment(tmp_path)
     dead_pid, dead_created = _dead_process_identity()
     live_owner, live_created = _live_process()
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     env.store.create(shot)
     for next_status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING):
         check_transition(
@@ -738,7 +738,7 @@ def test_submission_racing_shutdown_is_journalled_cancelled_before_error(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
     )
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005"))
 
     preflight_entered = threading.Event()
     release_preflight = threading.Event()
@@ -1128,7 +1128,7 @@ def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
             shot = Shot(
                 shot_id="second-job-shot",
                 episode_id="ep1",
-                duration_sec=5,
+                duration_sec=5, camera_profile="dvr-2005",
             )
             env.store.create(shot)
             for next_status in (

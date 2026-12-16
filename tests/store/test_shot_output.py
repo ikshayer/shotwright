@@ -16,13 +16,13 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionC
 def project(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="project-1", title="Test"), expected_version=0)
+    store.save(Project(project_id="project-1", title="Test", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="episode-1", project_id="project-1", number=1,
                 duration_target_sec=10),
         expected_version=0,
     )
-    store.create(Shot(shot_id="shot-1", episode_id="episode-1", duration_sec=2))
+    store.create(Shot(shot_id="shot-1", episode_id="episode-1", duration_sec=2, camera_profile="dvr-2005"))
     return root, store
 
 

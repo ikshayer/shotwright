@@ -71,7 +71,7 @@ def _legacy_static_request(
         degrade_seed=9,
         duration_sec=1.01,
         camera_profile=camera_profile or CameraProfile(
-            camera_id="cam", profile_name="test",
+            camera_id="cam", profile_name="test", camera_mode="cctv",
         ),
         scene=scene or primitive_scene(),
         location_structure=structure_binding(),
@@ -164,7 +164,7 @@ def test_handheld_plan_moves_the_camera_across_worker_frames() -> None:
 
 
 def test_cctv_plan_has_no_camera_motion_keyframes() -> None:
-    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005")
+    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv")
     plan = build_scene_plan(_legacy_static_request(camera_profile=profile))
 
     _assert_no_camera_motion(plan, "profile mode")
@@ -219,7 +219,7 @@ def test_motion_seed_is_recorded_on_shot() -> None:
         shot_id="motion-shot",
         episode_id="episode-1",
         duration_sec=2.0,
-        motion_seed=37,
+        motion_seed=37, camera_profile="dvr-2005",
     )
 
     assert shot.motion_seed == 37, (
@@ -241,7 +241,7 @@ def test_motion_model_semver_is_recorded_on_shot() -> None:
         shot_id="motion-shot",
         episode_id="episode-1",
         duration_sec=2.0,
-        **{version_field: "1.2.3"},
+        **{version_field: "1.2.3"}, camera_profile="dvr-2005",
     )
 
     assert getattr(shot, version_field) == "1.2.3", (
@@ -252,7 +252,7 @@ def test_motion_model_semver_is_recorded_on_shot() -> None:
 
 def test_seeded_profiles_have_closed_cctv_and_non_cctv_modes(tmp_path) -> None:
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="motion-project", title="Motion contract"))
+    create_project(store, Project(project_id="motion-project", title="Motion contract", output_profile="dvr-2005"))
     profiles = {
         name: store.load(CameraProfile, name)
         for name in ("dvr-2005", "low-light-bw", "consumer-2002")
@@ -295,7 +295,7 @@ def test_cctv_mode_overrules_handheld_camera_mount_profile_field() -> None:
     profile = CameraProfile(
         camera_id="dvr-2005",
         profile_name="dvr-2005",
-        camera_mount="handheld",
+        camera_mount="handheld", camera_mode="cctv",
     )
     plan = build_scene_plan(_legacy_static_request(camera_profile=profile))
 
@@ -345,7 +345,7 @@ def test_cctv_cannot_be_moved_by_caller_supplied_scene_camera_keyframes() -> Non
     # This legacy-shaped request deliberately reaches the existing planner even on a
     # tree that has not added camera_mode yet. The seeded profile name supplies the
     # intended CCTV identity once the new mode is introduced.
-    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005")
+    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv")
     try:
         plan = build_scene_plan(_legacy_static_request(
             scene=caller_scene, camera_profile=profile,
@@ -363,7 +363,10 @@ def test_cctv_cannot_be_moved_by_caller_supplied_scene_camera_keyframes() -> Non
 
 def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> None:
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="shot-motion", title="Shot motion"))
+    create_project(store, Project(project_id="shot-motion", title="Shot motion", output_profile="dvr-2005"))
+    _cam = store.load(CameraProfile, "dvr-2005")
+    _placed = _cam.model_copy(update={"camera_position": (0.0, -4.0, 1.5)})
+    store.revise(_placed.model_copy(update=_placed.next_version()), expected_version=_cam.version)
     store.save(
         Episode(
             episode_id="episode-motion",

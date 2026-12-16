@@ -1,4 +1,4 @@
-"""HTTP, CLI, manifest and MCP conformance for Freesound (contract §6, A1.7, A1.11).
+"""HTTP, CLI, manifest and MCP conformance for Freesound (contract Â§6, A1.7, A1.11).
 
 Only the HTTP seam is faked. Acquisition goes through the real ``register_asset``, and the
 Asset is reopened from a fresh store.
@@ -68,7 +68,7 @@ def _seed_project(root: Path, project_id: str = "p1") -> ProjectStore:
     parent = ProjectRoot(root)
     parent.make_dir(project_id)
     store = ProjectStore(ProjectRoot(parent.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Freesound tests"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Freesound tests", output_profile="dvr-2005"), expected_version=0)
     return store
 
 

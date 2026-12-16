@@ -169,7 +169,7 @@ def test_shared_location_composes_identical_room_scene_for_two_shots(
     store.create(CameraProfile(
         camera_id="cam-2",
         profile_name="second location camera",
-        field_of_view_mm=14.0,
+        field_of_view_mm=14.0, camera_mode="cctv", camera_position=(0.0, -4.0, 1.5),
     ))
     store.create(Shot(
         shot_id="shot-2",
@@ -325,7 +325,7 @@ def test_placement_revision_stales_only_approved_shots_using_that_location(
             episode_id="ep1",
             location_id=location_id,
             dependencies=dependencies,
-            duration_sec=4.0,
+            duration_sec=4.0, camera_profile="dvr-2005",
         )
         store.create(shot)
         for status in (

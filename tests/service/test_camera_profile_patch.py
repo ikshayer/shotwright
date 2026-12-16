@@ -49,7 +49,7 @@ def _make_seeded_store(tmp_path: Path) -> tuple[ProjectRoot, ProjectStore]:
     project_dir.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(project_dir)
     store = ProjectStore(root)
-    create_project(store, Project(project_id="proj", title="Patch Test"))
+    create_project(store, Project(project_id="proj", title="Patch Test", output_profile="dvr-2005"))
     return root, store
 
 
@@ -152,7 +152,7 @@ def test_merge_recursive_objects_replaces_arrays_and_nulls() -> None:
         camera_position=(1.0, 2.0, 3.0),
         bitrate_kbps=1200,
         overlay_model=CameraOverlayModel(camera_id_text="CAM 01", fontsize=16, x=8, y=8),
-        frame_drop_schedule=[ArtifactScheduleEntry(type="drop", start_frame=10, count=2)],
+        frame_drop_schedule=[ArtifactScheduleEntry(type="drop", start_frame=10, count=2)], camera_mode="cctv",
     )
     merged = merge_camera_profile_patch(
         base,
@@ -212,7 +212,7 @@ def test_merge_recursive_objects_replaces_arrays_and_nulls() -> None:
 
 @pytest.mark.parametrize("key", ["camera_id", "version", "supersedes", "schema_version"])
 def test_merge_refuses_server_managed_keys(key: str) -> None:
-    base = CameraProfile(camera_id="base-cam", profile_name="Base")
+    base = CameraProfile(camera_id="base-cam", profile_name="Base", camera_mode="cctv")
     with pytest.raises(CameraProfileRequestError, match=key):
         merge_camera_profile_patch(
             base,
@@ -222,7 +222,7 @@ def test_merge_refuses_server_managed_keys(key: str) -> None:
 
 
 def test_merge_profile_name_refused_for_create_and_allowed_for_revise() -> None:
-    base = CameraProfile(camera_id="base-cam", profile_name="Base")
+    base = CameraProfile(camera_id="base-cam", profile_name="Base", camera_mode="cctv")
     with pytest.raises(CameraProfileRequestError, match="profile_name"):
         merge_camera_profile_patch(
             base,
@@ -240,7 +240,7 @@ def test_merge_profile_name_refused_for_create_and_allowed_for_revise() -> None:
 
 
 def test_merge_rejects_unknown_top_level_and_nested_keys_with_field_path() -> None:
-    base = CameraProfile(camera_id="base-cam", profile_name="Base")
+    base = CameraProfile(camera_id="base-cam", profile_name="Base", camera_mode="cctv")
     with pytest.raises(ValidationError) as top_exc:
         merge_camera_profile_patch(base, {"mystery_field": 1}, allow_profile_name=True)
     assert "mystery_field" in str(top_exc.value)
@@ -362,7 +362,7 @@ def test_revise_camera_profile_fields_merges_onto_head_when_token_exceeds_conten
     tmp_path: Path,
 ) -> None:
     _, store = _make_seeded_store(tmp_path)
-    profile = CameraProfile(camera_id="cam-token-ahead", profile_name="Token Ahead")
+    profile = CameraProfile(camera_id="cam-token-ahead", profile_name="Token Ahead", camera_mode="cctv")
     store.create(profile)
     # Unchanged update advances the mutation token to 2 while content version stays 1.
     store.update(profile, expected_version=1)

@@ -129,7 +129,7 @@ def world(settings: Settings) -> World:
     base = ProjectRoot(settings.project_root)
     base.make_dir(PID)
     store = ProjectStore(ProjectRoot(base.resolve(PID)))
-    store.save(Project(project_id=PID, title="Finishing steps"), expected_version=0)
+    store.save(Project(project_id=PID, title="Finishing steps", output_profile="dvr-2005"), expected_version=0)
     return World(settings, store)
 
 
@@ -188,7 +188,8 @@ def episode_token(store: ProjectStore, episode_id: str = EP) -> int:
 
 def add_shot(store: ProjectStore, shot_id: str = "s1", episode_id: str = EP, **fields: Any) -> Shot:
     ensure_episode(store, episode_id)
-    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields)
+    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4,
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     return shot
 
@@ -208,7 +209,7 @@ def framing_fixture(store: ProjectStore) -> None:
     """A BLOCKING shot with pending framing, a matching preview and its CameraProfile."""
     ensure_episode(store)
     if not store.versions(CameraProfile, "cam1"):
-        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     panel = f"previews/{EP}/s1/panel.png"
     data = b"panel bytes"
     store._root.write_bytes(panel, data)
@@ -989,7 +990,7 @@ def _camera_world(world: World) -> CameraProfile:
             shot.model_copy(update={"status": ShotStatus.APPROVED,
                                     "approval_review_id": f"r-{shot_id}"}),
             expected_version=shot_token(world.store, shot_id, episode_id))
-    world.store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    world.store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     return world.store.load(CameraProfile, "cam1")
 
 

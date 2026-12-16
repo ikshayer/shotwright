@@ -67,7 +67,7 @@ def _seed_wired_route_records(
     root.make_dir("x")
     project_root = ProjectRoot(root.resolve("x"))
     store = ProjectStore(project_root)
-    store.save(Project(project_id="x", title="Route test"), expected_version=0)
+    store.save(Project(project_id="x", title="Route test", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(
             episode_id="x", project_id="x", number=1, duration_target_sec=10,
@@ -76,14 +76,15 @@ def _seed_wired_route_records(
         expected_version=0,
     )
     create_built_location(store, "loc-x")
-    shot = Shot(shot_id="x", episode_id="x", location_id="loc-x", duration_sec=2)
+    shot = Shot(shot_id="x", episode_id="x", location_id="loc-x", duration_sec=2, camera_profile="dvr-2005")
     # Composition resolves the CameraProfile the Shot names, so a Shot without one is an
     # incomplete fixture rather than a routing failure: /scene and /preview answer
     # 404 "Shot 'x' references missing CameraProfile 'dvr-2005'" without it.
     # CameraProfile is a VersionedEntity, so it is created rather than saved; the store
     # refuses save() with "CameraProfile is versioned; use create/update/revise".
     store.create(
-        CameraProfile(camera_id=shot.camera_profile, profile_name=shot.camera_profile)
+        CameraProfile(camera_id=shot.camera_profile, profile_name=shot.camera_profile, camera_mode="cctv",
+            camera_position=(0.0, -1.5, 1.5))
     )
     store.create(shot)
     if needs_assembly:

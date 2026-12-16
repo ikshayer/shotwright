@@ -7,7 +7,7 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 ## Creation vs Revision
 
 - `pipeline_propose_shots`: appends a non-empty list of version-1 draft `Shot`s to an existing `Episode` (`404` if missing) and appends any new `shot_id`s to `Episode.shot_ids`.
-  - Required fields per Shot: `shot_id`, `episode_id` (must match the path `episode_id`; `400` on mismatch), `duration_sec` (`> 0`).
+  - Required fields per Shot: `shot_id`, `episode_id` (must match the path `episode_id`; `400` on mismatch), `camera_profile`, `duration_sec` (`> 0`).
   - Duplicate `(episode_id, shot_id)` entries in the same batch are refused (`422`). If any `shot_id` already exists in the Episode, the call answers `409` before writing any Shot.
   - Server-enforced on creation: `version=1`, `supersedes=null`, `status="draft"`, `approval_review_id=null` (`schema_version` defaults to `2`).
   - Appending new Shots to `Episode.shot_ids` revokes the Episode's cut approval and runs cut-wide `on_playback` overlay preflight against the cut resolution.
@@ -45,10 +45,10 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 - Build the selected Location with `pipeline_build_location` before `pipeline_build_scene`;
   the Shot scene opens that Location's verified structure `.blend`.
 - `camera_id` (`str | null`, default `null`): descriptive camera identifier.
-- `camera_profile` (`str`, default `"dvr-2005"`): `CameraProfile.camera_id` used for scene rendering and degradation.
+- `camera_profile` (`str`, required): `CameraProfile.camera_id` used for scene rendering and degradation (no default; choose a project `CameraProfile` such as `consumer-2002`, `dvr-2005`, or `low-light-bw`, or create one with `pipeline_create_camera_profile`).
 - `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from FR-29 framing approval.
-- `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (defaults to `Project.output_profile` or matching profile).
-- `camera_motion` (`str | null`, default `null`): FR-30 camera motion setting (non-CCTV profiles only).
+- `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (inherits `Project.output_profile` when `null`).
+- `camera_motion` (`str | null`, default `null`): FR-30 camera motion setting (only on profiles whose camera can move, i.e. `camera_mode="non_cctv"`).
 - `framing` (`str`, default `""`): framing and composition notes.
 
 ### Routing, Assets & Audio

@@ -72,7 +72,7 @@ def _store_with_shot(
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     camera = CameraProfile(
-        camera_id="cam-1", profile_name="Distinctive post camera", fps=15.0,
+        camera_id="cam-1", profile_name="Distinctive post camera", fps=15.0, camera_mode="cctv",
     )
     store.create(camera)
     store.save(_post_profile(font_relative=font_relative), expected_version=0)
@@ -276,12 +276,12 @@ def test_degrade_composition_rejects_a_profile_without_its_font(
 def test_new_project_installs_and_composes_its_default_font(tmp_path: Path) -> None:
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    project = create_project(store, Project(project_id="p1", title="New project"))
+    project = create_project(store, Project(project_id="p1", title="New project", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id=project.project_id, number=1, duration_target_sec=30),
         expected_version=0,
     )
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     master_relative = "renders/s1/v0001/seed/master.mkv"
     master_bytes = b"fixture current master"

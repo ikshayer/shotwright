@@ -19,9 +19,9 @@ def _store(*, duration_target_sec=4):
     root = ProjectRoot(Path.cwd())
     root.make_dir(base.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(base))
-    store.save(Project(project_id="p1", title="authoring fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="authoring fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=duration_target_sec), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV", camera_mode="cctv"))
     return store
 
 
@@ -142,7 +142,7 @@ def test_scene_direction_event_is_relative_to_beat_target_and_anomaly_requires_e
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
     store = _store(duration_target_sec=1)
     beat = Beat(beat_id="b1", target_sec=1, subtlety=2,
-                scene_direction=BeatSceneDirection(location_id="room1", event_sec=2))
+                scene_direction=BeatSceneDirection(location_id="room1", event_sec=2, camera_profile="dvr-2005"))
     before = _files(store)
     with pytest.raises(ValidationError):
         Script(script_id="script1", episode_id="ep1", logline="bad event",
@@ -150,7 +150,7 @@ def test_scene_direction_event_is_relative_to_beat_target_and_anomaly_requires_e
                scenes=[make_location(location_id="room1")])
     assert _files(store) == before
     with pytest.raises(ValidationError):
-        BeatSceneDirection(location_id="room1", anomaly={"kind": "shadow"})
+        BeatSceneDirection(location_id="room1", anomaly={"kind": "shadow"}, camera_profile="dvr-2005")
 
 
 def test_incomplete_mapping_and_missing_direction_refuse_without_writes():
@@ -234,7 +234,7 @@ def test_scene_only_script_revision_stales_approved_shared_location_and_derivati
     store.append_shot_output(old_output, expected_version=0)
     store.save(Episode(episode_id="ep2", project_id="p1", number=2, duration_target_sec=3), expected_version=0)
     from orchestrator.service.dependencies import propose_shots
-    shared = Shot(shot_id="other-episode-shot", episode_id="ep2", location_id="room1", duration_sec=3)
+    shared = Shot(shot_id="other-episode-shot", episode_id="ep2", location_id="room1", duration_sec=3, camera_profile="dvr-2005")
     propose_shots(store, [shared])
     shared = store.load(Shot, shared.shot_id, episode_id="ep2")
     approved_shared = _approve_derived_shot(store, shared, review_id="review-shared")
@@ -338,7 +338,7 @@ def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playbac
     base = Path.cwd() / "_work" / "production-feature-tests" / ("script-" + uuid.uuid4().hex)
     ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(base))
-    create_project(store, Project(project_id="p1", title="authoring overlay fixture"))
+    create_project(store, Project(project_id="p1", title="authoring overlay fixture", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=8),
         expected_version=0,
@@ -350,7 +350,7 @@ def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playbac
             profile_name="cam-640",
             fps=12.0,
             storage_resolution=(640, 480),
-            display_aspect_ratio="4:3",
+            display_aspect_ratio="4:3", camera_mode="cctv",
         ),
     )
     create_camera_profile(
@@ -360,7 +360,7 @@ def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playbac
             profile_name="cam-320",
             fps=12.0,
             storage_resolution=(320, 240),
-            display_aspect_ratio="4:3",
+            display_aspect_ratio="4:3", camera_mode="cctv",
         ),
     )
     create_camera_profile(
@@ -379,7 +379,7 @@ def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playbac
                 x=285,
                 y=8,
                 placement="on_playback",
-            ),
+            ), camera_mode="cctv",
         ),
     )
 
@@ -499,7 +499,7 @@ def test_derive_script_scene_plan_rejects_duplicate_shot_ids_before_preflight_or
 
     store = _store(duration_target_sec=8)
     if existing_shot:
-        propose_shots(store, [Shot(shot_id="shot1", episode_id="ep1", duration_sec=4)])
+        propose_shots(store, [Shot(shot_id="shot1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005")])
     room = make_location(location_id="room1")
     b1 = Beat(
         beat_id="b1",
@@ -553,9 +553,9 @@ def test_require_unique_shot_ids_rejects_proposed_revised_and_overlapping_lists(
     from orchestrator.platform.errors import JobError, JobErrorKind
     from orchestrator.service.dependencies import _require_unique_shot_ids
 
-    s1_a = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0)
-    s1_b = Shot(shot_id="s1", episode_id="ep1", version=2, supersedes=1, duration_sec=3.0)
-    s2 = Shot(shot_id="s2", episode_id="ep1", duration_sec=2.0)
+    s1_a = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
+    s1_b = Shot(shot_id="s1", episode_id="ep1", version=2, supersedes=1, duration_sec=3.0, camera_profile="dvr-2005")
+    s2 = Shot(shot_id="s2", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
 
     for batch in ([s1_a, s2, s1_a], [s1_b, s2, s1_b], [s1_a, s1_b]):
         with pytest.raises(JobError) as caught:
@@ -563,7 +563,7 @@ def test_require_unique_shot_ids_rejects_proposed_revised_and_overlapping_lists(
         assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
         assert "s1" in str(caught.value)
 
-    _require_unique_shot_ids([s1_a, Shot(shot_id="s1", episode_id="ep2", duration_sec=2.0)])
+    _require_unique_shot_ids([s1_a, Shot(shot_id="s1", episode_id="ep2", duration_sec=2.0, camera_profile="dvr-2005")])
 
 
 def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_overlays():
@@ -589,7 +589,7 @@ def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_ove
     base = Path.cwd() / "_work" / "production-feature-tests" / ("script-" + uuid.uuid4().hex)
     ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(base))
-    create_project(store, Project(project_id="p1", title="authoring same-res overlay fixture"))
+    create_project(store, Project(project_id="p1", title="authoring same-res overlay fixture", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=8),
         expected_version=0,
@@ -601,7 +601,7 @@ def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_ove
             profile_name="cam-320",
             fps=12.0,
             storage_resolution=(320, 240),
-            display_aspect_ratio="4:3",
+            display_aspect_ratio="4:3", camera_mode="cctv",
         ),
     )
     create_camera_profile(
@@ -620,7 +620,7 @@ def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_ove
                 x=285,
                 y=8,
                 placement="on_playback",
-            ),
+            ), camera_mode="cctv",
         ),
     )
 

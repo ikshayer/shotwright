@@ -33,7 +33,7 @@ Read `shotwright://references/location-scripts` for the Blender build-script rul
 Each beat can contain `scene_direction` with:
 
 - `location_id`: ID of a blueprint or explicitly reused Location in `Script.scenes`.
-- `camera_profile`: registered CameraProfile ID, default `dvr-2005`.
+- `camera_profile`: registered CameraProfile ID (required; no default). Choose a project `CameraProfile` such as `consumer-2002`, `dvr-2005`, or `low-light-bw`, or create one with `pipeline_create_camera_profile`.
 - `framing`: framing note copied to the derived Shot.
 - `event_sec`: optional event offset; it must fit within `target_sec` and is required
   when the direction contains an anomaly.

@@ -67,7 +67,7 @@ def _configure_environment(bpy, scene, spec: dict) -> None:
     extension = os.path.splitext(path)[1].lower()
     if extension not in {".hdr", ".exr"}:
         raise RuntimeError(f"unsupported environment format {extension!r}")
-    world = bpy.data.worlds.new(f"CCTV HDRI {spec['asset_id']}")
+    world = bpy.data.worlds.new(f"Shotwright HDRI {spec['asset_id']}")
     world.use_nodes = True
     tree = world.node_tree
     tree.nodes.clear()
@@ -436,7 +436,16 @@ def _animate_light(light, spec, energy_scale):
 def _create_camera(bpy, Vector, scene, scene_data, camera_settings):
     camera_data = bpy.data.cameras.new("Shotwright Camera")
     camera = bpy.data.objects.new("Shotwright Camera", camera_data)
-    position = camera_settings["camera_position"] or tuple(scene_data["camera_location"])
+    raw_position = (
+        camera_settings["camera_position"]
+        if camera_settings.get("camera_position") is not None
+        else scene_data.get("camera_location")
+    )
+    if raw_position is None:
+        raise ValueError(
+            "shot has no camera placement; set CameraProfile.camera_position before building the scene"
+        )
+    position = tuple(raw_position)
     camera.location = position
     target = Vector(scene_data["camera_target"])
     if Vector(position) == target:
@@ -1662,7 +1671,7 @@ def _run(plan_path: str) -> None:
             scene.frame_set(frame)
             scene.render.filepath = _force_output_path(output["frames"][index - 1], attempt_dir)
             bpy.ops.render.render(write_still=True)
-            print("CCTV_PROGRESS %.8f" % (index / len(output["frames"])), flush=True)
+            print("SHOTWRIGHT_PROGRESS %.8f" % (index / len(output["frames"])), flush=True)
         metadata["status"] = "completed"
     except BaseException as exc:
         metadata["status"] = "failed"
@@ -1671,7 +1680,7 @@ def _run(plan_path: str) -> None:
     finally:
         metadata["elapsed_seconds"] = time.monotonic() - started
         _write_json(output["metadata"], metadata)
-        print("CCTV_METADATA " + json.dumps(metadata, sort_keys=True), flush=True)
+        print("SHOTWRIGHT_METADATA " + json.dumps(metadata, sort_keys=True), flush=True)
 
 
 def _write_json(path: str, value: object) -> None:
@@ -2060,7 +2069,7 @@ def _configure_compositor(
     bpy: object, scene: object, distortion: float, exposure: float, *, monochrome: bool = False
 ) -> None:
     # Blender 5 uses a compositor node group whose output connects to a Group Output.
-    tree = bpy.data.node_groups.new("CCTV Lens Compositor", "CompositorNodeTree")
+    tree = bpy.data.node_groups.new("Shotwright Lens Compositor", "CompositorNodeTree")
     tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
     render = tree.nodes.new("CompositorNodeRLayers")
     current = render.outputs["Image"]
@@ -2431,5 +2440,5 @@ if __name__ == "__main__":
         separator = sys.argv.index("--")
         _run(sys.argv[separator + 1])
     except Exception as error:
-        print("CCTV_FATAL " + repr(error), file=sys.stderr, flush=True)
+        print("SHOTWRIGHT_FATAL " + repr(error), file=sys.stderr, flush=True)
         raise

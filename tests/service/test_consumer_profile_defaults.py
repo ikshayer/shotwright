@@ -22,7 +22,7 @@ from orchestrator.store.json_store import ProjectStore
 def _seed_consumer_shot(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    project = create_project(store, Project(project_id="p1", title="Consumer profile"))
+    project = create_project(store, Project(project_id="p1", title="Consumer profile", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id=project.project_id, number=1, duration_target_sec=30),
         expected_version=0,

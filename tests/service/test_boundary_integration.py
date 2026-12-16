@@ -34,7 +34,7 @@ def persist_review(
 
 
 def reviewable_shot(store, shot_id="s1", **overrides):
-    record = Shot(**({"shot_id": shot_id, "episode_id": "ep1", "duration_sec": 5} | overrides))
+    record = Shot(**({"shot_id": shot_id, "episode_id": "ep1", "duration_sec": 5} | overrides), camera_profile="dvr-2005")
     store.create(record)
     for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         update = {"status": status}

@@ -169,7 +169,7 @@ def _populate(
     for camera_id in camera_ids:
         store.create(CameraProfile(
             camera_id=camera_id, profile_name=camera_id, fps=12.0, storage_resolution=resolution,
-            display_aspect_ratio=f"{width}:{height}", **(camera_fields or {}),
+            display_aspect_ratio=f"{width}:{height}", **(camera_fields or {}), camera_mode="cctv",
         ))
     overlay_record = None
     if overlay:
@@ -374,7 +374,7 @@ def test_a1_post_stale_to_stale_and_building_and_entry_edges_are_legal() -> None
 
 
 def test_a1_cut_approval_is_blocked_by_a_post_stale_shot() -> None:
-    shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=S.POST_STALE)
+    shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=S.POST_STALE, camera_profile="dvr-2005")
     with pytest.raises(ReviewApprovalError) as caught:
         check_cut_approval(pending=False, shots=[shot])
     assert "s1" in str(caught.value) and "post_stale" in str(caught.value)
@@ -1102,7 +1102,7 @@ def test_b3_create_camera_profile_refuses_an_overflowing_overlay_model(tmp_path:
     def camera(**fields: Any) -> CameraProfile:
         return CameraProfile(camera_id="cam-new", profile_name="new", fps=12.0,
                              storage_resolution=(352, 288), display_aspect_ratio="352:288",
-                             **fields)
+                             **fields, camera_mode="cctv")
 
     with pytest.raises((JobError, ValueError)) as caught:
         create_camera_profile(store, camera(**_REAL_RUN))
@@ -1124,7 +1124,7 @@ def test_b4_each_seeded_profile_fits_with_dejavu_sans_mono(tmp_path: Path, profi
     (tmp_path / "seeded").mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(tmp_path / "seeded")
     store = ProjectStore(root)
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     root.write_bytes(FONT_RELATIVE, MONO.read_bytes())
@@ -1268,7 +1268,7 @@ def test_fix2_item1_control_an_unrevised_degrade_job_still_ends_in_review(env: A
 
 def test_fix2_item2_pure_cut_guard_rejects_building_and_failed_shots() -> None:
     for status in (S.BUILDING, S.FAILED):
-        shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=status)
+        shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=status, camera_profile="dvr-2005")
         with pytest.raises(ReviewApprovalError) as caught:
             check_cut_approval(pending=False, shots=[shot])
         assert "s1" in str(caught.value) and status.value in str(caught.value)
@@ -1503,7 +1503,7 @@ def test_fix2_item5_revise_and_create_camera_profile_fit_with_the_configured_ffm
     recorder.executables.clear()
     create_camera_profile(store, CameraProfile(
         camera_id="cam-new", profile_name="new", fps=12.0, storage_resolution=(640, 480),
-        display_aspect_ratio="640:480"), ffmpeg_exe=configured)
+        display_aspect_ratio="640:480", camera_mode="cctv"), ffmpeg_exe=configured)
     assert recorder.executables, "the create-time fit check must have launched FFmpeg"
     assert set(recorder.executables) == {str(configured)}
 

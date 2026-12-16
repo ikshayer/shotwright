@@ -113,7 +113,7 @@ def world(settings: Settings) -> World:
     base = ProjectRoot(settings.project_root)
     base.make_dir(PID)
     store = ProjectStore(ProjectRoot(base.resolve(PID)))
-    store.save(Project(project_id=PID, title="Perception"), expected_version=0)
+    store.save(Project(project_id=PID, title="Perception", output_profile="dvr-2005"), expected_version=0)
     return World(settings, store)
 
 
@@ -150,7 +150,7 @@ def ensure_episode(store: ProjectStore) -> None:
 def add_shot(store: ProjectStore, shot_id: str = "s1", **fields: Any) -> Shot:
     ensure_episode(store)
     shot = Shot(shot_id=shot_id, episode_id=EP, duration_sec=fields.pop("duration_sec", 4),
-                **fields)
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     return shot
 

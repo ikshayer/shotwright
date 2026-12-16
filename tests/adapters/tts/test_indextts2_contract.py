@@ -240,11 +240,11 @@ def indextts2_harness(tmp_path: Path, request, monkeypatch: pytest.MonkeyPatch):
     env.settings.indextts2.required_vram_gb = INDEX_RESERVATIONS["required_vram_gb"]
     env.settings.indextts2.required_ram_gb = INDEX_RESERVATIONS["required_ram_gb"]
     env.settings.indextts2.required_disk_gb = INDEX_RESERVATIONS["required_disk_gb"]
-    env.store.save(Project(project_id="p1", title="IndexTTS-2 adapter contract"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="IndexTTS-2 adapter contract", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(
         episode_id="ep1", project_id="p1", number=1, duration_target_sec=30,
     ), expected_version=0)
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
     speaker_path = "assets/audio/speaker/source.wav"
     speaker_data = _wav_bytes()
     env.root.write_bytes(speaker_path, speaker_data)

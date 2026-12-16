@@ -82,7 +82,7 @@ def _render_payloads(env) -> None:
                 shot_id=kwargs.get("record_id", "s1"),
                 shot_version=kwargs.get("record_version", 1),
                 run_id="run-payload", duration_sec=5, mode="master",
-                camera_profile=CameraProfile(camera_id="dvr-2005", profile_name="Fixture DVR camera"),
+                camera_profile=CameraProfile(camera_id="dvr-2005", profile_name="Fixture DVR camera", camera_mode="cctv"),
             )
         return base_request(kind, payload=payload, **kwargs)
 
@@ -96,15 +96,15 @@ def _shot(
     status: ShotStatus = ShotStatus.BLOCKING,
     frame_drop_schedule: tuple[ArtifactScheduleEntry, ...] = (),
 ) -> Shot:
-    store.save(Project(project_id="p1", title="Test project"), expected_version=0)
+    store.save(Project(project_id="p1", title="Test project", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                        duration_target_sec=30), expected_version=0)
     store.create(CameraProfile(
         camera_id="dvr-2005", profile_name="Fixture DVR camera",
-        frame_drop_schedule=list(frame_drop_schedule),
+        frame_drop_schedule=list(frame_drop_schedule), camera_mode="cctv",
     ))
     create_built_location(store)
-    shot = Shot(shot_id=shot_id, episode_id="ep1", location_id="loc-test", duration_sec=5)
+    shot = Shot(shot_id=shot_id, episode_id="ep1", location_id="loc-test", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     return _advance_shot(store, shot, status)
 

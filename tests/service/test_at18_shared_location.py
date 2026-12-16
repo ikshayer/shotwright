@@ -110,11 +110,11 @@ def pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root, settings, adapter, queue, _job = setup(project_path, popen=worker)
     settings.project_root = tmp_path
     store = queue.store
-    store.save(Project(project_id="p1", title="AT-18 reuse"), expected_version=0)
+    store.save(Project(project_id="p1", title="AT-18 reuse", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=_EPISODE_ID, project_id="p1", number=1, duration_target_sec=60), expected_version=0)
     store.create(make_location(location_id=_ROOM_ID, camera_rigs=[_RIG_ID]))
     seed_structure_build(store, store.load(Location, _ROOM_ID))
-    store.create(CameraProfile(camera_id=_RIG_ID, profile_name="Living room fixed camera"))
+    store.create(CameraProfile(camera_id=_RIG_ID, profile_name="Living room fixed camera", camera_mode="cctv", camera_position=(0.0, -4.0, 1.5)))
     store.create(Shot(
         shot_id="first", episode_id=_EPISODE_ID, location_id=_ROOM_ID,
         camera_id=_RIG_ID, camera_profile=_RIG_ID, duration_sec=0.1, degrade_seed=17,

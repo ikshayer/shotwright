@@ -238,10 +238,10 @@ class Env:
 
         monkeypatch.setattr(JobRunner, "submit", spying_submit)
 
-        self.store.save(Project(project_id=PID, title="Audio review"), expected_version=0)
+        self.store.save(Project(project_id=PID, title="Audio review", output_profile="dvr-2005"), expected_version=0)
         self.store.save(Episode(episode_id=EP, project_id=PID, number=1, duration_target_sec=30),
                         expected_version=0)
-        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=4))
+        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=4, camera_profile="dvr-2005"))
         self.app = create_app(
             self.settings, TOKEN, setup_status_provider=_all_ready_setup_status,
         )
@@ -1144,7 +1144,7 @@ def test_r5_failed_runs_are_listed_too(env: Env) -> None:
 def test_r5_reports_are_not_part_of_export_packages(tmp_path: Path) -> None:
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="px", title="Export"), expected_version=0)
+    store.save(Project(project_id="px", title="Export", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EP, project_id="px", number=1, duration_target_sec=30), expected_version=0)
     root.write_text("audio_reviews/r1.json", json.dumps({"audio_review_id": "r1", "advisory": True}))
     planned = [item.relative_path for item in plan_snapshot(store)]

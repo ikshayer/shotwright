@@ -50,7 +50,7 @@ def _request() -> RenderRequest:
         run_id="run-1",
         degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
         scene=primitive_scene(),
         location_structure=structure_binding(),
     )

@@ -81,7 +81,7 @@ def _make_store(tmp_path: Path, name: str = "p1") -> tuple[ProjectRoot, ProjectS
     project_dir.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(project_dir)
     store = ProjectStore(root)
-    create_project(store, Project(project_id=name, title="Script/Shot Patch Test"))
+    create_project(store, Project(project_id=name, title="Script/Shot Patch Test", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id=name, number=1, duration_target_sec=30.0),
         expected_version=0,
@@ -94,7 +94,7 @@ def _approve_shot(store: ProjectStore, shot_id: str, *, dependencies: list[str] 
         shot_id=shot_id,
         episode_id="ep1",
         duration_sec=5.0,
-        dependencies=dependencies or [],
+        dependencies=dependencies or [], camera_profile="dvr-2005",
     )
     store.create(shot)
     for target_status in (
@@ -443,7 +443,7 @@ def test_revise_shot_fields_merges_and_resets_version_status_and_approval(
             flicker_fraction=0.5,
             frequency_hz=8.0,
             timing=AnomalyTiming(duration_sec=0.1),
-        ),
+        ), camera_profile="dvr-2005",
     )
     store.create(shot)
     for target_status in (
@@ -571,7 +571,7 @@ def test_revise_shot_fields_switches_anomaly_kind_in_one_revision_and_merges_sam
                 flicker_fraction=0.5,
                 frequency_hz=8.0,
                 timing=AnomalyTiming(duration_sec=0.1),
-            ),
+            ), camera_profile="dvr-2005",
         )
     )
 
@@ -650,7 +650,7 @@ def test_revise_shot_fields_refuses_server_owned_fields(
     tmp_path: Path, field_name: str
 ) -> None:
     root, store = _make_store(tmp_path)
-    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5.0))
+    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5.0, camera_profile="dvr-2005"))
     before = _tree_snapshot(root.path)
 
     bad_value: Any = (
@@ -678,7 +678,7 @@ def test_revise_shot_fields_refuses_empty_changes_stale_version_and_missing(
     with pytest.raises(RecordNotFound):
         revise_shot_fields(store, "ep1", "s1", changes={"narrative_beat": "x"}, expected_version=1)
 
-    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5.0))
+    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5.0, camera_profile="dvr-2005"))
     before = _tree_snapshot(root.path)
 
     with pytest.raises(PatchRequestError):
@@ -695,8 +695,8 @@ def test_revise_shot_repointing_camera_profile_requires_null_camera_profile_vers
 ) -> None:
     store, client, app = _make_client(tmp_path)
     try:
-        create_camera_profile(store, CameraProfile(camera_id="cam-a", profile_name="Cam A"))
-        create_camera_profile(store, CameraProfile(camera_id="cam-b", profile_name="Cam B"))
+        create_camera_profile(store, CameraProfile(camera_id="cam-a", profile_name="Cam A", camera_mode="cctv"))
+        create_camera_profile(store, CameraProfile(camera_id="cam-b", profile_name="Cam B", camera_mode="cctv"))
         store.create(
             Shot(
                 shot_id="s1",
@@ -775,7 +775,7 @@ def test_revise_shot_repointing_camera_profile_runs_cut_wide_overlay_preflight(
                 profile_name="cam-640",
                 fps=12.0,
                 storage_resolution=(640, 480),
-                display_aspect_ratio="4:3",
+                display_aspect_ratio="4:3", camera_mode="cctv",
             ),
         )
         create_camera_profile(
@@ -785,7 +785,7 @@ def test_revise_shot_repointing_camera_profile_runs_cut_wide_overlay_preflight(
                 profile_name="cam-320",
                 fps=12.0,
                 storage_resolution=(320, 240),
-                display_aspect_ratio="4:3",
+                display_aspect_ratio="4:3", camera_mode="cctv",
             ),
         )
         create_camera_profile(
@@ -804,7 +804,7 @@ def test_revise_shot_repointing_camera_profile_runs_cut_wide_overlay_preflight(
                     x=285,
                     y=8,
                     placement="on_playback",
-                ),
+                ), camera_mode="cctv",
             ),
         )
         propose_shots(
@@ -1046,7 +1046,7 @@ def test_http_propose_shots_validation_and_extra_forbid(tmp_path: Path) -> None:
     store, client, app = _make_client(tmp_path)
     try:
         url = "/projects/p1/episodes/ep1/shots/propose"
-        valid_shot = {"shot_id": "s1", "episode_id": "ep1", "duration_sec": 5.0}
+        valid_shot = {"shot_id": "s1", "episode_id": "ep1", "duration_sec": 5.0, "camera_profile": "dvr-2005"}
 
         empty = client.post(url, headers=_HEADERS, json={"shots": []})
         assert empty.status_code == 422, empty.text

@@ -490,7 +490,7 @@ class StableAudioAdapter:
                 "license_id": pin.license_id,
             })
         model_config = {
-            "cctv_pinned": {
+            "shotwright_pinned": {
                 "base_path": str(self.root.resolve(self._runtime_rel)),
                 "is_default": True,
                 "checkpoints": str(pins["checkpoint"][1].resolve(strict=True).parent),

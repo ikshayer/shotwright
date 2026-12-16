@@ -68,7 +68,7 @@ def _post_review(
     data = _wav()
     root.write_bytes("assets/audio/take.wav", data)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Review selection"), expected_version=0)
+    store.save(Project(project_id="p1", title="Review selection", output_profile="dvr-2005"), expected_version=0)
     store.save(Asset(
         asset_id="take", type="audio", generated=True, license="CC0-1.0",
         file_path="assets/audio/take.wav", checksum=hashlib.sha256(data).hexdigest(),

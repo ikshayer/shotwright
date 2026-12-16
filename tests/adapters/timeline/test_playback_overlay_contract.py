@@ -204,7 +204,7 @@ def _camera(camera_id: str, resolution: tuple[int, int], *,
     return CameraProfile(
         camera_id=camera_id, profile_name=camera_id, fps=fps, storage_resolution=resolution,
         display_aspect_ratio=f"{width}:{height}", frame_drop_schedule=list(schedule),
-        overlay_model=overlay or {}, **fields,
+        overlay_model=overlay or {}, **fields, camera_mode="cctv",
     )
 
 
@@ -938,7 +938,7 @@ def _context(tmp_path: Path) -> tuple[OperationContext, Path]:
 
 
 def _new_project(context: OperationContext, root: Path, project_id: str = "p1") -> Path:
-    context.invoke("create_project", {"project_id": project_id, "title": "Font"})
+    context.invoke("create_project", {"project_id": project_id, "title": "Font", "output_profile": "dvr-2005"})
     return root / project_id
 
 
@@ -953,7 +953,7 @@ def test_r4_the_bundle_ships_the_pinned_font_and_its_licence_as_package_data():
 
 def test_r4_create_project_installs_the_font_and_licence_byte_identically(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     font = tmp_path / FONT_RELATIVE
     assert font.is_file()
     assert hashlib.sha256(font.read_bytes()).hexdigest() == MONO_SHA256
@@ -1041,7 +1041,7 @@ def test_r4_a_tampered_bundled_font_is_refused_and_never_copied(tmp_path, monkey
     assert not (project / FONT_RELATIVE).exists(), "a font failing the pinned digest was installed"
 
     with pytest.raises(Exception):  # noqa: B017, PT011
-        create_project(ProjectStore(ProjectRoot(tmp_path / "fresh")), Project(project_id="p2", title="T"))
+        create_project(ProjectStore(ProjectRoot(tmp_path / "fresh")), Project(project_id="p2", title="T", output_profile="dvr-2005"))
     assert not (tmp_path / "fresh" / FONT_RELATIVE).exists()
 
 
@@ -1087,7 +1087,7 @@ def test_r4_an_export_snapshot_that_ships_the_font_ships_the_licence(tmp_path):
     from orchestrator.adapters.export.snapshot import plan_snapshot
 
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     shipped = {item.relative_path for item in plan_snapshot(store)}
     assert FONT_RELATIVE in shipped
     assert LICENSE_RELATIVE in shipped, "the snapshot ships the font without its licence"

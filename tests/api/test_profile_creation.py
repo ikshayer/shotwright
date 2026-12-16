@@ -41,6 +41,7 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.errors import JobError
 from orchestrator.store.json_store import ProjectStore
 from tests.location_support import create_built_location
 
@@ -100,8 +101,8 @@ def _store(root: Path, project_id: str = "p1") -> ProjectStore:
     projects = ProjectRoot(root)
     projects.make_dir(project_id)
     store = ProjectStore(ProjectRoot(projects.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Profile test"), expected_version=0)
-    store.create(CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005"))
+    store.save(Project(project_id=project_id, title="Profile test", output_profile="dvr-2005"), expected_version=0)
+    store.create(CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv"))
     return store
 
 
@@ -271,7 +272,7 @@ def test_camera_profile_creation_from_seeded_and_custom_bases(
     proj_resp = client.request(
         create_proj.method,
         create_proj.path,
-        json=Project(project_id="p1", title="Seeded bases").model_dump(mode="json"),
+        json=Project(project_id="p1", title="Seeded bases", output_profile="dvr-2005").model_dump(mode="json"),
         headers={TOKEN_HEADER: TOKEN},
     )
     assert proj_resp.status_code == 200, proj_resp.text
@@ -451,7 +452,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     from orchestrator.service.compose import compose_post_profile_spec, compose_render_request
 
     project_id = "fresh-project"
-    project = Project(project_id=project_id, title="Fresh project")
+    project = Project(project_id=project_id, title="Fresh project", output_profile="dvr-2005")
     create_project = next(op for op in operations(app) if op.name == "create_project")
     response = client.request(
         create_project.method,
@@ -516,6 +517,21 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         degrade_seed=15062025,
     )
     store.create(shot)
+
+    # No camera is invented: the seeded profile has no camera_position, so composing
+    # fails with a clear "place the camera" error until the creator places one.
+    assert camera_profile.camera_position is None
+    with pytest.raises(JobError, match="camera_position"):
+        compose_render_request(
+            store, shot_id=shot.shot_id, episode_id=shot.episode_id,
+            run_id="run-unplaced-camera", mode="master",
+        )
+    placed = camera_profile.model_copy(
+        update={**camera_profile.next_version(), "camera_position": (0.0, -1.5, 1.5)},
+    )
+    _, camera_token = store.load_with_version(CameraProfile, "dvr-2005")
+    store.revise(placed, expected_version=camera_token)
+    camera_profile = store.load(CameraProfile, "dvr-2005")
 
     before = _tree_snapshot(project_root)
     request = compose_render_request(
@@ -597,6 +613,12 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         duration_sec=5.625,
     )
     store.create(low_light_shot)
+    low_light_placed = low_light_camera.model_copy(
+        update={**low_light_camera.next_version(), "camera_position": (0.0, -1.5, 1.5)},
+    )
+    _, low_light_token = store.load_with_version(CameraProfile, "low-light-bw")
+    store.revise(low_light_placed, expected_version=low_light_token)
+    low_light_camera = store.load(CameraProfile, "low-light-bw")
     low_light_render = compose_render_request(
         store, shot_id=low_light_shot.shot_id, episode_id=low_light_shot.episode_id,
         run_id="run-low-light", mode="master",
@@ -687,7 +709,7 @@ def test_seed_profiles_produce_same_spec_values_for_paired_cameras(tmp_path: Pat
     from orchestrator.service.runner import postprofile_spec_from_camera
 
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="seed-check", title="Seed check"))
+    create_project(store, Project(project_id="seed-check", title="Seed check", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id="seed-check", number=1, duration_target_sec=30),
         expected_version=0,

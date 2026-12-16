@@ -70,7 +70,7 @@ def _setup(tmp_path, *, experimental=False, report=None, av=AV_BYTES):
     )
     store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                        duration_target_sec=60.0), expected_version=0)
-    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=8.0))
+    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=8.0, camera_profile="dvr-2005"))
     store.save(candidate, expected_version=0)
     store.save(_review("rev1", RUN, ShotStatus.APPROVED), expected_version=0)
     return store, root, candidate

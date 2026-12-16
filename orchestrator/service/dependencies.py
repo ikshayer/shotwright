@@ -936,7 +936,7 @@ def _camera_profile_overlay_fit(
         if default_profile is None:
             notes.append(
                 f"CameraProfile {camera.camera_id!r}: on_playback overlay fit undecidable because "
-                "the project's default PostProfile and cut resolution cannot be resolved"
+                "the project's output_profile PostProfile and cut resolution cannot be resolved"
             )
         else:
             try:
@@ -1714,7 +1714,7 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
     measured = json.loads(profile_bytes)
     results = json.loads(results_bytes)
     if measured.get("profile_id") != "dvr-2005":
-        raise ValueError(f"measured default profile id is not dvr-2005: {measured.get('profile_id')!r}")
+        raise ValueError(f"measured dvr-2005 profile id mismatch: {measured.get('profile_id')!r}")
 
     schedule = [ArtifactScheduleEntry.model_validate(item)
                 for item in measured["artifact_schedule"]]
@@ -1908,7 +1908,7 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
         overlay=None,
         encode=encode,
         provenance=(
-            "Built from PRD §4.2: Non-CCTV poor handheld camera, 640x480 storage, "
+            "Built from PRD §4.2: Handheld consumer camcorder, 640x480 storage, "
             "4:3 display, 15-30 fps, autofocus hunting, rolling movement, and sensor noise; "
             "this profile is rebuild-triggering. The spec supplies the resolution, display "
             "ratio, frame-rate range, intended handheld mode, and no default timestamp. "
@@ -2015,7 +2015,7 @@ def install_default_overlay_font(store: ProjectStore) -> dict[str, str]:
 
 
 def create_project(store: ProjectStore, project: Project) -> Project:
-    """Create a project with the measured DVR and unmeasured Low-light/Consumer pairs."""
+    """Create a project with the three starter camera/post profiles (consumer-2002, dvr-2005, low-light-bw)."""
     font_bytes, license_bytes = _default_overlay_font_payload()
     camera_profile, post_profile = _measured_dvr_2005_defaults()
     low_light_camera, low_light_post = _unmeasured_low_light_bw_defaults(

@@ -330,10 +330,10 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         env.settings.indextts2.enabled = True
         for key, value in INDEX_RESERVATIONS.items():
             setattr(env.settings.indextts2, key, value)
-        env.store.save(Project(project_id="p1", title="weight pins"), expected_version=0)
+        env.store.save(Project(project_id="p1", title="weight pins", output_profile="dvr-2005"), expected_version=0)
         env.store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                                duration_target_sec=30), expected_version=0)
-        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
         wav = _wav_bytes()
         env.root.write_bytes("assets/audio/speaker/source.wav", wav)
         env.store.save(Asset.model_validate({
@@ -669,7 +669,7 @@ def test_r3_persisted_run_with_the_old_identity_loads_unchanged(tmp_path: Path) 
         "ea9c2815ecc3874577c7ac158b97248c027250e5b05972fbbb1216b6d6539081"
     )
     env = Environment(tmp_path / "p1")
-    env.store.save(Project(project_id="p1", title="legacy"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="legacy", output_profile="dvr-2005"), expected_version=0)
     run = GenerationRun(run_id="old-run", tool="indextts2", tool_version=old_identity,
                         invocation="legacy take", status="completed")
     env.store.save(run, expected_version=0)

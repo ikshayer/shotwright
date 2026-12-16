@@ -78,10 +78,10 @@ def build_env(tmp_path: Path, **image_models: Any) -> Iterator[Env]:
         setup_status_provider=_all_ready_setup_status,
     )
     store = ProjectStore(ProjectRoot(parent / "p1"))
-    store.save(Project(project_id="p1", title="A4"), expected_version=0)
+    store.save(Project(project_id="p1", title="A4", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10, degrade_seed=DEGRADE_SEED)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10, degrade_seed=DEGRADE_SEED, camera_profile="dvr-2005")
     store.create(shot)
     store.revise(shot.model_copy(update={**shot.next_version(), "narrative_beat": "second take"}),
                  expected_version=1)  # Shot is now version 2, so version 1 cannot pass by accident

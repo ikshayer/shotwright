@@ -18,7 +18,7 @@ def source(tmp_path):
 def seed_source(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id='p1', title='H3 contract'), expected_version=0)
+    store.save(Project(project_id='p1', title='H3 contract', output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id='ep1', project_id='p1', number=1, duration_target_sec=30), expected_version=0)
     shot = Shot(shot_id='s1', episode_id='ep1', camera_profile='cam1', duration_sec=8)
     store.create(shot)

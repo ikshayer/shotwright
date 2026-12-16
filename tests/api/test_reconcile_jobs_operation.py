@@ -15,7 +15,7 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     (tmp_path / "p1").mkdir()
     root = ProjectRoot(tmp_path)
     ProjectStore(ProjectRoot(tmp_path / "p1")).save(
-        Project(project_id="p1", title="reconcile API test"), expected_version=0,
+        Project(project_id="p1", title="reconcile API test", output_profile="dvr-2005"), expected_version=0,
     )
 
     class Runner:
@@ -67,7 +67,7 @@ def test_http_reconciliation_needs_a_mutation_and_never_runs_on_the_event_loop(t
 
     (tmp_path / "p1").mkdir()
     ProjectStore(ProjectRoot(tmp_path / "p1")).save(
-        Project(project_id="p1", title="event loop test"), expected_version=0,
+        Project(project_id="p1", title="event loop test", output_profile="dvr-2005"), expected_version=0,
     )
 
     def on_event_loop() -> bool:

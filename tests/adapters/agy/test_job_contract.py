@@ -93,7 +93,7 @@ def _fixture(tmp_path: Path, *, backend: FakeProcessBackend, mode: str = "audio"
     data = _wav()
     project_root.write_bytes("assets/audio/source.wav", data)
     store = ProjectStore(project_root)
-    store.save(Project(project_id="p1", title="Agy contract"), expected_version=0)
+    store.save(Project(project_id="p1", title="Agy contract", output_profile="dvr-2005"), expected_version=0)
     store.save(Asset(
         asset_id="asset1", type="audio", generated=True, license="CC0-1.0",
         file_path="assets/audio/source.wav", checksum=hashlib.sha256(data).hexdigest(),
@@ -274,9 +274,9 @@ def test_joint_stages_one_frame_per_second_at_capped_native_width(tmp_path: Path
     project_root.make_dir("renders")
     project_root.write_bytes("renders/video1.mp4", data)
     store = ProjectStore(project_root)
-    store.save(Project(project_id="p1", title="Agy joint contract"), expected_version=0)
+    store.save(Project(project_id="p1", title="Agy joint contract", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=4))
+    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005"))
     checksum = hashlib.sha256(data).hexdigest()
     store.append_shot_output(ShotOutput(
         output_id="video1", episode_id="ep1", shot_id="s1", record_version=1,

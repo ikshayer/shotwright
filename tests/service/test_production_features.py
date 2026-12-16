@@ -66,9 +66,9 @@ def _store():
     root = Path.cwd() / "_work" / "production-feature-tests" / ("service-" + uuid.uuid4().hex)
     ProjectRoot(Path.cwd()).make_dir(root.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(root))
-    store.save(Project(project_id="p1", title="features"), expected_version=0)
+    store.save(Project(project_id="p1", title="features", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=10), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="feature camera"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="feature camera", camera_mode="cctv", camera_position=(0.0, -4.0, 1.5)))
     store.create(Shot(shot_id="shot1", episode_id="ep1", camera_profile="cam1", duration_sec=4, degrade_seed=1))
     return store, Settings(project_root=root)
 

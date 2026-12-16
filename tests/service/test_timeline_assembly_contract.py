@@ -192,7 +192,7 @@ def _camera(
         profile_name=f"fixture {camera_id}",
         fps=float(fps),
         storage_resolution=(width, height),
-        display_aspect_ratio=f"{display.numerator}:{display.denominator}",
+        display_aspect_ratio=f"{display.numerator}:{display.denominator}", camera_mode="cctv",
     )
 
 
@@ -424,11 +424,11 @@ def test_proposed_shots_persist_episode_order_for_timeline_composition(
 
     proposed_ids = ("shot-proposed-first", "shot-proposed-second", "shot-proposed-third")
     first_proposal = [
-        Shot(shot_id=shot_id, episode_id=_EPISODE_ID, duration_sec=3)
+        Shot(shot_id=shot_id, episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")
         for shot_id in proposed_ids[:2]
     ]
     later_proposal = [
-        Shot(shot_id=proposed_ids[2], episode_id=_EPISODE_ID, duration_sec=3)
+        Shot(shot_id=proposed_ids[2], episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")
     ]
     propose_shots(store, first_proposal)
     propose_shots(store, later_proposal)
@@ -465,7 +465,7 @@ def test_proposed_shots_persist_episode_order_for_timeline_composition(
     with pytest.raises(VersionConflict):
         propose_shots(
             store,
-            [Shot(shot_id=proposed_ids[0], episode_id=_EPISODE_ID, duration_sec=3)],
+            [Shot(shot_id=proposed_ids[0], episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")],
         )
     assert tuple(store.load(Episode, _EPISODE_ID).shot_ids) == proposed_ids
 
@@ -714,7 +714,7 @@ def test_two_shot_mixed_cameras_cut_and_credit_cards_follow_first_shot_and_switc
         codec="libx264",
         storage_resolution=(640, 480),
         display_aspect_ratio="4:3",
-        fps=24.0,
+        fps=24.0, camera_mode="cctv",
     )
     narrow_cam = CameraProfile(
         camera_id="cam-narrow",
@@ -722,7 +722,7 @@ def test_two_shot_mixed_cameras_cut_and_credit_cards_follow_first_shot_and_switc
         codec="mpeg4",
         storage_resolution=(320, 240),
         display_aspect_ratio="4:3",
-        fps=15.0,
+        fps=15.0, camera_mode="cctv",
     )
     store.create(wide_cam)
     store.create(narrow_cam)

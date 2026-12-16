@@ -187,7 +187,7 @@ def _spec(*, schedule=(), stages=None, supersedes=None, sar="1/1",
 def _camera(*, fps=12.0, schedule=(), resolution=(640, 480), display_ar="4:3"):
     return CameraProfile(camera_id="CAM03", profile_name="dvr-2005", fps=fps,
                          storage_resolution=resolution, display_aspect_ratio=display_ar,
-                         frame_drop_schedule=list(schedule))
+                         frame_drop_schedule=list(schedule), camera_mode="cctv")
 
 
 def _run(root: Path, run_id="run-01"):
@@ -413,7 +413,7 @@ def test_camera_profile_impact_delegates_tagged_invalidation():
     before = _camera()
     post_only = before.model_copy(update={"fps": 10.0, "version": before.version + 1})
     rebuild = before.model_copy(update={"exposure_ev": 1.0, "version": before.version + 1})
-    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5)
+    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5, camera_profile="dvr-2005")
     assert camera_profile_impact(before, post_only, [shot]) == revision_impact(before, post_only, [shot]) == ()
     assert camera_profile_impact(before, rebuild, [shot]) == revision_impact(before, rebuild, [shot]) == (shot,)
 

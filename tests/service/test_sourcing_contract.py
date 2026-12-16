@@ -86,7 +86,7 @@ def project_store(tmp_path: Path) -> tuple[ProjectStore, Settings]:
     (tmp_path / "project").mkdir()
     root = ProjectRoot(tmp_path / "project")
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="test"), expected_version=0)
+    store.save(Project(project_id="p1", title="test", output_profile="dvr-2005"), expected_version=0)
     return store, Settings(project_root=root.path)
 
 
@@ -194,7 +194,7 @@ def test_polyhaven_multifile_model_is_registered_standalone_and_bindable(project
     )
     request = RenderRequest(
         shot_id="shot1", shot_version=1, run_id="sourcingtest", degrade_seed=0,
-        duration_sec=1, camera_profile=CameraProfile(camera_id="cam1", profile_name="test"),
+        duration_sec=1, camera_profile=CameraProfile(camera_id="cam1", profile_name="test", camera_mode="cctv"),
         scene=scene, location_structure=structure_binding(),
         asset_bindings={asset.asset_id: AssetBinding(
             asset_id=asset.asset_id, file_path=reread.file_path, checksum=reread.checksum,

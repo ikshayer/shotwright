@@ -74,7 +74,7 @@ def test_changed_beat_unchanged_mapping_selects_every_state_without_mutation(sta
     before = mapped_script()
     after = changed_beats(before)
     mapped = Shot(shot_id="mapped", episode_id="ep1", duration_sec=5, status=state,
-                  approval_review_id="r" if state is ShotStatus.APPROVED else None)
+                  approval_review_id="r" if state is ShotStatus.APPROVED else None, camera_profile="dvr-2005")
     foreign = mapped.model_copy(update={"episode_id": "ep2"})
     unrelated = mapped.model_copy(update={"shot_id": "unrelated"})
     shots = [foreign, mapped, mapped, unrelated, foreign]
@@ -138,7 +138,7 @@ def test_domain_revision_guard_owns_identity_successor_and_approval_reset(change
     with pytest.raises(RevisionError):
         check_revision(before, valid.model_copy(update=change))
     with pytest.raises(RevisionError):
-        check_revision(before, CameraProfile(camera_id="hall", profile_name="CCTV", version=2, supersedes=1))
+        check_revision(before, CameraProfile(camera_id="hall", profile_name="CCTV", version=2, supersedes=1, camera_mode="cctv"))
     assert (before.model_dump(), valid.model_dump()) == original
 
 
@@ -147,7 +147,7 @@ def test_domain_revision_guard_owns_identity_successor_and_approval_reset(change
     {"status": ShotStatus.REVIEW}, {"approval_review_id": "old-review"},
 ])
 def test_domain_shot_revision_requires_same_identity_and_unapproved_draft(change):
-    before = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    before = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     after = before.model_copy(update=before.next_version())
     assert check_revision(before, after) is None
     with pytest.raises(RevisionError):
@@ -223,7 +223,7 @@ def test_shot_with_both_links_recovers_its_own_successor_and_reapproves(project,
     approve(store)
     gate(store)
     store.create(make_location(location_id="hall"))
-    store.create(CameraProfile(camera_id="cam", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv"))
     before, expected = store.load_with_version(Shot, "s1", episode_id="ep1")
     retained = tree_bytes(root)
     after = before.model_copy(update={**before.next_version(), "status": ShotStatus.DRAFT,
@@ -485,7 +485,7 @@ def test_nonimpacting_revisions_preserve_gate_and_allow_review_content_approval(
         after = before.model_copy(update={**before.next_version(), "logline": "new synopsis"})
         changed = revise_script(store, after, expected_version=1)
     else:
-        before = CameraProfile(camera_id="cam", profile_name="CCTV")
+        before = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
         store.create(before)
         updates = {**before.next_version()}
         if kind == "profile-post-only":
@@ -517,7 +517,7 @@ def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kin
             if name == "stale":
                 store.update(approved.model_copy(update={"status": ShotStatus.STALE}),
                              expected_version=token(store, Shot, name, "ep1"))
-    store.create(Shot(shot_id="draft", episode_id="ep1", duration_sec=5, **fields))
+    store.create(Shot(shot_id="draft", episode_id="ep1", duration_sec=5, **fields, camera_profile="dvr-2005"))
     unchanged = {name: store.load_with_version(Shot, name, episode_id="ep1")
                  for name in ("review", "stale", "draft")}
     if kind == "Location":
@@ -526,7 +526,7 @@ def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kin
         changed = revise_location(store, before.model_copy(update={**before.next_version(), "build_script": "new"}),
                                   expected_version=1)
     elif kind == "CameraProfile":
-        before = CameraProfile(camera_id="cam", profile_name="CCTV")
+        before = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
         store.create(before)
         changed = revise_camera_profile(store, before.model_copy(update={**before.next_version(), "exposure_ev": 2}),
                                         expected_version=1)

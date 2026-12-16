@@ -190,7 +190,7 @@ class SceneSpec(_FrozenModel):
     materials: tuple[MaterialSpec, ...]
     objects: tuple[ObjectSpec, ...]
     lights: tuple[LightSpec, ...]
-    camera_location: Vec3
+    camera_location: Vec3 | None = None
     camera_target: Vec3
     camera_keyframes: tuple[CameraKeyframeSpec, ...] = ()
     world_strength: float | None = Field(default=None, ge=0)
@@ -214,7 +214,7 @@ class SceneSpec(_FrozenModel):
         names = [o.name for o in self.objects] + [light.name for light in self.lights]
         if len(names) != len(set(names)):
             raise ValueError("object and light names must be globally unique")
-        if math.dist(self.camera_location, self.camera_target) <= 1e-9:
+        if self.camera_location is not None and math.dist(self.camera_location, self.camera_target) <= 1e-9:
             raise ValueError("camera location and target must not coincide")
         camera_frames = [item.frame for item in self.camera_keyframes]
         if len(camera_frames) != len(set(camera_frames)):
@@ -403,7 +403,7 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError(f"unsupported camera_mode: {profile.camera_mode!r}")
     if request.scene.camera_keyframes:
         if profile.camera_mode == "cctv":
-            raise ValueError("CCTV camera profiles cannot receive camera motion keyframes")
+            raise ValueError("fixed-mount ('cctv') camera profiles cannot receive camera motion keyframes")
         raise ValueError(
             "handheld camera keyframes are profile-derived; caller-supplied camera keyframes are unsupported"
         )
@@ -415,6 +415,7 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError("scene_blend_sha256 must be a lowercase SHA-256 digest")
     width, height = (640, 480) if request.mode == "preview" else request.master_resolution
     camera = _rebuild_camera_fields(profile)
+    _resolved_camera_position(request, camera)
     if (
         camera["camera_position"] is not None
         and math.dist(camera["camera_position"], request.scene.camera_target) <= 1e-9
@@ -554,6 +555,23 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
     return plan
 
 
+def _resolved_camera_position(
+    request: RenderRequest,
+    camera: dict[str, object],
+) -> Vec3:
+    position = camera["camera_position"]
+    if position is not None:
+        return tuple(position)  # type: ignore[return-value]
+    if request.scene.camera_location is not None:
+        return request.scene.camera_location
+    raise ValueError(
+        "Shot has no camera placement (CameraProfile.camera_position is unset and "
+        "scene.camera_location is absent). Place the camera explicitly by setting "
+        "CameraProfile.camera_position via create_camera_profile or revise_camera_profile "
+        "before building or rendering the scene."
+    )
+
+
 def validate_camera_placement(request: RenderRequest) -> None:
     """Check analytic envelopes for placed assets at every camera pose.
 
@@ -561,7 +579,7 @@ def validate_camera_placement(request: RenderRequest) -> None:
     Blender geometry. ObjectSpec bounds cannot stand in for arbitrary structure meshes.
     """
     camera = _rebuild_camera_fields(request.camera_profile)
-    position = camera["camera_position"] or request.scene.camera_location
+    position = _resolved_camera_position(request, camera)
     poses = [(position, request.scene.camera_target)]
     if request.camera_profile.camera_mode == "non_cctv":
         frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
@@ -949,8 +967,7 @@ def _handheld_camera_keyframes(
     frame_end: int,
 ) -> tuple[CameraKeyframeSpec, ...]:
     """Create seeded, low-amplitude standing sway for the handheld profile."""
-    override = camera["camera_position"]
-    base_position = tuple(override) if override is not None else request.scene.camera_location
+    base_position = _resolved_camera_position(request, camera)
     base_target = request.scene.camera_target
     base_forward, base_right, base_up = _camera_basis(base_position, base_target)
     target_distance = math.dist(base_position, base_target)
@@ -1049,7 +1066,7 @@ def _scene_payload(request: RenderRequest, camera: dict[str, object]) -> dict[st
                 0,
                 {
                     "frame": 1,
-                    "location": camera["camera_position"] or list(scene.camera_location),
+                    "location": list(_resolved_camera_position(request, camera)),
                     "target": list(scene.camera_target),
                 },
             )
@@ -1290,7 +1307,7 @@ def _validate_figure_geometry(
     height: int,
 ) -> None:
     lens_mm = float(camera["field_of_view_mm"])
-    camera_position = camera["camera_position"] or request.scene.camera_location
+    camera_position = _resolved_camera_position(request, camera)
     camera_target = request.scene.camera_target
     basis = _camera_basis(camera_position, camera_target)
     for index, base in enumerate(positions):

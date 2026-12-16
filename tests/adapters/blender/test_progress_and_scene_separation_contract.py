@@ -335,10 +335,10 @@ def test_build_scene_persists_scene_output_without_a_gpu_lease(
         },
     })
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="scene contract"), expected_version=0)
+    store.save(Project(project_id="p1", title="scene contract", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                        duration_target_sec=10), expected_version=0)
-    camera = CameraProfile(camera_id="cam", profile_name="Fixture camera")
+    camera = CameraProfile(camera_id="cam", profile_name="Fixture camera", camera_mode="cctv")
     store.create(camera)
     create_built_location(store)
     store.create(Shot(

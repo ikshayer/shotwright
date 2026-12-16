@@ -21,12 +21,12 @@ def test_is_valid_token_accepts_only_nonempty_visible_ascii() -> None:
         expected = 0x21 <= codepoint <= 0x7E
         assert loopback_token.is_valid_token(character) is expected, repr(character)
 
-    assert not loopback_token.is_valid_token("é")
-    assert not loopback_token.is_valid_token("snowman-☃")
+    assert not loopback_token.is_valid_token("Ã©")
+    assert not loopback_token.is_valid_token("snowman-â˜ƒ")
 
 
 def test_loopback_transport_validation_matches_token_predicate() -> None:
-    candidates = ["", *(chr(codepoint) for codepoint in range(128)), "é", "token-☃"]
+    candidates = ["", *(chr(codepoint) for codepoint in range(128)), "Ã©", "token-â˜ƒ"]
 
     for token in candidates:
         if loopback_token.is_valid_token(token):

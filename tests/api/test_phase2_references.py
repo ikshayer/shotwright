@@ -38,10 +38,10 @@ def store(settings: Settings) -> ProjectStore:
     root = ProjectRoot(settings.project_root)
     root.make_dir(PID)
     selected = ProjectStore(ProjectRoot(root.resolve(PID)))
-    selected.save(Project(project_id=PID, title="Reference contract"), expected_version=0)
+    selected.save(Project(project_id=PID, title="Reference contract", output_profile="dvr-2005"), expected_version=0)
     selected.save(Episode(episode_id="ep1", project_id=PID, number=1,
                           duration_target_sec=30), expected_version=0)
-    selected.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=4))
+    selected.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005"))
     return selected
 
 

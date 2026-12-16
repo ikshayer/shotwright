@@ -51,7 +51,7 @@ def _project_store(root: Path, project_id: str = "p1", *, episode: bool = True) 
     project_root = ProjectRoot(root)
     project_root.make_dir(project_id)
     store = ProjectStore(ProjectRoot(project_root.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Entry test"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Entry test", output_profile="dvr-2005"), expected_version=0)
     if episode:
         store.save(Episode(
             episode_id="ep1", project_id=project_id, number=1,
@@ -82,6 +82,7 @@ def _shot(sid: str = "s1", eid: str = "ep1", *, invalid_event: bool = False) -> 
         "shot_id": sid,
         "episode_id": eid,
         "duration_sec": 5,
+        "camera_profile": "dvr-2005",
         "event_sec": 6 if invalid_event else 2,
     }
 

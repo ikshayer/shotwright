@@ -178,10 +178,10 @@ class Env:
         base_root.make_dir(PID)
         self.root = ProjectRoot(base_root.resolve(PID))
         self.store = ProjectStore(self.root)
-        self.store.save(Project(project_id=PID, title="t"), expected_version=0)
+        self.store.save(Project(project_id=PID, title="t", output_profile="dvr-2005"), expected_version=0)
         self.store.save(Episode(episode_id=EP, project_id=PID, number=1, duration_target_sec=30),
                         expected_version=0)
-        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=6))
+        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=6, camera_profile="dvr-2005"))
         self._asset("aud1", media["wav"], "assets/audio/aud1.wav")
         self._asset("long1", media["long"], "assets/audio/long1.wav")
         data = media["mp4"]

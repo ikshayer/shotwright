@@ -273,9 +273,9 @@ def test_real_ffmpeg_two_breaths_and_jitter_are_byte_deterministic(
 
     env = Environment(project_path)
     env.settings.binaries.ffmpeg_exe = Path(ffmpeg)
-    env.store.save(Project(project_id="p1", title="Real PerformanceEdit determinism"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="Real PerformanceEdit determinism", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
     source = register_take(env.store, env.root, data=take_bytes())
     env.registry.adapter = perfedit_adapter_factory(env.root, env.settings, subprocess.Popen)
     settings = Settings.model_validate({"project_root": projects, "binaries": {"ffmpeg_exe": ffmpeg}})

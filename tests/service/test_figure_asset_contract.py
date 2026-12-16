@@ -126,7 +126,7 @@ def test_figure_without_asset_keeps_the_eight_primitive_objects() -> None:
         run_id="run-figure-primitives",
         degrade_seed=9,
         duration_sec=4.0,
-        camera_profile=CameraProfile(camera_id="cam-1", profile_name="test"),
+        camera_profile=CameraProfile(camera_id="cam-1", profile_name="test", camera_mode="cctv"),
         scene=primitive_scene(),
         location_structure=structure_binding(),
         event_sec=0.5,

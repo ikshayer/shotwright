@@ -61,7 +61,7 @@ def add_cut_output(store, *, timeline_version: int, output_id: str = "cut-1") ->
 
 
 def test_approve_shot_binds_exact_approving_review(store):
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005")
     store.create(shot)
     move_to_review(store, shot)
     store.save(review(), expected_version=0)
@@ -75,7 +75,7 @@ def test_approve_shot_binds_exact_approving_review(store):
 
 @pytest.mark.parametrize("record", ["wrong_version", "rejected", "dangling"])
 def test_approval_rejects_invalid_review(store, record):
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005")
     store.create(shot)
     move_to_review(store, shot)
     if record == "wrong_version":

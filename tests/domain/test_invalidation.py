@@ -45,13 +45,15 @@ REBUILD_CHANGES = {
 
 
 def profile(**kw) -> CameraProfile:
-    return CameraProfile(camera_id="CAM-1", profile_name="dvr-2005", **kw)
+    return CameraProfile(camera_id="CAM-1", profile_name="dvr-2005",
+                         **({"camera_mode": "cctv"} | kw))
 
 
 def shot(shot_id, status=ShotStatus.APPROVED, deps=(), **kw) -> Shot:
     if status is ShotStatus.APPROVED:
         kw.setdefault("approval_review_id", "rev-1")
     kw.setdefault("camera_id", "CAM-1")
+    kw.setdefault("camera_profile", "dvr-2005")
     return Shot(
         shot_id=shot_id, episode_id="EP1", duration_sec=5.0,
         status=status, dependencies=list(deps), **kw,
@@ -134,7 +136,7 @@ def test_profile_name_with_rebuild_change_classifies_only_rebuild():
 
 
 def test_diffing_different_cameras_is_refused():
-    other = CameraProfile(camera_id="CAM-2", profile_name="dvr-2005")
+    other = CameraProfile(camera_id="CAM-2", profile_name="dvr-2005", camera_mode="cctv")
     with pytest.raises(ValueError):
         diff_camera_profile(profile(), other)
 

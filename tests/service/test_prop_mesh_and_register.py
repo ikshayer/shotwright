@@ -35,7 +35,7 @@ def _store(tmp_path: Path) -> tuple[ProjectRoot, ProjectStore]:
     path.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Prop mesh tests"), expected_version=0)
+    store.save(Project(project_id="p1", title="Prop mesh tests", output_profile="dvr-2005"), expected_version=0)
     return root, store
 
 
@@ -396,7 +396,7 @@ def test_credits_report_mesh_and_reference_output_as_publication_blockers(tmp_pa
     _save_reference(root, store)
     _save_mesh_and_turntable(root, store)
     prop = _register(root, store)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, asset_ids=["ref-1"])
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, asset_ids=["ref-1"], camera_profile="dvr-2005")
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=2.0),
                expected_version=0)
     store.create(shot)
@@ -434,7 +434,7 @@ def test_model_frame_reference_ancestry_is_not_traversed_by_credits(tmp_path: Pa
     _save_reference(root, store)
     _save_mesh_and_turntable(root, store)
     prop = _register(root, store)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=2.0),
                expected_version=0)
     store.create(shot)

@@ -19,7 +19,7 @@ def test_agy_record_is_readable_through_get_and_list_projections(tmp_path) -> No
     project_path.mkdir()
     project_root = ProjectRoot(project_path)
     store = ProjectStore(project_root)
-    store.save(Project(project_id="p1", title="Agy projection"), expected_version=0)
+    store.save(Project(project_id="p1", title="Agy projection", output_profile="dvr-2005"), expected_version=0)
     audio_review_id = "agy-projection"
     brief = "Preserve the quiet motor bed."
     snapshot = {

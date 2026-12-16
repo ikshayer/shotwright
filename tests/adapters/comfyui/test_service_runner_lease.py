@@ -108,7 +108,7 @@ def _service_runner(
         ProjectRoot(slot_path),
     )
     store = queue.store
-    store.save(Project(project_id="p1", title="Comfy service lease regression"), expected_version=0)
+    store.save(Project(project_id="p1", title="Comfy service lease regression", output_profile="dvr-2005"), expected_version=0)
     if kind is AdapterKind.GENERATE:
         store.save(Episode(
             episode_id="ep1",
@@ -120,7 +120,7 @@ def _service_runner(
             shot_id="shot-1",
             episode_id="ep1",
             duration_sec=10,
-            degrade_seed=shot_request.degrade_seed,
+            degrade_seed=shot_request.degrade_seed, camera_profile="dvr-2005",
         )
         store.create(shot)
         store.revise(

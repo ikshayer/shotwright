@@ -94,7 +94,7 @@ def add_cut_output(store, episode_id="ep1", *, timeline_version=3, shot_ids=(), 
 
 
 def reviewable(store, name="s1", episode_id="ep1", **fields):
-    shot = Shot(shot_id=name, episode_id=episode_id, duration_sec=5, **fields)
+    shot = Shot(shot_id=name, episode_id=episode_id, duration_sec=5, **fields, camera_profile="dvr-2005")
     store.create(shot)
     for state in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         shot = shot.model_copy(update={"status": state, "framing_status": FramingStatus.APPROVED})
@@ -180,7 +180,7 @@ def test_lifecycle_tokens_preserve_notes_and_reject_stale_approval(project):
 
 def test_every_write_advances_token_and_all_snapshots_are_immutable(project):
     root, store = project
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     retained = tree_bytes(root)
     for expected in (1, 2, 3):
@@ -205,7 +205,7 @@ def test_every_write_advances_token_and_all_snapshots_are_immutable(project):
 
 def test_failed_or_rejected_write_does_not_consume_token(project, monkeypatch):
     root, store = project
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     with pytest.raises(JobError):
         store.update(shot.model_copy(update={"narrative_beat": "illegal content"}), expected_version=1)
@@ -239,23 +239,23 @@ def test_domain_impact_includes_all_states_and_deduplicates_by_episode_and_id(st
     before = make_location(location_id="hall")
     after = before.model_copy(update={**before.next_version(), "build_script": "changed"})
     fields = {"status": state, "approval_review_id": "r" if state is ShotStatus.APPROVED else None}
-    direct = Shot(shot_id="same", episode_id="ep1", duration_sec=5, location_id="hall", **fields)
-    dependency = Shot(shot_id="same", episode_id="ep2", duration_sec=5, dependencies=["hall"], **fields)
-    miss = Shot(shot_id="miss", episode_id="ep1", duration_sec=5)
+    direct = Shot(shot_id="same", episode_id="ep1", duration_sec=5, location_id="hall", **fields, camera_profile="dvr-2005")
+    dependency = Shot(shot_id="same", episode_id="ep2", duration_sec=5, dependencies=["hall"], **fields, camera_profile="dvr-2005")
+    miss = Shot(shot_id="miss", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     snapshot = direct.model_dump()
     assert revision_impact(before, after, [dependency, direct, dependency, miss]) == (dependency, direct)
     assert direct.model_dump() == snapshot
 
 
 def test_domain_impact_script_mapping_profile_split_and_shot_revision():
-    old = Shot(shot_id="old", episode_id="ep1", duration_sec=5)
-    new = Shot(shot_id="new", episode_id="ep1", duration_sec=5)
+    old = Shot(shot_id="old", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
+    new = Shot(shot_id="new", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     foreign = old.model_copy(update={"episode_id": "ep2"})
     before = Script(script_id="sc", episode_id="ep1", logline="night", beats=[Beat(beat_id="b", target_sec=5, subtlety=2)], beat_to_shot={"b": "old"})
     after = before.model_copy(update={**before.next_version(), "beat_to_shot": {"b": "new"}})
     assert revision_impact(before, after, [old, foreign, new, old]) == (old, new)
     assert revision_impact(before, before.model_copy(update=before.next_version()), [old]) == ()
-    camera = CameraProfile(camera_id="cam", profile_name="CCTV")
+    camera = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
     linked = old.model_copy(update={"camera_id": "cam"})
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "bitrate_kbps": 900}), [linked]) == ()
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "exposure_ev": 2}), [linked]) == (linked,)
@@ -266,7 +266,7 @@ def test_domain_impact_script_mapping_profile_split_and_shot_revision():
 
 
 def test_pure_dependency_fence_matches_exact_episode_shot_and_version():
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     for evidence in ([("ep2", "s1", 1)], [("ep1", "s2", 1)], [("ep1", "s1", 2)]):
         check_dependency_freshness(shot, invalidated=iter(evidence))
     with pytest.raises(ReviewApprovalError):
@@ -276,7 +276,7 @@ def test_pure_dependency_fence_matches_exact_episode_shot_and_version():
 
 @pytest.mark.parametrize("state", [ShotStatus.DRAFT, ShotStatus.STALE, ShotStatus.POST_STALE])
 def test_pure_cut_guard_rejects_current_draft_or_stale(state):
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, status=state)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, status=state, camera_profile="dvr-2005")
     with pytest.raises(ReviewApprovalError):
         check_cut_approval(pending=False, shots=iter([shot]))
     with pytest.raises(ReviewApprovalError):
@@ -365,7 +365,7 @@ def test_pending_plan_blocks_every_approval_and_revision_without_writing(project
     store.create(StyleBible(project_id="p1"))
     persist_review(store, "style", "p1", target_kind="style_bible", episode_id=None)
     script = Script(script_id="sc", episode_id="ep1", logline="night")
-    camera = CameraProfile(camera_id="cam", profile_name="CCTV")
+    camera = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
     store.create(script)
     store.create(camera)
     with monkeypatch.context() as patch:
@@ -398,7 +398,7 @@ def test_completed_plan_fences_review_and_draft_until_successor_rebuild(project)
     root, store = project
     add_episode(store)
     reviewable(store, location_id="hall")
-    draft = Shot(shot_id="draft", episode_id="ep1", duration_sec=5, location_id="hall")
+    draft = Shot(shot_id="draft", episode_id="ep1", duration_sec=5, location_id="hall", camera_profile="dvr-2005")
     store.create(draft)
     store.create(make_location(location_id="hall"))
     assert revise_hall(store) == ()
@@ -432,7 +432,7 @@ def test_cut_approval_uses_all_current_episode_shots(project, state):
     _, store = project
     add_episode(store)
     if state is ShotStatus.DRAFT:
-        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5))
+        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005"))
     else:
         reviewable(store)
         approved = approve(store)
@@ -506,7 +506,7 @@ def test_post_only_profile_has_no_fence_or_gate_revocation(project):
     add_episode(store)
     reviewable(store, camera_id="cam")
     gate(store)
-    camera = CameraProfile(camera_id="cam", profile_name="CCTV")
+    camera = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
     store.create(camera)
     after = camera.model_copy(update={**camera.next_version(), "bitrate_kbps": 900})
     assert revise_camera_profile(store, after, expected_version=1) == ()
@@ -519,7 +519,7 @@ def test_script_mapping_plan_fences_review_and_draft_and_revokes_gate(project):
     _, store = project
     add_episode(store)
     reviewable(store, "old")
-    store.create(Shot(shot_id="new", episode_id="ep1", duration_sec=5))
+    store.create(Shot(shot_id="new", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005"))
     episode, ep_token = store.load_with_version(Episode, "ep1")
     store.save(episode.model_copy(update={"approved_cut_version": 3,
                                           "approved_cut_output_id": "approved-cut",
@@ -786,8 +786,8 @@ def test_revision_commands_use_mutation_token_separately_from_content_version(pr
     entities = {
         "Script": Script(script_id="sc", episode_id="ep1", logline="night"),
         "Location": make_location(location_id="hall"),
-        "CameraProfile": CameraProfile(camera_id="cam", profile_name="CCTV"),
-        "Shot": Shot(shot_id="s1", episode_id="ep1", duration_sec=5),
+        "CameraProfile": CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv"),
+        "Shot": Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005"),
     }
     record = entities[kind]
     store.create(record)

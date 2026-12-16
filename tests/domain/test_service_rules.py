@@ -29,7 +29,8 @@ def script(**overrides):
 
 def approved(shot_id, **overrides):
     values = {"shot_id": shot_id, "episode_id": "ep1", "duration_sec": 5,
-              "status": ShotStatus.APPROVED, "approval_review_id": f"r-{shot_id}"}
+              "status": ShotStatus.APPROVED, "approval_review_id": f"r-{shot_id}",
+              "camera_profile": "dvr-2005"}
     return Shot(**(values | overrides))
 
 

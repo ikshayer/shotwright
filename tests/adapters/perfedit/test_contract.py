@@ -356,9 +356,9 @@ def perfedit_service(tmp_path: Path, perfedit_adapter_factory):
     projects = tmp_path / "projects"
     project_path = projects / "p1"
     env = Environment(project_path)
-    env.store.save(Project(project_id="p1", title="PerformanceEdit service contract"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="PerformanceEdit service contract", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005")
     env.store.create(shot)
     fake = FakeFFmpeg()
     adapter = perfedit_adapter_factory(env.root, env.settings, fake.popen)

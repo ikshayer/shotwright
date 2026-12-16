@@ -44,7 +44,8 @@ def store(root: ProjectRoot) -> ProjectStore:
 
 
 def make_shot(**overrides) -> Shot:
-    fields = {"shot_id": "EP01-S03", "episode_id": "ep01", "duration_sec": 18.0}
+    fields = {"shot_id": "EP01-S03", "episode_id": "ep01", "duration_sec": 18.0,
+              "camera_profile": "dvr-2005"}
     fields.update(overrides)
     return Shot(**fields)
 
@@ -70,7 +71,7 @@ def test_create_and_load_roundtrip(store, root):
 
 
 def test_unversioned_record_roundtrip(store, root):
-    project = Project(project_id="p1", title="Night Shift")
+    project = Project(project_id="p1", title="Night Shift", output_profile="dvr-2005")
     store.save(project, expected_version=0)
     assert (root.path / "project.json").is_file()
     assert store.load(Project) == project
@@ -281,7 +282,7 @@ def test_corrupt_json_is_invalid_manifest_with_cause(store, root):
 
 def test_schema_version_is_written_on_every_record(store, root):
     store.create(make_shot())
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     for path in (shot_dir(root) / "v0001.json", root.path / "project.json"):
         assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == SCHEMA_VERSION
 
@@ -299,7 +300,7 @@ def test_copied_project_reopens_standalone(store, root, tmp_path_factory):
 
     store.create(make_shot())
     store.revise(make_shot(**make_shot().next_version()), expected_version=1)
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     elsewhere = tmp_path_factory.mktemp("export") / "copy"
     shutil.copytree(root.path, elsewhere)
 
@@ -339,7 +340,7 @@ def test_episode_scoped_type_requires_episode_id(store):
     (make_shot(), {"creator_authored": {"framing"}}),
     (Script(script_id="s1", episode_id="ep01", logline="original"), {"logline": "changed"}),
     (make_location(location_id="hall"), {"build_script": "changed"}),
-    (CameraProfile(camera_id="c1", profile_name="dvr"), {"exposure_ev": 2.0}),
+    (CameraProfile(camera_id="c1", profile_name="dvr", camera_mode="cctv"), {"exposure_ev": 2.0}),
     (StyleBible(project_id="p1"), {
         "desired": [StyleClaim(claim="dark", evidence_tier="creator")],
     }),
@@ -493,7 +494,7 @@ def test_shot_revision_requires_draft(store, status):
 
 
 @pytest.mark.parametrize("entity", [
-    Project(project_id="p1", title="original"),
+    Project(project_id="p1", title="original", output_profile="dvr-2005"),
     Episode(episode_id="ep01", project_id="p1", number=1, duration_target_sec=180),
     Timeline(episode_id="ep01"),
 ])
@@ -516,16 +517,16 @@ def test_save_checks_and_persists_expected_version(store, root, entity):
 
 def test_save_requires_expected_version(store):
     with pytest.raises(TypeError, match="expected_version"):
-        store.save(Project(project_id="p1", title="t"))
+        store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"))
 
 
 def test_save_missing_record_with_nonzero_expectation_is_not_found(store):
     with pytest.raises(RecordNotFound):
-        store.save(Project(project_id="p1", title="t"), expected_version=1)
+        store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=1)
 
 
 def test_saved_snapshot_token_prevents_overwriting_an_intervening_save(store, root):
-    store.save(Project(project_id="p1", title="initial"), expected_version=0)
+    store.save(Project(project_id="p1", title="initial", output_profile="dvr-2005"), expected_version=0)
     project, token = store.load_with_version(Project)
     other = ProjectStore(ProjectRoot(root.path))
     other.save(project.model_copy(update={"title": "other writer"}), expected_version=token)
@@ -635,7 +636,7 @@ def test_unexpected_failure_also_cleans_temp_file(store, root, monkeypatch):
 
 
 def test_prose_starting_with_slash_is_storable(store):
-    project = Project(project_id="p1", title="/ Night Shift", story_brief="C:/ narrative")
+    project = Project(project_id="p1", title="/ Night Shift", story_brief="C:/ narrative", output_profile="dvr-2005")
     store.save(project, expected_version=0)
     shot = make_shot(narrative_beat="/ Something moves", framing="/ wide")
     store.create(shot)
@@ -676,7 +677,7 @@ def test_stores_for_same_resolved_root_serialize_writes(store, root, operation):
         barrier.wait(timeout=5)
         try:
             if operation == "save":
-                writer.save(Project(project_id="p1", title=label), expected_version=0)
+                writer.save(Project(project_id="p1", title=label, output_profile="dvr-2005"), expected_version=0)
             elif operation == "create":
                 writer.create(make_shot(narrative_beat=label))
             else:
@@ -753,7 +754,7 @@ class TestPathFieldContainment:
 
 
 def test_stored_schema_version_one_entity_is_refused(store, root):
-    payload = Project(project_id="p1", title="old").model_dump(mode="json")
+    payload = Project(project_id="p1", title="old", output_profile="dvr-2005").model_dump(mode="json")
     payload["schema_version"] = 1
     payload["_store_version"] = 1
     root.write_text("project.json", json.dumps(payload))
@@ -767,7 +768,7 @@ def test_stored_schema_version_one_entity_is_refused(store, root):
 
 
 def test_stored_camera_profile_schema_3_is_refused(store, root):
-    payload = CameraProfile(camera_id="cam-v3", profile_name="Old").model_dump(mode="json")
+    payload = CameraProfile(camera_id="cam-v3", profile_name="Old", camera_mode="cctv").model_dump(mode="json")
     payload["schema_version"] = 3
     payload["analog_artifacts"] = {"roll": 0.1}
     payload["_mutation_token"] = 1
@@ -783,7 +784,7 @@ def test_stored_camera_profile_schema_3_is_refused(store, root):
 
 
 def test_record_without_store_metadata_is_refused(store, root):
-    project_payload = Project(project_id="p1", title="no-token").model_dump(mode="json")
+    project_payload = Project(project_id="p1", title="no-token", output_profile="dvr-2005").model_dump(mode="json")
     root.write_text("project.json", json.dumps(project_payload))
     with pytest.raises(JobError) as caught:
         store.load(Project)

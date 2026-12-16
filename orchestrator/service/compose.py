@@ -86,6 +86,16 @@ def compose_render_request(
     bounds = _overall_bounds(structure_report, location_id=location.location_id)
     camera_profile = camera_profile_for_render(store, shot)
     location_scene = compose_scene_for_location(location, bounds=bounds)
+    if camera_profile.camera_position is None and location_scene.camera_location is None:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} uses CameraProfile {camera_profile.camera_id!r}, "
+            "which has no camera_position (no default camera placement is assumed). "
+            "Place the camera explicitly by setting camera_position on that "
+            "CameraProfile via create_camera_profile or revise_camera_profile before "
+            "building or rendering the scene.",
+            shot_id=shot.shot_id,
+        )
     scene_blend_path = None
     scene_blend_sha256 = None
     if require_built_scene:
@@ -165,7 +175,7 @@ def compose_render_request(
 
 def _matches_location_scene(scene: SceneSpec, location_scene: SceneSpec) -> bool:
     """A persisted shot may add figure geometry and animation to its Location scene."""
-    scene_fields = {"objects", "lights", "materials", "camera_keyframes"}
+    scene_fields = {"objects", "lights", "materials", "camera_keyframes", "camera_location"}
     if scene.model_dump(exclude=scene_fields) != location_scene.model_dump(exclude=scene_fields):
         return False
     for collection, animated_fields in (
@@ -184,7 +194,7 @@ def _matches_location_scene(scene: SceneSpec, location_scene: SceneSpec) -> bool
 def compose_scene_for_location(
     location: Location, *, bounds: tuple[tuple[float, float, float], tuple[float, float, float]],
 ) -> SceneSpec:
-    """Compose only placed props and the camera framing derived from built bounds."""
+    """Compose placed props and target center from built bounds without inventing a camera position."""
     objects: list[ObjectSpec] = []
     names: set[str] = set()
     for index, placement in enumerate(location.placements, start=1):
@@ -207,14 +217,11 @@ def compose_scene_for_location(
         ))
     low, high = bounds
     center = tuple((low[index] + high[index]) / 2 for index in range(3))
-    span = max(high[index] - low[index] for index in range(3))
-    distance = max(span, 1.0) * 1.5
-    camera_location = (center[0], low[1] - distance, center[2] + max(span * 0.15, 0.25))
     return SceneSpec(
         materials=(),
         objects=tuple(objects),
         lights=(),
-        camera_location=camera_location,
+        camera_location=None,
         camera_target=center,
         environment=location.environment,
     )

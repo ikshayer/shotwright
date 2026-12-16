@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 
 from orchestrator.adapters.export.snapshot import plan_snapshot
-from orchestrator.domain.entities import Episode, GenerationRun, Project, Shot
+from orchestrator.domain.entities import CameraProfile, Episode, GenerationRun, Project, Shot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service.compose import (
     _location_build_report,
@@ -43,7 +43,10 @@ class _SuccessfulBuildWithStuckStaging:
     def __init__(self, env: _Env) -> None:
         self.env = env
         self.store = env.store
-        create_project(self.store, Project(project_id="proj-cleanup", title="Cleanup"))
+        create_project(self.store, Project(project_id="proj-cleanup", title="Cleanup", output_profile="dvr-2005"))
+        _cam = self.store.load(CameraProfile, "dvr-2005")
+        _placed = _cam.model_copy(update={"camera_position": (0.0, -4.0, 1.5)})
+        self.store.revise(_placed.model_copy(update=_placed.next_version()), expected_version=_cam.version)
         self.location = self.store.load(Location, _LOCATION_ID)
         self.run = seed_structure_build(self.store, self.location, run_id=_BUILD_RUN_ID)
         self.original_report = json.loads(

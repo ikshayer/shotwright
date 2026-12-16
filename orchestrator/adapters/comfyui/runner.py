@@ -552,7 +552,7 @@ class ComfyAdapter:
         }
         if "lora" in pins:
             model_dirs["loras"] = str(pins["lora"].path.resolve(strict=True).parent)
-        config = {"cctv_pinned": {
+        config = {"shotwright_pinned": {
             "base_path": str(self.root.resolve(self._runtime_rel)),
             "is_default": True,
             **model_dirs,

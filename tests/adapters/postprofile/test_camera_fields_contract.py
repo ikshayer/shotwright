@@ -88,7 +88,7 @@ EPOCH = 1131984000  # 2005-11-14 16:00:00 UTC, the repository's fixture clock
 def _camera(*, fps: float = 12.0, resolution: tuple[int, int] = (640, 480), **fields) -> CameraProfile:
     return CameraProfile(
         camera_id="CAM03", profile_name="dvr-2005", fps=fps, storage_resolution=resolution,
-        display_aspect_ratio="4:3", **fields,
+        display_aspect_ratio="4:3", **fields, camera_mode="cctv",
     )
 
 
@@ -202,7 +202,7 @@ def test_the_nine_fields_stay_post_only_and_never_trigger_a_rerender(field):
     if value is None:  # analog_artifacts uses nested groups; its step 3c invalidation is checked separately.
         return
     after = before.model_copy(update={field: value, "version": before.version + 1})
-    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5)
+    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5, camera_profile="dvr-2005")
     assert camera_profile_impact(before, after, [shot]) == ()
 
 
@@ -332,7 +332,7 @@ def test_decimation_pattern_mean_must_match_exactly_not_approximately():
 def test_new_camera_profile_writes_record_the_new_schema_version_and_keep_their_bitrate(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    current = CameraProfile(camera_id="fresh", profile_name="fresh", bitrate_kbps=500)
+    current = CameraProfile(camera_id="fresh", profile_name="fresh", bitrate_kbps=500, camera_mode="cctv")
     assert current.schema_version > 2, "CameraProfile's schema version must be bumped past 2"
     store.create(current)
 
@@ -343,7 +343,7 @@ def test_new_camera_profile_writes_record_the_new_schema_version_and_keep_their_
 
 def test_seeded_default_profiles_set_none_of_the_nine_fields(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     defaults = _camera().model_dump(mode="json")
     for camera_id in ("dvr-2005", "low-light-bw"):
         seeded = store.load(CameraProfile, camera_id).model_dump(mode="json")
@@ -1331,7 +1331,7 @@ def _stored_spec_from_project(
 @pytest.mark.parametrize("profile_id", ["dvr-2005", "low-light-bw", "consumer-2002"])
 def test_seeded_profiles_with_neutral_camera_fields_build_the_stored_graph_unchanged(tmp_path, profile_id):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     camera = store.load(CameraProfile, profile_id)
     stored = _stored_spec_from_project(store, profile_id, camera)
     derived = postprofile_spec_from_camera(camera, stored)
@@ -1354,7 +1354,7 @@ def test_the_clock_overlay_serializes_exactly_as_on_main():
 
 def test_dvr_2005_seeded_clock_overlay_serializes_exactly_as_on_main(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     camera = store.load(CameraProfile, "dvr-2005")
     stored = _stored_spec_from_project(store, "dvr-2005", camera)
     graph = build_filter_graph(

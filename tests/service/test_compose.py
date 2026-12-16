@@ -54,7 +54,7 @@ def _store_with_shot(
     create_camera_profile: bool = True,
 ) -> tuple[ProjectStore, Shot, int]:
     store = ProjectStore(ProjectRoot(root))
-    store.save(Project(project_id="p1", title="Composition fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="Composition fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
@@ -63,7 +63,7 @@ def _store_with_shot(
         store.create(CameraProfile(
             camera_id=camera_profile,
             profile_name="Fixture CCTV",
-            field_of_view_mm=21.25,
+            field_of_view_mm=21.25, camera_mode="cctv", camera_position=(0.0, -4.0, 1.5),
         ))
 
     create_built_location(store)

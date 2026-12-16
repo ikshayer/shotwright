@@ -1713,7 +1713,7 @@ def create_app(
                     await run_in_threadpool(close)
 
     app = FastAPI(
-        title="CCTV Production Pipeline API",
+        title="Shotwright API",
         version="0.1.0",
         lifespan=lifespan,
     )

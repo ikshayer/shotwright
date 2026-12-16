@@ -122,9 +122,9 @@ def audiopost_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app = create_app(settings=settings, token=TOKEN, job_runner=runner)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="AudioPost contract"), expected_version=0)
+    store.save(Project(project_id="p1", title="AudioPost contract", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
     with TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False) as client:
         yield client, app, settings, store, root, runner, calls
 

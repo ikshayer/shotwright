@@ -21,12 +21,12 @@ def _compose_plan(tmp_path: Path, anomaly: AnomalySpec | None, *, event_sec: flo
     root = tmp_path / f"case-{sum(1 for _ in tmp_path.iterdir())}"
     root.mkdir()
     store = ProjectStore(ProjectRoot(root))
-    store.save(Project(project_id="p1", title="FR-20 composition fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="FR-20 composition fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
     )
-    store.create(CameraProfile(camera_id="cam", profile_name="test"))
+    store.create(CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv", camera_position=(-2.75, -1.75, 2.52)))
     create_built_location(store)
 
     duration_sec = max(1.01, event_sec + 0.5)
@@ -70,6 +70,10 @@ def test_shot_without_anomaly_composes_to_the_current_static_plan(
     # SceneSpec explicitly instead of inheriting whichever room the composer selects.
     inject_composed_scene(monkeypatch, primitive_scene())
     plan = _compose_plan(tmp_path, None, event_sec=0.5)
+    # The composer must place the camera explicitly now; the contract hash was taken over a
+    # plan whose profile carries no placement, so compare with the placement field neutral.
+    assert plan["camera"]["camera_position"] == (-2.75, -1.75, 2.52)
+    plan = {**plan, "camera": {**plan["camera"], "camera_position": None}}
     observed = hashlib.sha256(_canonical_plan_bytes(plan)).hexdigest()
 
     assert observed == _STATIC_PLAN_SHA256, (

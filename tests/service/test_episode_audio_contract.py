@@ -187,7 +187,7 @@ def _real_project(directory: Path) -> tuple[ProjectStore, ProjectRoot, Settings]
     store.save(profile, expected_version=0)
     camera = CameraProfile(
         camera_id="camera", profile_name="Audio fixture camera", fps=12,
-        storage_resolution=(64, 48), display_aspect_ratio="4:3",
+        storage_resolution=(64, 48), display_aspect_ratio="4:3", camera_mode="cctv",
     )
     store.create(camera)
     shot = Shot(

@@ -148,4 +148,4 @@ def test_no_mcp_resource_mentions_the_removed_room() -> None:
 def test_shot_has_no_scene_look_field() -> None:
     assert "scene_look" not in Shot.model_fields
     with pytest.raises(ValidationError):
-        Shot(shot_id="s", episode_id="e", duration_sec=2, scene_look="bright")
+        Shot(shot_id="s", episode_id="e", duration_sec=2, scene_look="bright", camera_profile="dvr-2005")

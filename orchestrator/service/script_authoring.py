@@ -125,7 +125,12 @@ def derive_script_scene_plan(
             try:
                 store.load(CameraProfile, direction.camera_profile)
             except RecordNotFound as exc:
-                raise _invalid(f"scene direction references unregistered CameraProfile {direction.camera_profile!r}", cause=exc) from exc
+                raise _invalid(
+                    f"scene direction references unregistered CameraProfile {direction.camera_profile!r}; "
+                    "choose a project CameraProfile ('consumer-2002', 'dvr-2005', 'low-light-bw', "
+                    "or one created with create_camera_profile)",
+                    cause=exc,
+                ) from exc
             figure_asset_id = getattr(direction.anomaly, "figure_asset_id", None)
             if figure_asset_id:
                 figure_asset = store.verify_asset(figure_asset_id, usage="geometry")

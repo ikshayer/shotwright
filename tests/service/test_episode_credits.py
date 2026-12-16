@@ -36,9 +36,9 @@ def _store():
     ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
     root = ProjectRoot(base)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="credit fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="credit fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=10, shot_ids=["shot1"]), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera", camera_mode="cctv"))
     store.create(Shot(shot_id="shot1", episode_id="ep1", camera_profile="cam1", duration_sec=4, degrade_seed=1, asset_ids=["used-by", "used-cc0"], audio_refs=[]))
     return store
 
@@ -70,7 +70,7 @@ def _make_built_scene(store):
     scene = base.model_copy(update={"objects": tuple(objects)})
     request = RenderRequest(shot_id=shot.shot_id, shot_version=shot.version, run_id="credit-scene",
                             degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
-                            camera_profile=CameraProfile(camera_id="cam1", profile_name="Credit camera"),
+                            camera_profile=CameraProfile(camera_id="cam1", profile_name="Credit camera", camera_mode="cctv"),
                             scene=scene, asset_bindings=bindings,
                             location_structure=structure_binding())
     # build_scene itself now runs Blender; credits only read the persisted plan.

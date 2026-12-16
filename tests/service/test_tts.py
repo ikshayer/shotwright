@@ -263,11 +263,11 @@ def tts_execution(tmp_path: Path, request):
     env.settings.indextts2.enabled = True
     for key, value in INDEX_RESERVATIONS.items():
         setattr(env.settings.indextts2, key, value)
-    env.store.save(Project(project_id="p1", title=f"{engine} service contract"), expected_version=0)
+    env.store.save(Project(project_id="p1", title=f"{engine} service contract", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(
         episode_id="ep1", project_id="p1", number=1, duration_target_sec=30,
     ), expected_version=0)
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
 
     speaker_bytes = _wav_bytes()
     speaker_path = "assets/audio/speaker/source.wav"
@@ -741,11 +741,11 @@ def two_project_tts_jobs(tmp_path: Path):
         setattr(environments["p1"].settings.indextts2, key, value)
     for project_id, episode_id, shot_id in (("p1", "ep1", "s1"), ("p2", "ep2", "s2")):
         store = environments[project_id].store
-        store.save(Project(project_id=project_id, title=f"TTS callback {project_id}"), expected_version=0)
+        store.save(Project(project_id=project_id, title=f"TTS callback {project_id}", output_profile="dvr-2005"), expected_version=0)
         store.save(Episode(
             episode_id=episode_id, project_id=project_id, number=1, duration_target_sec=30,
         ), expected_version=0)
-        store.create(Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=10))
+        store.create(Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=10, camera_profile="dvr-2005"))
         speaker_bytes = _wav_bytes(frames=4800, amplitude=8000)
         speaker_path = "assets/audio/speaker/source.wav"
         environments[project_id].root.write_bytes(speaker_path, speaker_bytes)

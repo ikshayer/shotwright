@@ -27,7 +27,7 @@ def test_agy_runner_refuses_intervals_longer_than_1800_seconds_before_backend_ca
     project_path.mkdir()
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Long interval guard"), expected_version=0)
+    store.save(Project(project_id="p1", title="Long interval guard", output_profile="dvr-2005"), expected_version=0)
     repo_path = tmp_path / "repository"
     repo_path.mkdir()
     executable = tmp_path / "fake-agy.exe"

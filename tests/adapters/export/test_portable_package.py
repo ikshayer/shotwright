@@ -150,7 +150,7 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     ), expected_version=0)
     store.create(CameraProfile(
         camera_id="room-rig", profile_name="Room rig", fps=12,
-        storage_resolution=(64, 48), display_aspect_ratio="4:3",
+        storage_resolution=(64, 48), display_aspect_ratio="4:3", camera_mode="cctv",
     ))
     store.save(PostProfile(
         name="dvr-2005", semver="1.0.0",

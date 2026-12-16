@@ -126,7 +126,7 @@ def render_request(
         "run_id": run_id,
         "degrade_seed": degrade_seed,
         "duration_sec": duration_sec,
-        "camera_profile": camera_profile or CameraProfile(camera_id="cam", profile_name="test"),
+        "camera_profile": camera_profile or CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
         "scene": scene or primitive_scene(),
         "location_structure": structure_binding(),
     }

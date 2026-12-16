@@ -21,12 +21,12 @@ from orchestrator.store.json_store import ProjectStore
 def _store(path: Path) -> ProjectStore:
     path.mkdir(parents=True, exist_ok=True)
     store = ProjectStore(ProjectRoot(path))
-    store.save(Project(project_id="project-1", title="Location contract fixture"), expected_version=0)
+    store.save(Project(project_id="project-1", title="Location contract fixture", output_profile="dvr-2005"), expected_version=0)
     for episode_id, number in (("episode-1", 1), ("episode-2", 2)):
         store.save(Episode(
             episode_id=episode_id, project_id="project-1", number=number, duration_target_sec=20,
         ), expected_version=0)
-    store.create(CameraProfile(camera_id="camera-1", profile_name="Contract camera"))
+    store.create(CameraProfile(camera_id="camera-1", profile_name="Contract camera", camera_mode="cctv"))
     return store
 
 

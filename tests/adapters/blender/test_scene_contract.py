@@ -20,7 +20,7 @@ from tests.location_support import structure_binding
 
 
 def profile(**changes: object) -> CameraProfile:
-    return CameraProfile(camera_id="cam", profile_name="test", **changes)
+    return CameraProfile(camera_id="cam", profile_name="test", **changes, camera_mode="cctv")
 
 
 def request(**changes: object) -> RenderRequest:

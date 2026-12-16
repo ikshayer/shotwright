@@ -186,7 +186,7 @@ def add_scene_receipt(store: ProjectStore, shot: Shot) -> ShotOutput:
     request = RenderRequest(
         shot_id=shot.shot_id, shot_version=shot.version, run_id=f"scene-{shot.shot_id}",
         degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
-        camera_profile=CameraProfile(camera_id=f"camera-{shot.shot_id}", profile_name="fixture"),
+        camera_profile=CameraProfile(camera_id=f"camera-{shot.shot_id}", profile_name="fixture", camera_mode="cctv"),
         scene=primitive_scene(), location_structure=structure_binding())
     relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/cut-test/scene.json"
     data = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},
@@ -234,10 +234,10 @@ def build_project(world: World, shots: dict[str, ShotStatus], clip: bytes | None
     width, height = fmt["size"]
     store.create(CameraProfile(
         camera_id="dvr-2005", profile_name="Fixture camera", fps=float(fmt["fps"]),
-        storage_resolution=fmt["size"], display_aspect_ratio=f"{width}:{height}",
+        storage_resolution=fmt["size"], display_aspect_ratio=f"{width}:{height}", camera_mode="cctv",
     ))
     for shot_id, status in shots.items():
-        created = Shot(shot_id=shot_id, episode_id=EP, post_profile=profile.name, duration_sec=1)
+        created = Shot(shot_id=shot_id, episode_id=EP, post_profile=profile.name, duration_sec=1, camera_profile="dvr-2005")
         store.create(created)
         shot = put_shot_in(store, created, status)
         if shot_id not in without_scene:
@@ -682,7 +682,7 @@ def test_r1_other_statuses_are_refused_at_submission_naming_shot_and_status(
 
 
 def test_missing_episode_is_404_and_creates_no_job(client: TestClient, world: World) -> None:
-    world.store.save(Project(project_id=PID, title="Cut assembly"), expected_version=0)
+    world.store.save(Project(project_id=PID, title="Cut assembly", output_profile="dvr-2005"), expected_version=0)
     response = post(client, f"/projects/{PID}/episodes/ghost/cut/assemble")
     assert response.status_code == 404, response.text
     assert job_files(world) == []

@@ -131,7 +131,7 @@ def token(store: ProjectStore, shot_id: str, episode_id: str = "ep1") -> int:
 
 def shot_in_review(store: ProjectStore, shot_id: str = "s1", episode_id: str = "ep1",
                    **fields) -> Shot:
-    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields)
+    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields, camera_profile="dvr-2005")
     store.create(shot)
     for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         update: dict[str, object] = {"status": status}
@@ -776,7 +776,7 @@ def _framing_fixture(store: ProjectStore, shot_id: str = "s1", episode_id: str =
 
     add_episode(store, episode_id)
     if not store.versions(CameraProfile, "cam1"):
-        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     panel = f"previews/{episode_id}/{shot_id}/panel.png"
     data = f"panel for {episode_id}/{shot_id}".encode()
     store._root.write_bytes(panel, data)
@@ -1015,7 +1015,7 @@ def test_r7_propose_shots_on_an_approved_episode_clears_all_approval_fields(
     store: ProjectStore,
 ) -> None:
     add_episode(store, approved_cut_version=2, approval_review_id="gate")
-    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     episode = store.load(Episode, "ep1")
     assert episode.shot_ids == ["new"]
     assert_cut_revoked(store)
@@ -1024,7 +1024,7 @@ def test_r7_propose_shots_on_an_approved_episode_clears_all_approval_fields(
 def test_r7_propose_shots_leaves_other_episodes_approval_alone(store: ProjectStore) -> None:
     add_episode(store, "ep1", approved_cut_version=2, approval_review_id="gate")
     add_episode(store, "ep2", approved_cut_version=3, approval_review_id="gate2")
-    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     assert_cut_revoked(store, "ep1")
     other = store.load(Episode, "ep2")
     assert (other.approved_cut_version, other.approved_cut_output_id,
@@ -1033,8 +1033,8 @@ def test_r7_propose_shots_leaves_other_episodes_approval_alone(store: ProjectSto
 
 def test_r7_propose_shots_on_an_unapproved_episode_still_appends(store: ProjectStore) -> None:
     add_episode(store)
-    propose_shots(store, [Shot(shot_id="a", episode_id="ep1", duration_sec=3),
-                          Shot(shot_id="b", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="a", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005"),
+                          Shot(shot_id="b", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     assert store.load(Episode, "ep1").shot_ids == ["a", "b"]
 
 
@@ -1115,7 +1115,7 @@ def test_r8_revise_camera_profile_scans_every_episode_without_being_told(
     approved_shot(store, "hit2", episode_id="ep2", camera_id="cam1")
     approved_shot(store, "miss", episode_id="ep2", camera_id="cam2")
     approve_cut_directly(store, "ep2")
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before = store.load(CameraProfile, "cam1")
     revised = before.model_copy(update={**before.next_version(), "field_of_view_mm": 16})
 
@@ -1128,7 +1128,7 @@ def test_r8_revise_camera_profile_scans_every_episode_without_being_told(
 
 def test_r8_revise_camera_profile_no_longer_accepts_episode_ids(store: ProjectStore) -> None:
     add_episode(store)
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before = store.load(CameraProfile, "cam1")
     with pytest.raises(TypeError):
         revise_camera_profile(store, before.model_copy(update=before.next_version()),
@@ -1146,7 +1146,7 @@ def test_r8_revise_camera_profile_refuses_before_recording_a_plan_for_a_folder_w
 ) -> None:
     add_episode(store, "ep1")
     _orphan_shot_folder(store)
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before_profile = store.load(CameraProfile, "cam1")
     revised = before_profile.model_copy(update={**before_profile.next_version(),
                                                 "field_of_view_mm": 16})
@@ -1166,16 +1166,16 @@ def test_r8a_derive_script_scene_plan_refuses_before_any_write_for_a_folder_with
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Script
     from orchestrator.service.script_authoring import derive_script_scene_plan
 
-    store.save(Project(project_id="p1", title="fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="fixture", output_profile="dvr-2005"), expected_version=0)
     add_episode(store, "ep1")
-    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV", camera_mode="cctv"))
     beat = Beat(beat_id="b1", target_sec=4, subtlety=2, narration_text="A shape.",
                 scene_direction=BeatSceneDirection(location_id="room1", camera_profile="cam1",
                                                    framing="wide", event_sec=2))
     store.create(Script(script_id="script1", episode_id="ep1", logline="A quiet room",
                         beats=[beat], beat_to_shot={"b1": "shot1"},
                         scenes=[make_location(location_id="room1")]))
-    store.create(Shot(shot_id="stray", episode_id="ghost-ep", duration_sec=3))
+    store.create(Shot(shot_id="stray", episode_id="ghost-ep", duration_sec=3, camera_profile="dvr-2005"))
     assert "ghost-ep" not in store.episode_ids()
     before = tree(store)
 
@@ -1198,7 +1198,7 @@ def _location_client(tmp_path: Path) -> tuple[TestClient, ProjectStore]:
     project_dir = tmp_path / "p1"
     project_dir.mkdir()
     store = ProjectStore(ProjectRoot(project_dir))
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     app = create_app(settings=Settings(project_root=tmp_path), token=_TOKEN)
     client = TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
     return client, store

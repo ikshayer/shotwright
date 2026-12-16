@@ -353,7 +353,7 @@ def test_r1_revise_location_cascade_clears_all_three_fields(tmp_path: Path) -> N
 
 def test_r1_propose_shots_on_an_approved_episode_clears_all_three_fields(world: World) -> None:
     _approved_world_episode(world)
-    propose_shots(world.store, [Shot(shot_id="extra", episode_id=EP, duration_sec=3)])
+    propose_shots(world.store, [Shot(shot_id="extra", episode_id=EP, duration_sec=3, camera_profile="dvr-2005")])
     assert_approval_cleared(world.episode)
 
 

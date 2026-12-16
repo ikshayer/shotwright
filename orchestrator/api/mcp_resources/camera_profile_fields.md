@@ -5,11 +5,11 @@ Reference for `pipeline_create_camera_profile` (required `based_on` + `overrides
 
 ## Seeded Project Profiles
 
-Every project is seeded with three base profiles:
+Every project is seeded with three equal starter profiles (none is the default):
 
-- `dvr-2005`: measured color CCTV DVR (`640x480`, `4:3`, `12 fps`, `libx264`).
-- `low-light-bw`: night monochrome CCTV (`352x288`, `4:3`, `10 fps`, `monochrome_night=true`, `"CAM 03"` overlay).
 - `consumer-2002`: handheld consumer camcorder (`640x480`, `4:3`, `30 fps`, `camera_mode="non_cctv"`, `camera_mount="handheld"`, no overlay).
+- `dvr-2005`: colour DVR security camera (`640x480`, `4:3`, `12 fps`, `camera_mode="cctv"`, `libx264`).
+- `low-light-bw`: night monochrome security camera (`352x288`, `4:3`, `10 fps`, `camera_mode="cctv"`, `monochrome_night=true`, `"CAM 03"` overlay).
 
 ## Patch Merge & Server-Managed Fields
 
@@ -57,14 +57,14 @@ Neutral values are the listed defaults:
 
 Rebuild-triggering fields affect the Blender render and mark affected `approved` (and `post_stale`) Shots `stale`:
 
-- `camera_mode`: `'cctv' | 'non_cctv'` (default `'cctv'`).
+- `camera_mode`: `'cctv'` (fixed-mount camera that never moves) | `'non_cctv'` (operated camera that may move) (required; no default).
 - `field_of_view_mm`: `float > 0` (default `12.0`).
 - `barrel_distortion`: `float` (default `0.0`).
 - `exposure_ev`: `float` (default `0.0`).
 - `practical_light_color_k`: `int > 0` (default `3200`).
 - `practical_light_intensity`: `float >= 0` (default `1.0`).
 - `monochrome_night`: `bool` (default `false`).
-- `camera_position`: `tuple[float, float, float] | null` (default `null`).
+- `camera_position`: `tuple[float, float, float] | null` (default `null`; `build_scene` requires `camera_position` to be set explicitly — no default framing).
 - `camera_mount`: `str | null` (default `null`).
 - `depth_of_field`: `float | null` (default `null`).
 

@@ -53,7 +53,7 @@ def test_split_graph_sets_non_square_sar_once_and_forces_yuv_before_chroma() -> 
     camera = CameraProfile(
         camera_id="cam", profile_name="CCTV", storage_resolution=(352, 288),
         display_aspect_ratio="4:3", chroma_smearing=1.0,
-        analog_artifacts={"head_switching": {"height": 4}},
+        analog_artifacts={"head_switching": {"height": 4}}, camera_mode="cctv",
     )
     base = analog_cases._profile(camera, "fixture", None)
     spec = postprofile_spec_from_camera(camera, base)
@@ -100,7 +100,7 @@ def test_external_stage_marker_is_rejected_in_authored_and_persisted_profiles(tm
     # The generic persistence layer can contain records saved before the service guard.
     store.save(profile, expected_version=0)
     with pytest.raises(ValueError, match=r"CameraProfile\.analog_artifacts"):
-        compose_post_profile_spec(store, CameraProfile(camera_id="cam", profile_name="CCTV"))
+        compose_post_profile_spec(store, CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv"))
 
 
 @analog_cases.needs_ffmpeg

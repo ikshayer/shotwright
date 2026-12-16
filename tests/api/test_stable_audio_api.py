@@ -86,10 +86,10 @@ def capture_api(tmp_path: Path):
         )
         root = ProjectRoot(parent / "p1")
         store = ProjectStore(root)
-        store.save(Project(project_id="p1", title="Stable Audio contract"), expected_version=0)
+        store.save(Project(project_id="p1", title="Stable Audio contract", output_profile="dvr-2005"), expected_version=0)
         store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                    expected_version=0)
-        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
         client = TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
         client.__enter__()
         return client, app, settings, root, runner

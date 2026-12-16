@@ -32,7 +32,7 @@ def _plain_store(tmp_path: Path) -> ProjectStore:
     path = tmp_path / "project"
     path.mkdir()
     store = ProjectStore(ProjectRoot(path))
-    store.save(Project(project_id="p", title="spec"), expected_version=0)
+    store.save(Project(project_id="p", title="spec", output_profile="dvr-2005"), expected_version=0)
     return store
 
 
@@ -109,7 +109,7 @@ def _episode_store(tmp_path: Path) -> ProjectStore:
             Episode(episode_id=episode_id, project_id="p", number=number, duration_target_sec=20),
             expected_version=0,
         )
-    store.create(CameraProfile(camera_id="cam", profile_name="cam"))
+    store.create(CameraProfile(camera_id="cam", profile_name="cam", camera_mode="cctv"))
     return store
 
 

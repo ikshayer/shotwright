@@ -88,7 +88,7 @@ def _existing_project(tmp_path: Path, *, profile_pin: str | None) -> tuple[Proje
     store = ProjectStore(ProjectRoot(tmp_path))
     store.save(Project(project_id="p1", title="Test", output_profile="legacy"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    store.create(CameraProfile(camera_id="hall", profile_name="Hall"))
+    store.create(CameraProfile(camera_id="hall", profile_name="Hall", camera_mode="cctv"))
     store.save(PostProfile(
         name="legacy", semver="1.0.0",
         pinned_binaries={"ntsc-pipe": profile_pin} if profile_pin else {},

@@ -275,7 +275,7 @@ def test_r6a_a_review_cannot_bind_an_orphan_and_a_later_save_cannot_change_what_
 def test_export_snapshot_captures_every_timeline_snapshot_alongside_the_head(
     store: ProjectStore,
 ) -> None:
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     token = store.save(timeline(1.0), expected_version=0)
@@ -299,7 +299,7 @@ def audio_timeline(audio: str, duration: float = 1.0) -> Timeline:
 
 
 def export_ready(store: ProjectStore, root: ProjectRoot) -> None:
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
 

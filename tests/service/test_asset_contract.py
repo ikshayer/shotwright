@@ -223,12 +223,12 @@ def _project_store(path: Path, *, asset_ids: list[str] | None = None) -> tuple[P
     base.make_dir("p1")
     root = ProjectRoot(base.resolve("p1"))
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Asset fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="Asset fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
     )
-    store.create(CameraProfile(camera_id="cam-1", profile_name="Asset fixture camera"))
+    store.create(CameraProfile(camera_id="cam-1", profile_name="Asset fixture camera", camera_mode="cctv", camera_position=(0.0, -4.0, 1.5)))
     create_built_location(store)
     store.create(Shot(
         shot_id="shot-1",
@@ -350,7 +350,7 @@ def test_scene_without_assets_keeps_the_pinned_worker_plan_bytes() -> None:
         run_id="run-1",
         degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
         scene=primitive_scene(),
         location_structure=structure_binding(),
     )

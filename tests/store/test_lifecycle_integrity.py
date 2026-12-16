@@ -38,7 +38,7 @@ def load(store: ProjectStore, *, version: int | None = None) -> tuple[Shot, int]
 def setup_shot(root: ProjectRoot) -> tuple[ProjectStore, Shot, int]:
     store = ProjectStore(root)
     root.write_bytes("audio/take.wav", b"retained audio take")
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4, audio_refs=["audio/take.wav"])
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=4, audio_refs=["audio/take.wav"], camera_profile="dvr-2005")
     store.create(shot)
     store.save(
         Review(

@@ -62,7 +62,7 @@ def props_api(tmp_path: Path):
     app = create_app(settings=settings, token=TOKEN, job_runner=runner)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Props API fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="Props API fixture", output_profile="dvr-2005"), expected_version=0)
     client = TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
     client.__enter__()
     try:

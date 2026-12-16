@@ -528,7 +528,7 @@ def project_store(settings: Settings) -> Any:
 
     root = ProjectRoot(settings.project_root)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="freesound tests"), expected_version=0)
+    store.save(Project(project_id="p1", title="freesound tests", output_profile="dvr-2005"), expected_version=0)
     return store
 
 
