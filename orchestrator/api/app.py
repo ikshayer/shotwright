@@ -83,7 +83,12 @@ from orchestrator.service.perfedit import (
     inspect_take_pauses,
 )
 from orchestrator.service.compose import compose_render_request
-from orchestrator.service.credits import collect_credits_for_shots
+from orchestrator.service.credits import collect_cut_credits_and_blockers
+from orchestrator.service.timeline import (
+    _audio_asset_bindings,
+    _include_audio_credits,
+    compose_timeline,
+)
 from orchestrator.service.episode_sound import EpisodeSoundRequest, generate_episode_sound
 from orchestrator.service.references import (
     ReferenceRequestError,
@@ -95,7 +100,6 @@ from orchestrator.service.references import (
     sample_reference,
     write_style_bible,
 )
-from orchestrator.service.timeline import compose_timeline
 from orchestrator.service.approval import (
     approve_episode,
     approve_framing,
@@ -1332,13 +1336,16 @@ class OperationContext:
                     entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
                 )
             ]
-            credits = collect_credits_for_shots(store, selected)
-            if credits["publication_blockers"]:
+            credits, cut_blockers = collect_cut_credits_and_blockers(store, selected)
+            if cut_blockers:
                 raise JobError(
                     JobErrorKind.INVALID_MANIFEST,
-                    "episode has publication-blocking rights metadata: "
-                    + "; ".join(credits["publication_blockers"]),
+                    "episode has unsupported rights metadata: "
+                    + "; ".join(cut_blockers),
                 )
+            credits = _include_audio_credits(
+                store, credits, _audio_asset_bindings(store, audio_tracks or ()),
+            )
             request = AdapterRequest(
                 kind=AdapterKind.ASSEMBLE,
                 payload={
@@ -1351,7 +1358,11 @@ class OperationContext:
                 required_disk_gb=data.get("required_disk_gb", 0.0),
             )
             job = self.job_runner.submit(data["project_id"], request)
-            return {"job_id": job.job_id, "state": job.state}
+            return {
+                "job_id": job.job_id,
+                "state": job.state,
+                "publication_blockers": credits["publication_blockers"],
+            }
         if operation == "review_audio":
             return self._submit_audio_review(data)
         if operation in ASYNC_ADAPTER_OPERATIONS:

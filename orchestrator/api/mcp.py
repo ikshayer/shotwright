@@ -148,7 +148,7 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "camera_profile_fields.md",
         "CameraProfile fields",
         "Read this before creating or revising a CameraProfile: field semantics, ranges, defaults, "
-        "post-only vs rebuild-triggering split, and live JSON schema.",
+        "post-only vs rebuild-triggering split, and a worked PostProfile clock-overlay example.",
         schema_model="CameraProfile",
     ),
     ReferenceResource(
@@ -170,7 +170,7 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
         "shot_fields.md",
         "Shot fields",
         "Read this before proposing or revising a Shot: field semantics, AnomalySpec "
-        "variants, patch merge rules, camera_profile_version clearing, and live JSON schema.",
+        "variants, patch merge rules, and camera_profile_version clearing.",
         schema_model="Shot",
     ),
 )
@@ -181,7 +181,7 @@ _REFERENCE_NAMES = tuple(resource.slug for resource in REFERENCE_RESOURCES)
 def _read_reference_text(resource: ReferenceResource) -> str:
     """Read the same packaged text used by both MCP resource and tool calls."""
     try:
-        text = (
+        return (
             importlib.resources.files("orchestrator.api")
             / "mcp_resources"
             / resource.file
@@ -191,21 +191,6 @@ def _read_reference_text(resource: ReferenceResource) -> str:
             _INTERNAL_ERROR,
             f"cannot read packaged reference document {resource.file!r}: {error}",
         ) from error
-    if resource.schema_model is not None:
-        from orchestrator.domain import entities
-
-        model_cls = getattr(entities, resource.schema_model)
-        schema_json = json.dumps(
-            model_cls.model_json_schema(),
-            indent=2,
-            ensure_ascii=False,
-        )
-        text = (
-            f"{text.rstrip()}\n\n"
-            f"## {resource.schema_model} JSON Schema\n\n"
-            f"```json\n{schema_json}\n```\n"
-        )
-    return text
 
 
 def _read_reference_tool() -> dict[str, Any]:
@@ -602,8 +587,11 @@ class McpServer:
                     "before spotting or mixing sound, and preview-review before judging a "
                     "preview, take or edit. "
                     "Read camera-profile-fields before creating or revising a CameraProfile. "
-                    "Read script-fields before drafting or revising a Script, and shot-fields "
+                    "Read script-fields before drafting or revising a Script, location-scripts "
+                    "before creating or revising a Location build script, and shot-fields "
                     "before proposing or revising a Shot. "
+                    "Generation and render jobs can take several minutes by design; wait with "
+                    "pipeline_wait_for_job (call again if timed_out is true) rather than cancelling. "
                     "Tools for stages that are not ready are hidden; call "
                     "pipeline_setup_status to see their status and how to enable them. "
                     "An auto-started Shotwright server outlives this MCP session while "

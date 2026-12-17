@@ -2,10 +2,11 @@
 
 Use `pipeline_build_location` to run a Location's `build_script` in the Windows
 AppContainer sandbox. Send the Location's current `expected_version`; optional
-`preview_views` contains zero to six `{position, target, lens_mm}` camera requests. Poll
-`pipeline_report_jobs`, then call `pipeline_get_location_build_report` with the job's
-`run_id` to read the verified report and preview images. Build the Location before its
-Shot scene.
+`preview_views` contains zero to six `{position, target, lens_mm}` camera requests. Wait
+for completion with `pipeline_wait_for_job` (max 300 s per call; re-call if `timed_out` is
+true, or check `pipeline_report_jobs`), then call `pipeline_get_location_build_report`
+with the job's `run_id` to read the verified report and preview images. Build the Location
+before its Shot scene.
 
 Embedded Location blueprints belong to their Script. To use a Location owned by another
 Script or a standalone Location, add an explicit reuse reference; Script derivation never
@@ -13,12 +14,12 @@ revises a reused Location.
 
 ## What the script builds
 
-A Location can describe any indoor or outdoor place. The script creates the persistent
-structure: walls, floors, ceilings, stairs, ground, terrain, simple architectural
-surfaces, materials, and practical lights. Use metres, Z up, and put the floor or ground
-datum at Z=0. Add a source comment that names the landmark at the origin.
-Every Location script must light its scene with practical lights, world lighting, or both;
-the preview render does not add automatic lighting.
+A Location can describe any indoor or outdoor place. The script creates **only the
+structure of the place**: walls, floors, ceilings, stairs, ground, terrain, simple fixed
+architectural shapes, materials, and practical lights. Use metres, Z up, and put the floor
+or ground datum at Z=0. Add a source comment that names the landmark at the origin. Every
+Location script must light its scene with practical lights, world lighting, or both; the
+preview render does not add automatic lighting.
 
 Face orientation matters for camera and figure placement checks. On a ray from a point
 to its first surface hit, a **front face** has a normal pointing back toward the ray
@@ -32,12 +33,17 @@ against that vote, so an open surface such as a ground plane is ignored when it 
 produce a strict majority. Reversing normals can therefore change whether a camera or
 figure is treated as embedded in solid material.
 
-The script does not create cameras, figures, anomalies, furniture, soft or organic props,
-or shot animation. Acquire or generate props with the asset tools and place them through
-`AssetPlacement`. Shotwright adds placements, material overrides, the environment,
-shot-specific figure/anomaly elements, and the shot camera after opening the structure.
-Name each material intended for `material_overrides`; those names are checked against the
-latest successful build for the current Location version.
+**Do not build props, furniture, or organic objects in `build_script`.** Download a
+fitting model (`search_assets` / `acquire_asset`) or generate one
+(`generate_prop_reference` → `generate_prop_mesh` → `render_prop_turntable` →
+`register_prop`, plus optional `generate_surface_maps`) and place it through
+`AssetPlacement`. See `shotwright://references/scene-realism` for the full prop workflow,
+expected job times (several minutes per step — wait rather than cancelling), and scene
+dressing rules. The script also does not create cameras, figures, anomalies, or shot
+animation; Shotwright adds placements, material overrides, the environment, shot-specific
+figure/anomaly elements, and the shot camera after opening the structure. Name each
+material intended for `material_overrides`; those names are checked against the latest
+successful build for the current Location version.
 
 ## Available helper
 
@@ -86,4 +92,3 @@ Shotwright records hashes for the script, declared assets, structure `.blend`, r
 and previews. Repeating a build with identical inputs is deterministic where Blender
 allows; Blender versions, GPU drivers, render paths, and script calls that use unseeded
 randomness can change output bytes or pixels.
-

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any
@@ -142,7 +141,7 @@ def test_craft_resources_depend_only_on_served_documents(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
     """A client without the repository can follow them: they name other guidance only by
-    served slug, use no relative links, and cite only the evidence register by file."""
+    served slug, use no relative links, and cite no repository file or docs/ path at all."""
     server, transport = offline
     served = {r.slug for r in mcp.REFERENCE_RESOURCES}
     for slug in CRAFT_RESOURCES:
@@ -152,9 +151,7 @@ def test_craft_resources_depend_only_on_served_documents(
         text = result["contents"][0]["text"]
         assert text.startswith("# "), slug
         assert "../" not in text and "](" not in text, slug  # no links a client cannot follow
-        assert set(re.findall(r"[\w./-]+\.md\b", text)) == {
-            "docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md"
-        }, slug
+        assert not re.findall(r"[\w./-]+\.md\b", text), slug  # internal documents are not served
         for named in re.findall(r"`([a-z]+(?:-[a-z]+)+)`", text):
             assert named in served, (slug, named)
         assert not re.findall(r"\bT-\d{2}\b", text), slug  # technique cards are not served
@@ -212,34 +209,20 @@ def test_resources_read_returns_exact_packaged_text_without_transport(
 def test_every_registered_resource_reads_its_file(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
-    from orchestrator.domain.entities import CameraProfile, Script, Shot
-
-    schema_models = {
-        "CameraProfile": CameraProfile,
-        "Script": Script,
-        "Shot": Shot,
-    }
     server, transport = offline
     for resource in mcp.REFERENCE_RESOURCES:
         expected = (RESOURCES_DIR / resource.file).read_text(encoding="utf-8")
         contents = _result(
             server.handle(_rpc("resources/read", params={"uri": _resource_uri(resource)}))
         )["contents"]
-        text = contents[0]["text"]
-        if resource.schema_model is not None:
-            model = schema_models[resource.schema_model]
-            assert text.startswith(expected.rstrip())
-            assert json.dumps(model.model_json_schema(), indent=2, ensure_ascii=False) in text
-        else:
-            assert text == expected
+        # Raw JSON schema dumps were removed: the tool input schemas carry that form.
+        assert contents[0]["text"] == expected, resource.slug
     assert transport.calls == []
 
 
-def test_camera_profile_fields_resource_includes_guidance_and_live_schema(
+def test_camera_profile_fields_resource_includes_guidance_without_schema_dump(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
-    from orchestrator.domain.entities import CameraProfile
-
     server, transport = offline
     uri = mcp.RESOURCE_URI_PREFIX + "camera-profile-fields"
     listed = _result(server.handle(_rpc("resources/list")))["resources"]
@@ -248,7 +231,7 @@ def test_camera_profile_fields_resource_includes_guidance_and_live_schema(
     expected = (RESOURCES_DIR / "camera_profile_fields.md").read_text(encoding="utf-8")
     result = _result(server.handle(_rpc("resources/read", params={"uri": uri})))
     text = result["contents"][0]["text"]
-    assert text.startswith(expected.rstrip())
+    assert text == expected
     for token in (
         "bitrate_kbps",
         "decimation_pattern",
@@ -265,10 +248,8 @@ def test_camera_profile_fields_resource_includes_guidance_and_live_schema(
         "monochrome_night",
     ):
         assert token in text
-    schema_heading = "## CameraProfile JSON Schema"
-    assert schema_heading in text, "CameraProfile JSON Schema heading missing"
-    markdown_part = text.split(schema_heading, 1)[0]
-    lowered = markdown_part.lower()
+    assert "JSON Schema" not in text and '"$defs"' not in text, "raw schema dump is back"
+    lowered = text.lower()
     assert "resetting that nested setting to its neutral default" not in lowered
     assert "resets a nested" not in lowered
     sections = [section for section in re.split(r"(?m)^##\s+", lowered) if "{}" in section]
@@ -285,31 +266,18 @@ def test_camera_profile_fields_resource_includes_guidance_and_live_schema(
             r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
             passage,
         ), f"resource merge rule must not make a universal neutral claim: {passage}"
-
-    match = re.search(r"## CameraProfile JSON Schema\s+```json\n(.*?)\n```", text, re.DOTALL)
-    assert match is not None, "CameraProfile JSON Schema block missing"
-    assert json.loads(match.group(1)) == CameraProfile.model_json_schema()
     assert transport.calls == []
 
 
 @pytest.mark.parametrize(
-    ("slug", "filename", "schema_heading", "model_name"),
-    [
-        ("script-fields", "script_fields.md", "## Script JSON Schema", "Script"),
-        ("shot-fields", "shot_fields.md", "## Shot JSON Schema", "Shot"),
-    ],
+    ("slug", "filename"),
+    [("script-fields", "script_fields.md"), ("shot-fields", "shot_fields.md")],
 )
-def test_script_and_shot_fields_resources_include_guidance_and_live_schema(
+def test_script_and_shot_fields_resources_include_guidance_without_schema_dump(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
     slug: str,
     filename: str,
-    schema_heading: str,
-    model_name: str,
 ) -> None:
-    from orchestrator.domain.entities import Script, Shot
-
-    models = {"Script": Script, "Shot": Shot}
-    model = models[model_name]
     server, transport = offline
     uri = mcp.RESOURCE_URI_PREFIX + slug
     listed = _result(server.handle(_rpc("resources/list")))["resources"]
@@ -318,15 +286,8 @@ def test_script_and_shot_fields_resources_include_guidance_and_live_schema(
     expected = (RESOURCES_DIR / filename).read_text(encoding="utf-8")
     result = _result(server.handle(_rpc("resources/read", params={"uri": uri})))
     text = result["contents"][0]["text"]
-    assert text.startswith(expected.rstrip())
-    assert schema_heading in text, f"{schema_heading} missing from {slug}"
-    match = re.search(
-        rf"{re.escape(schema_heading)}\s+```json\n(.*?)\n```",
-        text,
-        re.DOTALL,
-    )
-    assert match is not None, f"{schema_heading} JSON block missing from {slug}"
-    assert json.loads(match.group(1)) == model.model_json_schema()
+    assert text == expected
+    assert "JSON Schema" not in text and '"$defs"' not in text, "raw schema dump is back"
     if slug == "shot-fields":
         assert 'clear it with `{"anomaly": null}` first' not in text
     assert transport.calls == []

@@ -178,6 +178,27 @@ def _command_callback(operation_name: str):
                     result["output_id"] = mine[0].output_id
                 if operation_name == "review_audio":
                     result["audio_review_id"] = job.run_id
+            if operation_name == "approve_cut":
+                if operation_context is None:
+                    raise RuntimeError("cut approval operation context is unavailable")
+                from orchestrator.service.credits import cut_publication_blockers
+
+                store = operation_context._store(payload["project_id"])
+                cut = next(
+                    (row for row in store.list_episode_outputs(payload["episode_id"])
+                     if row.output_id == payload["cut_output_id"]),
+                    None,
+                )
+                if cut is None:
+                    raise RuntimeError("approved cut has no EpisodeOutput receipt")
+                if hasattr(result, "model_dump"):
+                    result = result.model_dump(mode="json")
+                if not isinstance(result, dict):
+                    raise RuntimeError("approve_cut returned a non-object result")
+                result = {
+                    **result,
+                    "publication_blockers": cut_publication_blockers(store, cut),
+                }
         except KeyboardInterrupt:
             cleanup_error = None
             if (operation_name in ASYNC_ADAPTER_OPERATIONS and submitted and operation_context is not None

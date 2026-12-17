@@ -908,10 +908,9 @@ class Location(VersionedEntity):
         return self
 
 class CameraProfile(VersionedEntity):
-    """4.4's split is encoded in the field tags, not in prose.
+    """Field tags distinguish post-only settings from values that trigger a rebuild.
 
-    FR-07 may only promise "no re-render" for post-only fields; FR-11's
-    dependency graph keys invalidation off these tags.
+    The dependency graph uses those tags to invalidate affected outputs.
     """
 
     schema_version: int = CAMERA_PROFILE_SCHEMA_VERSION
@@ -1063,7 +1062,7 @@ class CameraProfile(VersionedEntity):
 
 
 class PostStage(Entity):
-    """One ordered stage of the degradation chain (FR-21)."""
+    """One ordered stage of the deterministic picture degradation chain."""
 
     name: str
     filter: str
@@ -1270,7 +1269,7 @@ class AudioHum(Entity):
 
 
 class AudioEncode(Entity):
-    """The delivery encoding. Always mono; loudness is not a field (it is FR-08's -18 LUFS)."""
+    """The delivery encoding. Always mono; loudness is fixed at -18 LUFS and is not configurable here."""
 
     codec: Literal["pcm_s16le", "pcm_mulaw"]
     sample_rate: Literal[8000, 16000, 22050, 44100, 48000]
@@ -1283,7 +1282,7 @@ class AudioEncode(Entity):
 
 
 class AudioPostProfile(Entity):
-    """A versioned, seeded degradation chain for one voice take (FR-32).
+    """A versioned, seeded degradation chain for one voice take.
 
     Immutable once written: a changed chain is a new name, never an edit.
     """

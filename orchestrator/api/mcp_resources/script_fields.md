@@ -10,69 +10,74 @@ Read `shotwright://references/location-scripts` for the Blender build-script rul
 - `pipeline_draft_script` stores a version 1 Script in an existing Episode. Required
   fields are `script_id`, matching `episode_id`, and `logline`. `beats`, `beat_to_shot`,
   and `scenes` default to empty collections. The service enforces
-  `version=1`, `supersedes=null`, and `approval_review_id=null`.
+  `version=1`, `supersedes=null`, and `approval_review_id=null` (`schema_version` defaults
+  to `2`).
 - `pipeline_revise_script` merges `changes` onto the head after comparing
-  `expected_version`. Server-managed fields cannot be changed. Lists replace in full;
-  nonempty model objects merge recursively. The service increments the version, links
-  `supersedes`, clears approval, and reports invalidated Shots.
-- Changes to beats, `beat_to_shot`, or scenes can stale approved Shots and revoke cut
+  `expected_version`. Server-managed keys refused in `changes`: `script_id`,
+  `episode_id`, `version`, `supersedes`, `schema_version`, `approval_review_id`. Lists
+  replace in full; nonempty model objects merge recursively. The service increments the
+  version, links `supersedes`, clears approval, and reports invalidated Shots.
+- Changes to `beats`, `beat_to_shot`, or `scenes` can stale approved Shots and revoke cut
   approval. A `logline`-only change does not invalidate Shots.
 
-## Top-level Script fields
+## Top-level `Script` fields
 
-- `script_id`: identifier of this Script within the Episode.
-- `episode_id`: owning Episode and must match the route.
-- `logline`: concise premise; changing it alone invalidates no Shots.
-- `beats`: ordered narrative beats with unique `beat_id` values.
-- `beat_to_shot`: mapping from each `beat_id` to one unique Shot ID.
-- `scenes`: list of either Location blueprints or explicit reuse references, described
-  below.
+- `script_id` (`str`, required on draft, refused in `changes`): identifier of this Script within the Episode.
+- `episode_id` (`str`, required on draft and must match the path, refused in `changes`): owning Episode ID.
+- `logline` (`str`, required on draft): concise premise; changing it alone invalidates no Shots.
+- `beats` (`list[Beat]`, default `[]`): ordered narrative beats with unique `beat_id` values.
+- `beat_to_shot` (`dict[str, str]`, default `{}`): mapping from each `beat_id` to one unique Shot ID.
+- `scenes` (`list[Location | LocationReuseReference]`, default `[]`): Location blueprints or explicit reuse references with unique IDs across the list.
 
-## Scene directions
+## `Beat` and `BeatSceneDirection` fields
 
-Each beat can contain `scene_direction` with:
-
-- `location_id`: ID of a blueprint or explicitly reused Location in `Script.scenes`.
-- `camera_profile`: registered CameraProfile ID (required; no default). Choose a project `CameraProfile` such as `consumer-2002`, `dvr-2005`, or `low-light-bw`, or create one with `pipeline_create_camera_profile`.
-- `framing`: framing note copied to the derived Shot.
-- `event_sec`: optional event offset; it must fit within `target_sec` and is required
-  when the direction contains an anomaly.
-- `anomaly`: optional typed anomaly specification. See
-  `shotwright://references/shot-fields` for its variants and constraints.
-
-Every beat needs a direction to derive a Shot. Its `target_sec` must be positive and its
-`subtlety` is 1 through 5.
+Each item in `beats` is a `Beat` (`extra="forbid"`):
+- `beat_id` (`str`, required): unique beat ID within the Script.
+- `target_sec` (`float > 0`, required): target beat duration in seconds.
+- `subtlety` (`int` `1–5`, required): subtlety level from 1 through 5.
+- `anomaly` (`str | null`, default `null`): prose anomaly note on the beat.
+- `narration_text` (`str | null`, default `null`): optional narration/voiceover text.
+- `caption_text` (`str | null`, default `null`): optional caption text.
+- `scene_direction` (`BeatSceneDirection | null`, default `null`): required on every beat to derive a Shot; fields:
+  - `location_id` (`str`, required, `[A-Za-z0-9_-]{1,64}`): ID of a blueprint or reused Location in `Script.scenes`.
+  - `camera_profile` (`str`, required, non-empty, no default): registered `CameraProfile.camera_id` (such as `consumer-2002`, `dvr-2005`, `low-light-bw`, or one created with `pipeline_create_camera_profile`).
+  - `framing` (`str`, default `""`): framing note copied to the derived Shot.
+  - `event_sec` (`float >= 0 | null`, default `null`): event offset in seconds; must satisfy `event_sec <= target_sec` and is required whenever `anomaly` is non-null.
+  - `anomaly` (`AnomalySpec | null`, default `null`): typed anomaly specification (see `shotwright://references/shot-fields`).
 
 ## `Script.scenes`: blueprints and explicit reuse
 
-Each scene entry is one of these forms:
+Each entry in `scenes` has a unique Location ID across `scenes` and is one of:
 
-1. A Location blueprint object with a unique `location_id`. It must be an unapproved
-   version 1 record (`version=1`, `supersedes=null`, `approval_review_id=null`). Supply
-   `build_script` and optional `structure_asset_ids`, `placements`, `material_overrides`,
-   and `environment`. Derivation assigns ownership to this Script and creates or revises
-   only Locations already owned by this Script. If its ID is standalone or belongs to a
-   different Script or Episode, choose a new ID or use the explicit reuse form. Shotwright
-   stores both owner_script_id and owner_episode_id on each derived Location.
-2. An explicit reuse reference: `{"reuse_location_id": "existing-location-id"}`.
-   Derivation reads this Location without revising it. Reuse IDs do not appear in
-   `expected_location_versions`.
+1. **Location blueprint** (a version-1 `Location`): must be unowned and unapproved
+   (`version=1`, `supersedes=null`, `approval_review_id=null`, `owner_script_id=null`,
+   `owner_episode_id=null`). Derivation assigns ownership (`owner_script_id`,
+   `owner_episode_id`) to this Script and creates or revises only Locations already owned
+   by this Script. If an ID is standalone or belongs to a different Script or Episode,
+   choose a new ID or use the reuse form.
+2. **Explicit reuse reference**: `{"reuse_location_id": "<existing-location-id>"}`
+   (`[A-Za-z0-9_-]{1,64}`). Derivation reads this Location without revising it; reuse IDs
+   do not appear in `expected_location_versions`.
 
 Location blueprint fields:
-
-- `build_script`: UTF-8 Blender Python source, nonblank and at most 256 KiB. It builds
-  the place's structure; it does not build the shot or its props.
-- `structure_asset_ids`: registered textures, HDRIs, or models the script is allowed to
-  read. These assets become Location dependencies.
-- `placements`: separately sourced or generated prop assets with a `position`, positive
-  `dimensions`, optional Euler `rotation`, `fit_mode` (`exact` or `contain`), and
-  optional `surface_detail` map binding.
-- `material_overrides`: map from material names created by the structure script to a
-  `PBRTextureSet`. Material names are checked against the latest successful build for
-  this Location version.
-- `environment`: optional registered HDRI binding with `asset_id`, nonnegative
-  `strength`, and `rotation_rad`.
+- `location_id` (`str`, required, `[A-Za-z0-9_-]{1,64}`): unique Location ID.
+- `build_script` (`str`, required): nonblank UTF-8 Blender Python source, at most 256 KiB. Builds the place's structure only (not props or shots).
+- `structure_asset_ids` (`list[str]`, default `[]`): unique safe asset IDs (`[A-Za-z0-9_-]{1,64}`) the build script may read via `asset_path(asset_id)`.
+- `placements` (`list[AssetPlacement]`, default `[]`): prop assets placed in the scene; each entry (`extra="forbid"`) has:
+  - `asset_id` (`str`, required, non-blank): registered model Asset ID.
+  - `position` (`tuple[float, float, float]`, required): `[x, y, z]` in metres.
+  - `dimensions` (`tuple[float, float, float]`, required, each `> 0`): target `[w, d, h]` in metres.
+  - `rotation` (`tuple[float, float, float]`, default `[0.0, 0.0, 0.0]`): Euler rotation in radians.
+  - `fit_mode` (`"exact" | "contain"`, default `"exact"`): fit mode inside `dimensions`.
+  - `surface_detail` (`SurfaceDetail | null`, default `null`): optional `{material_asset_id: str, normal_strength: float 0..1 = 0.35}` MatFuse map overlay.
+- `material_overrides` (`dict[str, PBRTextureSet]`, default `{}`): map from non-blank structure material names (checked against the latest successful build for this Location version) to a `PBRTextureSet`:
+  - `maps` (`dict["base_color" | "normal_gl" | "roughness" | "metallic" | "arm", str]`, required): map role to safe asset ID (`base_color` required).
+  - `uv_scale` (`tuple[float, float]`, default `[1.0, 1.0]`, both `> 0`).
+  - `normal_strength` (`float >= 0`, default `1.0`).
+  - `ao_strength` (`float` `0..1`, default `0.0`).
+- `environment` (`EnvironmentBinding | null`, default `null`): optional HDRI binding `{asset_id: str, strength: float >= 0 = 1.0, rotation_rad: float = 0.0}`.
+- `camera_rigs` (`list[str]`, default `[]`): optional rig labels.
 
 Run `pipeline_build_location` for each current blueprint before `pipeline_build_scene`.
-Derivation validates ownership, IDs, timing, and registered assets; Blender must validate
+Derivation validates ownership, IDs, timing, and registered assets; Blender validates
 material names, structure clearance, visibility, and mesh intersections after the build.

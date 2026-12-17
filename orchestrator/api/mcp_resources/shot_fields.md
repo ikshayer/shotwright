@@ -25,7 +25,7 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 
 ## `camera_profile` and `camera_profile_version` Rule
 
-- `camera_profile_version` (`int >= 1 | null`, default `null`) pins the `CameraProfile` version accepted during FR-29 framing approval (post-only fields continue to resolve from the latest `CameraProfile`).
+- `camera_profile_version` (`int >= 1 | null`, default `null`) pins the `CameraProfile` version accepted during framing approval (post-only fields continue to resolve from the latest `CameraProfile`).
 - `camera_profile_version` is **not** server-managed. If `camera_profile_version` is currently set on the head Shot and `changes` modifies `camera_profile`, you **must** also pass `"camera_profile_version": null` in `changes`; otherwise the revision is refused (`422`) until framing is re-accepted against the new profile.
 
 ## Shot Fields
@@ -41,40 +41,38 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 
 ### Scene, Camera & Post Binding
 
-- `location_id` (`str | null`, default `null`): project `Location.location_id`.
-- Build the selected Location with `pipeline_build_location` before `pipeline_build_scene`;
-  the Shot scene opens that Location's verified structure `.blend`.
+- `location_id` (`str | null`, default `null`): project `Location.location_id`. Build the selected Location with `pipeline_build_location` before `pipeline_build_scene`; the Shot scene opens that Location's verified structure `.blend`.
 - `camera_id` (`str | null`, default `null`): descriptive camera identifier.
-- `camera_profile` (`str`, required): `CameraProfile.camera_id` used for scene rendering and degradation (no default; choose a project `CameraProfile` such as `consumer-2002`, `dvr-2005`, or `low-light-bw`, or create one with `pipeline_create_camera_profile`).
-- `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from FR-29 framing approval.
+- `camera_profile` (`str`, required, non-empty, no default): `CameraProfile.camera_id` used for scene rendering and degradation (choose a project `CameraProfile` such as `consumer-2002`, `dvr-2005`, or `low-light-bw`, or create one with `pipeline_create_camera_profile`).
+- `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from framing approval.
 - `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (inherits `Project.output_profile` when `null`).
-- `camera_motion` (`str | null`, default `null`): FR-30 camera motion setting (only on profiles whose camera can move, i.e. `camera_mode="non_cctv"`).
+- `camera_motion` (`"locked" | "handheld" | null`, default `null`): per-shot camera motion (`"locked"` disables drift, `"handheld"` enables it on `non_cctv` profiles and is invalid for fixed-mount `cctv` profiles; `null` follows the `CameraProfile`'s default motion).
 - `framing` (`str`, default `""`): framing and composition notes.
 
 ### Routing, Assets & Audio
 
 - `production_method` (`"blender" | "image_composite" | "blender_with_insert" | "image_to_video" | "sourced_media" | null`, default `null`): primary production method.
-- `fallback_method` (same enum `| null`, default `null`): fallback production method.
+- `fallback_method` (`"blender" | "image_composite" | "blender_with_insert" | "image_to_video" | "sourced_media" | null`, default `null`): fallback production method.
 - `routing_rationale` (`str`, default `""`): explanation for routing choice.
 - `asset_ids` (`list[str]`, default `[]`): registered project `Asset` ids referenced by the Shot.
-- `audio_refs` (`list[str]`, default `[]`): project-relative audio asset file paths attached to the Shot (validated by `ProjectRoot` containment).
+- `audio_refs` (`list[str]`, default `[]`): project-relative audio asset file paths attached to the Shot (must stay inside the project root).
 - `figure_params` (`dict[str, float | str | bool]`, default `{}`): scalar figure parameters.
 
 ### Timing, Seeds & Degradation
 
 - `event_sec` (`float >= 0 | null`, default `null`): anomaly event offset within the Shot in seconds; must satisfy `event_sec <= duration_sec`, and is required whenever `anomaly` is non-null.
-- `anomaly` (`AnomalySpec | null`, default `null`): typed FR-20 anomaly specification (see below).
+- `anomaly` (`AnomalySpec | null`, default `null`): typed anomaly specification (see below).
 - `degrade_seed` (`int >= 0`, default `0`): deterministic seed for post-processing noise and degradation.
 - `motion_seed` (`int >= 0`, default `0`): deterministic seed for procedural camera motion.
 - `motion_model_semver` (`str`, default `"0.1.0"`): `MAJOR.MINOR.PATCH` version string for the camera motion model.
-- `artifact_schedule` (`list[ArtifactScheduleEntry]`, default `[]`): list of `{type, start_frame >= 0, count >= 1}` entries (`type` such as `"drop"`, `"freeze"`, `"timestamp_jump"`).
+- `artifact_schedule` (`list[ArtifactScheduleEntry]`, default `[]`): list of `{type, start_frame: int >= 0, count: int >= 1}` entries (`type` such as `"drop"`, `"freeze"`, `"timestamp_jump"`).
 - `degradation_level` (`int >= 0`, default `0`): integer degradation level.
 
 ### Framing & Review/Authoring Metadata
 
-- `framing_status` (`"none" | "pending" | "approved"`, default `"none"`): FR-29 framing approval gate state.
-- `framing_panel_ref` (`str | null`, default `null`): project-relative path to a framing panel image (validated by `ProjectRoot` containment).
-- `creator_authored` (`list[str]` / `set[str]`, default `[]`): field names authored by the creator (protected by FR-29; serialized sorted).
+- `framing_status` (`"none" | "pending" | "approved"`, default `"none"`): framing approval gate state (when `"pending"`, production render is blocked until approved).
+- `framing_panel_ref` (`str | null`, default `null`): project-relative path to a framing panel image (must stay inside the project root).
+- `creator_authored` (`list[str]` / `set[str]`, default `[]`): field names authored by the creator that automated passes must not overwrite (serialized sorted).
 - `approval_notes` (`str`, default `""`): optional notes attached to review/approval.
 - Server-managed (`status`, `approval_review_id`, `version`, `supersedes`, `schema_version`): cannot be set in `changes`.
 
@@ -86,7 +84,7 @@ Every `AnomalySpec` forbids extra keys and non-finite floats, and accepts:
 - `subtlety` (`int`, `1-5`, default `3`): anomaly subtlety level.
 
 Figure variants (`static_silhouette`, `linear_walk_path`, `appear_disappear`, `partial_occlusion`) also require:
-`height_m > 0`, `width_m > 0`, `depth_m > 0`, `minimum_distance_m > 0`, `maximum_on_frame_height_px: int > 0`, and optional `figure_asset_id: str | null` (non-blank if provided).
+`height_m: float > 0`, `width_m: float > 0`, `depth_m: float > 0`, `minimum_distance_m: float > 0`, `maximum_on_frame_height_px: int > 0`, and optional `figure_asset_id: str | null` (default `null`, non-blank if provided).
 
 - `static_silhouette`: figure fields + `position: [x, y, z]`.
 - `linear_walk_path`: figure fields + `path: [[x, y, z], ...]` (`min_length=2`, no repeated consecutive points).

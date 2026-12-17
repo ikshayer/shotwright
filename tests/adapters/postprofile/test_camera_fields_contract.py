@@ -1018,10 +1018,7 @@ def test_camera_profile_operation_summaries_describe_the_nine_fields(operation):
     assert "analog_artifacts" in summary_lowered
 
     resource_text = _camera_profile_fields_resource_text()
-    schema_heading = "## CameraProfile JSON Schema"
-    assert schema_heading in resource_text, "CameraProfile JSON Schema heading missing"
-    markdown_part = resource_text.split(schema_heading, 1)[0]
-    lowered = markdown_part.lower()
+    lowered = resource_text.lower()
     assert re.search(r"opt[- ]in", lowered), "resource must say every field is opt-in"
     assert "override" in lowered and "family" in lowered, "resource must say camera fields override a stage family"
     assert "ntscrs" in lowered and "analog_artifacts" in lowered
@@ -1036,7 +1033,7 @@ def test_camera_profile_operation_summaries_describe_the_nine_fields(operation):
         label="camera-profile-fields resource",
     )
     for field in NINE_FIELDS:
-        assert field in markdown_part, f"camera-profile-fields resource does not describe {field}"
+        assert field in resource_text, f"camera-profile-fields resource does not describe {field}"
 
 
 # ---------------------------------------------------------------------------------------

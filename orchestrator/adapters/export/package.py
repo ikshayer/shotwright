@@ -19,6 +19,7 @@ from orchestrator.domain.state import (
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.service.credits import cut_publication_blockers
 from orchestrator.service.timeline import (
     validate_cut_input_manifest,
     validate_cut_input_manifest_identity,
@@ -45,7 +46,7 @@ class BoundCut:
 def export_project(
     store: ProjectStore, settings: Settings, *, episode_id: str, cut_output_id: str,
     expected_version: int,
-) -> dict[str, str]:
+) -> dict[str, object]:
     """Stage a source snapshot and delivery, then publish after a fresh CAS check."""
     if type(expected_version) is not int or expected_version <= 0:
         raise _invalid("export expected_version must be a positive Episode mutation token")
@@ -56,6 +57,7 @@ def export_project(
             store, episode_id, cut_output_id, expected_version,
             agent_may_approve=settings.approvals.agent_may_approve,
         )
+        publication_blockers = cut_publication_blockers(store, selected.output)
         if project.project_id != selected.episode.project_id:
             raise _invalid("the selected Episode belongs to a different Project")
         retained_cut_sidecars = tuple(
@@ -163,6 +165,7 @@ def export_project(
         "output_path": receipt.output_path,
         "manifest_path": f"{package}/manifest.json",
         "receipt_path": f"{package}/export.json",
+        "publication_blockers": publication_blockers,
     }
 
 

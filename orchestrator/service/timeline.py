@@ -35,7 +35,13 @@ from orchestrator.service.compose import (
     current_degraded_output,
     derive_postprofile_spec_for_shot,
 )
-from orchestrator.service.credits import collect_credits_for_shots
+from orchestrator.service.credits import (
+    canonical_license,
+    classify_asset_rights,
+    collect_cut_credits_and_blockers,
+    format_asset_credit_lines,
+    is_verified_stable_audio_asset,
+)
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
 
 
@@ -211,10 +217,10 @@ def assemble_episode(
     playback_overlay_fonts = _playback_overlay_font_bindings(
         store, selected_shots, shot_profiles=shot_profiles,
     )
-    credits = collect_credits_for_shots(store, selected_shots)
+    credits, cut_blockers = collect_cut_credits_and_blockers(store, selected_shots)
     credits = _include_audio_credits(store, credits, audio_asset_bindings)
-    if credits["publication_blockers"]:
-        raise _invalid("episode has publication-blocking rights metadata: " + "; ".join(credits["publication_blockers"]))
+    if cut_blockers:
+        raise _invalid("episode has unsupported rights metadata: " + "; ".join(cut_blockers))
 
     # A queued job passes its own id so its caller can find exactly this cut.
     output_id = output_id or uuid.uuid4().hex
@@ -524,9 +530,21 @@ def _audio_asset_bindings(
                 f"voice Asset {asset.asset_id!r} lacks consent to include the recorded voice"
             )
         license_name = _canonical_audio_license(asset.license)
-        if asset.generated and license_name in {"procedural", "synthetic"}:
+        stable_audio_verified = is_verified_stable_audio_asset(store, asset)
+        if license_name == "stability-ai-community-license-output" and not stable_audio_verified:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} claims Stable Audio provenance without a matching "
+                "completed Stable Audio GenerationRun receipt and output hash"
+            )
+        if asset.generated and license_name in {
+            "procedural",
+            "synthetic",
+            "generated speech; rights classification pending creator decision",
+        }:
             pass
-        elif license_name not in {"cc0-1.0", "cc-by-4.0"}:
+        elif stable_audio_verified:
+            pass
+        elif license_name not in {"cc0-1.0", "cc-by-4.0", "cc-by-3.0"}:
             raise _invalid(
                 f"audio Asset {asset.asset_id!r} has unsupported or unverified license "
                 f"{asset.license!r}"
@@ -578,12 +596,7 @@ def _audio_asset_bindings(
 
 
 def _canonical_audio_license(value: str) -> str:
-    normalized = re.sub(r"\s+", "", value).upper().replace("CREATIVECOMMONS", "CC-")
-    if normalized in {"CC0-1.0", "CC0", "CC-ZERO", "PUBLICDOMAIN"}:
-        return "cc0-1.0"
-    if normalized in {"CC-BY-4.0", "CCBY4.0", "CC-BY4.0", "CC-BY-4.0-INTERNATIONAL"}:
-        return "cc-by-4.0"
-    return value.strip().casefold()
+    return canonical_license(value).casefold()
 
 
 def _include_audio_credits(
@@ -591,41 +604,36 @@ def _include_audio_credits(
     credits: dict[str, Any],
     bindings: Sequence[dict[str, str]],
 ) -> dict[str, Any]:
-    """Add required CC-BY audio attribution to the cut's existing credit surface."""
+    """Add timeline audio-track credit entries and blockers consistently with credits.py."""
     existing = {
         row["asset_id"] for row in credits["entries"]
         if isinstance(row, dict) and isinstance(row.get("asset_id"), str)
     }
-    entries = credits["entries"]
+    entries = list(credits["entries"])
+    blockers = list(credits["publication_blockers"])
     plain_text = str(credits["plain_text"])
+    if plain_text.strip():
+        plain_text = plain_text.rstrip() + "\n\n"
     for binding in bindings:
         asset = store.load(Asset, binding["asset_id"])
-        if _canonical_audio_license(asset.license) != "cc-by-4.0" or asset.asset_id in existing:
-            continue
-        attribution = (asset.attribution or "").strip()
-        source_url = (asset.source_url or "").strip()
-        if not attribution or not source_url:
-            raise _invalid(
-                f"CC-BY audio Asset {asset.asset_id!r} needs attribution and a source URL"
-            )
-        entry = {
-            "asset_id": asset.asset_id,
-            "attribution": attribution,
-            "source_url": source_url,
-            "license": asset.license,
-            "license_url": "https://creativecommons.org/licenses/by/4.0/",
-            "publication_required": True,
-            "reuse_scope": asset.reuse_scope,
-        }
-        entries.append(entry)
-        plain_text += (
-            f"Asset: {asset.asset_id}\n{attribution}\nSource: {source_url}\n"
-            f"License: {asset.license}\n{entry['license_url']}\n"
-            "Publication credit required: yes\n"
-            f"Reuse scope: {asset.reuse_scope}\n\n"
+        rights = classify_asset_rights(
+            asset, verified_stable_audio=is_verified_stable_audio_asset(store, asset),
         )
+        if rights.cut_blocker is not None:
+            raise _invalid(rights.cut_blocker)
+        if asset.asset_id in existing:
+            continue
+        entries.append(rights.record)
+        plain_text += "\n".join(format_asset_credit_lines(rights.record)) + "\n"
+        if rights.publication_blocker is not None and rights.publication_blocker not in blockers:
+            blockers.append(rights.publication_blocker)
         existing.add(asset.asset_id)
-    return {**credits, "entries": entries, "plain_text": plain_text.rstrip() + ("\n" if plain_text.strip() else "")}
+    return {
+        **credits,
+        "entries": entries,
+        "publication_blockers": blockers,
+        "plain_text": plain_text.rstrip() + ("\n" if plain_text.strip() else ""),
+    }
 
 
 def _playback_overlay_font_bindings(

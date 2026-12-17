@@ -41,7 +41,7 @@ class ShotStatus(StrEnum):
 
 
 class FramingStatus(StrEnum):
-    """FR-29. Pending framing blocks production; none and approved pass."""
+    """Framing review state. Pending framing blocks production; none and approved pass."""
 
     NONE = "none"
     PENDING = "pending"
@@ -49,7 +49,7 @@ class FramingStatus(StrEnum):
 
 
 class ReferenceRole(StrEnum):
-    """FR-29's role exclusion: framing panels must not feed style extraction."""
+    """How a reference is used; framing panels are excluded from style extraction."""
 
     MOOD = "mood"
     FRAMING = "framing"
@@ -72,7 +72,7 @@ class ProductionMethod(StrEnum):
 
 
 class EvidenceTier(StrEnum):
-    """Per-claim provenance in the style bible (FR-18)."""
+    """How each style-bible claim is supported."""
 
     CREATOR = "creator"
     OBSERVED = "observed"

@@ -309,6 +309,7 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
         "output_path": f"{bundle}/project/delivery.mp4",
         "manifest_path": f"{bundle}/manifest.json",
         "receipt_path": f"{bundle}/export.json",
+        "publication_blockers": [],
     }
     receipt = fixture.store.load(Export, payload["export_id"])
     manifest = fixture.root.read_bytes(payload["manifest_path"])
