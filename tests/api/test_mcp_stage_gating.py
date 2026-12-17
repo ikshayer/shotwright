@@ -101,7 +101,7 @@ def test_unready_required_stage_hides_tool_from_manifest_and_mcp_list(
             f"pipeline_{item['name']}"
             for item in manifest["tools"]
             if item["http"]["body"] != "multipart"
-        }
+        } | {"read_reference"}  # the one local, always-available tool
         assert mcp_names == expected_mcp_names
 
         call = server.handle(_rpc(

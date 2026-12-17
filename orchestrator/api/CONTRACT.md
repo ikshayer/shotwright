@@ -38,13 +38,12 @@ Every operation below must be reachable from **both** the HTTP API and the CLI.
 | report jobs | `jobs.queue` |
 | reconcile jobs | `service.runner.JobRunner.reconcile_project` |
 | cancel job | `service.runner.JobRunner.cancel` |
-| apply typed feedback | `service` |
 | export | *adapter absent* |
 
-`search_assets`, `create_asset`, `sample_references`, `export` and
-`apply_typed_feedback` have no implementation and return a `501`-shaped error naming
-the missing adapter. They are NOT omitted: AT-10 requires the enumeration to be complete,
-and the UI is built against it.
+`search_assets`, `create_asset`, `sample_references` and `export` have no implementation
+and return a `501`-shaped error naming the missing adapter. They are NOT omitted: AT-10
+requires the enumeration to be complete, and the UI is built against it.
+(`apply_typed_feedback` was removed; revise the script, shot or location directly instead.)
 
 `create_camera_profile` accepts `{profile_name, based_on, overrides}` at
 `POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` is required

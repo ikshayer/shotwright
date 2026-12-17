@@ -456,7 +456,13 @@ def test_every_published_tool_name_is_prefixed_and_self_contained(server: mcp.Mc
     assert response is not None
     tools = response["result"]["tools"]
     assert tools
-    assert all(tool["name"].startswith(mcp.TOOL_PREFIX) for tool in tools)
+    # read_reference is the one local, always-available tool; it is not a pipeline operation.
+    assert "read_reference" in {tool["name"] for tool in tools}
+    assert all(
+        tool["name"].startswith(mcp.TOOL_PREFIX)
+        for tool in tools
+        if tool["name"] != "read_reference"
+    )
     for tool in tools:
         assert not any(
             isinstance(node, str) and "#/components/" in node

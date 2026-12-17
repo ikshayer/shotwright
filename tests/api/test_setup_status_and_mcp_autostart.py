@@ -1068,7 +1068,9 @@ def test_mcp_main_autostarts_proxies_stdio_and_stops_owned_child_on_eof(
     lines = [json.loads(line) for line in out_stream.buffer.getvalue().decode("utf-8").splitlines()]
     assert [row["id"] for row in lines] == [1, 2]
     assert lines[0]["result"] == {}
-    assert [t["name"] for t in lines[1]["result"]["tools"]] == ["pipeline_health"]
+    assert [t["name"] for t in lines[1]["result"]["tools"]] == [
+        "pipeline_health", "read_reference",
+    ]
     assert len(started) == 1
     assert started[0].poll() is not None
 

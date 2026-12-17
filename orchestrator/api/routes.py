@@ -9,7 +9,15 @@ from pathlib import Path
 import math
 from typing import Annotated, Any, BinaryIO, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from orchestrator.adapters.assets.models import (
     AssetAcquireRequest,
@@ -56,16 +64,6 @@ from orchestrator.service.props import (
 )
 from orchestrator.service.tts import IndexTts2SpeechBody
 from orchestrator.service.stable_audio import StableAudioBody
-
-
-class OpenRequest(BaseModel):
-    """Typed envelope for operations whose adapters are not implemented yet."""
-
-    model_config = ConfigDict(extra="allow")
-
-    project_id: str | None = None
-    episode_id: str | None = None
-    shot_id: str | None = None
 
 
 class EpisodeCreation(BaseModel):
@@ -283,7 +281,9 @@ _PROPOSE_SHOTS_SUMMARY = (
     "cut-wide `on_playback` overlay fit. "
     + _creation_field_summary(Shot, _SHOT_CREATION_EXCLUDED_FIELDS)
     + " Server-managed `version=1`, `supersedes=null`, `status='draft'`, "
-    "`approval_review_id=null` are enforced. Read "
+    "`approval_review_id=null` are enforced. Before build_scene, set the selected camera "
+    "profile's `camera_position` to `[x, y, z]` metres in the Location's coordinates, using "
+    "create_camera_profile based on a seeded profile or revise_camera_profile. Read "
     + _SHOT_FIELDS_RESOURCE_URI
     + " for field semantics, AnomalySpec variants, and validation rules."
 )
@@ -417,7 +417,108 @@ class CutApprovalRequest(ApprovalRequest):
 
 
 class EmptyRequest(BaseModel):
+    """Request body with no fields."""
+
     model_config = ConfigDict(extra="forbid")
+
+
+class ResourceReservations(BaseModel):
+    """Optional host and GPU resource reservations (GB) for job admission."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    required_vram_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional GPU VRAM reservation in GB (finite, >= 0).",
+    )
+    required_ram_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional host RAM reservation in GB (finite, >= 0).",
+    )
+    required_disk_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional free disk reservation in GB (finite, >= 0).",
+    )
+
+
+class ShotResourceRequest(BaseModel):
+    """Optional resource-reservation payload for Shot scene/render jobs."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    resources: ResourceReservations = Field(
+        default_factory=ResourceReservations,
+        description=(
+            "Optional nested resource reservations (`required_vram_gb`, `required_ram_gb`, "
+            "`required_disk_gb`). Top-level reservation fields take precedence."
+        ),
+    )
+    required_vram_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional GPU VRAM reservation in GB (finite, >= 0).",
+    )
+    required_ram_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional host RAM reservation in GB (finite, >= 0).",
+    )
+    required_disk_gb: StrictInt | StrictFloat = Field(
+        default=0.0,
+        ge=0,
+        description="Optional free disk reservation in GB (finite, >= 0).",
+    )
+
+
+class DegradeMediaBinding(BaseModel):
+    """Optional nested Shot binding payload verified on `degrade_media`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shot_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional Shot identifier binding check; must match the URL `shot_id`.",
+    )
+    shot_version: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional Shot content version binding check; must match `record_version` and "
+            "the current Shot version."
+        ),
+    )
+
+
+class DegradeMediaRequest(ShotResourceRequest):
+    """Optional resource reservations and Shot version/binding fields for `degrade_media`."""
+
+    record_version: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional Shot content version to bind; defaults to `shot_version` or the "
+            "current Shot version and must match the current Shot version."
+        ),
+    )
+    shot_version: StrictInt | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional top-level Shot content version binding when `request` is omitted; "
+            "must match `record_version` and the current Shot version."
+        ),
+    )
+    request: DegradeMediaBinding | None = Field(
+        default=None,
+        description=(
+            "Optional nested Shot binding object (`shot_id`, `shot_version`) checked against "
+            "the URL Shot and version."
+        ),
+    )
 
 
 class CutAssemblyRequest(BaseModel):
@@ -434,6 +535,38 @@ class DoctorQuery(BaseModel):
 
 class HealthQuery(BaseModel):
     detailed: bool = False
+
+
+class JobListQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str | None = None
+    state: Literal["queued", "running", "completed", "failed", "cancelled"] | None = None
+
+
+class GenerateMediaRequestBody(BaseModel):
+    """Input for a still-image job, including shot binding and optional resource limits."""
+
+    model_config = ConfigDict(extra="allow")
+
+    shot_id: str
+    episode_id: str | None = None
+    request: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "For a composed request, include a nonblank prompt and optionally run_id, "
+            "width, and height. Or include a full request with models; shot_id must be "
+            "sent at the top level."
+        ),
+    )
+    prompt: str | None = None
+    models: list[dict[str, Any]] | None = None
+    profile: str | None = None
+    record_version: StrictInt | None = None
+    resources: dict[str, Any] | None = None
+    required_vram_gb: StrictInt | StrictFloat | None = Field(None, ge=0)
+    required_ram_gb: StrictInt | StrictFloat | None = Field(None, ge=0)
+    required_disk_gb: StrictInt | StrictFloat | None = Field(None, ge=0)
 
 
 class ReferenceCreation(BaseModel):
@@ -728,6 +861,8 @@ class Operation:
     requires_stages: tuple[str, ...] = ()
     #: One alternative group: at least one named setup stage must be ready.
     requires_any_stages: tuple[str, ...] = ()
+    #: Dump validated payloads with `exclude_unset=True` so omitted optional fields do not shadow fallbacks.
+    exclude_unset: bool = False
 
     def __post_init__(self) -> None:
         unknown = sorted((set(self.requires_stages) | set(self.requires_any_stages)) - _SETUP_STAGE_IDS)
@@ -756,7 +891,7 @@ OPERATIONS = (
     Operation("health", "GET", "/health", "Check API liveness. Set detailed=true for environment readiness checks.", False, "api", HealthQuery, _call("health")),
     Operation("doctor", "GET", "/doctor", "Check local pipeline binaries, ComfyUI availability and machine resources. Set deep=true for additional diagnostics.", False, "platform.doctor", DoctorQuery, _call("doctor")),
     Operation("setup_status", "GET", "/setup-status", "Inspect per-stage readiness, settings paths, and next steps without starting workers or writing files; agy readiness runs only agy --help.", False, "platform.setup", None, _call("setup_status")),
-    Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name), title, and output_profile are required (no default output_profile); story_brief, style_defaults, and default_duration_sec (default 180) are optional. Seeds three equal starter camera and post profile pairs (consumer-2002: handheld consumer camcorder; dvr-2005: colour DVR security camera; low-light-bw: night monochrome security camera) and installs the pinned DejaVu Sans Mono font and licence. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
+    Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name), title, and output_profile are required (no default output_profile); story_brief, style_defaults, and default_duration_sec (default 180) are optional. Seeds three equal starter camera and post profile pairs (consumer-2002: handheld consumer camcorder; dvr-2005: colour DVR security camera; low-light-bw: night monochrome security camera) and installs the pinned DejaVu Sans Mono font and licence. Before build_scene, set a camera profile's camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile based on a seeded profile or revise_camera_profile. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
     Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", _CREATE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.create_camera_profile_from_base", CameraProfileCreation, _call("create_camera_profile")),
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned video degradation chain (FFmpeg stages, pinned binaries, overlay, encode quality: preset, crf, pix_fmt, threads). Frame rate, resolution, aspect ratio, artifact schedule, and codec live on CameraProfile. payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
     Operation("create_audio_post_profile", "POST", "/projects/{project_id}/audio-post-profiles/{profile_name}", "Create an audio post profile: a versioned, seeded voice degradation chain, pinned to the installed FFmpeg", True, "service.audiopost", AudioPostProfileCreation, _call("create_audio_post_profile"), requires_stages=("ffmpeg",)),
@@ -782,11 +917,11 @@ OPERATIONS = (
     Operation("create_asset", "POST", "/projects/{project_id}/assets", "Register a project-local asset file", True, "service.assets.register_asset", AssetRegistration, _call("create_asset"), upload=True),
     Operation("build_location", "POST", "/projects/{project_id}/locations/{location_id}/build", "Queue the current Location build_script inside the Windows AppContainer sandbox. Send expected_version and up to six preview_views. Poll report_jobs, then inspect the hash-verified report and images with get_location_build_report. Run this before build_scene. Read shotwright://references/location-scripts.", True, "script-built Location adapter", LocationBuildBody, _call("build_location"), requires_stages=("blender", "location_sandbox")),
     Operation("get_location_build_report", "GET", "/projects/{project_id}/locations/{location_id}/builds/{run_id}", "Read the hash-verified Location build report, bounded logs, and sandbox-rendered previews.", False, "service.runner", None, _call("get_location_build_report"), returns_images=True),
-    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the Shot scene on the current script-built interior or exterior Location. Add asset-tool props through placements, then materials, environment, anomaly/figure, and camera. Run build_location first. Read shotwright://references/location-scripts.", True, "scene builder adapter", OpenRequest, _call("build_scene"), requires_stages=("blender",)),
-    Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick framing preview (Blender Workbench, flat grey) from the built scene, so framing can be checked before the full render. payload {}. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", OpenRequest, _call("render_preview"), requires_stages=("blender",)),
-    Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. payload {}. Requires shot status blocking (or building, or failed for a retry), a build_scene output that still matches the shot's Location version, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", OpenRequest, _call("render_master"), requires_stages=("blender", "ffmpeg")),
+    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the Shot scene on the current script-built interior or exterior Location. Add asset-tool props through placements, then materials, environment, anomaly/figure, and camera. Set camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile based on a seeded profile or revise_camera_profile. The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Run build_location first. Read shotwright://references/location-scripts.", True, "scene builder adapter", ShotResourceRequest, _call("build_scene"), requires_stages=("blender",), exclude_unset=True),
+    Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick flat-grey framing preview from the built scene. The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", ShotResourceRequest, _call("render_preview"), requires_stages=("blender",), exclude_unset=True),
+    Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Requires shot status blocking (or building, or failed for a retry), a build_scene output that still matches the shot's Location version, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", ShotResourceRequest, _call("render_master"), requires_stages=("blender", "ffmpeg"), exclude_unset=True),
     Operation("register_external_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register", "Register a contained, hash-verified external Blender master and retain its .blend source as provenance. Provide expected_version as the ShotOutput ledger token (0 when empty), shot_version, project-relative video_path and source_scene_path, their lowercase SHA-256 digests, blender_version, and rights_basis. The video must be one readable MKV, MP4, or MOV video stream. This appends a MASTER receipt without changing Shot lifecycle state.", True, "service.master_import.register_external_master", MasterImportBody, _call("register_external_master"), requires_stages=("ffmpeg",)),
-    Operation("generate_media", "POST", "/projects/{project_id}/media/generate", "Generate still media. Omitting request.models uses the pinned default profile (Z-Image Base + RealGen V2 at 0.6); profile may be z_image_realgen or z_image, and request.prompt is required.", True, "media generation adapter", OpenRequest, _call("generate_media"), requires_stages=("comfyui",)),
+    Operation("generate_media", "POST", "/projects/{project_id}/media/generate", "Generate still media for a Shot. Send shot_id and request with a nonblank prompt and optional run_id, width, and height; or send a full request with models, keeping shot_id at the top level. Omitting request.models uses the pinned default profile (Z-Image Base + RealGen V2 at 0.6); profile may be z_image_realgen or z_image. Optional limits are required_vram_gb, required_ram_gb, required_disk_gb, or resources.", True, "media generation adapter", GenerateMediaRequestBody, _call("generate_media"), requires_stages=("comfyui",), exclude_unset=True),
     Operation("generate_prop_reference", "POST", "/projects/{project_id}/props/references", "Queue one generated prop reference image. Poll report_jobs for completion, then call get_prop_reference to inspect it before generate_prop_mesh.", True, "service.props", PropReferenceBody, _call("generate_prop_reference"), requires_stages=("comfyui",)),
     Operation("generate_prop_mesh", "POST", "/projects/{project_id}/props/meshes", "Queue one TRELLIS.2 mesh from a prop reference created by generate_prop_reference. Poll report_jobs, then render_prop_turntable to choose its facing before registration.", True, "service.props", PropMeshBody, _call("generate_prop_mesh"), requires_stages=("trellis",)),
     Operation("render_prop_turntable", "POST", "/projects/{project_id}/props/meshes/{run_id}/turntable", "Queue a new immutable four-view Blender turntable for a completed mesh run. Poll report_jobs, then call get_prop_turntable; the front is the side facing the camera, so pass the yaw whose cell shows the front to register_prop.", True, "service.props", PropTurntableBody, _call("render_prop_turntable"), requires_stages=("blender",)),
@@ -794,7 +929,7 @@ OPERATIONS = (
     Operation("generate_surface_maps", "POST", "/projects/{project_id}/props/surface-maps", "Queue four MatFuse material maps as one material Asset. Poll report_jobs, then place the material_asset_id in a model placement's surface_detail to apply its normal and roughness maps.", True, "service.props", SurfaceMapsBody, _call("generate_surface_maps"), requires_stages=("matfuse",)),
     Operation("get_prop_reference", "GET", "/projects/{project_id}/props/references/{asset_id}", "Read and verify one generated prop reference image after generate_prop_reference completes; inspect it before submitting generate_prop_mesh.", False, "service.props", None, _call("get_prop_reference"), returns_images=True),
     Operation("get_prop_turntable", "GET", "/projects/{project_id}/props/turntables/{turntable_run_id}", "Read and verify one immutable turntable sheet after render_prop_turntable completes. The front is the side facing the camera; pass the yaw whose cell shows the front to register_prop.", False, "service.props", None, _call("get_prop_turntable"), returns_images=True),
-    Operation("degrade_media", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/degrade", "Apply the PostProfile degradation (an FFmpeg PostProfile composed from the shot and its CameraProfile) to the shot's latest master. payload {}; the request is rebuilt from stored state. Requires a render_master output for the current shot version and shot status building or post_stale; post_stale moves to building before FFmpeg, reuses the existing master without rendering, and success moves the shot to review. Active analog_artifacts runs the pinned, single-threaded ntsc-rs (ntscrs) stage after camera effects and before encode; a missing or mismatched binary fails before the run starts. In-recording overlays fit storage_resolution and pass through tape; on_playback clocks stay crisp and are drawn during assemble_cut at cut resolution. Install a missing default font with install_default_overlay_font." + _NTSC_PIPE_PIN_GUIDANCE, True, "PostProfile adapter", OpenRequest, _call("degrade_media"), requires_stages=("ffmpeg",)),
+    Operation("degrade_media", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/degrade", "Apply the PostProfile degradation to the shot's latest master. The payload may be empty ({}); the request is rebuilt from stored state, with optional record_version, shot_version, request (shot_id, shot_version), required_vram_gb, required_ram_gb, required_disk_gb, or resources. Requires a render_master output for the current shot version and shot status building or post_stale; post_stale moves to building before FFmpeg, reuses the existing master without rendering, and success moves the shot to review. Active analog_artifacts runs the pinned, single-threaded ntsc-rs stage after camera effects and before encode; a missing or mismatched binary fails before the run starts. In-recording overlays fit storage_resolution and pass through tape; on_playback clocks stay crisp and are drawn during assemble_cut at cut resolution. Install a missing default font with install_default_overlay_font." + _NTSC_PIPE_PIN_GUIDANCE, True, "PostProfile adapter", DegradeMediaRequest, _call("degrade_media"), requires_stages=("ffmpeg",), exclude_unset=True),
     Operation("assemble_cut", "POST", "/projects/{project_id}/episodes/{episode_id}/cut/assemble", "Assemble an Episode cut as a queued CPU FFmpeg job. The cut binds the exact Shot outputs and optional audio Assets by SHA-256. Send audio_tracks as an ordered list of registered project-relative WAV paths aligned to cut time zero. Omit audio_tracks to keep the current Timeline tracks or send an empty list for a video-only cut. Use generate_episode_sound to prepare ambience or effects. Send credit_card_duration_sec (positive, default 5.0) and required_disk_gb (default 0). Every Shot must be in review or approved with a degraded output for its current version. Returns job_id and state. Find the completed cut in list_cuts, inspect it with inspect_output, and approve it with approve_cut." + _PLAYBACK_OVERLAY_GUIDANCE, True, "episode cut assembly adapter", CutAssemblyRequest, _call("assemble_cut"), requires_stages=("ffmpeg",)),
     Operation("create_reference", "POST", "/projects/{project_id}/references", "Add a private hosted-video reference for annotation. Supply a Reference and expected_version=0. Hosted links are stored without fetching.", True, "service.references", ReferenceCreation, _call("create_reference")),
     Operation("upload_reference", "POST", "/projects/{project_id}/references/upload", "Add one private image or video using multipart files and a JSON-encoded reference_json. Use expected_version=0.", True, "service.references", ReferenceUpload, _call("upload_reference"), upload=True),
@@ -819,8 +954,7 @@ OPERATIONS = (
     Operation("apply_audio_post_profile", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/post", "Degrade a registered voice take with an AudioPostProfile on the CPU; the result is a new voice Asset with the source take's rights", True, "service.audiopost", AudioPostApplyBody, _call("apply_audio_post_profile"), requires_stages=("ffmpeg",)),
     Operation("inspect_take_pauses", "GET", "/projects/{project_id}/assets/{asset_id}/pauses", "Find the pauses in a registered voice take (read-only, model-free), so an agent can write a performance edit", False, "service.perfedit", PauseDetection, _call("inspect_take_pauses")),
     Operation("apply_performance_edit", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/edit", "Widen a take's own pauses, add procedural breaths, a gain contour and a false start on the CPU, leaving speech samples bit-identical; the result is a new voice Asset with the source take's rights", True, "service.perfedit", PerformanceEditBody, _call("apply_performance_edit"), requires_stages=("ffmpeg",)),
-    Operation("report_jobs", "GET", "/projects/{project_id}/jobs", "List every job record in the project, sorted by job_id, with its state (no filtering). Poll this after an asynchronous tool answers 202 with a job_id.", False, "jobs.queue", None, _call("report_jobs")),
-    Operation("apply_typed_feedback", "POST", "/projects/{project_id}/feedback", "Not implemented yet: always answers 501 missing_adapter. Do not call it; revise the script, shot or location directly instead.", True, "service.apply_typed_feedback", OpenRequest, _call("apply_typed_feedback")),
+    Operation("report_jobs", "GET", "/projects/{project_id}/jobs", "List jobs, optionally filtered by job_id and state. Async tools return a job_id with their 202 answer; pass it here to check that job.", False, "jobs.queue", JobListQuery, _call("report_jobs")),
     Operation("record_review", "POST", "/projects/{project_id}/reviews", "Record an immutable creator or agent opinion about an existing target version. Send target_kind, target_id, target_version, optional episode_id, approval_state and comment; the target version must already exist. Returns the dated Review and never changes approval state.", True, "service.approval.record_review", ReviewRecording, _call("record_review")),
     Operation("list_reviews", "GET", "/projects/{project_id}/reviews", "List dated Reviews in a project. Query target_kind, target_id and episode_id as exact-match filters; the project must exist. Returns matching Review records in creation order.", False, "store", ReviewListQuery, _call("list_reviews")),
     Operation("approve_framing", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/framing/approve", "Creator-only: approve pending framing for a Shot after its preview exists. Send expected_version and optional review_id/comment; framing must be pending and have a current preview. Without review_id, an approving Review is recorded first. Returns the updated Shot. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_framing", ApprovalRequest, _call("approve_framing"), creator_only=True),

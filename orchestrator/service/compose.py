@@ -90,10 +90,10 @@ def compose_render_request(
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
             f"Shot {shot.shot_id!r} uses CameraProfile {camera_profile.camera_id!r}, "
-            "which has no camera_position (no default camera placement is assumed). "
-            "Place the camera explicitly by setting camera_position on that "
-            "CameraProfile via create_camera_profile or revise_camera_profile before "
-            "building or rendering the scene.",
+            "which has no camera_position; no default camera position is assumed. Set "
+            "camera_position to [x, y, z] metres in the Location's coordinates with "
+            "create_camera_profile based on a seeded profile or revise_camera_profile "
+            "before build_scene.",
             shot_id=shot.shot_id,
         )
     scene_blend_path = None

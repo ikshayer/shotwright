@@ -23,9 +23,7 @@ from .conftest import TOKEN, TOKEN_HEADER, Op, operations, valid_request_kwargs
 from .test_parity import _cli
 
 ENTRY_NAMES = {"create_episode", "draft_script", "propose_shots"}
-DELIBERATE_501 = {
-    "apply_typed_feedback",
-}
+DELIBERATE_501: set[str] = set()
 
 
 def _entries(app: FastAPI) -> dict[str, Op]:
@@ -141,7 +139,7 @@ def test_every_route_is_implemented_or_deliberately_501(
             else:
                 for shot in body["shots"]:
                     shot["episode_id"] = "ep1"
-        elif op.name in {"build_scene", "render_preview", "generate_media", "degrade_media"}:
+        elif op.name == "generate_media":
             body = kwargs.get("json")
             if isinstance(body, dict):
                 body.update(project_id="x", episode_id="ep1", shot_id="s1")

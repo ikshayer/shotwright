@@ -37,6 +37,9 @@ _OPERATION_MODELS = {
     for operation in OPERATIONS
     if operation.request_model is not None
 }
+_OPERATION_EXCLUDE_UNSET = frozenset(
+    operation.name for operation in OPERATIONS if operation.exclude_unset
+)
 
 CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
 _DIAGNOSTIC_OPERATIONS = frozenset({"health", "doctor", "setup_status"})
@@ -104,7 +107,10 @@ def _command_callback(operation_name: str):
             # so the two surfaces reported the same bad request differently.
             model = _OPERATION_MODELS.get(operation_name)
             if model is not None:
-                payload = model.model_validate(payload).model_dump(mode="python")
+                payload = model.model_validate(payload).model_dump(
+                    mode="python",
+                    exclude_unset=operation_name in _OPERATION_EXCLUDE_UNSET,
+                )
             wait_for_job = values.pop("wait", True)
             if operation_name in ASYNC_ADAPTER_OPERATIONS and not wait_for_job:
                 raise ValueError(

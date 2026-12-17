@@ -34,6 +34,7 @@ from orchestrator.service.dependencies import (
     ShotProposalWriteFailure,
 )
 from orchestrator.service.references import ReferenceRequestError
+from orchestrator.service.runner import ResultNotFinished
 from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
 from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
@@ -118,7 +119,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     FreesoundRequestError,
     StableAudioRequestError, StableAudioSetupError, AudioReviewSetupError,
     PerformanceEditRequestError,
-    TransitionError, ReviewApprovalError, JobError, MissingAdapter, RequestMismatch,
+    TransitionError, ReviewApprovalError, JobError, ResultNotFinished, MissingAdapter, RequestMismatch,
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
     AssetRegistrationInvalid,
     ReferenceRequestError,
@@ -235,6 +236,13 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
             remediation=exc.remediation, job_id=exc.job_id, shot_id=exc.shot_id,
             run_id=exc.run_id,
         )
+    if isinstance(exc, ResultNotFinished):
+        details: dict[str, Any] = {"retryable": True}
+        for name in ("run_id", "job_id", "state", "remediation"):
+            value = getattr(exc, name, None)
+            if value is not None:
+                details[name] = value
+        return 409, error_body("not_finished", str(exc), **details)
     if isinstance(exc, MissingAdapter):
         return 501, error_body("missing_adapter", str(exc), adapter=exc.adapter)
     if isinstance(exc, RequestMismatch):

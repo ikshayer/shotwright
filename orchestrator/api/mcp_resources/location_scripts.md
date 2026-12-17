@@ -17,6 +17,8 @@ A Location can describe any indoor or outdoor place. The script creates the pers
 structure: walls, floors, ceilings, stairs, ground, terrain, simple architectural
 surfaces, materials, and practical lights. Use metres, Z up, and put the floor or ground
 datum at Z=0. Add a source comment that names the landmark at the origin.
+Every Location script must light its scene with practical lights, world lighting, or both;
+the preview render does not add automatic lighting.
 
 Face orientation matters for camera and figure placement checks. On a ray from a point
 to its first surface hit, a **front face** has a normal pointing back toward the ray
@@ -76,6 +78,9 @@ tails, traceback, object names and types, world-space bounds, materials, triangl
 lights, overall bounds, and preview images. Without custom views it renders a top-down
 plan and eye-height perspectives derived from the structure bounds. Previews are small
 EEVEE renders made during the sandboxed run.
+The report warns when a preview's mean Rec. 709 luma is 16 or lower on the 0-255 scale.
+This near-black threshold means the scene probably has no light or world; add practical
+lights or world lighting and rebuild the Location.
 
 Shotwright records hashes for the script, declared assets, structure `.blend`, report,
 and previews. Repeating a build with identical inputs is deterministic where Blender

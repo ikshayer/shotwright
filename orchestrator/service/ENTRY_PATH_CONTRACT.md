@@ -89,17 +89,17 @@ amend `orchestrator/api/CONTRACT.md` accordingly.
 
 **Every operation in the table must be asserted to be either implemented or deliberately
 `501`**, driven from the route table rather than a hand-written list — the same way the
-parity test is. After this work the `501` set is exactly `search_assets`, `create_asset`,
-`sample_references`, `export` and `apply_typed_feedback`; everything else must answer
-something other than `missing_adapter`. A new operation that is neither implemented nor
-listed should fail that test.
+parity test is. After this work the `501` set is `search_assets`, `create_asset`,
+`sample_references` and `export` (at the time also `apply_typed_feedback`, which was later
+removed); everything else must answer something other than `missing_adapter`. A new
+operation that is neither implemented nor listed should fail that test.
 
 This is the single most valuable test in this pass. Without it the next gap hides just as
 long.
 
 ## Out of scope
 
-`apply_typed_feedback` stays `501` — it belongs with FR-10's review surface. Sound is
+`apply_typed_feedback` was removed — revise the script, shot or location directly instead. Sound is
 Phase 2 by creator decision. The review UI follows Phase 1. Adding a shot to
 `generate_media`'s route (outputs are shot-scoped) is a separate change already decided.
 
@@ -151,13 +151,13 @@ through the required surface for the first time.
   `store.create()`; episodes through `store.save(..., expected_version=0)`.
 - Creation enters the service boundary under `store.command()` and runs **no** invalidation
   cascade, as required.
-- The `501` set is exactly `search_assets`, `create_asset`, `sample_references`, `export`,
-  `apply_typed_feedback`.
+- The `501` set at that time was `search_assets`, `create_asset`, `sample_references`, and
+  `export` (`apply_typed_feedback` was later removed).
 
 ### The whole-table guard now exists, and it is the most valuable thing here
 
 `tests/api/test_entry_path.py::test_every_route_is_implemented_or_deliberately_501`
-derives its cases from `operations(app)` and compares the observed `501`s against the five
+derives its cases from `operations(app)` and compares the observed `501`s against the
 deliberate absences. **A newly registered operation that falls through to `MissingAdapter`
 now fails it automatically.**
 

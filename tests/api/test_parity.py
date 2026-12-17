@@ -61,7 +61,6 @@ CONTRACT_OPERATIONS = {
     "assemble cut": r"assemble.*cut|cut.*assemble",
     "sample references": r"sample|reference",
     "report jobs": r"job",
-    "apply feedback": r"feedback",
     "record review": r"record.*review",
     "list reviews": r"list.*review",
     "approve framing": r"approve.*framing|framing.*approve",

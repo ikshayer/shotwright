@@ -199,12 +199,13 @@ def _wired_request_kwargs(app: FastAPI, op) -> dict:
     if op.name == "assemble_cut":
         return kwargs
     body = kwargs.get("json")
-    if isinstance(body, dict):
+    # build_scene, render_preview, render_master and degrade_media take a closed, empty
+    # payload: their ids come from the path, so the body stays `{}`.
+    if isinstance(body, dict) and op.path.endswith("/media/generate"):
         body.update(project_id="x", episode_id="x", shot_id="x")
-        if op.path.endswith("/media/generate"):
-            # CONTRACT A4.7: a request without models is composed from a pinned profile
-            # and must carry a prompt; anything less is refused before submission.
-            body["request"] = {"prompt": "contract-status probe"}
+        # CONTRACT A4.7: a request without models is composed from a pinned profile
+        # and must carry a prompt; anything less is refused before submission.
+        body["request"] = {"prompt": "contract-status probe"}
     return kwargs
 
 

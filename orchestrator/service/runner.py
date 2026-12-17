@@ -69,6 +69,30 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionC
 
 _LOGGER = logging.getLogger(__name__)
 
+# Location previews with a mean Rec. 709 luma at or below 16/255 are treated as
+# near-black. The value is measured on 8-bit sRGB samples; see the location-scripts
+# reference for the user-facing threshold and warning.
+_LOCATION_PREVIEW_NEAR_BLACK_LUMA = 16.0
+
+
+class ResultNotFinished(RuntimeError):
+    """The requested run or job exists and has not finished yet."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: str | None = None,
+        job_id: str | None = None,
+        state: str | None = None,
+        remediation: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.job_id = job_id
+        self.state = state
+        self.remediation = remediation
+
 
 class AdapterKind(StrEnum):
     LOCATION_BUILD = "location_build"
@@ -2298,12 +2322,42 @@ def get_location_build_report(
     try:
         generation = store.load(GenerationRun, run_id)
     except RecordNotFound:
-        raise
+        job_record = next((
+            record for record in read_job_records(store._root, discover_job_ids(store._root))
+            if record.get("type") == AdapterKind.LOCATION_BUILD.value
+            and record.get("target_id") == location_id
+            and record.get("run_id") == run_id
+        ), None)
+        if job_record is None:
+            raise RecordNotFound(f"Location build run {run_id!r} does not exist") from None
+        state = job_record.get("state")
+        if state in {"queued", "running"}:
+            raise ResultNotFinished(
+                f"build {run_id} is still {state}; check report_jobs and try again when it has finished",
+                job_id=job_record.get("job_id"),
+                run_id=run_id,
+                state=state,
+                remediation="Check report_jobs and try again when the build has finished.",
+            )
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location build {run_id!r} finished with job state {state!r} but no build report was recorded; "
+            "check report_jobs for the terminal error",
+            job_id=job_record.get("job_id"),
+            run_id=run_id,
+        ) from None
     if generation.target_kind != "location" or generation.target_id != location_id:
         raise RecordNotFound(
             f"Location build run {run_id!r} does not belong to Location {location_id!r}"
         )
     if not generation.output_hashes:
+        if generation.status in {"pending", "running"}:
+            raise ResultNotFinished(
+                f"build {run_id} is still {generation.status}; check report_jobs and try again when it has finished",
+                run_id=run_id,
+                state=generation.status,
+                remediation="Check report_jobs and try again when the build has finished.",
+            )
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
             f"Location build run {run_id!r} has no output hash receipt",
@@ -2491,6 +2545,56 @@ def get_location_build_report(
         report["log_text"] = log_bytes.decode("utf-8", "replace")
     images: list[dict[str, str]] = []
     mime_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    preview_warnings: list[str] = []
+    preview_notes: list[str] = []
+    preview_records = report.get("previews")
+    if not isinstance(preview_records, list):
+        preview_records = []
+    for preview_path in generation.output_paths:
+        mime_type = mime_types.get(Path(preview_path).suffix.lower())
+        if mime_type is None:
+            continue
+        try:
+            mean_luma = _preview_mean_luma(root.resolve(preview_path))
+        except Exception as exc:  # noqa: BLE001 - luminance check is advisory; report must still load.
+            note = (
+                f"Could not analyse preview {Path(preview_path).name!r} for mean luminance "
+                f"({type(exc).__name__})."
+            )
+            preview_notes.append(note)
+            for preview_record in preview_records:
+                if isinstance(preview_record, dict) and preview_record.get("path") == preview_path:
+                    record_notes = preview_record.get("notes")
+                    if not isinstance(record_notes, list):
+                        record_notes = []
+                    preview_record["notes"] = [*record_notes, note]
+                    break
+            continue
+        if mean_luma <= _LOCATION_PREVIEW_NEAR_BLACK_LUMA:
+            warning = (
+                f"Preview {Path(preview_path).name!r} has mean Rec. 709 luma "
+                f"{mean_luma:.1f}/255 (near-black threshold: "
+                f"{_LOCATION_PREVIEW_NEAR_BLACK_LUMA:.0f}/255); the scene probably has no light or world."
+            )
+            preview_warnings.append(warning)
+            for preview_record in preview_records:
+                if isinstance(preview_record, dict) and preview_record.get("path") == preview_path:
+                    record_warnings = preview_record.get("warnings")
+                    if not isinstance(record_warnings, list):
+                        record_warnings = []
+                    preview_record["warnings"] = [*record_warnings, warning]
+                    preview_record["mean_luma"] = round(mean_luma, 2)
+                    break
+    if preview_warnings:
+        existing_warnings = report.get("warnings")
+        if not isinstance(existing_warnings, list):
+            existing_warnings = []
+        report["warnings"] = [*existing_warnings, *preview_warnings]
+    if preview_notes:
+        existing_notes = report.get("notes")
+        if not isinstance(existing_notes, list):
+            existing_notes = []
+        report["notes"] = [*existing_notes, *preview_notes]
     for relative in generation.output_paths:
         mime_type = mime_types.get(Path(relative).suffix.lower())
         if mime_type is None:
@@ -2502,6 +2606,56 @@ def get_location_build_report(
         })
     report["images"] = images
     return report
+
+
+def _preview_mean_luma(path: Path) -> float:
+    """Return mean 8-bit Rec. 709 luma (0-255), normalising 16-bit/float and compositing alpha over black."""
+    from PIL import Image, ImageStat
+
+    with Image.open(path) as preview_image:
+        mode = preview_image.mode
+        if mode in {"I;16", "I;16L", "I;16B", "I;16N"}:
+            preview_image = (
+                preview_image.convert("I")
+                .point(lambda value: value * (255.0 / 65535.0))
+                .convert("L")
+            )
+        elif mode == "I":
+            low, high = preview_image.getextrema()
+            if low < 0:
+                span = max(float(high) - float(low), 1.0)
+                preview_image = preview_image.point(
+                    lambda value: (value - low) * (255.0 / span)
+                ).convert("L")
+            else:
+                scale_max = 65535.0 if high <= 65535 else float(high)
+                preview_image = preview_image.point(
+                    lambda value: value * (255.0 / scale_max)
+                ).convert("L")
+        elif mode == "F":
+            low, high = preview_image.getextrema()
+            if low >= 0.0 and high <= 1.0:
+                preview_image = preview_image.point(lambda value: value * 255.0).convert("L")
+            elif high > 255.0:
+                offset = min(float(low), 0.0)
+                span = max(float(high) - offset, 1.0)
+                preview_image = preview_image.point(
+                    lambda value: (value - offset) * (255.0 / span)
+                ).convert("L")
+            else:
+                preview_image = preview_image.convert("L")
+
+        has_alpha = preview_image.mode in {"RGBA", "LA", "PA", "RGBa", "La"} or bool(
+            getattr(preview_image, "has_transparency_data", False)
+        )
+        if has_alpha:
+            rgba = preview_image.convert("RGBA")
+            background = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            rgb_image = Image.alpha_composite(background, rgba).convert("RGB")
+        else:
+            rgb_image = preview_image.convert("RGB")
+        mean_red, mean_green, mean_blue = ImageStat.Stat(rgb_image).mean
+    return 0.2126 * mean_red + 0.7152 * mean_green + 0.0722 * mean_blue
 
 
 def _payload_body(payload: Any) -> Any:

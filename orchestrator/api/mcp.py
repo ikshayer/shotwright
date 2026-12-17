@@ -156,6 +156,61 @@ REFERENCE_RESOURCES: tuple[ReferenceResource, ...] = (
     ),
 )
 
+_REFERENCE_NAMES = tuple(resource.slug for resource in REFERENCE_RESOURCES)
+
+
+def _read_reference_text(resource: ReferenceResource) -> str:
+    """Read the same packaged text used by both MCP resource and tool calls."""
+    try:
+        text = (
+            importlib.resources.files("orchestrator.api")
+            / "mcp_resources"
+            / resource.file
+        ).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise _RpcError(
+            _INTERNAL_ERROR,
+            f"cannot read packaged reference document {resource.file!r}: {error}",
+        ) from error
+    if resource.schema_model is not None:
+        from orchestrator.domain import entities
+
+        model_cls = getattr(entities, resource.schema_model)
+        schema_json = json.dumps(
+            model_cls.model_json_schema(),
+            indent=2,
+            ensure_ascii=False,
+        )
+        text = (
+            f"{text.rstrip()}\n\n"
+            f"## {resource.schema_model} JSON Schema\n\n"
+            f"```json\n{schema_json}\n```\n"
+        )
+    return text
+
+
+def _read_reference_tool() -> dict[str, Any]:
+    names = ", ".join(_REFERENCE_NAMES)
+    return {
+        "name": "read_reference",
+        "description": (
+            "Read a reference by name. Valid names: " + names + "."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "enum": list(_REFERENCE_NAMES),
+                    "description": "The part after shotwright://references/.",
+                },
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True},
+    }
+
 
 class TransportError(Exception):
     """The server could not be reached or did not answer in time."""
@@ -507,7 +562,9 @@ class McpServer:
                 },
                 "serverInfo": {"name": "shotwright", "version": _package_version()},
                 "instructions": (
-                    f"Available reference resources: {resource_uris}. "
+                    f"Each reference is available as an MCP resource or through the "
+                    f"read_reference tool; names: {', '.join(_REFERENCE_NAMES)}. "
+                    f"Resource URIs: {resource_uris}. "
                     "Read scene-realism before building, dressing or lighting a 3D scene. "
                     "Read horror-direction before planning a horror scene or sequence, "
                     "cinematography before framing, moving or lighting a shot, sound-design "
@@ -550,31 +607,7 @@ class McpServer:
             )
             if resource is None:
                 raise _RpcError(_RESOURCE_NOT_FOUND, f"resource not found: {uri!r}")
-            try:
-                text = (
-                    importlib.resources.files("orchestrator.api")
-                    / "mcp_resources"
-                    / resource.file
-                ).read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as error:
-                raise _RpcError(
-                    _INTERNAL_ERROR,
-                    f"cannot read packaged reference document {resource.file!r}: {error}",
-                ) from error
-            if resource.schema_model is not None:
-                from orchestrator.domain import entities
-
-                model_cls = getattr(entities, resource.schema_model)
-                schema_json = json.dumps(
-                    model_cls.model_json_schema(),
-                    indent=2,
-                    ensure_ascii=False,
-                )
-                text = (
-                    f"{text.rstrip()}\n\n"
-                    f"## {resource.schema_model} JSON Schema\n\n"
-                    f"```json\n{schema_json}\n```\n"
-                )
+            text = _read_reference_text(resource)
             return {
                 "contents": [
                     {"uri": uri, "mimeType": "text/markdown", "text": text}
@@ -614,6 +647,7 @@ class McpServer:
             raise _RpcError(
                 _INTERNAL_ERROR, f"GET /tool-manifest did not return a usable manifest: {error}"
             ) from error
+        tools.append(_read_reference_tool())
         self._manifest = manifest
         return tools
 
@@ -626,6 +660,26 @@ class McpServer:
             arguments = {}
         if not isinstance(arguments, dict):
             raise _RpcError(_INVALID_PARAMS, "'arguments' must be an object")
+        if name == "read_reference":
+            if set(arguments) != {"name"} or not isinstance(arguments.get("name"), str):
+                return _tool_error(
+                    "read_reference requires a string 'name'; valid names: "
+                    + ", ".join(_REFERENCE_NAMES)
+                )
+            resource = next(
+                (item for item in REFERENCE_RESOURCES if item.slug == arguments["name"]),
+                None,
+            )
+            if resource is None:
+                return _tool_error(
+                    f"unknown reference {arguments['name']!r}; valid names: "
+                    + ", ".join(_REFERENCE_NAMES)
+                )
+            try:
+                text = _read_reference_text(resource)
+            except _RpcError as error:
+                return _tool_error(error.message)
+            return {"content": [{"type": "text", "text": text}]}
         manifest_fetched_for_call = self._manifest is None
         operation_name = name[len(TOOL_PREFIX):] if name.startswith(TOOL_PREFIX) else None
         if manifest_fetched_for_call:

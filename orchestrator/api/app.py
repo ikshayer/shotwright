@@ -585,7 +585,33 @@ class OperationContext:
                 script,
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
-            return created.model_dump(mode="json")
+            beat_ids = {beat.beat_id for beat in created.beats}
+            scene_ids = {
+                scene.location_id if isinstance(scene, Location) else scene.reuse_location_id
+                for scene in created.scenes
+            }
+            missing: list[str] = []
+            if not created.beats:
+                missing.append("beats")
+            if not created.beats or set(created.beat_to_shot) != beat_ids:
+                missing.append("a beat_to_shot mapping for every beat")
+            if not created.beats or any(beat.scene_direction is None for beat in created.beats):
+                missing.append("a structured scene_direction for every beat")
+            if any(
+                beat.scene_direction is not None
+                and beat.scene_direction.location_id not in scene_ids
+                for beat in created.beats
+            ):
+                missing.append("a Location blueprint or reuse reference for each directed Location")
+            note = (
+                "Still needed for derive_script_scene_plan: " + "; ".join(missing)
+                + ". Also send expected_version, expected_episode_version, "
+                "expected_shot_versions, and expected_location_versions."
+                if missing else
+                "Ready for derive_script_scene_plan when you send expected_version, "
+                "expected_episode_version, expected_shot_versions, and expected_location_versions."
+            )
+            return created.model_dump(mode="json") | {"note": note}
         if operation == "propose_shots":
             shots = _ShotProposalPayload.model_validate({"shots": data["shots"]}).shots
             for shot in shots:
@@ -1079,7 +1105,12 @@ class OperationContext:
             return self._submit_performance_edit(data)
         if operation == "report_jobs":
             queue = self.job_queues.get(data["project_id"])
-            return self._read_job_reports(data["project_id"], root=queue.root if queue else None)
+            return self._read_job_reports(
+                data["project_id"],
+                root=queue.root if queue else None,
+                job_id=data.get("job_id"),
+                state=data.get("state"),
+            )
         if operation == "reconcile_jobs":
             reconcile = getattr(self.job_runner, "reconcile_project", None)
             if not callable(reconcile):
@@ -1201,7 +1232,9 @@ class OperationContext:
                 episode_id = data.get("episode_id")
             else:
                 shot = store.load(Shot, record_id, episode_id=data.get("episode_id"))
-                payload = data.get("request", data)
+                payload = data.get("request")
+                if payload is None:
+                    payload = data
                 if operation == "generate_media":
                     if isinstance(payload, dict) and "models" in payload:
                         if "profile" in data:
@@ -1255,6 +1288,19 @@ class OperationContext:
                 episode_id = shot.episode_id
             if type(record_version) is not int or record_version < 1:
                 raise AdapterRequestInvalid("record_version must be a positive content version")
+            if operation == "degrade_media":
+                if isinstance(payload, dict):
+                    payload_shot_id = payload.get("shot_id")
+                    if payload_shot_id is not None and payload_shot_id != record_id:
+                        raise RequestMismatch("shot_id", record_id, str(payload_shot_id))
+                    payload_version = payload.get("shot_version")
+                    if payload_version is not None and payload_version != record_version:
+                        raise AdapterRequestInvalid("shot_version must match record_version")
+                if record_version != shot.version:
+                    raise AdapterRequestInvalid(
+                        f"degrade request must target current Shot version {shot.version}; "
+                        f"got {record_version}"
+                    )
             resources = data.get("resources", {})
             if not isinstance(resources, dict):
                 raise AdapterRequestInvalid("resources must be an object")
@@ -1263,16 +1309,23 @@ class OperationContext:
                 required_vram = composed_profile.required_vram_gb
             else:
                 required_vram = data.get("required_vram_gb", resources.get("required_vram_gb", 0.0))
-            if (isinstance(required_vram, bool) or not isinstance(required_vram, (int, float))
-                    or not math.isfinite(required_vram)
-                    or required_vram < 0):
-                raise AdapterRequestInvalid("required_vram_gb must be a finite nonnegative number")
+            required_ram = data.get("required_ram_gb", resources.get("required_ram_gb", 0.0))
+            required_disk = data.get("required_disk_gb", resources.get("required_disk_gb", 0.0))
+            for field_name, value in (
+                ("required_vram_gb", required_vram),
+                ("required_ram_gb", required_ram),
+                ("required_disk_gb", required_disk),
+            ):
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                        or value < 0):
+                    raise AdapterRequestInvalid(f"{field_name} must be a finite nonnegative number")
             request = AdapterRequest(
                 kind=kind, payload=payload, record_id=record_id,
                 record_version=record_version, episode_id=episode_id,
                 required_vram_gb=required_vram,
-                required_ram_gb=data.get("required_ram_gb", resources.get("required_ram_gb", 0.0)),
-                required_disk_gb=data.get("required_disk_gb", resources.get("required_disk_gb", 0.0)),
+                required_ram_gb=required_ram,
+                required_disk_gb=required_disk,
             )
             job = self.job_runner.submit(data["project_id"], request)
             return {"job_id": job.job_id, "state": job.state}
@@ -1667,10 +1720,20 @@ class OperationContext:
                 "asset_id": f"perfedit-{run_id}"}
 
     def _read_job_reports(
-        self, project_id: str, *, root: ProjectRoot | None = None
+        self,
+        project_id: str,
+        *,
+        root: ProjectRoot | None = None,
+        job_id: str | None = None,
+        state: str | None = None,
     ) -> list[dict[str, Any]]:
         project_root = root or self._project_root(project_id)
-        return read_job_records(project_root, discover_job_ids(project_root))
+        records = read_job_records(project_root, discover_job_ids(project_root))
+        return [
+            record for record in records
+            if (job_id is None or record.get("job_id") == job_id)
+            and (state is None or record.get("state") == state)
+        ]
 
 
 def _require_path_match(data: dict[str, Any], field: str, body_value: str) -> None:
@@ -2000,7 +2063,13 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         # the body was read.
         payload = values.pop("payload", None)
         files: list[UploadFile] = values.pop("files", None) or []
-        data: dict[str, Any] = payload.model_dump(mode="python") if payload is not None else {}
+        data: dict[str, Any] = (
+            payload.model_dump(
+                mode="python",
+                exclude_unset=operation.exclude_unset,
+            )
+            if payload is not None else {}
+        )
         # Path values are always present; optional form fields are dropped when unset so
         # the operation can tell "not supplied" from a real value.
         data.update({key: value for key, value in values.items() if value is not None})
@@ -2090,7 +2159,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                             "search_assets", "asset_browser", "list_asset_categories",
                             "asset_preview", "search_freesound", "inspect_take_pauses", "list_reviews",
                             "list_shot_outputs", "inspect_output", "contact_sheet",
-                                "measure_output", "list_audio_reviews"}:
+                                "measure_output", "list_audio_reviews", "report_jobs"}:
         for name, model_field in operation.request_model.model_fields.items():
             default = (
                 Parameter.empty if model_field.is_required()
