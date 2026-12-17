@@ -100,6 +100,19 @@ class ServerSettings(_Section):
     host: str = Field("127.0.0.1", description="API bind address; must be loopback (FR-25).")
     # UNMEASURED PLACEHOLDER: 8765 is an arbitrary default, not a measured or spec-derived value.
     port: int = Field(8765, ge=1, le=65535, description="API port.")
+    idle_shutdown_seconds: float = Field(
+        600.0,
+        gt=0,
+        description=(
+            "Seconds without queued/running jobs or HTTP requests before an "
+            "MCP-started server shuts itself down."
+        ),
+    )
+
+    @field_validator("idle_shutdown_seconds", mode="before")
+    @classmethod
+    def _finite_idle_shutdown(cls, value: object) -> object:
+        return _strict_finite_number(value, "server.idle_shutdown_seconds")
 
     @field_validator("host")
     @classmethod

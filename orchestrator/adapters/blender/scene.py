@@ -311,6 +311,7 @@ class RenderRequest(_FrozenModel):
     degrade_seed: int = Field(ge=0)
     motion_seed: int = Field(default=0, ge=0)
     motion_model_semver: str = CAMERA_MOTION_MODEL_SEMVER
+    camera_motion: Literal["locked", "handheld"] | None = None
     duration_sec: float = Field(gt=0)
     master_resolution: tuple[StrictInt, StrictInt] = (1280, 960)
     camera_profile: CameraProfile
@@ -401,6 +402,11 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
     profile = request.camera_profile
     if profile.camera_mode not in ("cctv", "non_cctv"):
         raise ValueError(f"unsupported camera_mode: {profile.camera_mode!r}")
+    if request.camera_motion == "handheld" and profile.camera_mode == "cctv":
+        raise ValueError(
+            "camera_motion='handheld' requires a non_cctv CameraProfile; fixed-mount "
+            "cctv cameras cannot be handheld"
+        )
     if request.scene.camera_keyframes:
         if profile.camera_mode == "cctv":
             raise ValueError("fixed-mount ('cctv') camera profiles cannot receive camera motion keyframes")
@@ -415,16 +421,19 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError("scene_blend_sha256 must be a lowercase SHA-256 digest")
     width, height = (640, 480) if request.mode == "preview" else request.master_resolution
     camera = _rebuild_camera_fields(profile)
-    _resolved_camera_position(request, camera)
+    resolved_position = _resolved_camera_position(request, camera)
+    resolved_target = _resolved_camera_target(request)
     if (
         camera["camera_position"] is not None
-        and math.dist(camera["camera_position"], request.scene.camera_target) <= 1e-9
+        and math.dist(resolved_position, resolved_target) <= 1e-9
     ):
         raise ValueError("camera_position override must not coincide with scene camera target")
+    if math.dist(resolved_position, resolved_target) <= 1e-9:
+        raise ValueError("camera position and camera target must not coincide")
     validate_camera_placement(request)
     frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
     scene_data = _scene_payload(request, camera)
-    if profile.camera_mode == "non_cctv":
+    if profile.camera_mode == "non_cctv" and request.camera_motion != "locked":
         scene_data["camera_keyframes"] = [
             keyframe.model_dump(mode="json")
             for keyframe in _handheld_camera_keyframes(request, camera, frame_end)
@@ -448,6 +457,10 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         "camera": camera,
         "location_structure": request.location_structure.model_dump(mode="json"),
     }
+    # Keep legacy plans byte-identical when camera_motion is unset. Explicit choices
+    # are plan inputs even when 'locked' produces the same static camera as a CCTV profile.
+    if request.camera_motion is not None:
+        plan["camera_motion"] = request.camera_motion
     location_overrides: dict[str, object] = {}
     for material_name, texture_set in sorted(request.location_material_overrides.items()):
         textures = texture_set.model_dump(mode="json")
@@ -572,6 +585,15 @@ def _resolved_camera_position(
     )
 
 
+def _resolved_camera_target(request: RenderRequest) -> Vec3:
+    target = request.camera_profile.camera_target
+    if target is not None:
+        if any(not math.isfinite(v) for v in target):
+            raise ValueError("camera_target must contain only finite coordinates")
+        return tuple(target)  # type: ignore[return-value]
+    return request.scene.camera_target
+
+
 def validate_camera_placement(request: RenderRequest) -> None:
     """Check analytic envelopes for placed assets at every camera pose.
 
@@ -580,8 +602,12 @@ def validate_camera_placement(request: RenderRequest) -> None:
     """
     camera = _rebuild_camera_fields(request.camera_profile)
     position = _resolved_camera_position(request, camera)
-    poses = [(position, request.scene.camera_target)]
-    if request.camera_profile.camera_mode == "non_cctv":
+    target = _resolved_camera_target(request)
+    poses = [(position, target)]
+    if (
+        request.camera_profile.camera_mode == "non_cctv"
+        and request.camera_motion != "locked"
+    ):
         frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
         poses.extend(
             (keyframe.location, keyframe.target)
@@ -968,7 +994,7 @@ def _handheld_camera_keyframes(
 ) -> tuple[CameraKeyframeSpec, ...]:
     """Create seeded, low-amplitude standing sway for the handheld profile."""
     base_position = _resolved_camera_position(request, camera)
-    base_target = request.scene.camera_target
+    base_target = _resolved_camera_target(request)
     base_forward, base_right, base_up = _camera_basis(base_position, base_target)
     target_distance = math.dist(base_position, base_target)
     interval_low, interval_high = _HANDHELD_KEYFRAME_INTERVAL_SECONDS
@@ -1059,6 +1085,8 @@ def _scene_payload(request: RenderRequest, camera: dict[str, object]) -> dict[st
     """Serialize the scene while preserving the pre-animation static payload shape."""
     scene = request.scene
     payload = scene.model_dump(mode="json")
+    resolved_target = _resolved_camera_target(request)
+    payload["camera_target"] = list(resolved_target)
     if scene.camera_keyframes:
         frames = payload["camera_keyframes"]
         if not any(item["frame"] == 1 for item in frames):
@@ -1067,7 +1095,7 @@ def _scene_payload(request: RenderRequest, camera: dict[str, object]) -> dict[st
                 {
                     "frame": 1,
                     "location": list(_resolved_camera_position(request, camera)),
-                    "target": list(scene.camera_target),
+                    "target": list(resolved_target),
                 },
             )
     else:
@@ -1308,7 +1336,7 @@ def _validate_figure_geometry(
 ) -> None:
     lens_mm = float(camera["field_of_view_mm"])
     camera_position = _resolved_camera_position(request, camera)
-    camera_target = request.scene.camera_target
+    camera_target = _resolved_camera_target(request)
     basis = _camera_basis(camera_position, camera_target)
     for index, base in enumerate(positions):
         label = f"subject position {index}"
@@ -1572,9 +1600,9 @@ def _unit(vector: tuple[float, float, float]) -> Vec3:
 def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     result: dict[str, object] = {}
     for name, field in CameraProfile.model_fields.items():
-        # Mode changes the motion model, not the static Blender camera settings.
-        # Keep it out of the worker payload so existing locked-off plan hashes stay stable.
-        if name == "camera_mode":
+        # camera_mode changes the motion model and camera_target flows via scene.camera_target;
+        # keep both out of plan["camera"] so unchanged locked-off plan hashes stay stable.
+        if name in {"camera_mode", "camera_target"}:
             continue
         if (
             field.json_schema_extra
@@ -1611,4 +1639,6 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     position = result["camera_position"]
     if position is not None and any(not math.isfinite(v) for v in position):
         raise ValueError("camera_position must contain only finite coordinates")
+    if profile.camera_target is not None and any(not math.isfinite(v) for v in profile.camera_target):
+        raise ValueError("camera_target must contain only finite coordinates")
     return result

@@ -139,8 +139,8 @@ class ErrorPolicy:
 _POLICIES: dict[JobErrorKind, ErrorPolicy] = {
     JobErrorKind.OUT_OF_MEMORY: ErrorPolicy(
         RetryPolicy(max_attempts=2, base_delay_s=5.0, multiplier=2.0, max_delay_s=30.0),
-        "Close other GPU/RAM consumers (check the browser) or retry with the lower-memory "
-        "option, then re-run the stage.",
+        "Free GPU/RAM (close other heavy consumers such as browsers or idle tools), "
+        "retry later once memory is free, or adjust this stage's admission reservations in settings.",
     ),
     JobErrorKind.MISSING_MODEL_ARTIFACT: ErrorPolicy(
         None,

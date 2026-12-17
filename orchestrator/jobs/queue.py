@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Protocol, TypeVar
 
 from orchestrator.domain.entities import Job
-from orchestrator.jobs.journal import append_job
+from orchestrator.jobs.journal import append_job, stamp_job_state
 from orchestrator.jobs.lease import GpuLease, NvmlProbe, current_process_identity
 from orchestrator.platform.containment import ATOMIC_WRITE_DIRECTORY, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
@@ -417,6 +417,8 @@ class JobQueue:
         startup_started = self.clock()
         last_change = startup_started
         startup_complete = False
+        last_persisted_progress = float(job.progress)
+        last_persisted_at = time.monotonic()
         thread.start()
         last_heartbeat = time.monotonic()
         configured_floor = self.settings.resources.throughput_floor_per_second
@@ -463,6 +465,19 @@ class JobQueue:
                 except RuntimeError:
                     pass
                 last_heartbeat = time.monotonic()
+            current_progress = float(job.progress)
+            now_monotonic = time.monotonic()
+            if (
+                current_progress > last_persisted_progress
+                and (
+                    current_progress - last_persisted_progress >= 0.05
+                    or current_progress >= 1.0
+                    or now_monotonic - last_persisted_at >= 2.0
+                )
+            ):
+                self._persist(job)
+                last_persisted_progress = current_progress
+                last_persisted_at = now_monotonic
         if errors:
             error = errors[0]
             if isinstance(error, JobError):
@@ -545,6 +560,7 @@ class JobQueue:
         if job.owner_pid is None and job.owner_create_time is None:
             job.owner_pid, job.owner_create_time = self.owner_pid, self.owner_create_time
         job.state = state
+        stamp_job_state(job, state)
         job.error_kind = error.kind.value if error else None
         if error is None:
             job.error_message = None

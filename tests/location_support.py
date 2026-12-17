@@ -209,7 +209,7 @@ def inject_composed_scene(monkeypatch: object, scene: SceneSpec) -> None:
     """
     monkeypatch.setattr(  # type: ignore[attr-defined]
         "orchestrator.service.compose.compose_scene_for_location",
-        lambda _location, *, bounds: scene,
+        lambda _location, *, bounds, camera_target=None: scene,
     )
 
 

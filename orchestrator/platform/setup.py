@@ -48,6 +48,7 @@ from orchestrator.adapters.comfyui.profiles import (
 from orchestrator.adapters.tts.core import INDEXTTS2_COMMIT, INDEXTTS2_WEIGHT_PINS
 from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
 from orchestrator.platform import doctor
+from orchestrator.jobs.process_lifetime import job_session_lifetime_status
 from orchestrator.platform.containment import (
     ATOMIC_WRITE_DIRECTORY,
     ContainmentError,
@@ -804,9 +805,10 @@ class StageStatus:
     settings_paths: tuple[str, ...]
     next_step: str
     source: tuple[str, ...] = ()
+    render_device: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "stage": self.stage,
             "label": self.label,
             "optional": self.optional,
@@ -818,6 +820,9 @@ class StageStatus:
             "next_step": self.next_step,
             "source": list(self.source),
         }
+        if self.render_device is not None:
+            payload["render_device"] = self.render_device
+        return payload
 
 
 @dataclass(frozen=True)
@@ -951,22 +956,165 @@ def _detect_blender(ctx: SetupContext) -> StageCandidate | None:
         check = doctor.check_blender_binary(candidate, run_probe=ctx.run_probes)
         if check["status"] == "ok":
             resolved = Path(check["path"])
-            return StageCandidate(value=resolved, summary=str(resolved))
+            configured_blender = doctor.resolve_executable(ctx.settings.binaries.blender_exe)
+            is_configured_executable = (
+                configured_blender is not None and configured_blender == resolved
+            )
+            configured_selector = (
+                ctx.settings.binaries.blender_vulkan_device
+                if is_configured_executable else None
+            )
+            probe: dict[str, Any] | None = None
+            if ctx.run_probes:
+                probe = doctor.probe_blender_vulkan_adapters(resolved)
+            if configured_selector is not None:
+                adapters = (probe.get("adapters") or []) if probe is not None else []
+                selector_found = any(
+                    isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == configured_selector
+                    for adapter in adapters
+                )
+                if probe is None or probe.get("status") != "ok" or not selector_found:
+                    # A configured selector must be verified against the same
+                    # executable before accept-found can bypass validation.
+                    continue
+                selected_id = configured_selector
+                selected = next(
+                    adapter for adapter in adapters
+                    if isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == selected_id
+                )
+                selected_name = str(selected.get("name") or selected_id)
+                summary = f"{resolved} (configured Vulkan GPU: {selected_name} [{selected_id}])"
+            else:
+                selected_id = None
+                selected_name = None
+                if probe is not None and probe.get("status") == "ok":
+                    adapters = probe.get("adapters") or []
+                    probe_selected_id = probe.get("selected_device_id")
+                    if (
+                        isinstance(probe_selected_id, str)
+                        and any(
+                            isinstance(adapter, Mapping)
+                            and adapter.get("device_id") == probe_selected_id
+                            for adapter in adapters
+                        )
+                    ):
+                        selected_id = probe_selected_id
+                        selected_name = str(probe.get("selected_name") or selected_id)
+                summary = (
+                    f"{resolved} (Vulkan GPU: {selected_name} [{selected_id}])"
+                    if selected_id is not None
+                    else f"{resolved} (Vulkan device unverified; selector will be unset)"
+                )
+            # Always carry the selector field, including None, so accepting a
+            # different Blender executable cannot retain an old device selector.
+            return StageCandidate(
+                value={
+                    "blender_exe": resolved,
+                    "blender_vulkan_device": selected_id,
+                },
+                summary=summary,
+            )
     return None
 
 
 def _validate_blender(ctx: SetupContext, raw: Any) -> StageValidation:
-    path = Path(str(raw)).expanduser()
+    explicit_vulkan: str | None = None
+    if isinstance(raw, Mapping):
+        path = Path(str(raw.get("blender_exe", ""))).expanduser()
+        raw_vulkan = raw.get("blender_vulkan_device")
+        if raw_vulkan is not None:
+            explicit_vulkan = str(raw_vulkan)
+    else:
+        path = Path(str(raw)).expanduser()
     check = doctor.check_blender_binary(path, run_probe=ctx.run_probes)
-    if check["status"] == "ok":
-        return StageValidation(ok=True, message=check["message"], normalized=Path(check["path"]))
-    return StageValidation(ok=False, message=check["message"])
+    if check["status"] != "ok":
+        return StageValidation(ok=False, message=check["message"])
+    resolved = Path(check["path"])
+    if explicit_vulkan is None:
+        configured_blender = doctor.resolve_executable(ctx.settings.binaries.blender_exe)
+        if (
+            configured_blender is not None
+            and configured_blender == resolved
+            and ctx.settings.binaries.blender_vulkan_device is not None
+        ):
+            explicit_vulkan = ctx.settings.binaries.blender_vulkan_device
+    selected_id = explicit_vulkan
+    device_note = ""
+    if ctx.run_probes:
+        probe = doctor.probe_blender_vulkan_adapters(resolved)
+        adapters = probe.get("adapters") or []
+        if explicit_vulkan is not None:
+            if probe.get("status") != "ok" or not adapters:
+                return StageValidation(
+                    ok=False,
+                    message=(
+                        f"Configured Vulkan device {explicit_vulkan!r} could not be verified; "
+                        f"probe status={probe.get('status')!r}: {probe.get('message', 'no adapter list')}"
+                    ),
+                )
+            matched = next(
+                (item for item in adapters if item.get("device_id") == explicit_vulkan),
+                None,
+            )
+            if matched is None:
+                return StageValidation(
+                    ok=False,
+                    message=(
+                        f"Configured Vulkan device {explicit_vulkan!r} was not found among "
+                        f"detected Blender Vulkan adapters."
+                    ),
+                )
+            device_note = (
+                f" Selected Vulkan device {explicit_vulkan} ({matched['name']})."
+                if matched is not None
+                else f" Selected Vulkan device {explicit_vulkan}."
+            )
+        elif isinstance(probe.get("selected_device_id"), str):
+            probe_selected_id = probe["selected_device_id"]
+            selected = next(
+                (
+                    adapter for adapter in adapters
+                    if isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == probe_selected_id
+                ),
+                None,
+            ) if probe.get("status") == "ok" else None
+            if selected is not None:
+                selected_id = probe_selected_id
+                selected_name = probe.get("selected_name") or selected_id
+                device_note = f" Selected Vulkan GPU {selected_name} ({selected_id})."
+    elif explicit_vulkan is not None:
+        return StageValidation(
+            ok=False,
+            message=(
+                f"Configured Vulkan device {explicit_vulkan!r} cannot be selected without "
+                "a successful Blender Vulkan probe."
+            ),
+        )
+    normalized: Any = {
+        "blender_exe": resolved,
+        "blender_vulkan_device": selected_id,
+    }
+    return StageValidation(
+        ok=True,
+        message=f"{check['message']}{device_note}",
+        normalized=normalized,
+    )
 
 
 def _apply_blender(settings: Settings, value: Any) -> Settings:
-    path = Path(value)
+    if isinstance(value, Mapping):
+        path = Path(value["blender_exe"])
+        updates: dict[str, Any] = {"blender_exe": path}
+        if "blender_vulkan_device" in value:
+            updates["blender_vulkan_device"] = value["blender_vulkan_device"]
+    else:
+        path = Path(value)
+        updates = {"blender_exe": path}
     updated = settings.model_copy(
-        update={"binaries": settings.binaries.model_copy(update={"blender_exe": path})}
+        update={"binaries": settings.binaries.model_copy(update=updates)}
     )
     return _with_skipped(updated, "blender", skipped=False)
 
@@ -991,7 +1139,38 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "missing", f"Blender executable not found at {configured}.",
             next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
         )
-    return _stage_status(spec, "ready", f"Blender executable found at {resolved}.", next_step="None.")
+    render_device = doctor.check_blender_render_device(settings, run_probe=ctx.run_probes)
+    reason = f"Blender executable found at {resolved}. {render_device['message']}"
+    if render_device["status"] == "blocked":
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="misconfigured",
+            reason=reason,
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step=(
+                "Run `shotwright setup --stage blender` or set "
+                "binaries.blender_vulkan_device to the discrete GPU selector."
+            ),
+            source=spec.sources,
+            render_device=render_device,
+        )
+    return StageStatus(
+        stage=spec.stage_id,
+        label=spec.label,
+        optional=spec.optional,
+        installable=spec.installable,
+        status="ready",
+        reason=reason,
+        settings_path=spec.settings_paths[0],
+        settings_paths=spec.settings_paths,
+        next_step="None.",
+        source=spec.sources,
+        render_device=render_device,
+    )
 
 
 def _location_sandbox_readiness(settings: Settings) -> tuple[bool, str, str]:
@@ -2837,7 +3016,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         label="Blender 5.2.0 LTS",
         optional=False,
         has_enabled_flag=False,
-        settings_paths=("binaries.blender_exe",),
+        settings_paths=("binaries.blender_exe", "binaries.blender_vulkan_device"),
         sources=("https://www.blender.org/download/lts/5.2/",),
         prompt_hint="Path to blender.exe (Blender 5.2.0)",
         detect_fn=_detect_blender,
@@ -3122,6 +3301,7 @@ def get_setup_status(
         "project_root_exists": settings.project_root.is_dir(),
         "token_configured": token_configured,
         "stages": stages,
+        **job_session_lifetime_status(),
     }
 
 

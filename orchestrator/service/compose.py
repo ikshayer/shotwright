@@ -85,7 +85,19 @@ def compose_render_request(
     _validate_location_material_overrides(location, structure_report, structure_run)
     bounds = _overall_bounds(structure_report, location_id=location.location_id)
     camera_profile = camera_profile_for_render(store, shot)
-    location_scene = compose_scene_for_location(location, bounds=bounds)
+    if shot.camera_motion == "handheld" and camera_profile.camera_mode == "cctv":
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} requests camera_motion='handheld', but CameraProfile "
+            f"{camera_profile.camera_id!r} is a fixed-mount cctv profile; choose "
+            "camera_motion='locked' or a non_cctv CameraProfile.",
+            shot_id=shot.shot_id,
+        )
+    location_scene = compose_scene_for_location(
+        location,
+        bounds=bounds,
+        camera_target=camera_profile.camera_target,
+    )
     if camera_profile.camera_position is None and location_scene.camera_location is None:
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
@@ -155,6 +167,7 @@ def compose_render_request(
         degrade_seed=shot.degrade_seed,
         motion_seed=shot.motion_seed,
         motion_model_semver=shot.motion_model_semver,
+        camera_motion=shot.camera_motion,
         duration_sec=shot.duration_sec,
         camera_profile=camera_profile,
         scene=scene,
@@ -192,9 +205,12 @@ def _matches_location_scene(scene: SceneSpec, location_scene: SceneSpec) -> bool
 
 
 def compose_scene_for_location(
-    location: Location, *, bounds: tuple[tuple[float, float, float], tuple[float, float, float]],
+    location: Location,
+    *,
+    bounds: tuple[tuple[float, float, float], tuple[float, float, float]],
+    camera_target: tuple[float, float, float] | None = None,
 ) -> SceneSpec:
-    """Compose placed props and target center from built bounds without inventing a camera position."""
+    """Compose placed props and camera target from profile override or built bounds."""
     objects: list[ObjectSpec] = []
     names: set[str] = set()
     for index, placement in enumerate(location.placements, start=1):
@@ -222,7 +238,7 @@ def compose_scene_for_location(
         objects=tuple(objects),
         lights=(),
         camera_location=None,
-        camera_target=center,
+        camera_target=camera_target if camera_target is not None else center,
         environment=location.environment,
     )
 
@@ -1066,14 +1082,14 @@ def compose_degrade_request(
     )
     overlay = profile.identity.overlay
     if overlay is not None and not overlay.font_relative:
-        raise ValueError(
+        raise ProfileValidationError(
             f"PostProfile {profile.identity.name!r} cannot be composed; missing persisted field: "
-            "overlay.font_relative. No profile migration is registered. "
-            "To repair it, set overlay.font_relative to \"assets/fonts/overlay.ttf\" in "
-            f"post_profiles/{profile.identity.name}.json, then place a font you are "
-            "licensed to use at assets/fonts/overlay.ttf. Alternatively, run "
-            "install_default_overlay_font to install the bundled default or set "
-            "font_relative to another licensed project-local font."
+            "overlay.font_relative. No profile migration is registered, and create_project "
+            "already installs the default font at \"assets/fonts/overlay.ttf\". "
+            "Create a new PostProfile via create_post_profile with overlay.font_relative set to "
+            "\"assets/fonts/overlay.ttf\" (or run install_default_overlay_font if missing), or set "
+            "overlay.font_relative in post_profiles/"
+            f"{profile.identity.name}.json to a licensed project-local font."
         )
     if has_in_recording_overlays(derived):
         font_relative = overlay.font_relative if overlay is not None else None

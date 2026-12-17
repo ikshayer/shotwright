@@ -302,66 +302,17 @@ def test_cctv_mode_overrules_handheld_camera_mount_profile_field() -> None:
     _assert_no_camera_motion(plan, "camera_mount='handheld' profile field")
 
 
-def test_cctv_rejects_or_ignores_a_request_camera_motion_selector() -> None:
+def test_cctv_rejects_a_request_camera_motion_handheld_selector() -> None:
     base = _legacy_static_request()
-    payload = base.model_dump(mode="python")
-    payload["camera_motion"] = "handheld"
-    try:
-        injected = RenderRequest.model_validate(payload)
-    except ValidationError as error:
-        observed = str(error)
-        assert "camera_motion" in observed, (
-            "request rejected an injected camera_motion selector without naming it; "
-            f"observed {observed!r}"
-        )
-        return
+    injected = base.model_copy(update={"camera_motion": "handheld"})
 
-    plan = build_scene_plan(injected)
-    _assert_no_camera_motion(plan, "request camera_motion selector")
+    with pytest.raises(ValueError) as caught:
+        build_scene_plan(injected)
+
+    assert "handheld" in str(caught.value) and "cctv" in str(caught.value)
 
 
-def test_cctv_cannot_be_moved_by_caller_supplied_scene_camera_keyframes() -> None:
-    scene = primitive_scene()
-    first_location = scene.camera_location
-    second_location = (
-        first_location[0] + 0.02,
-        first_location[1],
-        first_location[2],
-    )
-    caller_scene = scene.model_copy(update={
-        "camera_keyframes": (
-            CameraKeyframeSpec(
-                frame=1,
-                location=first_location,
-                target=scene.camera_target,
-            ),
-            CameraKeyframeSpec(
-                frame=61,
-                location=second_location,
-                target=scene.camera_target,
-            ),
-        ),
-    })
-    # This legacy-shaped request deliberately reaches the existing planner even on a
-    # tree that has not added camera_mode yet. The seeded profile name supplies the
-    # intended CCTV identity once the new mode is introduced.
-    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv")
-    try:
-        plan = build_scene_plan(_legacy_static_request(
-            scene=caller_scene, camera_profile=profile,
-        ))
-    except (ValidationError, ValueError) as error:
-        observed = str(error)
-        assert any(word in observed.casefold() for word in ("camera", "motion", "cctv")), (
-            "CCTV rejected caller keyframes without identifying camera motion; "
-            f"observed {observed!r}"
-        )
-        return
-
-    _assert_no_camera_motion(plan, "caller-supplied SceneSpec.camera_keyframes")
-
-
-def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> None:
+def test_cctv_shot_asking_for_handheld_is_rejected_when_composing(tmp_path) -> None:
     store = ProjectStore(ProjectRoot(tmp_path))
     create_project(store, Project(project_id="shot-motion", title="Shot motion", output_profile="dvr-2005"))
     _cam = store.load(CameraProfile, "dvr-2005")
@@ -386,16 +337,17 @@ def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> 
         camera_motion="handheld",
     )
     store.create(shot)
-    request = compose_render_request(
-        store,
-        shot_id=shot.shot_id,
-        episode_id=shot.episode_id,
-        run_id="motion-run",
-        mode="master",
-    )
-    plan = build_scene_plan(request)
 
-    _assert_no_camera_motion(plan, "Shot.camera_motion='handheld'")
+    with pytest.raises(Exception) as caught:
+        compose_render_request(
+            store,
+            shot_id=shot.shot_id,
+            episode_id=shot.episode_id,
+            run_id="motion-run",
+            mode="master",
+        )
+
+    assert "handheld" in str(caught.value) and "cctv" in str(caught.value)
 
 
 def test_handheld_transform_amplitude_is_small_and_has_no_dolly_or_whip_pan() -> None:

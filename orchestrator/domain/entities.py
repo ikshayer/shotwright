@@ -62,6 +62,7 @@ from .base import (
 # attribute when adding one rather than redefining camera_mode.
 CameraMode = Literal["cctv", "non_cctv"]
 CAMERA_MOTION_MODEL_SEMVER = "0.1.0"
+SUPPORTED_CAMERA_MOTIONS = ("locked", "handheld")
 CAMERA_PROFILE_SCHEMA_VERSION = 4
 
 
@@ -477,7 +478,14 @@ class Shot(VersionedEntity):
     # values still resolve from the latest profile for re-derivation.
     camera_profile_version: int | None = Field(None, ge=1)
     post_profile: str | None = None
-    camera_motion: str | None = None  # FR-30, profiles with camera_mode='non_cctv' only
+    camera_motion: Literal["locked", "handheld"] | None = Field(
+        None,
+        description=(
+            "Per-shot camera motion: 'locked' disables drift or 'handheld' enables it on "
+            "non_cctv CameraProfiles. 'handheld' is invalid for fixed-mount cctv profiles. "
+            "Null preserves the CameraProfile's existing default motion."
+        ),
+    )
     beat_id: str | None = None
     narrative_beat: str = ""
     duration_sec: float = Field(gt=0)
@@ -504,6 +512,19 @@ class Shot(VersionedEntity):
     creator_authored: set[str] = Field(default_factory=set)
     framing_panel_ref: str | None = None
     framing_status: FramingStatus = FramingStatus.NONE
+
+    @field_validator("camera_motion", mode="before")
+    @classmethod
+    def _validate_camera_motion(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in SUPPORTED_CAMERA_MOTIONS:
+            supported = ", ".join(repr(item) for item in SUPPORTED_CAMERA_MOTIONS)
+            raise ValueError(
+                f"unsupported camera_motion {value!r}; supported values are {supported} "
+                "(or null to follow CameraProfile.camera_mode)"
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -926,7 +947,18 @@ class CameraProfile(VersionedEntity):
     practical_light_color_k: int = rebuild_triggering(3200, gt=0)
     practical_light_intensity: float = rebuild_triggering(1.0, ge=0)
     monochrome_night: bool = rebuild_triggering(False)
-    camera_position: tuple[float, float, float] | None = rebuild_triggering(None)
+    camera_position: tuple[float, float, float] | None = rebuild_triggering(
+        None,
+        description="Camera position [x, y, z] in metres in the Location's coordinates.",
+    )
+    camera_target: tuple[float, float, float] | None = rebuild_triggering(
+        None,
+        description=(
+            "Optional camera aim target [x, y, z] in metres in the Location's coordinates "
+            "(rebuild-triggering like camera_position). When unset, aims at the centre of "
+            "the Location's built bounds."
+        ),
+    )
     camera_mount: str | None = rebuild_triggering(None)
     depth_of_field: float | None = rebuild_triggering(None)
 
@@ -1007,6 +1039,26 @@ class CameraProfile(VersionedEntity):
                 "replace them with typed head_switching, tracking_noise, vhs, signal, noise or ringing groups"
             )
         return value
+
+    @field_validator("camera_position", "camera_target")
+    @classmethod
+    def _finite_camera_coordinates(
+        cls, value: tuple[float, float, float] | None
+    ) -> tuple[float, float, float] | None:
+        if value is not None and any(not math.isfinite(coord) for coord in value):
+            raise ValueError("camera coordinates must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def _camera_target_not_equal_position(self) -> CameraProfile:
+        if (
+            self.camera_position is not None
+            and self.camera_target is not None
+            and math.dist(self.camera_position, self.camera_target) <= 1e-9
+        ):
+            raise ValueError("camera_target must not coincide with camera_position")
+        return self
+
 
 
 
@@ -1597,6 +1649,9 @@ class Job(Entity):
     episode_id: str | None = None
     run_id: str | None = None
     target_id: str | None = None
+    created_at: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
 
 
 class GenerationRun(Entity):

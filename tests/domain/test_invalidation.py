@@ -39,6 +39,7 @@ REBUILD_CHANGES = {
     "practical_light_intensity": 2.0,
     "monochrome_night": True,
     "camera_position": (1.0, 2.0, 3.0),
+    "camera_target": (0.0, 1.0, 1.2),
     "camera_mount": "ceiling-corner",
     "depth_of_field": 0.4,
 }

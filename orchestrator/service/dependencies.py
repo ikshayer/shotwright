@@ -67,6 +67,19 @@ class CameraProfileRequestError(PatchRequestError):
     """Invalid CameraProfile creation override or partial revision patch."""
 
 
+class DefaultOverlayFontConflict(ValueError):
+    """An existing overlay font or licence file does not match the pinned bundled copy."""
+
+    def __init__(self, relative: str, *, existing_sha256: str, expected_sha256: str) -> None:
+        self.relative = relative
+        self.existing_sha256 = existing_sha256
+        self.expected_sha256 = expected_sha256
+        super().__init__(
+            f"refusing to overwrite {relative}; existing SHA-256 {existing_sha256} differs from "
+            f"pinned SHA-256 {expected_sha256}"
+        )
+
+
 _CAMERA_PROFILE_SERVER_MANAGED_KEYS = frozenset({
     "camera_id",
     "version",
@@ -89,6 +102,14 @@ SHOT_SERVER_MANAGED_KEYS = frozenset({
     "schema_version",
     "status",
     "approval_review_id",
+})
+LOCATION_SERVER_MANAGED_KEYS = frozenset({
+    "location_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "owner_script_id",
+    "owner_episode_id",
 })
 
 
@@ -313,6 +334,21 @@ class ScriptRevisionResult(tuple):
     ):
         result = super().__new__(cls, tuple(shot_ids))
         result.script = script
+        return result
+
+
+class LocationRevisionResult(tuple):
+    """The invalidated Shot ids (a plain tuple) plus the revised Location."""
+
+    location: Location
+
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        location: Location,
+    ):
+        result = super().__new__(cls, tuple(shot_ids))
+        result.location = location
         return result
 
 
@@ -604,8 +640,11 @@ def _check_shot_overlay_fit(
     font_relative = base.identity.overlay.font_relative
     if not font_relative:
         return False, [
-            f"Shot {shot.shot_id!r}: overlay fit undecidable because the PostProfile "
-            "has no project font path"
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because PostProfile "
+            f"{base.identity.name!r} has no overlay.font_relative path. create_project already "
+            f"installs the default font at {DEFAULT_OVERLAY_FONT_RELATIVE!r} (or run "
+            "install_default_overlay_font), and an authored PostProfile must set "
+            f"overlay.font_relative (e.g. {DEFAULT_OVERLAY_FONT_RELATIVE!r}) at create_post_profile time."
         ]
     try:
         font_path = store._root.resolve(font_relative)
@@ -959,7 +998,9 @@ def _camera_profile_overlay_fit(
                 elif not font_relative:
                     notes.append(
                         f"CameraProfile {camera.camera_id!r}: on_playback overlay fit undecidable "
-                        "because the project default PostProfile has no font path"
+                        f"because the project default PostProfile {default_profile.name!r} has no "
+                        f"overlay.font_relative path (create_project installs the default font at "
+                        f"{DEFAULT_OVERLAY_FONT_RELATIVE!r}; set overlay.font_relative on a PostProfile)"
                     )
                 else:
                     try:
@@ -1502,6 +1543,42 @@ def revise_location(store: ProjectStore, revised: Location, *, expected_version:
         return _revise(store, revised, expected_version, store.episode_directories())
 
 
+def revise_location_fields(
+    store: ProjectStore,
+    location_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+) -> LocationRevisionResult:
+    """Merge partial field changes onto the head Location after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
+        _pending_error(store)
+        head, token = store.load_with_version(Location, location_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"locations/{location_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=LOCATION_SERVER_MANAGED_KEYS,
+            fixed_fields=head.next_version(),
+            entity_label="Location",
+        )
+        store.validate_revision(revised, expected_version=expected_version)
+        revised = store.validate_entity_payload(revised)
+        _validate_location_assets(store, revised)
+        invalidated = _revise(store, revised, expected_version, store.episode_directories())
+        return LocationRevisionResult(invalidated, revised)
+
+
 def _validate_location_assets(store: ProjectStore, location: Location) -> None:
     """Verify every registered file bound to this Location, including structure inputs."""
     from orchestrator.service.props import validate_surface_detail
@@ -1961,22 +2038,44 @@ def _default_overlay_font_payload() -> tuple[bytes, bytes]:
     return font_bytes, DEFAULT_OVERLAY_FONT_LICENSE_PATH.read_bytes()
 
 
-def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_bytes: bytes) -> dict[str, str]:
+def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_bytes: bytes) -> dict[str, Any]:
     root = store._root
     files = (
         (DEFAULT_OVERLAY_FONT_RELATIVE, font_bytes),
         (DEFAULT_OVERLAY_FONT_PROJECT_LICENSE, license_bytes),
     )
-    for relative, _data in files:
+    missing_files: list[tuple[str, bytes]] = []
+    for relative, data in files:
         path = root.resolve(relative)
+        expected_sha256 = hashlib.sha256(data).hexdigest()
         if path.exists():
-            existing = hashlib.sha256(root.read_bytes(relative)).hexdigest()
-            raise ValueError(
-                f"refusing to overwrite {relative}; existing SHA-256 is {existing}"
-            )
+            existing_bytes = root.read_bytes(relative)
+            existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha256 != expected_sha256 or existing_bytes != data:
+                raise DefaultOverlayFontConflict(
+                    relative,
+                    existing_sha256=existing_sha256,
+                    expected_sha256=expected_sha256,
+                )
+        else:
+            missing_files.append((relative, data))
+
+    if not missing_files:
+        return {
+            "font_relative": DEFAULT_OVERLAY_FONT_RELATIVE,
+            "font_sha256": DEFAULT_OVERLAY_FONT_SHA256,
+            "license_relative": DEFAULT_OVERLAY_FONT_PROJECT_LICENSE,
+            "already_installed": True,
+            "message": (
+                f"Default overlay font is already installed at {DEFAULT_OVERLAY_FONT_RELATIVE} "
+                "(matches pinned SHA-256). Set PostProfile.overlay.font_relative to this path."
+            ),
+        }
 
     root.make_dir("assets/fonts")
-    for relative, data in files:
+    for relative, data in missing_files:
+        expected_sha256 = hashlib.sha256(data).hexdigest()
+
         def write_exclusive(target: Path, payload: bytes = data) -> None:
             with target.open("xb") as stream:
                 stream.write(payload)
@@ -1984,10 +2083,14 @@ def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_
         try:
             root.write_with(relative, write_exclusive)
         except FileExistsError as exc:
-            existing = hashlib.sha256(root.read_bytes(relative)).hexdigest()
-            raise ValueError(
-                f"refusing to overwrite {relative}; existing SHA-256 is {existing}"
-            ) from exc
+            existing_bytes = root.read_bytes(relative)
+            existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha256 != expected_sha256 or existing_bytes != data:
+                raise DefaultOverlayFontConflict(
+                    relative,
+                    existing_sha256=existing_sha256,
+                    expected_sha256=expected_sha256,
+                ) from exc
 
     installed_font = root.read_bytes(DEFAULT_OVERLAY_FONT_RELATIVE)
     installed_license = root.read_bytes(DEFAULT_OVERLAY_FONT_PROJECT_LICENSE)
@@ -2003,11 +2106,16 @@ def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_
         "font_relative": DEFAULT_OVERLAY_FONT_RELATIVE,
         "font_sha256": digest,
         "license_relative": DEFAULT_OVERLAY_FONT_PROJECT_LICENSE,
+        "already_installed": False,
+        "message": (
+            f"Installed default overlay font at {DEFAULT_OVERLAY_FONT_RELATIVE}. "
+            "Set PostProfile.overlay.font_relative to this path."
+        ),
     }
 
 
-def install_default_overlay_font(store: ProjectStore) -> dict[str, str]:
-    """Install the pinned default font into an existing project without replacing files."""
+def install_default_overlay_font(store: ProjectStore) -> dict[str, Any]:
+    """Install the pinned default font into an existing project (idempotent when identical)."""
     font_bytes, license_bytes = _default_overlay_font_payload()
     with store.command():
         store.load(Project)

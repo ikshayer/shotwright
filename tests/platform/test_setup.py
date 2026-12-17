@@ -456,7 +456,7 @@ def test_stage_detection_finds_fake_path_install_dirs_and_legacy_runtimes(
             if pin.file_name == p.name
         ),
     )
-    assert setup_mod.STAGE_BY_ID["blender"].detect_fn(ctx_missing).value == tools["blender_exe"].resolve()
+    assert setup_mod.STAGE_BY_ID["blender"].detect_fn(ctx_missing).value["blender_exe"] == tools["blender_exe"].resolve()
     assert setup_mod.STAGE_BY_ID["ffmpeg"].detect_fn(ctx_missing).value == tools["ffmpeg_exe"].resolve()
     assert setup_mod.STAGE_BY_ID["comfyui"].detect_fn(ctx_missing).value["comfyui_root"] == tools["comfyui_root"].resolve()
     assert setup_mod.STAGE_BY_ID["minimax_h3"].detect_fn(ctx_missing) is None

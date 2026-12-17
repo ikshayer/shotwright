@@ -984,7 +984,7 @@ def _run_mcp_subprocess(
     )
 
 
-def test_mcp_autostart_starts_when_down_and_stops_owned_child_on_eof(
+def test_mcp_autostart_starts_when_down_and_the_server_outlives_the_adapter_handle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     port = _free_port()
@@ -1001,12 +1001,13 @@ def test_mcp_autostart_starts_when_down_and_stops_owned_child_on_eof(
     monkeypatch.setattr(
         mcp,
         "_launch_server_command",
-        lambda _path: [sys.executable, str(server_script), str(port), "--exit-on-stdin-eof"],
+        lambda _path: [sys.executable, str(server_script), str(port), "--idle-shutdown"],
     )
 
     owned = mcp._ensure_server_running(f"http://127.0.0.1:{port}", TOKEN, settings_path=cfg, startup_timeout=5.0)
     assert owned is not None
     assert owned.poll() is None
+    assert owned.stdin is None, "the server must not hang its lifetime on an adapter-owned stdin pipe"
     assert (cfg.parent / "shotwright-serve.log").is_file()
 
     try:
@@ -1015,14 +1016,19 @@ def test_mcp_autostart_starts_when_down_and_stops_owned_child_on_eof(
         health_body = json.loads(resp.body.decode("utf-8"))
         assert health_body["status"] == "ok"
         assert isinstance(health_body.get("instance_id"), str) and health_body["instance_id"]
+
+        # The adapter letting go of its handle must not stop the server (jobs outlive the session).
+        mcp._release_process(owned)
+        time.sleep(0.5)
+        assert owned.poll() is None
+        again = mcp.LoopbackTransport(f"http://127.0.0.1:{port}", TOKEN, timeout=2.0).request("GET", "/health")
+        assert again.status == 200
     finally:
-        mcp._stop_owned_server(owned)
-    assert owned.poll() == 0
-    assert shutdown_marker.is_file()
-    assert shutdown_marker.read_text(encoding="utf-8") == "graceful:stdin_eof"
+        mcp._force_kill_process_tree(owned)
+    assert not shutdown_marker.exists()
 
 
-def test_mcp_main_autostarts_proxies_stdio_and_stops_owned_child_on_eof(
+def test_mcp_main_autostarts_proxies_stdio_and_leaves_the_owned_server_running_on_eof(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import io
@@ -1038,18 +1044,19 @@ def test_mcp_main_autostarts_proxies_stdio_and_stops_owned_child_on_eof(
     monkeypatch.setattr(
         mcp,
         "_launch_server_command",
-        lambda _path: [sys.executable, str(server_script), str(port), "--exit-on-stdin-eof"],
+        lambda _path: [sys.executable, str(server_script), str(port), "--idle-shutdown"],
     )
 
     started: list[subprocess.Popen[bytes]] = []
-    real_stop = mcp._stop_owned_server
+    real_ensure = mcp._ensure_server_running
 
-    def spy_stop(proc: subprocess.Popen[bytes] | None) -> None:
+    def spy_ensure(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes] | None:
+        proc = real_ensure(*args, **kwargs)
         if proc is not None:
             started.append(proc)
-        real_stop(proc)
+        return proc
 
-    monkeypatch.setattr(mcp, "_stop_owned_server", spy_stop)
+    monkeypatch.setattr(mcp, "_ensure_server_running", spy_ensure)
 
     class _BufStream:
         def __init__(self, data: bytes) -> None:
@@ -1072,7 +1079,10 @@ def test_mcp_main_autostarts_proxies_stdio_and_stops_owned_child_on_eof(
         "pipeline_health", "read_reference",
     ]
     assert len(started) == 1
-    assert started[0].poll() is not None
+    try:
+        assert started[0].poll() is None, "the MCP session ending must not stop the server"
+    finally:
+        mcp._force_kill_process_tree(started[0])
 
 
 def test_mcp_autostart_connects_without_owning_when_already_up(
@@ -1420,7 +1430,7 @@ def test_mcp_autostart_consoleless_two_process_shutdown_graceful_and_forced(
             "from pathlib import Path\n"
             "import orchestrator.api.mcp as mcp\n"
             f"mcp._CHILD_STOP_TIMEOUT_SECONDS = {stop_timeout!r}\n"
-            f"mcp._launch_server_command = lambda _p: [sys.executable, {str(launcher_script)!r}, {str(port)!r}, '--exit-on-stdin-eof']\n"
+            f"mcp._launch_server_command = lambda _p: [sys.executable, {str(launcher_script)!r}, {str(port)!r}, '--idle-shutdown']\n"
             f"owned = mcp._ensure_server_running('http://127.0.0.1:{port}', {TOKEN!r}, settings_path=Path({str(cfg)!r}), startup_timeout=8.0)\n"
             "assert owned is not None\n"
             "t0 = time.monotonic()\n"
@@ -1456,11 +1466,6 @@ def test_mcp_autostart_consoleless_two_process_shutdown_graceful_and_forced(
         data = json.loads(result_file.read_text(encoding="utf-8"))
         data["shutdown_marker"] = shutdown_marker.read_text(encoding="utf-8") if shutdown_marker.is_file() else None
         return data
-
-    graceful = _run_consoleless_case(tmp_path / "graceful", ignore_eof=False, stop_timeout=5.0)
-    assert graceful["poll"] == 0
-    assert graceful["shutdown_marker"] == "graceful:stdin_eof"
-    assert graceful["elapsed"] < 3.0
 
     forced = _run_consoleless_case(tmp_path / "forced", ignore_eof=True, stop_timeout=0.3)
     assert forced["poll"] is not None

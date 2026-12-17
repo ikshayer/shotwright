@@ -18,6 +18,7 @@ from orchestrator.platform.errors import JobError, JobErrorKind
 
 TERMINATE_GRACE_SECONDS = 5.0
 ATTEMPT_DRAIN_SECONDS = 10.0
+_POPEN_PROCESS_TYPE = subprocess.Popen
 
 
 @dataclass
@@ -40,7 +41,7 @@ def kill_process_tree(
 ) -> bool:
     """Terminate and confirm a process tree, retaining captured descendants across retries."""
     descendants = known_descendants if known_descendants is not None else []
-    if process is not None and isinstance(process, subprocess.Popen) and process.poll() is None:
+    if process is not None and isinstance(process, _POPEN_PROCESS_TYPE) and process.poll() is None:
         # Only a real child is swept: an injected test double's pid names nothing of ours.
         try:
             discovered = psutil.Process(process.pid).children(recursive=True)

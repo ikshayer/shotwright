@@ -461,7 +461,14 @@ def test_serve_exit_on_stdin_eof_triggers_server_should_exit_without_sockets(
     fake_uvicorn_server = types.ModuleType("uvicorn.server")
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     monkeypatch.setitem(sys.modules, "uvicorn.server", fake_uvicorn_server)
-    monkeypatch.setattr(app_mod, "create_app", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        app_mod, "create_app",
+        lambda *a, **kw: types.SimpleNamespace(
+            state=types.SimpleNamespace(
+                activity=app_mod._ServerActivity(), runner=types.SimpleNamespace(),
+            ),
+        ),
+    )
 
     class _StdinBuf:
         def __init__(self) -> None:

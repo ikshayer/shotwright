@@ -11,6 +11,7 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,32 @@ _BINARY_TIMEOUT_SECONDS = 8.0
 _BLENDER_TIMEOUT_SECONDS = 90.0
 
 
-def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
+def _summarize_check_pins(check: dict[str, Any], *, include_pins: bool) -> dict[str, Any]:
+    """Summarize per-file ``pins`` entries unless ``include_pins`` is True."""
+    raw_pins = check.get("pins")
+    if not isinstance(raw_pins, dict):
+        return check
+    ok_count = sum(
+        1
+        for row in raw_pins.values()
+        if isinstance(row, dict) and bool(row.get("present")) and bool(row.get("size_matches", True))
+    )
+    total = len(raw_pins)
+    summary = {"count": total, "ok": ok_count, "failed": total - ok_count}
+    if include_pins:
+        return {**check, "pin_summary": summary}
+    compact = dict(check)
+    compact.pop("pins", None)
+    compact["pin_summary"] = summary
+    return compact
+
+
+def run_doctor(
+    settings: Settings,
+    *,
+    deep: bool = False,
+    include_pins: bool = False,
+) -> dict[str, Any]:
     """Report toolchain and host readiness without starting workers or writing files.
 
     Deep mode additionally launches Blender in factory-startup background mode to
@@ -46,6 +72,9 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     _safe_probe(checks, "binary_blender", lambda: checks.append(
         check_blender_binary(settings.binaries.blender_exe, run_probe=True)
+    ))
+    _safe_probe(checks, "blender_render_device", lambda: checks.append(
+        check_blender_render_device(settings, run_probe=True)
     ))
     _safe_probe(checks, "binary_ffmpeg", lambda: _check_binary(
         checks, "ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1"
@@ -91,7 +120,16 @@ def run_doctor(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
             "A warm-up render was not run. It needs a supervised GPU job and a contained output path.",
         ))
 
-    status = "blocked" if any(row["status"] == "blocked" for row in checks) else "ok"
+    if not include_pins:
+        checks = [_summarize_check_pins(row, include_pins=False) for row in checks]
+    else:
+        checks = [_summarize_check_pins(row, include_pins=True) for row in checks]
+    if any(row["status"] == "blocked" for row in checks):
+        status = "blocked"
+    elif any(row["status"] == "warning" for row in checks):
+        status = "warning"
+    else:
+        status = "ok"
     return {"status": status, "checks": checks}
 
 
@@ -275,7 +313,8 @@ def _check_comfyui(checks: list[dict[str, Any]], settings: Settings) -> None:
         checks.append(_check(
             "comfyui", "blocked",
             f"ComfyUI did not answer /system_stats on loopback at port "
-            f"{settings.binaries.comfyui_port}: {exc}. Start it through the orchestrator before dependent jobs.",
+            f"{settings.binaries.comfyui_port}: {exc}. Jobs start ComfyUI automatically when "
+            "needed; ensure nothing else occupies this port.",
             path=str(settings.binaries.comfyui_root), expected_version=COMFYUI_VERSION,
         ))
         return
@@ -311,7 +350,8 @@ def _check_comfyui(checks: list[dict[str, Any]], settings: Settings) -> None:
             "comfyui_launch_policy", "ok" if safe_nodes else "blocked",
             "ComfyUI reports custom nodes disabled."
             if safe_nodes else
-            "ComfyUI is running without --disable-all-custom-nodes. Restart it through the orchestrator.",
+            "ComfyUI is running without --disable-all-custom-nodes. Stop the unmanaged ComfyUI "
+            "process so Shotwright jobs can restart it automatically with isolated custom-node policy.",
             custom_nodes_disabled=safe_nodes,
         ))
     else:
@@ -388,12 +428,20 @@ def check_pinned_image_weights(settings: Settings) -> dict[str, Any]:
     pins = PROFILES[settings.image_models.default_profile].pins
     paths = [settings.image_models.weights_dir / pin.category / pin.file_name for pin in pins]
     missing = [str(path) for path in paths if not path.is_file()]
+    pin_map = {
+        f"{pin.category}/{pin.file_name}": {
+            "path": str(path),
+            "present": path.is_file(),
+            "size_matches": path.is_file(),
+        }
+        for pin, path in zip(pins, paths, strict=True)
+    }
     return _check(
         "pinned_model_weights", "blocked" if missing else "ok",
         f"Missing {len(missing)} file(s) for image profile {settings.image_models.default_profile}."
         if missing else
         f"All {len(pins)} expected weight files for {settings.image_models.default_profile} exist. Hashes were not rechecked.",
-        profile=settings.image_models.default_profile, missing=missing,
+        profile=settings.image_models.default_profile, missing=missing, pins=pin_map,
     )
 
 
@@ -786,6 +834,269 @@ def _python_runtime_versions(python_exe: Path) -> dict[str, str | None]:
             or versions.get("torch") is not None and not isinstance(versions["torch"], str)):
         raise ValueError("configured Python version probe returned an invalid result")
     return versions
+
+
+_VULKAN_DEVICE_LINE = re.compile(
+    r"^\s*(?P<index>\d+)\s+(?P<device_id>[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]+)\s+(?P<name>.+?)\s*$"
+)
+_SOFTWARE_RASTERIZER_TOKENS = (
+    "llvmpipe",
+    "lavapipe",
+    "swiftshader",
+    "microsoft basic render",
+    "software",
+)
+_INTEGRATED_GPU_TOKENS = (
+    "890m",
+    "880m",
+    "780m",
+    "760m",
+    "740m",
+    "680m",
+    "660m",
+    "610m",
+    "vega",
+    "apu",
+    "integrated",
+    "radeon(tm) graphics",
+    "uhd graphics",
+    "iris",
+    "hd graphics",
+)
+_DISCRETE_AMD_TOKENS = ("rx ", "radeon rx", "radeon pro", "pro w", "instinct", "vega frontier")
+
+
+def _classify_vulkan_adapter(vendor_hex: str, name: str) -> tuple[int, str]:
+    """Return ``(preference_rank, tier_label)``; lower rank is preferred."""
+    lowered = name.casefold()
+    vendor = vendor_hex.casefold()
+    if any(token in lowered for token in _SOFTWARE_RASTERIZER_TOKENS):
+        return (4, "software")
+    if any(token in lowered for token in _INTEGRATED_GPU_TOKENS):
+        return (3, "integrated")
+    if vendor == "10de" or any(token in lowered for token in ("nvidia", "geforce", "rtx", "quadro", "tesla")):
+        return (0, "discrete")
+    if vendor == "1002" and any(token in lowered for token in _DISCRETE_AMD_TOKENS):
+        return (1, "discrete")
+    if vendor == "8086" and "arc" in lowered:
+        return (1, "discrete")
+    if vendor == "8086":
+        return (3, "integrated")
+    if vendor == "1002":
+        return (2, "discrete")
+    return (2, "discrete")
+
+
+def parse_blender_vulkan_adapters(text: str) -> list[dict[str, Any]]:
+    """Parse ``blender --gpu-backend vulkan --gpu-device help`` adapter lines."""
+    adapters: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        match = _VULKAN_DEVICE_LINE.match(line)
+        if match is None:
+            continue
+        device_id = match.group("device_id")
+        vendor_hex = device_id.split("/", 1)[0].lower()
+        name = match.group("name").strip()
+        rank, tier = _classify_vulkan_adapter(vendor_hex, name)
+        adapters.append({
+            "index": int(match.group("index")),
+            "device_id": device_id,
+            "name": name,
+            "vendor_hex": vendor_hex,
+            "tier": tier,
+            "_rank": rank,
+        })
+    return adapters
+
+
+def select_preferred_vulkan_adapter(
+    adapters: Sequence[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Prefer a discrete NVIDIA/AMD GPU over integrated/software adapters."""
+    if not adapters:
+        return None
+    best = min(
+        adapters,
+        key=lambda item: (
+            item.get("_rank", _classify_vulkan_adapter(
+                str(item.get("vendor_hex", "")), str(item.get("name", ""))
+            )[0]),
+            int(item.get("index", 0)),
+        ),
+    )
+    return {key: value for key, value in best.items() if key != "_rank"}
+
+
+def probe_blender_vulkan_adapters(executable: Path) -> dict[str, Any]:
+    """Query Blender's Vulkan GPU adapters without starting a render."""
+    command = [
+        str(executable), "--background", "--factory-startup", "--disable-autoexec",
+        "--gpu-backend", "vulkan", "--gpu-device", "help",
+    ]
+    try:
+        return_code, output = _run_bounded(command, _BINARY_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "status": "blocked",
+            "adapters": [],
+            "selected_device_id": None,
+            "selected_name": None,
+            "selected_tier": None,
+            "message": f"Blender Vulkan adapter probe failed or timed out: {exc}",
+        }
+    text = output.decode("utf-8", errors="replace")
+    parsed = parse_blender_vulkan_adapters(text)
+    selected = select_preferred_vulkan_adapter(parsed)
+    adapters = [{k: v for k, v in item.items() if k != "_rank"} for item in parsed]
+    if return_code != 0:
+        tail = text[-600:].strip() or f"exit code {return_code}"
+        return {
+            "status": "blocked",
+            "adapters": adapters,
+            "selected_device_id": selected["device_id"] if selected else None,
+            "selected_name": selected["name"] if selected else None,
+            "selected_tier": selected["tier"] if selected else None,
+            "message": f"Blender Vulkan adapter probe returned exit code {return_code}: {tail}",
+        }
+    if not adapters:
+        return {
+            "status": "skipped",
+            "adapters": [],
+            "selected_device_id": None,
+            "selected_name": None,
+            "selected_tier": None,
+            "message": "Blender did not list any Vulkan GPU adapters.",
+        }
+    assert selected is not None
+    return {
+        "status": "ok",
+        "adapters": adapters,
+        "selected_device_id": selected["device_id"],
+        "selected_name": selected["name"],
+        "selected_tier": selected["tier"],
+        "message": (
+            f"Detected {len(adapters)} Vulkan adapter(s); preferred "
+            f"{selected['tier']} GPU {selected['name']!r} ({selected['device_id']})."
+        ),
+    }
+
+
+def check_blender_render_device(
+    settings: Settings, *, run_probe: bool = True
+) -> dict[str, Any]:
+    """Inspect Blender's Vulkan GPU configuration and available adapters."""
+    configured = settings.binaries.blender_vulkan_device
+    blender = resolve_executable(settings.binaries.blender_exe)
+    if blender is None:
+        return _check(
+            "blender_render_device",
+            "blocked",
+            "Blender executable is unavailable.",
+            configured_vulkan_device=configured,
+        )
+    if not run_probe:
+        return _check(
+            "blender_render_device",
+            "warning" if configured is not None else "skipped",
+            f"Configured binaries.blender_vulkan_device={configured!r} is unverified (not probed)."
+            if configured is not None
+            else "binaries.blender_vulkan_device is unset (not probed).",
+            configured_vulkan_device=configured,
+        )
+    probe = probe_blender_vulkan_adapters(blender)
+    adapters = probe["adapters"]
+    selected_id = probe["selected_device_id"]
+    selected_name = probe["selected_name"]
+    selected_tier = probe["selected_tier"]
+    if probe.get("status") != "ok" or not adapters:
+        if configured is not None:
+            return _check(
+                "blender_render_device",
+                "warning",
+                f"Configured binaries.blender_vulkan_device={configured!r} is unverified; "
+                f"{probe['message']}",
+                configured_vulkan_device=configured,
+                adapters=adapters,
+                selected_device_id=selected_id or configured,
+            )
+        return _check(
+            "blender_render_device",
+            "skipped" if probe["status"] == "skipped" else "blocked",
+            f"binaries.blender_vulkan_device is unset; {probe['message']}",
+            configured_vulkan_device=None,
+            adapters=adapters,
+            selected_device_id=None,
+        )
+    matched = (
+        next((item for item in adapters if item["device_id"] == configured), None)
+        if configured is not None
+        else None
+    )
+    if configured is not None and matched is None:
+        return _check(
+            "blender_render_device",
+            "blocked",
+            f"Configured binaries.blender_vulkan_device={configured!r} does not match any "
+            f"detected Vulkan adapter; preferred is {selected_name!r} ({selected_id}).",
+            configured_vulkan_device=configured,
+            adapters=adapters,
+            selected_device_id=selected_id,
+            selected_name=selected_name,
+            selected_tier=selected_tier,
+        )
+    if configured is None:
+        has_integrated = any(item["tier"] == "integrated" for item in adapters)
+        if has_integrated and selected_tier == "discrete":
+            return _check(
+                "blender_render_device",
+                "blocked",
+                f"binaries.blender_vulkan_device is unset on a multi-GPU host with an integrated "
+                f"adapter; Blender may select the integrated GPU instead of {selected_name!r} "
+                f"({selected_id}). Run `shotwright setup --stage blender` or set "
+                f"binaries.blender_vulkan_device={selected_id!r}.",
+                configured_vulkan_device=None,
+                adapters=adapters,
+                selected_device_id=selected_id,
+                selected_name=selected_name,
+                selected_tier=selected_tier,
+            )
+        return _check(
+            "blender_render_device",
+            "ok",
+            f"binaries.blender_vulkan_device is unset; detected {selected_name!r} ({selected_id}).",
+            configured_vulkan_device=None,
+            adapters=adapters,
+            selected_device_id=selected_id,
+            selected_name=selected_name,
+            selected_tier=selected_tier,
+        )
+    assert matched is not None
+    if matched["tier"] == "integrated" and selected_tier == "discrete" and selected_id != configured:
+        return _check(
+            "blender_render_device",
+            "blocked",
+            f"Configured binaries.blender_vulkan_device={configured!r} selects integrated "
+            f"{matched['name']!r} instead of discrete {selected_name!r} ({selected_id}).",
+            configured_vulkan_device=configured,
+            render_device=matched["name"],
+            render_device_tier=matched["tier"],
+            adapters=adapters,
+            selected_device_id=selected_id,
+            selected_name=selected_name,
+            selected_tier=selected_tier,
+        )
+    return _check(
+        "blender_render_device",
+        "ok",
+        f"Configured Vulkan device {configured!r}: {matched['name']} ({matched['tier']}).",
+        configured_vulkan_device=configured,
+        render_device=matched["name"],
+        render_device_tier=matched["tier"],
+        adapters=adapters,
+        selected_device_id=configured,
+        selected_name=matched["name"],
+        selected_tier=matched["tier"],
+    )
 
 
 def _check_blender_engine(executable: Path, settings: Settings) -> dict[str, Any]:

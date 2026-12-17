@@ -6,7 +6,8 @@ import json
 import logging
 import os
 from contextlib import contextmanager
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.domain.entities import Job
@@ -17,6 +18,50 @@ JOB_STATES = frozenset({"queued", "running", "completed", "failed", "cancelled"}
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 JOB_DIRECTORY = "state/jobs"
 _LOGGER = logging.getLogger(__name__)
+
+
+def utc_now_iso() -> str:
+    """Return an ISO 8601 UTC timestamp with a trailing ``Z``."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_utc_iso(value: Any) -> datetime | None:
+    """Parse an ISO 8601 timestamp string into an aware UTC datetime, or return None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def stamp_job_state(job: Job, state: str, *, now: str | None = None) -> None:
+    """Populate lifecycle timestamps on ``job`` when entering ``state``."""
+    stamp = now or utc_now_iso()
+    if job.created_at is None:
+        job.created_at = stamp
+    if state == "running" and job.started_at is None:
+        job.started_at = stamp
+    elif state in TERMINAL_STATES and job.finished_at is None:
+        job.finished_at = stamp
+
+
+def elapsed_seconds(
+    record: Mapping[str, Any], *, now: datetime | None = None
+) -> float:
+    """Return elapsed execution seconds for a job snapshot."""
+    started = parse_utc_iso(record.get("started_at"))
+    if started is None:
+        return 0.0
+    finished = parse_utc_iso(record.get("finished_at"))
+    end = finished if finished is not None else (now or datetime.now(timezone.utc))
+    return round(max(0.0, (end - started).total_seconds()), 3)
 
 
 class JobJournalError(ValueError):

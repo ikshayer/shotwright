@@ -281,13 +281,24 @@ class BlenderAdapter:
         return self._control
 
     def assemble_scene(
-        self, request: RenderRequest, job: Job, *, cancel: Callable[[], bool] | None = None,
+        self,
+        request: RenderRequest,
+        job: Job,
+        *,
+        cancel: Callable[[], bool] | None = None,
+        progress_callback: Callable[[float], None] | None = None,
     ) -> SceneAssemblyResult:
         """Build a shot scene from the verified static Location base and real geometry."""
         request = RenderRequest.model_validate(request.model_dump(mode="python"))
         Job.model_validate(job.model_dump(mode="python"))
         if job.shot_id != request.shot_id or job.run_id != request.run_id:
             raise ValueError("job shot_id/run_id must match the scene request")
+
+        def set_progress(progress: float) -> None:
+            job.progress = max(job.progress, progress)
+            if progress_callback is not None:
+                progress_callback(job.progress)
+
         if request.location_structure is None:
             raise JobError(
                 JobErrorKind.INVALID_MANIFEST,
@@ -383,6 +394,7 @@ class BlenderAdapter:
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
             hard_deadline = time.monotonic() + float(self.settings.budget.per_shot_wall_clock_seconds)
+            set_progress(0.1)
             while process.poll() is None:
                 if cancel and cancel():
                     self._control.stop_for(JobErrorKind.CANCELLED)
@@ -394,7 +406,7 @@ class BlenderAdapter:
                     self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
                     raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Blender build_scene deadline exceeded",
                                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                job.progress = min(0.9, job.progress + 0.001)
+                set_progress(min(0.85, job.progress + 0.02))
                 time.sleep(0.1)
             exit_code = process.wait()
             self._control.clear_process(process)
@@ -402,6 +414,7 @@ class BlenderAdapter:
             log_stream = None
             if exit_code != 0:
                 raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), exit_code, job)
+            set_progress(0.90)
             try:
                 metadata = json.loads(self.root.read_text(metadata_rel, encoding="utf-8"))
             except (OSError, ValueError) as exc:
@@ -1148,8 +1161,9 @@ class BlenderAdapter:
                             frames_directory, ext, frame_end,
                             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                         )
-                        observed_progress = min(1.0, produced / frame_end)
-                        job.progress = min(1.0, max(job.progress, observed_progress))
+                        if produced > 0:
+                            observed_progress = min(1.0, produced / frame_end)
+                            job.progress = max(job.progress, observed_progress)
                         memory = queue.nvml.device_memory()
                         peak = max(peak or memory.used_mb, memory.used_mb)
                         time.sleep(0.05)
@@ -1185,7 +1199,10 @@ class BlenderAdapter:
                 job.resource_metrics["elapsed_seconds"] = render_elapsed
                 if peak is not None:
                     job.resource_metrics["vram_peak_mb"] = peak
-                job.progress = 0.99 if request.mode == "master" else 1.0
+                # Verified frame completion is real progress. Keep it at 1.0 through
+                # master assembly so the throughput watchdog does not mistake CPU
+                # encoding/teardown for a stalled renderer; the hard deadline still applies.
+                job.progress = 1.0
                 run_settings: dict[str, str | int | float] = {
                     "engine": plan["engine"], "mode": plan["mode"], "plan_sha256": plan_digest,
                     "script_sha256": script_sha, "child_pid": child_pid,

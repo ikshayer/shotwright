@@ -30,6 +30,7 @@ from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
 from orchestrator.service.dependencies import (
     CameraProfileRequestError,
+    DefaultOverlayFontConflict,
     PatchRequestError,
     ShotProposalWriteFailure,
 )
@@ -126,6 +127,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     PropRequestError, PropSetupError,
     ProviderConfigurationError,
     CameraProfileRequestError,
+    DefaultOverlayFontConflict,
     PatchRequestError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
@@ -258,6 +260,15 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 500, error_body(
             "partial_write", str(exc), written=list(exc.written),
             not_written=list(exc.not_written), cause=str(exc.cause),
+        )
+    if isinstance(exc, DefaultOverlayFontConflict):
+        return 409, error_body(
+            "font_conflict",
+            str(exc),
+            field="overlay_font",
+            relative=exc.relative,
+            existing_sha256=exc.existing_sha256,
+            expected_sha256=exc.expected_sha256,
         )
     if isinstance(exc, PatchRequestError):
         return 422, error_body("validation_error", str(exc), field="payload")

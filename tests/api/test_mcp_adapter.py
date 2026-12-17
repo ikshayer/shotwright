@@ -421,7 +421,7 @@ def test_tools_from_manifest_rewrites_transitive_recursive_refs_without_mutating
         for node in _walk(schema)
     )
     assert tools[1]["description"].endswith(
-        " Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state."
+        " Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state."
     )
     assert "readOnlyHint" in tools[0]["annotations"] and tools[0]["annotations"]["readOnlyHint"] is True
     assert tools[1]["annotations"] == {"readOnlyHint": False}
@@ -872,7 +872,7 @@ def test_async_202_is_listed_and_survives_in_tool_result(
     listing = server.handle(_rpc("tools/list"))
     assert listing is not None
     tool = next(tool for tool in listing["result"]["tools"] if tool["name"] == "pipeline_submit_async")
-    assert "Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state." in tool[
+    assert "Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state." in tool[
         "description"
     ]
     response = server.handle(

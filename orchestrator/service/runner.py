@@ -47,11 +47,14 @@ from orchestrator.domain.state import (
 )
 from orchestrator.jobs.journal import (
     JOB_DIRECTORY,
+    TERMINAL_STATES,
     append_job,
     discover_job_ids,
     job_record_lock,
     read_job,
     read_job_records,
+    stamp_job_state,
+    utc_now_iso,
 )
 from orchestrator.jobs.lease import (
     ProcessLockBusy,
@@ -301,9 +304,26 @@ class _AdapterShim:
             payload = payload.get("request", payload)
         if self.kind is AdapterKind.SCENE:
             model = RenderRequest.model_validate(payload)
+
+            last_persisted_progress = float(job.progress)
+            last_persisted_at = time.monotonic()
+
+            def persist_scene_progress(progress: float) -> None:
+                nonlocal last_persisted_progress, last_persisted_at
+                now = time.monotonic()
+                if progress > last_persisted_progress and (
+                    progress - last_persisted_progress >= 0.05
+                    or progress >= 1.0
+                    or now - last_persisted_at >= 2.0
+                ):
+                    queue._persist(job)
+                    last_persisted_progress = progress
+                    last_persisted_at = now
+
             result = self.adapter.assemble_scene(
                 model, job,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
+                progress_callback=persist_scene_progress,
             )
             artifact = result.scene_path
         elif self.kind is AdapterKind.RENDER:
@@ -828,6 +848,7 @@ class JobRunner:
                     required_disk_gb=request.required_disk_gb,
                     shot_id=None, episode_id=None, target_id=request.record_id,
                     run_id=_job_run_id(request),
+                    created_at=utc_now_iso(),
                 )
             elif request.binding == "location":
                 try:
@@ -854,6 +875,7 @@ class JobRunner:
                     required_disk_gb=request.required_disk_gb,
                     shot_id=None, episode_id=episode_id, target_id=location.location_id,
                     run_id=_job_run_id(request),
+                    created_at=utc_now_iso(),
                 )
             elif request.kind in _AUDIO_REVIEW_KINDS:
                 payload = request.payload
@@ -865,6 +887,7 @@ class JobRunner:
                     required_disk_gb=request.required_disk_gb,
                     shot_id=None, episode_id=request.episode_id,
                     run_id=audio_review_id,
+                    created_at=utc_now_iso(),
                 )
             elif request.kind is AdapterKind.ASSEMBLE:
                 # AdapterRequest.record_id identifies the Episode and record_version binds
@@ -888,6 +911,7 @@ class JobRunner:
                     required_disk_gb=request.required_disk_gb,
                     shot_id=None, episode_id=episode_id,
                     run_id=_job_run_id(request),
+                    created_at=utc_now_iso(),
                 )
             else:
                 try:
@@ -923,6 +947,7 @@ class JobRunner:
                     required_disk_gb=request.required_disk_gb,
                     shot_id=request.record_id, episode_id=episode_id,
                     run_id=_job_run_id(request),
+                    created_at=utc_now_iso(),
                 )
             job.owner_pid = self.owner_pid
             job.owner_create_time = self.owner_create_time
@@ -944,6 +969,7 @@ class JobRunner:
                 with self._condition:
                     if self._closing or self._closed:
                         job.state = "cancelled"
+                        stamp_job_state(job, "cancelled")
                         job.error_kind = JobErrorKind.CANCELLED.value
                         self._cancelled.add(submission_key)
                         shutdown_cancelled = True
@@ -1072,6 +1098,7 @@ class JobRunner:
                                 or pending_request.kind not in _AUDIO_REVIEW_KINDS):
                             # Other queued jobs have not started work and owe no receipt.
                             job.state = "cancelled"
+                            stamp_job_state(job, "cancelled")
                             job.error_kind = JobErrorKind.CANCELLED.value
                             # Keep reconciliation and a second cancel from mistaking the
                             # job for lost work while its terminal snapshot is appended.
@@ -1146,6 +1173,48 @@ class JobRunner:
             while self._pending or self._active or self._submitting:
                 self._condition.wait()
 
+    def wait_for_job(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        timeout_sec: float = 60.0,
+    ) -> tuple[dict[str, Any], bool]:
+        """Wait up to ``timeout_sec`` for a job to reach a terminal state.
+
+        Returns ``(record_dict, timed_out)`` using condition notifications when the
+        job is tracked in-memory rather than busy-polling the store.
+        """
+        if not math.isfinite(timeout_sec) or timeout_sec < 0 or timeout_sec > 300.0:
+            raise ValueError("timeout_sec must be finite and in [0, 300]")
+        store = self.store_for(project_id)
+        key = (project_id, job_id)
+        deadline = time.monotonic() + float(timeout_sec)
+        while True:
+            record = read_job(store._root, job_id)
+            if record is not None and record.get("state") in TERMINAL_STATES:
+                return record, False
+            with self._condition:
+                tracked = (
+                    key in self._submitting
+                    or key in self._active
+                    or any(
+                        queued_project == project_id and queued_job.job_id == job_id
+                        for queued_project, _, queued_job in self._pending
+                    )
+                )
+                if record is None and not tracked:
+                    raise RecordNotFound(f"job {job_id!r} does not exist")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if record is None:
+                        raise RecordNotFound(f"job {job_id!r} does not exist")
+                    return record, True
+                if tracked:
+                    self._condition.wait(remaining)
+                    continue
+            time.sleep(min(0.5, max(0.05, remaining)))
+
     def wait(self, project_id: str, job_id: str) -> Job:
         """Wait for one submitted job and read its final project-local record."""
         key = (project_id, job_id)
@@ -1174,6 +1243,27 @@ class JobRunner:
                 self.adapters.close()
             finally:
                 self._adapters_closed = True
+
+    def has_active_or_pending_jobs(self) -> bool:
+        """Return whether any job is queued, submitting, or currently running."""
+        with self._condition:
+            return bool(self._pending or self._active or self._submitting)
+
+    def unfinished_job_snapshots(self) -> list[dict[str, str]]:
+        """Describe jobs currently queued, submitting, or running under this runner."""
+        with self._condition:
+            entries: dict[tuple[str, str], str] = {
+                (project_id, job.job_id): job.state
+                for project_id, _, job in self._pending
+            }
+            for key in self._submitting:
+                entries.setdefault(key, "submitting")
+            for key in self._active:
+                entries[key] = "running"
+            return [
+                {"project_id": project_id, "job_id": job_id, "state": state}
+                for (project_id, job_id), state in sorted(entries.items())
+            ]
 
     def shutdown(
         self,
@@ -1327,6 +1417,7 @@ class JobRunner:
                         self._persist_audio_review_terminal(store, request, job, error)
                         terminal_job = job.model_copy(deep=True)
                         terminal_job.state = "cancelled"
+                        stamp_job_state(terminal_job, "cancelled")
                         terminal_job.error_kind = error.kind.value
                         terminal_job.error_message = error.message
                         append_job(store._root, terminal_job)
@@ -1362,6 +1453,7 @@ class JobRunner:
             )
             terminal_job = job.model_copy(deep=True)
             terminal_job.state = "cancelled"
+            stamp_job_state(terminal_job, "cancelled")
             terminal_job.error_kind = error.kind.value
             terminal_job.error_message = error.message
             append_job(store._root, terminal_job)
@@ -2317,8 +2409,17 @@ def get_location_build_report(
     *,
     location_id: str,
     run_id: str,
+    detail: Literal["summary", "objects"] = "summary",
+    objects_offset: int = 0,
+    objects_limit: int = 50,
 ) -> dict[str, Any]:
     """Return a verified Location build report and its preview image envelope."""
+    if detail not in {"summary", "objects"}:
+        raise ValueError("detail must be 'summary' or 'objects'")
+    if objects_offset < 0:
+        raise ValueError("objects_offset must be non-negative")
+    if objects_limit < 1 or objects_limit > 200:
+        raise ValueError("objects_limit must be in [1, 200]")
     try:
         generation = store.load(GenerationRun, run_id)
     except RecordNotFound:
@@ -2333,11 +2434,11 @@ def get_location_build_report(
         state = job_record.get("state")
         if state in {"queued", "running"}:
             raise ResultNotFinished(
-                f"build {run_id} is still {state}; check report_jobs and try again when it has finished",
+                f"build {run_id} is still {state}; call wait_for_job and try again when it has finished",
                 job_id=job_record.get("job_id"),
                 run_id=run_id,
                 state=state,
-                remediation="Check report_jobs and try again when the build has finished.",
+                remediation="Call wait_for_job and try again when the build has finished.",
             )
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
@@ -2353,10 +2454,10 @@ def get_location_build_report(
     if not generation.output_hashes:
         if generation.status in {"pending", "running"}:
             raise ResultNotFinished(
-                f"build {run_id} is still {generation.status}; check report_jobs and try again when it has finished",
+                f"build {run_id} is still {generation.status}; call wait_for_job and try again when it has finished",
                 run_id=run_id,
                 state=generation.status,
-                remediation="Check report_jobs and try again when the build has finished.",
+                remediation="Call wait_for_job and try again when the build has finished.",
             )
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
@@ -2605,6 +2706,35 @@ def get_location_build_report(
             "data_base64": base64.b64encode(root.read_bytes(relative)).decode("ascii"),
         })
     report["images"] = images
+    raw_objects = report.get("objects") if isinstance(report.get("objects"), list) else []
+    raw_lights = report.get("lights") if isinstance(report.get("lights"), list) else []
+    raw_materials = report.get("materials") if isinstance(report.get("materials"), list) else []
+    report["counts"] = {
+        "objects": len(raw_objects),
+        "lights": len(raw_lights),
+        "materials": len(raw_materials),
+        "previews": len(preview_records),
+        "warnings": len(report.get("warnings") or []) if isinstance(report.get("warnings"), list) else 0,
+        "rejections": len(report.get("rejections") or []) if isinstance(report.get("rejections"), list) else 0,
+    }
+    report["detail"] = detail
+    if detail == "summary":
+        report.pop("objects", None)
+        report.pop("lights", None)
+        report.pop("materials", None)
+        if isinstance(report.get("log_text"), str) and len(report["log_text"]) > 8192:
+            report["log_text"] = report["log_text"][-8192:]
+            report["log_text_truncated"] = True
+    else:
+        page = raw_objects[objects_offset : objects_offset + objects_limit]
+        report["objects"] = page
+        report["objects_pagination"] = {
+            "offset": objects_offset,
+            "limit": objects_limit,
+            "total": len(raw_objects),
+            "returned": len(page),
+            "has_more": objects_offset + len(page) < len(raw_objects),
+        }
     return report
 
 
@@ -3224,6 +3354,7 @@ def _apply_job_failure(job: Job, error: JobError, settings: Settings) -> None:
     # two distinct precisely so an operator can tell "I stopped this" from "this broke",
     # and JobQueue's own terminal branch already makes the same distinction.
     job.state = "cancelled" if error.kind is JobErrorKind.CANCELLED else "failed"
+    stamp_job_state(job, job.state)
     job.error_kind = error.kind.value
     details = failure_diagnostics(
         error,

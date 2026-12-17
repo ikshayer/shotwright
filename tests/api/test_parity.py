@@ -85,7 +85,7 @@ CONTRACT_OPERATIONS = {
 
 # Sanctioned CLI-only commands (AUDIO_SOURCES_CONTRACT A1.11, SETUP_CONTRACT):
 # interactive OAuth login and local setup must never be HTTP routes or MCP tools.
-CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
+CLI_ONLY_COMMANDS = {"freesound-login", "setup", "stop"}
 
 
 def _cli() -> Any:

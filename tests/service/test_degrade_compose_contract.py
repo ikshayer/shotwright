@@ -266,11 +266,12 @@ def test_degrade_composition_rejects_a_profile_without_its_font(
         f"fontless profile error must name profile 'dvr-2005' and missing field "
         f"'font_relative', observed {message!r}"
     )
-    assert (
-        'No profile migration is registered. To repair it, set overlay.font_relative to '
-        '"assets/fonts/overlay.ttf" in post_profiles/dvr-2005.json, then place a font you '
-        'are licensed to use at assets/fonts/overlay.ttf.'
-    ) in message, f"fontless profile error omitted the explicit repair: {message!r}"
+    assert 'overlay.font_relative' in message and '"assets/fonts/overlay.ttf"' in message, (
+        f"fontless profile error omitted the explicit repair: {message!r}"
+    )
+    assert "create_project" in message, (
+        f"fontless profile error must say create_project already installs the font: {message!r}"
+    )
 
 
 def test_new_project_installs_and_composes_its_default_font(tmp_path: Path) -> None:

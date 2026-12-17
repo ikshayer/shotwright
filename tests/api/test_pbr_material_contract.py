@@ -36,7 +36,7 @@ def test_location_api_accepts_nested_material_overrides_and_rejects_stale_revisi
     assert persisted.material_overrides["WallPlaster"].maps["normal_gl"] == "wall-normal", (
         f"nested PBR role did not persist: {persisted.material_overrides!r}"
     )
-    revised = {**location, "version": 2, "supersedes": 1, "material_overrides": {"WallPlaster": {
+    revised = {**location, "material_overrides": {"WallPlaster": {
         "maps": {"base_color": "wall-albedo"}, "uv_scale": [1.0, 1.0],
         "normal_strength": 1.0, "ao_strength": 0.0,
     }}}

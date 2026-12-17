@@ -237,7 +237,7 @@ def test_unfinished_build_report_is_a_retryable_still_running_answer(
     assert "still" in body["message"]
     assert state in body["message"]
     assert "build-running-1" in body["message"]
-    assert "report_jobs" in body["message"]
+    assert "wait_for_job" in body["message"]
     assert "does not exist" not in body["message"]
 
 

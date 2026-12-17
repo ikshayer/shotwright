@@ -110,7 +110,8 @@ def test_report_getter_survives_deleted_cleanup_report(env: _Env) -> None:
     scenario = _scenario(env)
     env.root.resolve(_cleanup_path(scenario)).unlink()
 
-    envelope = get_location_build_report(scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID)
+    envelope = get_location_build_report(
+        scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID, detail="objects")
 
     assert envelope["success"] is True
     assert envelope["materials"] == scenario.original_report["materials"]
@@ -141,7 +142,8 @@ def test_report_getter_retries_against_current_receipt_when_cleanup_report_repla
 
     scenario.store.load = load  # type: ignore[method-assign]
     try:
-        envelope = get_location_build_report(scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID)
+        envelope = get_location_build_report(
+            scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID, detail="objects")
     finally:
         del scenario.store.load
 
@@ -156,7 +158,8 @@ def test_report_getter_marks_diagnostics_unavailable_when_retry_also_fails(env: 
     for relative in _cleanup_files(env):
         (env.root.resolve(f"generations/{_BUILD_RUN_ID}/cleanup-reports") / relative).unlink()
 
-    envelope = get_location_build_report(scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID)
+    envelope = get_location_build_report(
+        scenario.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID, detail="objects")
 
     assert envelope["success"] is True
     assert _diagnostics_unavailable(envelope)

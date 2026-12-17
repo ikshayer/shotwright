@@ -102,7 +102,7 @@ class _SuccessfulBuildWithStuckStaging:
 
     def assert_report_readable_with_diagnostics(self, *, expect_path: bool) -> None:
         envelope = get_location_build_report(
-            self.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID,
+            self.store, location_id=_LOCATION_ID, run_id=_BUILD_RUN_ID, detail="objects",
         )
         assert envelope["success"] is True
         assert envelope["materials"] == self.original_report["materials"]

@@ -5,9 +5,16 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import asyncio
+import hashlib
 import hmac
 import html
+import logging
 import math
+import ntpath
+import posixpath
+import re
+import signal
 import threading
 import time
 import uuid
@@ -47,8 +54,12 @@ from orchestrator.domain.entities import (
     Timeline,
 )
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot
-from orchestrator.jobs.journal import TERMINAL_STATES, discover_job_ids, read_job as read_job_record, read_job_records
+from orchestrator.jobs.journal import TERMINAL_STATES, discover_job_ids, elapsed_seconds, read_job as read_job_record, read_job_records
 from orchestrator.jobs.lease import GpuLease, LazyNvmlProbe, PynvmlProbe
+from orchestrator.jobs.process_lifetime import (
+    ensure_process_job_object,
+    job_session_lifetime_status,
+)
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
 from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, validate_upload
 from orchestrator.platform.doctor import run_doctor
@@ -106,6 +117,8 @@ from orchestrator.service.audio_review import (
     with_brief_actor,
 )
 from orchestrator.service.dependencies import (
+    LOCATION_SERVER_MANAGED_KEYS,
+    PatchRequestError,
     create_camera_profile_from_base,
     create_episode,
     create_location,
@@ -116,7 +129,7 @@ from orchestrator.service.dependencies import (
     propose_shots,
     resume_invalidations,
     revise_camera_profile_fields,
-    revise_location,
+    revise_location_fields,
     revise_script_fields,
     revise_shot_fields,
 )
@@ -182,12 +195,86 @@ from .routes import (
     UploadedFile,
 )
 
+_LOGGER = logging.getLogger(__name__)
+_WAIT_SLOT_LIMIT = 8
+_WAIT_SLOTS = threading.BoundedSemaphore(_WAIT_SLOT_LIMIT)
+_SPACED_ABSOLUTE_PATH_TEXT = re.compile(
+    r"(?P<plain_path>(?<![\w.])(?:[A-Za-z]:[\\/]"
+    r"|\\\\[^\\/\r\n]+?[\\/][^\\/\r\n]+?[\\/]"
+    r"|(?<!https:)(?<!http:)(?<!/)/(?![\s/]))"
+    r"(?:[^\\/\r\n]*(?<![:\s/])[\\/](?!\s))*?"
+    r"[^\\/\r\n'\"<>|]*?\.[A-Za-z0-9]{1,12}"
+    r"(?=$|[\s,:;)}\]]))",
+    re.IGNORECASE,
+)
+_ABSOLUTE_PATH_TEXT = re.compile(
+    r"(?P<quote>['\"])(?P<quoted_path>(?:[A-Za-z]:[\\/]|\\\\|/)[^'\"\r\n]+)(?P=quote)"
+    r"|(?P<plain_path>(?<![\w.])(?:[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/]|/)"
+    r"[^\s'\"<>|]+)"
+)
+
 #: Hostnames a browser may legitimately use to reach a loopback-bound server
 #: (Amendment 2). The configured port is appended to each as an accepted variant.
 _LOOPBACK_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
 _MANIFEST_SETUP_STATUS_TTL_SECONDS = 10.0
 _FRESH_SETUP_STATUS_HEADER = "X-Shotwright-Fresh-Readiness"
 _REFRESH_SETUP_OPERATION_HEADER = "X-Shotwright-Refresh-Operation"
+
+
+async def _run_wait_operation(
+    invoke: Callable[[Any, dict[str, Any]], Any],
+    context: Any,
+    data: dict[str, Any],
+) -> Any:
+    """Run blocking job waits on a bounded daemon thread outside AnyIO's shared pool."""
+    if not _WAIT_SLOTS.acquire(blocking=False):
+        raise StarletteHTTPException(
+            status_code=503,
+            detail=(
+                f"wait_for_job is at its concurrency limit ({_WAIT_SLOT_LIMIT}); "
+                "retry after a current wait finishes"
+            ),
+        )
+
+    loop = asyncio.get_running_loop()
+    result_future: asyncio.Future[Any] = loop.create_future()
+
+    def finish(value: Any = None, error: BaseException | None = None) -> None:
+        if result_future.done():
+            return
+        if error is None:
+            result_future.set_result(value)
+        else:
+            result_future.set_exception(error)
+
+    def run() -> None:
+        try:
+            try:
+                value = invoke(context, data)
+            except BaseException as exc:  # noqa: BLE001 - surface worker exceptions to the route.
+                try:
+                    loop.call_soon_threadsafe(finish, None, exc)
+                except RuntimeError:
+                    pass  # The HTTP client or server loop has already gone away.
+            else:
+                try:
+                    loop.call_soon_threadsafe(finish, value, None)
+                except RuntimeError:
+                    pass
+        finally:
+            _WAIT_SLOTS.release()
+
+    worker = threading.Thread(
+        target=run,
+        name="wait-for-job",
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except BaseException:
+        _WAIT_SLOTS.release()
+        raise
+    return await result_future
 
 #: Verbs that require the loopback token. Kept in step with Operation.mutating by a
 #: startup check in create_app, because the middleware cannot consult the table.
@@ -476,13 +563,26 @@ class OperationContext:
             raise CreatorOnly()
         self.ensure_project_reconciled(operation, data)
         if operation == "health":
-            return (
-                run_doctor(self.settings, deep=False)
-                if data.get("detailed")
-                else {"status": "ok", "instance_id": self.instance_id}
-            )
+            lifetime = job_session_lifetime_status()
+            if data.get("detailed"):
+                report = run_doctor(
+                    self.settings,
+                    deep=False,
+                    include_pins=bool(data.get("include_pins", False)),
+                )
+                return {"service": "shotwright", **report, **lifetime}
+            return {
+                "service": "shotwright",
+                "status": "ok",
+                "instance_id": self.instance_id,
+                **lifetime,
+            }
         if operation == "doctor":
-            return run_doctor(self.settings, deep=data.get("deep", False))
+            return run_doctor(
+                self.settings,
+                deep=bool(data.get("deep", False)),
+                include_pins=bool(data.get("include_pins", False)),
+            )
         if operation == "setup_status":
             return self.manifest_setup_status(self.settings, refresh=True)
         if operation == "get_location_build_report":
@@ -490,6 +590,9 @@ class OperationContext:
                 self._store(data["project_id"]),
                 location_id=data["location_id"],
                 run_id=data["run_id"],
+                detail=data.get("detail", "summary"),
+                objects_offset=int(data.get("objects_offset", 0)),
+                objects_limit=int(data.get("objects_limit", 50)),
             )
         if operation == "generate_episode_sound":
             store = self._store(data["project_id"])
@@ -567,16 +670,87 @@ class OperationContext:
             location = Location.model_validate(data["location"])
             _require_path_match(data, "location_id", location.location_id)
             created = create_location(self._store(data["project_id"]), location)
-            return created.model_dump(mode="json")
+            return _summarize_location_response(created)
         if operation == "revise_location":
-            location = Location.model_validate(data["location"])
-            _require_path_match(data, "location_id", location.location_id)
-            changed = revise_location(
-                self._store(data["project_id"]),
-                location,
+            store = self._store(data["project_id"])
+            if data.get("changes") is not None:
+                result = revise_location_fields(
+                    store,
+                    data["location_id"],
+                    changes=data["changes"],
+                    expected_version=data["expected_version"],
+                )
+                return {
+                    "location": _summarize_location_response(result.location),
+                    "invalidated": list(result),
+                }
+            raw_location = dict(data["location"])
+            if "location_id" in raw_location:
+                _require_path_match(
+                    {"location_id": raw_location["location_id"]},
+                    "location_id",
+                    data["location_id"],
+                )
+            else:
+                raw_location["location_id"] = data["location_id"]
+            head, current_token = store.load_with_version(Location, data["location_id"])
+            if current_token != data["expected_version"]:
+                raise VersionConflict(
+                    f"locations/{data['location_id']}",
+                    data["expected_version"],
+                    current_token,
+                    head,
+                )
+            supplied_version = raw_location.get("version")
+            supplied_supersedes = raw_location.get("supersedes")
+            version_is_current = type(supplied_version) is int and supplied_version == head.version
+            version_is_next = type(supplied_version) is int and supplied_version == head.version + 1
+            has_version = "version" in raw_location
+            has_supersedes = "supersedes" in raw_location
+            if has_version and not (version_is_current or version_is_next):
+                raise PatchRequestError(
+                    f"server-managed Location field 'version' must be omitted or equal the "
+                    f"current head ({head.version}) or its next version ({head.version + 1})"
+                )
+            if has_supersedes:
+                if has_version and version_is_current:
+                    supersedes_matches = (
+                        supplied_supersedes == head.supersedes
+                        and (supplied_supersedes is None or type(supplied_supersedes) is int)
+                    )
+                    expected_supersedes = (
+                        f"the current head's supersedes ({head.supersedes!r})"
+                    )
+                else:
+                    supersedes_matches = (
+                        type(supplied_supersedes) is int
+                        and supplied_supersedes == head.version
+                    )
+                    expected_supersedes = f"the current head version ({head.version})"
+                if not supersedes_matches:
+                    raise PatchRequestError(
+                        f"server-managed Location field 'supersedes' must be omitted or equal "
+                        f"{expected_supersedes}"
+                    )
+            for key in LOCATION_SERVER_MANAGED_KEYS:
+                if key not in raw_location:
+                    continue
+                if key not in {"location_id", "version", "supersedes"} and raw_location[key] != getattr(head, key):
+                    raise PatchRequestError(
+                        f"server-managed Location field {key!r} must be omitted or match the "
+                        "current head; send mutable fields in `changes`"
+                    )
+                raw_location.pop(key)
+            result = revise_location_fields(
+                store,
+                data["location_id"],
+                changes=raw_location,
                 expected_version=data["expected_version"],
             )
-            return {"location": location.model_dump(mode="json"), "invalidated": list(changed)}
+            return {
+                "location": _summarize_location_response(result.location),
+                "invalidated": list(result),
+            }
         if operation == "draft_script":
             script = _ScriptDraftPayload.model_validate({"script": data["script"]}).script
             _require_path_match(data, "episode_id", script.episode_id)
@@ -1110,7 +1284,27 @@ class OperationContext:
                 root=queue.root if queue else None,
                 job_id=data.get("job_id"),
                 state=data.get("state"),
+                include_traceback=bool(data.get("include_traceback", False)),
             )
+        if operation == "wait_for_job":
+            wait_for_job = getattr(self.job_runner, "wait_for_job", None)
+            if not callable(wait_for_job):
+                raise RuntimeError("default JobRunner was not configured")
+            timeout_raw = data.get("timeout_sec", 60.0)
+            timeout_sec = 60.0 if timeout_raw is None else float(timeout_raw)
+            record, timed_out = wait_for_job(
+                data["project_id"],
+                data["job_id"],
+                timeout_sec=timeout_sec,
+            )
+            formatted = _format_job_report(
+                record,
+                settings=self.settings,
+                include_traceback=bool(data.get("include_traceback", False)),
+                project_root=self._project_root(data["project_id"]),
+            )
+            formatted["timed_out"] = timed_out
+            return formatted
         if operation == "reconcile_jobs":
             reconcile = getattr(self.job_runner, "reconcile_project", None)
             if not callable(reconcile):
@@ -1726,14 +1920,175 @@ class OperationContext:
         root: ProjectRoot | None = None,
         job_id: str | None = None,
         state: str | None = None,
+        include_traceback: bool = False,
     ) -> list[dict[str, Any]]:
         project_root = root or self._project_root(project_id)
         records = read_job_records(project_root, discover_job_ids(project_root))
+        settings = getattr(self, "settings", None)
         return [
-            record for record in records
+            _format_job_report(
+                record,
+                settings=settings,
+                include_traceback=include_traceback,
+                project_root=project_root,
+            )
+            for record in records
             if (job_id is None or record.get("job_id") == job_id)
             and (state is None or record.get("state") == state)
         ]
+
+
+def _expected_duration_hint(
+    job_type: Any, *, settings: Settings | None = None
+) -> str | None:
+    if not isinstance(job_type, str):
+        return None
+    if job_type == "prop_mesh":
+        if settings is not None:
+            return (
+                f"TRELLIS GGUF Q8_0 measured ~309s (startup allowance "
+                f"{int(settings.trellis.startup_allowance_seconds)}s, "
+                f"timeout {int(settings.trellis.execution_timeout_seconds)}s)."
+            )
+        return "TRELLIS GGUF Q8_0 measured ~309s."
+    if job_type == "generate_audio":
+        if settings is not None:
+            return (
+                "Stable Audio ~186s cold for a 5s take (~147s startup + ~39s generation "
+                f"measured; startup allowance {int(settings.stable_audio.startup_allowance_seconds)}s)."
+            )
+        return "Stable Audio ~186s cold for a 5s take (~147s startup + ~39s generation measured)."
+    if job_type == "scene":
+        return "Blender scene assembly measured ~0.3-2.1s."
+    if job_type == "location_build":
+        if settings is not None:
+            return (
+                "Sandboxed Blender location build "
+                f"(wall-clock limit {int(settings.location_sandbox.wall_clock_seconds)}s)."
+            )
+        return None
+    if job_type == "render":
+        if settings is not None:
+            return (
+                "Blender render (measured master ~488-1047s by engine; "
+                f"wall-clock budget {int(settings.budget.per_shot_wall_clock_seconds)}s)."
+            )
+        return "Blender render (measured master ~488-1047s by engine)."
+    return None
+
+
+def _project_relative_or_basename(path_text: str, project_root: ProjectRoot | None) -> str:
+    """Hide absolute server paths, retaining project-relative paths when possible."""
+    if ntpath.isabs(path_text):
+        if project_root is not None:
+            root_text = str(project_root.path)
+            try:
+                normalized_path = ntpath.normcase(ntpath.abspath(path_text))
+                normalized_root = ntpath.normcase(ntpath.abspath(root_text))
+                if ntpath.commonpath((normalized_path, normalized_root)) == normalized_root:
+                    return ntpath.relpath(normalized_path, normalized_root).replace("\\", "/")
+            except (OSError, ValueError):
+                pass
+        return ntpath.basename(path_text.rstrip("\\/"))
+    if posixpath.isabs(path_text):
+        if project_root is not None:
+            root_text = str(project_root.path)
+            if posixpath.isabs(root_text):
+                try:
+                    normalized_path = posixpath.normpath(path_text)
+                    normalized_root = posixpath.normpath(root_text)
+                    if posixpath.commonpath((normalized_path, normalized_root)) == normalized_root:
+                        return posixpath.relpath(normalized_path, normalized_root)
+                except (OSError, ValueError):
+                    pass
+        return posixpath.basename(path_text.rstrip("/"))
+    return path_text
+
+
+def _sanitize_job_error_paths(message: str, project_root: ProjectRoot | None) -> str:
+    def replace(match: re.Match[str]) -> str:
+        quoted_path = match.groupdict().get("quoted_path")
+        path_text = quoted_path if quoted_path is not None else match.group("plain_path")
+        if path_text is None:
+            return match.group(0)
+        path_without_punctuation = path_text.rstrip(",;:.)]}")
+        suffix = path_text[len(path_without_punctuation):]
+        replacement = _project_relative_or_basename(path_without_punctuation, project_root)
+        if quoted_path is not None:
+            quote = match.group("quote") or ""
+            return f"{quote}{replacement}{suffix}{quote}"
+        return replacement + suffix
+
+    # Only extension-bounded unquoted paths are safe to distinguish from following
+    # prose. Quoted paths have an explicit boundary in the legacy matcher.
+    message = _SPACED_ABSOLUTE_PATH_TEXT.sub(replace, message)
+
+    def replace_legacy(match: re.Match[str]) -> str:
+        if match.groupdict().get("quoted_path") is None:
+            prefix = match.string[:match.start("plain_path")]
+            if re.search(r"https?:/?$", prefix, re.IGNORECASE):
+                return match.group(0)
+            path_end = match.end("plain_path")
+            remainder = match.string[path_end:]
+            continuation = re.match(r"\s+([^\s'\"<>|]+)", remainder)
+            if continuation is not None and re.search(r"[\\/]", continuation.group(1)):
+                # This may be the first token of an extensionless path with spaces.
+                # Leave the full message intact instead of returning a partial path.
+                return match.group(0)
+        return replace(match)
+
+    return _ABSOLUTE_PATH_TEXT.sub(replace_legacy, message)
+
+
+def _format_job_report(
+    record: dict[str, Any],
+    *,
+    settings: Settings | None = None,
+    include_traceback: bool = False,
+    project_root: ProjectRoot | None = None,
+) -> dict[str, Any]:
+    payload = dict(record)
+    payload.setdefault("created_at", None)
+    payload.setdefault("started_at", None)
+    payload.setdefault("finished_at", None)
+    payload["elapsed_sec"] = elapsed_seconds(payload)
+    hint = _expected_duration_hint(payload.get("type"), settings=settings)
+    if hint is not None:
+        payload["expected_duration_hint"] = hint
+    error_kind = payload.get("error_kind")
+    if isinstance(error_kind, str):
+        try:
+            payload["retryable"] = JobErrorKind(error_kind).policy.retry is not None
+        except ValueError:
+            payload["retryable"] = False
+    else:
+        payload["retryable"] = None
+    if not include_traceback:
+        if isinstance(payload.get("error_message"), str):
+            payload["error_message"] = _sanitize_job_error_paths(
+                payload["error_message"], project_root,
+            )
+        cause = payload.get("error_cause")
+        if isinstance(cause, dict) and isinstance(cause.get("message"), str):
+            payload["error_cause"] = {
+                **cause,
+                "message": _sanitize_job_error_paths(cause["message"], project_root),
+            }
+        had_traceback = bool(payload.pop("error_traceback", None))
+        payload.pop("error_traceback_truncated", None)
+        if had_traceback:
+            payload["traceback_omitted"] = True
+    return payload
+
+
+def _summarize_location_response(location: Location) -> dict[str, Any]:
+    """Return a Location response dict without echoing the full build_script source."""
+    payload = location.model_dump(mode="json")
+    script = payload.pop("build_script", None)
+    if isinstance(script, str):
+        payload["build_script_sha256"] = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        payload["build_script_length"] = len(script)
+    return payload
 
 
 def _require_path_match(data: dict[str, Any], field: str, body_value: str) -> None:
@@ -1854,6 +2209,33 @@ def _safe_asset_href(value: Any) -> bool:
         return False
 
 
+class _ServerActivity:
+    """Thread-safe tracker of active HTTP requests and most recent activity."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active_requests = 0
+        self._last_activity = time.monotonic()
+
+    def begin_request(self) -> None:
+        with self._lock:
+            self._active_requests += 1
+            self._last_activity = time.monotonic()
+
+    def end_request(self) -> None:
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            self._last_activity = time.monotonic()
+
+    def idle_seconds(self, *, has_active_jobs: bool) -> float:
+        now = time.monotonic()
+        with self._lock:
+            if self._active_requests > 0 or has_active_jobs:
+                self._last_activity = now
+                return 0.0
+            return max(0.0, now - self._last_activity)
+
+
 def create_app(
     settings: Settings,
     token: str,
@@ -1906,12 +2288,15 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    activity = _ServerActivity()
     app.state.settings = configured
     app.state.loopback_token = token
     app.state.instance_id = instance_id
     app.state.context = context
     app.state.operations = OPERATIONS
     app.state.setup_status_provider = context.manifest_setup_status
+    app.state.activity = activity
+    app.state.runner = runner
 
     # All three checks live in one middleware so their order is explicit in the code
     # rather than implied by registration order, which Starlette inverts.
@@ -1979,7 +2364,11 @@ def create_app(
             if not hmac.compare_digest(supplied.encode("utf-8"),
                                        str(app.state.loopback_token).encode("utf-8")):
                 return _error(401, "unauthorized", "a valid loopback token is required")
-        return await call_next(request)
+        activity.begin_request()
+        try:
+            return await call_next(request)
+        finally:
+            activity.end_request()
 
     # Every exception the contract's table covers is mapped by the shared module, so
     # the CLI cannot answer the same failure differently. Registered per concrete type
@@ -2001,6 +2390,43 @@ def create_app(
 
     for operation in OPERATIONS:
         _register_operation(app, operation, context)
+    @app.post("/shutdown", include_in_schema=False)
+    async def shutdown_server() -> dict[str, Any]:
+        unfinished_fn = getattr(runner, "unfinished_job_snapshots", None)
+        unfinished: list[dict[str, Any]] = []
+        shutdown_fn = getattr(runner, "shutdown", None)
+        unconfirmed: list[str] = []
+        shutdown_errors: list[str] = []
+        if callable(unfinished_fn):
+            try:
+                snapshots = await run_in_threadpool(unfinished_fn)
+                if isinstance(snapshots, list):
+                    unfinished = snapshots
+            except Exception as exc:  # noqa: BLE001 - still stop the server below.
+                shutdown_errors.append(f"unfinished-job snapshot failed: {type(exc).__name__}: {exc}")
+        if callable(shutdown_fn):
+            try:
+                result = await run_in_threadpool(shutdown_fn)
+                if isinstance(result, list):
+                    unconfirmed = result
+            except Exception as exc:  # noqa: BLE001 - still stop the server below.
+                shutdown_errors.append(f"runner shutdown failed: {type(exc).__name__}: {exc}")
+        try:
+            signal_fn = getattr(app.state, "shutdown_signal", None)
+            if callable(signal_fn):
+                signal_fn()
+        except Exception as exc:  # noqa: BLE001 - return the failure instead of masking it.
+            shutdown_errors.append(f"server shutdown signal failed: {type(exc).__name__}: {exc}")
+        payload = {
+            "shutting_down": True,
+            "unfinished_jobs": unfinished,
+            "unconfirmed_job_ids": unconfirmed,
+        }
+        if shutdown_errors:
+            _LOGGER.error("Shotwright shutdown completed with errors: %s", "; ".join(shutdown_errors))
+            payload["shutdown_error"] = "; ".join(shutdown_errors)
+        return payload
+
     # The manifest is deliberately NOT built or cached here. It is derived from the
     # route table on demand by build_manifest(), and storing a copy on app.state would
     # be the duplicated source of truth this contract forbids. This meta-route builds it
@@ -2078,6 +2504,8 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         # First-use reconciliation (mutating operations only) can wait on job locks and
         # delete orphan runtimes; keep it off the event loop. Later calls return at once.
         await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
+        if operation.name == "wait_for_job":
+            return await _run_wait_operation(operation.invoke, context, data)
         if operation.name in {"export", "doctor", "setup_status", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
@@ -2156,18 +2584,41 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                     annotation=Annotated[model_field.annotation, Form()],
                 ))
     elif operation.name in {"health", "doctor", "get_reference", "list_references", "get_style_bible",
+                            "get_location_build_report",
                             "search_assets", "asset_browser", "list_asset_categories",
                             "asset_preview", "search_freesound", "inspect_take_pauses", "list_reviews",
                             "list_shot_outputs", "inspect_output", "contact_sheet",
-                                "measure_output", "list_audio_reviews", "report_jobs"}:
+                                "measure_output", "list_audio_reviews", "report_jobs", "wait_for_job"}:
         for name, model_field in operation.request_model.model_fields.items():
             default = (
                 Parameter.empty if model_field.is_required()
                 else model_field.default_factory() if model_field.default_factory is not None
                 else model_field.default
             )
+            query_options: dict[str, Any] = {
+                key: value
+                for key in ("title", "description", "deprecated")
+                if (value := getattr(model_field, key, None)) is not None
+            }
+            # FastAPI Query supports bounds and allow_inf_nan, but not Pydantic's strict flag.
+            constraints = (
+                "gt", "ge", "lt", "le", "multiple_of", "allow_inf_nan",
+                "min_length", "max_length", "pattern", "max_digits",
+                "decimal_places",
+            )
+            for key in constraints:
+                value = getattr(model_field, key, None)
+                if value is not None:
+                    query_options[key] = value
+            for metadata in model_field.metadata:
+                for key in constraints:
+                    value = getattr(metadata, key, None)
+                    if value is not None:
+                        query_options[key] = value
             params.append(Parameter(name, Parameter.POSITIONAL_OR_KEYWORD, default=default,
-                                    annotation=Annotated[model_field.annotation, Query()]))
+                                    annotation=Annotated[
+                                        model_field.annotation, Query(**query_options),
+                                    ]))
     elif operation.request_model is not None:
         # A mutating body is required, so its schema is the model itself rather than
         # "model or null". An optional body publishes anyOf[model, null], which hides
@@ -2430,14 +2881,26 @@ def serve(
     job_queues: dict[str, JobQueue] | None = None,
     instance_id: str | None = None,
     exit_on_stdin_eof: bool = False,
+    idle_shutdown: bool = False,
+    idle_shutdown_seconds: float | None = None,
 ) -> None:
     """Run the local server at the validated bind address and port from Settings."""
     import sys
 
     import uvicorn
 
+    ensure_process_job_object()
+    idle_timeout = (
+        float(settings.server.idle_shutdown_seconds)
+        if idle_shutdown_seconds is None
+        else float(idle_shutdown_seconds)
+    )
+    if not math.isfinite(idle_timeout) or idle_timeout <= 0:
+        raise ValueError("idle_shutdown_seconds must be a positive finite number")
+
     app = create_app(settings, token, job_queues=job_queues, instance_id=instance_id)
-    if not exit_on_stdin_eof:
+    if not exit_on_stdin_eof and not idle_shutdown:
+        app.state.shutdown_signal = lambda: signal.raise_signal(signal.SIGINT)
         uvicorn.run(
             app,
             host=settings.server.host,
@@ -2451,25 +2914,55 @@ def serve(
         port=settings.server.port,
     )
     server = uvicorn.Server(config=config)
-    stdin_stream = getattr(sys.stdin, "buffer", sys.stdin)
+    stop_event = threading.Event()
+    activity: _ServerActivity = app.state.activity
+    runner = app.state.runner
 
-    def _watch_stdin_eof() -> None:
-        try:
-            if stdin_stream is not None:
-                while True:
-                    chunk = stdin_stream.read(4096)
-                    if not chunk:
-                        break
-        except (OSError, ValueError):
-            pass
-        finally:
-            server.should_exit = True
+    def _request_exit() -> None:
+        stop_event.set()
+        server.should_exit = True
 
-    watcher = threading.Thread(target=_watch_stdin_eof, name="stdin-eof-watcher", daemon=True)
-    watcher.start()
+    app.state.shutdown_signal = _request_exit
+
+    if exit_on_stdin_eof:
+        stdin_stream = getattr(sys.stdin, "buffer", sys.stdin)
+
+        def _watch_stdin_eof() -> None:
+            try:
+                if stdin_stream is not None:
+                    while not stop_event.is_set():
+                        chunk = stdin_stream.read(4096)
+                        if not chunk:
+                            break
+            except (OSError, ValueError):
+                pass
+            finally:
+                _request_exit()
+
+        threading.Thread(
+            target=_watch_stdin_eof, name="stdin-eof-watcher", daemon=True
+        ).start()
+
+    if idle_shutdown:
+
+        def _watch_idle() -> None:
+            poll_interval = min(1.0, max(0.05, idle_timeout / 10.0))
+            while not stop_event.wait(poll_interval):
+                has_jobs_fn = getattr(runner, "has_active_or_pending_jobs", None)
+                has_jobs = bool(has_jobs_fn()) if callable(has_jobs_fn) else False
+                if activity.idle_seconds(has_active_jobs=has_jobs) >= idle_timeout:
+                    _request_exit()
+                    return
+
+        threading.Thread(
+            target=_watch_idle, name="idle-shutdown-watcher", daemon=True
+        ).start()
+
     try:
         server.run()
     except KeyboardInterrupt:
         pass
+    finally:
+        stop_event.set()
     if not server.started:
         sys.exit(3)

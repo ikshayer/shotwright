@@ -14,7 +14,7 @@ import click
 
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.loopback_token import TOKEN_ENV, redact
+from orchestrator.platform.loopback_token import TOKEN_ENV, TokenError, read_token, redact
 from orchestrator.platform.settings import Settings, SettingsError, check_paths_exist, resolve_settings
 from orchestrator.platform.setup import SETUP_EXIT_FAILED, run_setup
 from orchestrator.adapters.freesound.oauth import begin_login, complete_login
@@ -41,7 +41,7 @@ _OPERATION_EXCLUDE_UNSET = frozenset(
     operation.name for operation in OPERATIONS if operation.exclude_unset
 )
 
-CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
+CLI_ONLY_COMMANDS = {"freesound-login", "setup", "stop"}
 _DIAGNOSTIC_OPERATIONS = frozenset({"health", "doctor", "setup_status"})
 
 
@@ -318,7 +318,7 @@ def _configure_cli(context: click.Context, project_root: Path | None, settings_f
         if project_root is not None:
             configured = configured.model_copy(update={"project_root": project_root})
         verify_paths = context.invoked_subcommand not in {
-            "doctor", "freesound-login", "setup", "setup-status", "setup_status",
+            "doctor", "freesound-login", "setup", "setup-status", "setup_status", "stop",
         }
         if resolved.path is not None and verify_paths:
             issues = check_paths_exist(configured)
@@ -326,6 +326,87 @@ def _configure_cli(context: click.Context, project_root: Path | None, settings_f
                 raise SettingsError(str(resolved.path), issues)
         existing["settings"] = configured
     context.obj = existing
+
+
+def _stop_command(json_output: bool) -> None:
+    """Explicitly shut down a running Shotwright API server cleanly."""
+    import urllib.error
+    import urllib.request
+
+    class RejectRedirects(urllib.request.HTTPRedirectHandler):
+        """Do not forward the loopback token to a redirect target."""
+
+        def redirect_request(
+            self,
+            req: urllib.request.Request,
+            fp: Any,
+            code: int,
+            msg: str,
+            headers: Any,
+            newurl: str,
+        ) -> None:
+            return None
+
+    context = click.get_current_context()
+    configured: Settings = (context.obj or {}).get("settings") or Settings()
+    try:
+        token = read_token([])
+    except TokenError as exc:
+        raise click.ClickException(str(exc)) from exc
+    host = configured.server.host
+    port = configured.server.port
+    bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    base_url = f"http://{bracketed}:{port}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), RejectRedirects,
+    )
+    try:
+        health_req = urllib.request.Request(
+            f"{base_url}/health",
+            headers={"Accept": "application/json", "X-Loopback-Token": token},
+            method="GET",
+        )
+        with opener.open(health_req, timeout=5.0) as resp:
+            health_body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(
+            redact(f"No reachable Shotwright server at {base_url}: {exc}", token)
+        ) from exc
+    if not isinstance(health_body, dict) or health_body.get("service") != "shotwright":
+        raise click.ClickException(
+            f"Refusing to stop non-Shotwright service at {base_url}"
+        )
+    shutdown_req = urllib.request.Request(
+        f"{base_url}/shutdown",
+        data=b"",
+        headers={"X-Loopback-Token": token, "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with opener.open(shutdown_req, timeout=30.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = redact(exc.read().decode("utf-8", errors="replace"), token)
+        raise click.ClickException(
+            f"Server at {base_url} rejected shutdown ({exc.code}): {detail}"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(
+            redact(f"Failed to stop server at {base_url}: {exc}", token)
+        ) from exc
+    if json_output:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default))
+        return
+    unfinished = payload.get("unfinished_jobs") if isinstance(payload, dict) else []
+    unconfirmed = payload.get("unconfirmed_job_ids") if isinstance(payload, dict) else []
+    shutdown_error = payload.get("shutdown_error") if isinstance(payload, dict) else None
+    click.echo(f"Stopped Shotwright server at {base_url}.")
+    if unfinished:
+        click.echo(f"Cancelled unfinished jobs ({len(unfinished)}): {unfinished}")
+    if unconfirmed:
+        click.echo(f"Unconfirmed job cancellations: {unconfirmed}")
+    if shutdown_error:
+        click.echo(f"Shutdown reported an error: {shutdown_error}", err=True)
 
 
 app = click.Group(
@@ -379,6 +460,14 @@ app.add_command(click.Command(
         click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON summary."),
     ],
     help="One-step setup for loopback token, project root, and local pipeline stages.",
+))
+app.add_command(click.Command(
+    name="stop",
+    callback=_stop_command,
+    params=[
+        click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON response."),
+    ],
+    help="Shut down a running local Shotwright server cleanly and cancel unfinished jobs.",
 ))
 
 

@@ -648,7 +648,10 @@ def _playback_overlay_font_bindings(
         font_relative = overlay.font_relative if overlay is not None else None
         if not font_relative:
             raise _invalid(
-                f"Shot {shot.shot_id!r} on_playback overlay has no project font path"
+                f"Shot {shot.shot_id!r} on_playback overlay on PostProfile {profile.identity.name!r} "
+                "has no overlay.font_relative path; set overlay.font_relative to "
+                "'assets/fonts/overlay.ttf' (installed by create_project / install_default_overlay_font) "
+                "or another licensed project-local font"
             )
         try:
             font_path = store._root.resolve(font_relative)

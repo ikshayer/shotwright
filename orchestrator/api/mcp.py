@@ -15,6 +15,7 @@ import http.client
 import importlib.metadata
 import importlib.resources
 import json
+import logging
 import os
 import secrets
 import signal
@@ -31,7 +32,13 @@ from pathlib import Path
 from typing import Any, BinaryIO, NoReturn, Protocol
 from urllib.parse import quote, urlencode, urlsplit
 
-from orchestrator.jobs.process_lifetime import ChildProcessJob, create_child_kill_on_close_job
+import psutil
+
+from orchestrator.adapters.worker_supervision import kill_process_tree
+from orchestrator.jobs.process_lifetime import (
+    JOBS_OUTLIVE_AI_SESSION_ENV,
+    ChildProcessJob,
+)
 from orchestrator.platform.containment import ContainmentError, ensure_root_directory
 from orchestrator.platform.loopback_token import (
     INVALID_TOKEN_MESSAGE, TOKEN_ENV, TokenError, is_valid_token, read_token, redact,
@@ -62,9 +69,21 @@ _CHILD_STOP_TIMEOUT_SECONDS = 5.0
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
 _PROBE_CHUNK_BYTES = 16 * 1024
 _LOG_TAIL_MAX_BYTES = 64 * 1024
-_ASYNC_SUFFIX = " Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state."
+_POPEN_PROCESS_TYPE = subprocess.Popen
+_WINDOWS_AUTOSTART_BOOTSTRAP = (
+    "import subprocess, sys\n"
+    "if sys.stdin.buffer.read(1) != b'\\x01': raise SystemExit(125)\n"
+    "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
+    "child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=sys.stdout.buffer, "
+    "stderr=subprocess.STDOUT, creationflags=flags)\n"
+    "raise SystemExit(child.wait())\n"
+)
+_ASYNC_SUFFIX = (
+    " Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state."
+)
 _COMPONENT_PREFIX = "#/components/schemas/"
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+_LOGGER = logging.getLogger(__name__)
 
 _PARSE_ERROR = -32700
 _INVALID_REQUEST = -32600
@@ -284,8 +303,20 @@ class LoopbackTransport:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
+            if path.endswith("/wait"):
+                wait_sec = 60.0
+                for key, value in remaining_query or ():
+                    if key == "timeout_sec":
+                        try:
+                            wait_sec = float(value)
+                        except ValueError:
+                            pass
+                        break
+                request_timeout = max(self._timeout, min(max(wait_sec, 0.0), 300.0) + 30.0)
+            else:
+                request_timeout = self._timeout
             try:
-                with self._opener.open(request, timeout=self._timeout) as response:
+                with self._opener.open(request, timeout=request_timeout) as response:
                     return HttpResponse(
                         response.status, response.headers.get("Content-Type", ""), response.read()
                     )
@@ -574,7 +605,11 @@ class McpServer:
                     "Read script-fields before drafting or revising a Script, and shot-fields "
                     "before proposing or revising a Shot. "
                     "Tools for stages that are not ready are hidden; call "
-                    "pipeline_setup_status to see their status and how to enable them."
+                    "pipeline_setup_status to see their status and how to enable them. "
+                    "An auto-started Shotwright server outlives this MCP session while "
+                    "jobs are queued or running and shuts down automatically after being "
+                    "idle with no queued/running jobs or requests (use `shotwright stop` "
+                    "for explicit shutdown)."
                 ),
             }
         if method == "ping":
@@ -1207,7 +1242,7 @@ def _pop_child_job(process: subprocess.Popen[bytes]) -> ChildProcessJob | None:
 
 
 def _launch_server_command(settings_path: Path | None) -> list[str]:
-    command = [sys.executable, "-m", "orchestrator.api.launch", "--exit-on-stdin-eof"]
+    command = [sys.executable, "-m", "orchestrator.api.launch", "--idle-shutdown"]
     if settings_path is not None:
         command.extend(["--settings", str(settings_path)])
     return command
@@ -1258,33 +1293,122 @@ def _release_process(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _force_kill_process_tree(process: subprocess.Popen[bytes]) -> None:
-    job = _pop_child_job(process)
-    if job is not None:
+def _discard_blocked_bootstrap(
+    process: subprocess.Popen[bytes],
+    job: ChildProcessJob | None,
+) -> None:
+    """Close an unreleased startup gate and leave no bootstrap or Job handle behind."""
+    gate = process.stdin
+    if gate is not None:
         try:
-            job.terminate(1)
+            gate.close()
         except OSError:
             pass
-    elif os.name != "nt":
+        process.stdin = None
+    registered_job = _pop_child_job(process)
+    job = registered_job or job
+    if job is not None:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-    if process.poll() is None:
+            job.close()
+        except OSError as error:
+            _LOGGER.warning("could not close the unused startup Job Object: %s", error)
+    try:
+        process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
         try:
             process.kill()
         except OSError:
             pass
+        try:
+            process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            _LOGGER.warning("could not stop the blocked Windows startup bootstrap")
+    _release_process(process)
+
+
+def _capture_process_descendants(
+    process: subprocess.Popen[bytes], known_descendants: list[psutil.Process],
+) -> None:
+    """Remember descendants before a launcher stub exits and loses its process tree."""
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or process.poll() is not None:
+        return
     try:
-        process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
+        discovered = psutil.Process(pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        return
+    except psutil.AccessDenied:
+        _LOGGER.warning("could not inspect descendants of auto-started Shotwright server")
+        return
+    known_pids = {child.pid for child in known_descendants}
+    known_descendants.extend(child for child in discovered if child.pid not in known_pids)
 
 
-def _stop_owned_server(process: subprocess.Popen[bytes] | None) -> None:
+def _force_kill_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    known_descendants: list[psutil.Process] | None = None,
+) -> None:
+    job = _pop_child_job(process)
+    if job is not None:
+        try:
+            job.terminate(1)
+        except OSError as error:
+            _LOGGER.warning(
+                "could not terminate the auto-started Shotwright Job Object; "
+                "falling back to psutil: %s",
+                error,
+            )
+        else:
+            try:
+                process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                _LOGGER.warning(
+                    "could not confirm auto-started Shotwright Job Object shutdown; "
+                    "falling back to psutil: %s",
+                    error,
+                )
+            else:
+                return
+    if isinstance(process, _POPEN_PROCESS_TYPE):
+        stopped = kill_process_tree(
+            process,
+            grace_seconds=_CHILD_STOP_TIMEOUT_SECONDS,
+            known_descendants=known_descendants,
+        )
+        if os.name != "nt":
+            # MCP launches POSIX servers in a new session; the group remains addressable
+            # after its leader exits, when psutil can no longer discover descendants.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not stopped:
+            _LOGGER.warning("could not confirm shutdown of the auto-started Shotwright process tree")
+    else:
+        # Keep socketless test doubles and embedders with a wrapped Popen compatible;
+        # real adapter launches use the shared psutil process-tree supervisor above.
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _stop_owned_server(
+    process: subprocess.Popen[bytes] | None,
+    *,
+    known_descendants: list[psutil.Process] | None = None,
+) -> None:
     if process is None:
         return
     if process.poll() is not None:
+        if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants:
+            _force_kill_process_tree(process, known_descendants=known_descendants)
         _release_process(process)
         return
     if process.stdin is not None:
@@ -1294,12 +1418,14 @@ def _stop_owned_server(process: subprocess.Popen[bytes] | None) -> None:
             pass
         try:
             process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+            if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants:
+                _force_kill_process_tree(process, known_descendants=known_descendants)
             _release_process(process)
             return
         except subprocess.TimeoutExpired:
             pass
-    if process.poll() is None:
-        _force_kill_process_tree(process)
+    if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants or process.poll() is None:
+        _force_kill_process_tree(process, known_descendants=known_descendants)
     _release_process(process)
 
 
@@ -1339,42 +1465,107 @@ def _ensure_server_running(
     env = os.environ.copy()
     env[TOKEN_ENV] = token
     env[INSTANCE_ID_ENV] = instance_id
+    env[JOBS_OUTLIVE_AI_SESSION_ENV] = "true"
     popen_kwargs: dict[str, Any] = {}
     if os.name == "nt":
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = subprocess.SW_HIDE
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        base_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        popen_kwargs["creationflags"] = base_flags | breakaway_flag
         popen_kwargs["startupinfo"] = startupinfo
+        base_executable = getattr(sys, "_base_executable", None)
+        if not isinstance(base_executable, str) or not base_executable:
+            raise _AutoStartError("sys._base_executable is unavailable for the Windows startup gate")
+        launch_command = [base_executable, "-c", _WINDOWS_AUTOSTART_BOOTSTRAP, *command]
     else:
         popen_kwargs["start_new_session"] = True
-    child_job = create_child_kill_on_close_job()
-    try:
-        with config_root.open_append_binary("shotwright-serve.log") as log_handle:
-            process = subprocess.Popen(
-                command,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                **popen_kwargs,
-            )
-    except Exception:
-        if child_job is not None:
-            child_job.close()
-        raise
-    if child_job is not None:
-        proc_handle = getattr(process, "_handle", None)
-        if proc_handle is not None and process.poll() is None:
+        launch_command = command
+    # The Windows bootstrap waits on stdin until it has been assigned to its temporary
+    # Job Object. The server itself remains free to outlive this adapter on success.
+    with config_root.open_append_binary("shotwright-serve.log") as log_handle:
+        bootstrap_job: ChildProcessJob | None = None
+        try:
             try:
-                child_job.assign(int(proc_handle))
-                _register_child_job(process, child_job)
-            except OSError:
-                child_job.close()
-        else:
-            child_job.close()
+                process = subprocess.Popen(
+                    launch_command,
+                    env=env,
+                    stdin=subprocess.PIPE if os.name == "nt" else subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    **popen_kwargs,
+                )
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                # An outer host Job Object can prohibit breakaway even though Shotwright's
+                # own job allows it. The server may then be stopped with this MCP host.
+                _LOGGER.warning(
+                    "the hosting Job Object denied CREATE_BREAKAWAY_FROM_JOB; the "
+                    "Shotwright server may not outlive this MCP host/session"
+                )
+                env[JOBS_OUTLIVE_AI_SESSION_ENV] = "false"
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                )
+                process = subprocess.Popen(
+                    launch_command,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    **popen_kwargs,
+                )
+        except Exception:
+            if bootstrap_job is not None:
+                bootstrap_job.close()
+            raise
 
+        known_descendants: list[psutil.Process] = []
+        if os.name == "nt" and isinstance(process, _POPEN_PROCESS_TYPE):
+            try:
+                bootstrap_job = ChildProcessJob(kill_on_close=False)
+                bootstrap_job.assign(int(process._handle))  # type: ignore[attr-defined]
+                _register_child_job(process, bootstrap_job)
+            except Exception as error:  # noqa: BLE001 - never release an uncontained gate.
+                _LOGGER.warning(
+                    "could not establish the Windows startup Job Object; "
+                    "the server was not started: %s",
+                    error,
+                )
+                _discard_blocked_bootstrap(process, bootstrap_job)
+                raise _AutoStartError(
+                    "Cannot safely auto-start Shotwright: Windows process-tree containment "
+                    "could not be established before startup."
+                ) from error
+            gate = process.stdin
+            if gate is None:
+                _stop_owned_server(process, known_descendants=known_descendants)
+                raise _AutoStartError("Windows startup bootstrap did not expose its gate pipe")
+            try:
+                gate.write(bytes((1,)))
+                gate.flush()
+            except (OSError, ValueError) as error:
+                try:
+                    gate.close()
+                except OSError:
+                    pass
+                process.stdin = None
+                _capture_process_descendants(process, known_descendants)
+                _stop_owned_server(process, known_descendants=known_descendants)
+                raise _AutoStartError("Could not release the Windows startup bootstrap gate") from error
+            try:
+                gate.close()
+            except OSError:
+                pass
+            process.stdin = None
+
+    _capture_process_descendants(process, known_descendants)
     while True:
+        _capture_process_descendants(process, known_descendants)
         exit_code = process.poll()
         if exit_code is not None:
             # Another session may have won the bind race and be serving right now.
@@ -1383,13 +1574,15 @@ def _ensure_server_running(
                 try:
                     race_probe = _probe_server_state(base_url, token, timeout=remaining)
                 except _AutoStartError as error:
-                    _release_process(process)
+                    _stop_owned_server(process, known_descendants=known_descendants)
                     tail = _read_log_tail(log_path, start_offset, token)
                     raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
                 if race_probe == "ready":
-                    _release_process(process)
+                    if getattr(race_probe, "instance_id", None) == instance_id:
+                        return process
+                    _stop_owned_server(process, known_descendants=known_descendants)
                     return None
-            _release_process(process)
+            _stop_owned_server(process, known_descendants=known_descendants)
             tail = _read_log_tail(log_path, start_offset, token)
             raise _AutoStartError(
                 f"shotwright-serve exited with code {exit_code} before becoming healthy.\n"
@@ -1397,7 +1590,7 @@ def _ensure_server_running(
             )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _stop_owned_server(process)
+            _stop_owned_server(process, known_descendants=known_descendants)
             tail = _read_log_tail(log_path, start_offset, token)
             raise _AutoStartError(
                 f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
@@ -1406,20 +1599,20 @@ def _ensure_server_running(
         try:
             probe = _probe_server_state(base_url, token, timeout=remaining)
         except _AutoStartError as error:
-            _stop_owned_server(process)
+            _stop_owned_server(process, known_descendants=known_descendants)
             tail = _read_log_tail(log_path, start_offset, token)
             raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
         if probe == "ready":
             reported_id = getattr(probe, "instance_id", None)
-            if reported_id == instance_id and process.poll() is None:
+            if reported_id == instance_id:
                 return process
             # A healthy Shotwright answered with a different (or no) instance id, or our
             # child has already exited: connect as non-owner and stop our own child.
-            _stop_owned_server(process)
+            _stop_owned_server(process, known_descendants=known_descendants)
             return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _stop_owned_server(process)
+            _stop_owned_server(process, known_descendants=known_descendants)
             tail = _read_log_tail(log_path, start_offset, token)
             raise _AutoStartError(
                 f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
@@ -1494,7 +1687,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BrokenPipeError:
         pass  # the client closed its end; there is nobody left to answer
     finally:
-        _stop_owned_server(owned_server)
+        if owned_server is not None:
+            _release_process(owned_server)
     return 0
 
 

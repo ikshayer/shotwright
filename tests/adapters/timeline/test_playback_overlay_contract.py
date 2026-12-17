@@ -977,21 +977,65 @@ def test_r4_install_default_overlay_font_installs_into_a_project_without_one(tmp
     assert (project / LICENSE_RELATIVE).read_bytes() == FIXTURE_LICENSE.read_bytes()
 
 
-@pytest.mark.parametrize("existing", [b"a creator's own font bytes", MONO.read_bytes() if MONO.is_file() else b"x"])
-def test_r4_install_default_overlay_font_never_overwrites_and_names_the_existing_digest(tmp_path, existing):
-    context, root = _context(tmp_path)
-    project = _new_project(context, root)
-    (project / FONT_RELATIVE).write_bytes(existing)
-    licence_before = (project / LICENSE_RELATIVE).read_bytes() if (project / LICENSE_RELATIVE).exists() else None
+def test_r4_install_default_overlay_font_never_overwrites_a_creators_font_and_answers_409(tmp_path):
+    from fastapi.testclient import TestClient
 
-    with pytest.raises(Exception) as caught:  # noqa: B017, PT011 - the error type is not fixed by the contract
-        context.invoke(OPERATION, {"project_id": "p1"})
+    existing = b"a creator's own font bytes"
+    root = tmp_path / "projects"
+    root.mkdir()
+    app = create_app(settings=Settings(project_root=root), token="t0k3n-correct-horse-battery-staple")
+    headers = {"X-Loopback-Token": "t0k3n-correct-horse-battery-staple"}
+    with TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False) as client:
+        created = client.post("/projects", headers=headers,
+                              json={"project_id": "p1", "title": "Font", "output_profile": "dvr-2005"})
+        assert created.status_code < 300, created.text
+        project = root / "p1"
+        (project / FONT_RELATIVE).write_bytes(existing)
+        licence_before = (project / LICENSE_RELATIVE).read_bytes() if (project / LICENSE_RELATIVE).exists() else None
 
-    assert hashlib.sha256(existing).hexdigest() in str(caught.value), (
+        response = client.post("/projects/p1/assets/fonts/install-default", headers=headers, json={})
+
+    assert response.status_code == 409, response.text
+    assert hashlib.sha256(existing).hexdigest() in response.text, (
         "the refusal does not name the existing font's SHA-256")
+    assert MONO_SHA256 in response.text, "the refusal does not name the pinned SHA-256"
+    assert FONT_RELATIVE in response.text, "the refusal does not name the file"
     assert (project / FONT_RELATIVE).read_bytes() == existing
     if licence_before is not None:
         assert (project / LICENSE_RELATIVE).read_bytes() == licence_before
+
+
+def test_r4_install_default_overlay_font_is_idempotent_when_the_pinned_font_is_already_there(tmp_path):
+    context, root = _context(tmp_path)
+    project = _new_project(context, root)  # create_project already installs the pinned font
+    font, licence = project / FONT_RELATIVE, project / LICENSE_RELATIVE
+    font_bytes, licence_bytes = font.read_bytes(), licence.read_bytes()
+    font_mtime, licence_mtime = font.stat().st_mtime_ns, licence.stat().st_mtime_ns
+    assert hashlib.sha256(font_bytes).hexdigest() == MONO_SHA256
+
+    result = context.invoke(OPERATION, {"project_id": "p1"})
+
+    assert result["already_installed"] is True
+    assert "already installed" in result["message"].lower()
+    assert result["font_relative"] == FONT_RELATIVE
+    assert font.read_bytes() == font_bytes and licence.read_bytes() == licence_bytes
+    assert font.stat().st_mtime_ns == font_mtime, "the identical font was rewritten"
+    assert licence.stat().st_mtime_ns == licence_mtime, "the identical licence was rewritten"
+
+
+def test_r4_install_default_overlay_font_with_pinned_font_but_missing_licence_installs_only_the_licence(tmp_path):
+    context, root = _context(tmp_path)
+    project = _new_project(context, root)
+    font = project / FONT_RELATIVE
+    font_mtime = font.stat().st_mtime_ns
+    (project / LICENSE_RELATIVE).unlink()
+
+    result = context.invoke(OPERATION, {"project_id": "p1"})
+
+    assert result["already_installed"] is False
+    assert (project / LICENSE_RELATIVE).read_bytes() == FIXTURE_LICENSE.read_bytes()
+    assert hashlib.sha256(font.read_bytes()).hexdigest() == MONO_SHA256
+    assert font.stat().st_mtime_ns == font_mtime, "the existing pinned font was rewritten"
 
 
 def test_r4_the_operation_is_in_the_api_operation_table_and_routed(tmp_path):
@@ -1127,7 +1171,9 @@ def test_r5_project_and_profile_operations_name_the_default_font_and_how_to_inst
 def test_r5_the_new_operation_describes_itself():
     text = _summary(OPERATION)
     assert "DejaVu Sans Mono" in text and "assets/fonts/overlay.ttf" in text
-    assert "overwrit" in text.lower() or "refus" in text.lower()
+    lowered = text.lower()
+    assert "differs" in lowered or "409" in lowered or "conflict" in lowered
+    assert "idempotent" in lowered or "already" in lowered
 
 
 # ---------------------------------------------------------------------------------------

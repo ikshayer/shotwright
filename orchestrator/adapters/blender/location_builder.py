@@ -1336,7 +1336,6 @@ class LocationBuildAdapter:
         cancel: Callable[[], bool] | None = None,
     ) -> LocationBuildResult:
         request = LocationBuildRequest.model_validate(request.model_dump(mode="python"))
-        job = Job.model_validate(job.model_dump(mode="python"))
         if not self._run_lock.acquire(blocking=False):
             raise self._error(
                 JobErrorKind.WORKER_UNREACHABLE,
@@ -1506,7 +1505,9 @@ class LocationBuildAdapter:
             exit_author = self._run_phase(
                 author_argv, stage_root.resolve("work/author"), author_environment,
                 author_stdout_path, author_stderr_path, identity, queue, job, cancel, deadline,
+                progress_range=(0.10, 0.50),
             )
+            job.progress = max(job.progress, 0.50)
             author_stdout, author_stderr = _read_tail(author_stdout_path), _read_tail(author_stderr_path)
             report["author_exit_code"] = exit_author
             if exit_author != 0:
@@ -1571,10 +1572,13 @@ class LocationBuildAdapter:
                 stage_root.resolve("input/location_inspector.py"),
                 stage_root.resolve("input/inspection_payload.json"),
             )
+            job.progress = max(job.progress, 0.55)
             exit_inspect = self._run_phase(
                 inspect_argv, stage_root.resolve("work/inspection"), inspection_environment,
                 inspect_stdout_path, inspect_stderr_path, identity, queue, job, cancel, deadline,
+                progress_range=(0.60, 0.95),
             )
+            job.progress = max(job.progress, 0.95)
             inspect_stdout, inspect_stderr = _read_tail(inspect_stdout_path), _read_tail(inspect_stderr_path)
             inspector_report = self._read_inspection_report(stage_root, job)
             if inspector_report:
@@ -1785,9 +1789,15 @@ class LocationBuildAdapter:
         job: Job,
         cancel: Callable[[], bool] | None,
         deadline: float,
+        progress_range: tuple[float, float] | None = None,
     ) -> int:
         attempt = self._control.begin()
         process: AppContainerProcess | None = None
+        if progress_range is not None:
+            start_progress, end_progress = progress_range
+            job.progress = max(job.progress, start_progress)
+        else:
+            start_progress, end_progress = 0.0, 0.0
         try:
             try:
                 process = self._control.launch(
@@ -1810,6 +1820,7 @@ class LocationBuildAdapter:
                     JobErrorKind.WORKER_UNREACHABLE,
                     f"AppContainer Blender process launch failed: {exc}", job, cause=exc,
                 ) from exc
+            last_progress_tick = time.monotonic()
             while process.poll() is None:
                 if self._cancelled(cancel) or attempt.stopped:
                     self._control.terminate()
@@ -1824,7 +1835,16 @@ class LocationBuildAdapter:
                         f"Location build exceeded the {self.settings.location_sandbox.wall_clock_seconds:g} second wall-clock limit",
                         job,
                     )
+                if progress_range is not None:
+                    now_tick = time.monotonic()
+                    if now_tick - last_progress_tick >= 1.0:
+                        cap = max(start_progress, end_progress - 0.02)
+                        step = max(0.01, (end_progress - start_progress) / 20.0)
+                        job.progress = max(job.progress, min(cap, job.progress + step))
+                        last_progress_tick = now_tick
                 time.sleep(0.1)
+            if progress_range is not None:
+                job.progress = max(job.progress, end_progress)
             return process.wait()
         finally:
             if process is not None:
