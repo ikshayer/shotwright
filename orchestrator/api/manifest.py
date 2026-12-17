@@ -9,7 +9,9 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
 
 
-def build_manifest(app: FastAPI) -> dict[str, Any]:
+def build_manifest(
+    app: FastAPI, *, setup_status_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Derive agent tools from the same registered routes that generate OpenAPI.
 
     The schema is regenerated from ``app.routes`` rather than read through
@@ -30,7 +32,9 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         if getattr(operation, "creator_only", False)
     }
     status_provider = getattr(app.state, "setup_status_provider", None)
-    if callable(status_provider):
+    if setup_status_override is not None:
+        setup_status = setup_status_override
+    elif callable(status_provider):
         setup_status = status_provider(settings)
     else:
         # Apps assembled outside create_app have no server settings source. Fail closed

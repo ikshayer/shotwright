@@ -9,10 +9,11 @@ import hmac
 import html
 import math
 import threading
+import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Annotated, Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import Body, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -53,7 +54,7 @@ from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, vali
 from orchestrator.platform.doctor import run_doctor
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
-from orchestrator.platform.setup import get_setup_status
+from orchestrator.platform.setup import get_setup_status, get_setup_status_for_stages
 from orchestrator.service.assets import (
     AssetRegistrationInvalid,
     register_asset,
@@ -184,6 +185,9 @@ from .routes import (
 #: Hostnames a browser may legitimately use to reach a loopback-bound server
 #: (Amendment 2). The configured port is appended to each as an accepted variant.
 _LOOPBACK_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
+_MANIFEST_SETUP_STATUS_TTL_SECONDS = 10.0
+_FRESH_SETUP_STATUS_HEADER = "X-Shotwright-Fresh-Readiness"
+_REFRESH_SETUP_OPERATION_HEADER = "X-Shotwright-Refresh-Operation"
 
 #: Verbs that require the loopback token. Kept in step with Operation.mutating by a
 #: startup check in create_app, because the middleware cannot consult the table.
@@ -202,6 +206,13 @@ def _read_spawns_processes(request: Request) -> bool:
     Blender, ffmpeg and GPU probes, so these reads are authenticated like writes.
     """
     if request.url.path in {f"/{name}" for name in TOKEN_GATED_READS}:
+        return True
+    if request.url.path == "/tool-manifest" and (
+        request.headers.get(_FRESH_SETUP_STATUS_HEADER, "").lower() == "true"
+        or _REFRESH_SETUP_OPERATION_HEADER in request.headers
+        or request.query_params.get("fresh") == "true"
+        or "refresh_operation" in request.query_params
+    ):
         return True
     return request.url.path == "/health" and "detailed" in request.query_params
 _REFERENCE_OPERATIONS = frozenset({
@@ -248,11 +259,34 @@ class OperationContext:
         actor: Literal["creator", "agent"] = "agent",
         instance_id: str | None = None,
         setup_status_provider: Callable[[Settings], dict[str, Any]] | None = None,
+        setup_status_stage_provider: Callable[[Settings, Sequence[str]], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.settings = settings
         self.setup_status_provider = (
             get_setup_status if setup_status_provider is None else setup_status_provider
         )
+        if setup_status_stage_provider is not None:
+            self.setup_status_stage_provider = setup_status_stage_provider
+        elif setup_status_provider is None or setup_status_provider is get_setup_status:
+            self.setup_status_stage_provider = get_setup_status_for_stages
+        else:
+            # Preserve provider injection for tests and embedders. The production default
+            # above uses the per-stage entry point and never probes unrelated runtimes.
+            def injected_stage_status(
+                candidate: Settings, stage_ids: Sequence[str],
+            ) -> list[dict[str, Any]]:
+                requested = set(stage_ids)
+                status = self.setup_status_provider(candidate)
+                return [
+                    row for row in status.get("stages", [])
+                    if isinstance(row, dict) and row.get("stage") in requested
+                ]
+
+            self.setup_status_stage_provider = injected_stage_status
+        self._setup_status_lock = threading.Lock()
+        self._setup_status_snapshot: tuple[str, float, dict[str, Any]] | None = None
+        self._setup_status_stage_expiries: dict[str, float] = {}
+        self._setup_status_is_complete = False
         self.root = root
         self.actor = actor
         self.instance_id = instance_id
@@ -268,6 +302,94 @@ class OperationContext:
         self.job_runner = job_runner
         #: Projects this context has already reconciled; later operations skip the call.
         self._reconciled_projects: set[str] = set()
+
+    def manifest_setup_status(self, settings: Settings, *, refresh: bool = False) -> dict[str, Any]:
+        """Share readiness probes across manifest requests; explicit setup_status refreshes them."""
+        with self._setup_status_lock:
+            # Serialized public settings capture even in-place changes to nested stage choices.
+            # External changes (e.g. a newly installed runtime) are picked up after the TTL.
+            key = settings.model_dump_json()
+            cached = self._setup_status_snapshot
+            now = time.monotonic()
+            if not refresh and cached is not None and cached[0] == key and self._setup_status_is_complete:
+                stages = [
+                    row.get("stage") for row in cached[2].get("stages", [])
+                    if isinstance(row, dict) and isinstance(row.get("stage"), str)
+                ]
+                if all(
+                    self._setup_status_stage_expiries.get(stage, 0.0) > now
+                    for stage in stages
+                ):
+                    return cached[2]
+            self._setup_status_snapshot = None
+            self._setup_status_stage_expiries = {}
+            self._setup_status_is_complete = False
+            status = self.setup_status_provider(settings)
+            expires = time.monotonic() + _MANIFEST_SETUP_STATUS_TTL_SECONDS
+            self._setup_status_stage_expiries = {
+                row["stage"]: expires
+                for row in status.get("stages", [])
+                if isinstance(row, dict) and isinstance(row.get("stage"), str)
+            }
+            self._setup_status_is_complete = True
+            self._setup_status_snapshot = (key, expires, status)
+            return status
+
+    def refresh_setup_stages(
+        self, settings: Settings, stage_ids: Sequence[str],
+    ) -> dict[str, Any]:
+        """Freshly check selected stages and merge only those rows into the manifest cache."""
+        with self._setup_status_lock:
+            key = settings.model_dump_json()
+            cached = self._setup_status_snapshot
+            if cached is not None and cached[0] == key:
+                status = {**cached[2]}
+                stage_rows = {
+                    row.get("stage"): dict(row)
+                    for row in status.get("stages", [])
+                    if isinstance(row, dict) and isinstance(row.get("stage"), str)
+                }
+            else:
+                status = {"stages": []}
+                stage_rows = {}
+                self._setup_status_stage_expiries = {}
+                self._setup_status_is_complete = False
+
+            requested = tuple(dict.fromkeys(stage_ids))
+            rows = self.setup_status_stage_provider(settings, requested) if requested else []
+            provided = {
+                row["stage"]: dict(row)
+                for row in rows
+                if isinstance(row, dict) and isinstance(row.get("stage"), str)
+            }
+            expires = time.monotonic() + _MANIFEST_SETUP_STATUS_TTL_SECONDS
+            for stage_id in requested:
+                row = provided.get(stage_id)
+                if row is None:
+                    row = {
+                        "stage": stage_id,
+                        "status": "misconfigured",
+                        "reason": "setup status did not report this stage",
+                        "next_step": f"Call pipeline_setup_status and configure {stage_id}.",
+                    }
+                stage_rows[stage_id] = row
+                self._setup_status_stage_expiries[stage_id] = expires
+
+            status["stages"] = list(stage_rows.values())
+            self._setup_status_snapshot = (
+                key,
+                min(self._setup_status_stage_expiries.values(), default=expires),
+                status,
+            )
+            return status
+
+    def cached_manifest_setup_status(self, settings: Settings) -> dict[str, Any]:
+        """Return the current snapshot without probing, for an operation with no stage gate."""
+        with self._setup_status_lock:
+            cached = self._setup_status_snapshot
+            if cached is not None and cached[0] == settings.model_dump_json():
+                return cached[2]
+            return {"stages": []}
 
     def _project_root(self, project_id: str, *, create: bool = False) -> ProjectRoot:
         if self.root is None:
@@ -286,10 +408,12 @@ class OperationContext:
         return ProjectStore(self._project_root(project_id, create=create))
 
     def _require_location_build_ready(self) -> None:
-        status = self.setup_status_provider(self.settings)
+        status_rows = self.setup_status_stage_provider(
+            self.settings, ("blender", "location_sandbox"),
+        )
         rows = {
             row.get("stage"): row
-            for row in status.get("stages", ())
+            for row in status_rows
             if isinstance(row, dict)
         }
         blockers = []
@@ -360,7 +484,7 @@ class OperationContext:
         if operation == "doctor":
             return run_doctor(self.settings, deep=data.get("deep", False))
         if operation == "setup_status":
-            return self.setup_status_provider(self.settings)
+            return self.manifest_setup_status(self.settings, refresh=True)
         if operation == "get_location_build_report":
             return get_location_build_report(
                 self._store(data["project_id"]),
@@ -1371,11 +1495,13 @@ class OperationContext:
         body = AudioReviewRequest.model_validate({
             key: data[key] for key in AudioReviewRequest.model_fields if key in data
         })
-        setup = self.setup_status_provider(self.settings)
+        setup_rows = self.setup_status_stage_provider(
+            self.settings, ("ffmpeg", "agy_review", "qwen_review"),
+        )
         rows = {
-            row.get("stage"): row for row in setup.get("stages", [])
+            row.get("stage"): row for row in setup_rows
             if isinstance(row, dict) and isinstance(row.get("stage"), str)
-        } if isinstance(setup, dict) else {}
+        }
 
         def stage_status(stage_id: str) -> tuple[bool, dict[str, Any]]:
             row = rows.get(stage_id)
@@ -1722,7 +1848,7 @@ def create_app(
     app.state.instance_id = instance_id
     app.state.context = context
     app.state.operations = OPERATIONS
-    app.state.setup_status_provider = status_provider
+    app.state.setup_status_provider = context.manifest_setup_status
 
     # All three checks live in one middleware so their order is explicit in the code
     # rather than implied by registration order, which Starlette inverts.
@@ -1818,8 +1944,50 @@ def create_app(
     # per request for the same reason; like /openapi.json it is transport, not an
     # operation, so it is outside OPERATIONS and the schema.
     @app.get("/tool-manifest", include_in_schema=False)
-    async def tool_manifest() -> dict[str, Any]:
-        return build_manifest(app)
+    def tool_manifest(request: Request) -> dict[str, Any]:
+        # An expired readiness snapshot can run external probes. Use a worker thread
+        # so concurrent liveness checks can still answer immediately.
+        setup_status_override = None
+        fresh_header = request.headers.get(_FRESH_SETUP_STATUS_HEADER, "").lower() == "true"
+        fresh_requested = fresh_header or request.query_params.get("fresh") == "true"
+        operation_header = request.headers.get(_REFRESH_SETUP_OPERATION_HEADER)
+        has_operation_selector = (
+            operation_header is not None or "refresh_operation" in request.query_params
+        )
+        if has_operation_selector:
+            operation_name = (
+                unquote(operation_header)
+                if operation_header is not None
+                else request.query_params.get("refresh_operation")
+            )
+            operation = next(
+                (item for item in OPERATIONS if item.name == operation_name),
+                None,
+            )
+            if operation is not None:
+                required_stages = tuple(dict.fromkeys((
+                    *operation.requires_stages,
+                    *operation.requires_any_stages,
+                )))
+                if required_stages:
+                    # A cold stage-gated call asks for a fresh first manifest and gives
+                    # its operation hint. Keep that first call narrow to its own stages.
+                    setup_status_override = context.refresh_setup_stages(
+                        configured, required_stages,
+                    )
+                elif fresh_requested:
+                    setup_status_override = context.manifest_setup_status(
+                        configured, refresh=True,
+                    )
+                else:
+                    setup_status_override = context.refresh_setup_stages(configured, ())
+            elif fresh_requested:
+                setup_status_override = context.manifest_setup_status(configured, refresh=True)
+            else:
+                setup_status_override = context.cached_manifest_setup_status(configured)
+        elif fresh_requested:
+            setup_status_override = context.manifest_setup_status(configured, refresh=True)
+        return build_manifest(app, setup_status_override=setup_status_override)
 
     return app
 
@@ -1841,7 +2009,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         # First-use reconciliation (mutating operations only) can wait on job locks and
         # delete orphan runtimes; keep it off the event loop. Later calls return at once.
         await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
-        if operation.name in {"export", "doctor", "sample_references", "upload_reference",
+        if operation.name in {"export", "doctor", "setup_status", "sample_references", "upload_reference",
                               "register_external_master",
                               "generate_episode_sound", "search_freesound",
                               "acquire_freesound_sound",

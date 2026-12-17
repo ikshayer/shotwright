@@ -3125,6 +3125,26 @@ def get_setup_status(
     }
 
 
+def get_setup_status_for_stages(
+    settings: Settings,
+    stage_ids: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return readiness rows for only the requested stages, using their normal checks."""
+    effective_repo_root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
+    ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for stage_id in stage_ids:
+        canonical = canonical_stage_id(stage_id)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        rows.append(STAGE_BY_ID[canonical].status_fn(settings, ctx).as_dict())
+    return rows
+
+
 _TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 _TOML_STRING_ESCAPES = {
     "\\": "\\\\",

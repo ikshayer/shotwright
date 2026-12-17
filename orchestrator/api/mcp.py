@@ -45,6 +45,8 @@ from orchestrator.platform.settings import (
 )
 
 TOOL_PREFIX = "pipeline_"
+_FRESH_SETUP_STATUS_HEADER = "X-Shotwright-Fresh-Readiness"
+_REFRESH_SETUP_OPERATION_HEADER = "X-Shotwright-Refresh-Operation"
 #: Newest first; the first entry is what a client asking for an unknown version gets.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05",
@@ -52,7 +54,9 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 
 _DEFAULT_TIMEOUT_SECONDS = 120.0
 _STARTUP_TIMEOUT_SECONDS = 30.0
+_LOOPBACK_CONNECT_TIMEOUT_SECONDS = 0.1
 _HEALTH_PROBE_TIMEOUT_SECONDS = 2.0
+_MANIFEST_PROBE_TIMEOUT_SECONDS = 15.0
 _STARTUP_POLL_INTERVAL_SECONDS = 0.05
 _CHILD_STOP_TIMEOUT_SECONDS = 5.0
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
@@ -205,10 +209,20 @@ class LoopbackTransport:
         query: list[tuple[str, str]] | None = None,
         json_body: Any = None,
     ) -> HttpResponse:
-        url = self._base_url + path
-        if query:
-            url += "?" + urlencode(query)
         headers = {"X-Loopback-Token": self._token, "Accept": "application/json"}
+        remaining_query = query
+        if path == "/tool-manifest" and query:
+            remaining_query = []
+            for key, value in query:
+                if key == "fresh" and value == "true":
+                    headers[_FRESH_SETUP_STATUS_HEADER] = "true"
+                elif key == "refresh_operation":
+                    headers[_REFRESH_SETUP_OPERATION_HEADER] = quote(value, safe="")
+                else:
+                    remaining_query.append((key, value))
+        url = self._base_url + path
+        if remaining_query:
+            url += "?" + urlencode(remaining_query)
         data: bytes | None = None
         if json_body is not None:
             data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
@@ -567,16 +581,25 @@ class McpServer:
                 ]
             }
         if method == "tools/list":
-            return {"tools": self._refresh_manifest()}
+            return {"tools": self._refresh_manifest(fresh=self._manifest is None)}
         if method == "tools/call":
             if not isinstance(params, dict):
                 raise _RpcError(_INVALID_PARAMS, "tools/call params must be an object")
             return self._call_tool(params)
         raise _RpcError(_METHOD_NOT_FOUND, f"method not found: {method}")
 
-    def _refresh_manifest(self) -> list[dict[str, Any]]:
+    def _refresh_manifest(
+        self, *, fresh: bool = False, refresh_operation: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Fetch the manifest fresh, keep it for routing, and return the MCP tools."""
-        response = self._transport.request("GET", "/tool-manifest")
+        query: list[tuple[str, str]] = []
+        if fresh:
+            query.append(("fresh", "true"))
+        if refresh_operation is not None:
+            query.append(("refresh_operation", refresh_operation))
+        response = self._transport.request(
+            "GET", "/tool-manifest", query=query or None,
+        )
         if response.status != 200:
             raise _RpcError(
                 _INTERNAL_ERROR,
@@ -604,10 +627,10 @@ class McpServer:
         if not isinstance(arguments, dict):
             raise _RpcError(_INVALID_PARAMS, "'arguments' must be an object")
         manifest_fetched_for_call = self._manifest is None
-        if manifest_fetched_for_call:
-            self._refresh_manifest()
-        assert self._manifest is not None
         operation_name = name[len(TOOL_PREFIX):] if name.startswith(TOOL_PREFIX) else None
+        if manifest_fetched_for_call:
+            self._refresh_manifest(fresh=True, refresh_operation=operation_name or "")
+        assert self._manifest is not None
         tool = _find_tool(self._manifest, name)
         hidden_tools = self._manifest.get("hidden_tools", {})
         hidden = (
@@ -627,7 +650,7 @@ class McpServer:
         # stage-gated, so a cached list can neither dispatch an operation whose stage has
         # become unavailable nor keep blocking one whose stage has become ready.
         if stage_gated and not manifest_fetched_for_call:
-            self._refresh_manifest()
+            self._refresh_manifest(refresh_operation=operation_name)
             assert self._manifest is not None
             tool = _find_tool(self._manifest, name)
             hidden_tools = self._manifest.get("hidden_tools", {})
@@ -854,7 +877,9 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
             with self._abort_lock:
                 self.aborted = True
             raise TimeoutError("probe deadline exceeded")
-        self.timeout = remaining
+        # On Windows a closed loopback port can consume two seconds in connect().
+        # Leave time for launching a child; a listening socket gets the full HTTP deadline.
+        self.timeout = min(remaining, _LOOPBACK_CONNECT_TIMEOUT_SECONDS)
         super().connect()
         with self._abort_lock:
             self._tracked_sock = self.sock
@@ -864,6 +889,8 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
                 self._tracked_sock = None
                 _shutdown_and_close_socket(sock)
                 raise TimeoutError("probe deadline exceeded")
+            if self.sock is not None:
+                self.sock.settimeout(max(0.001, self._deadline - time.monotonic()))
 
     def abort(self) -> None:
         with self._abort_lock:
@@ -1008,13 +1035,22 @@ class _ProbeState(str):
         return obj
 
 
-def _probe_server_state(base_url: str, token: str, *, timeout: float = _HEALTH_PROBE_TIMEOUT_SECONDS) -> _ProbeState:
+def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_TIMEOUT_SECONDS) -> _ProbeState:
     """Return ``'absent'``, ``'ready'`` (with optional ``instance_id``), or raise ``_AutoStartError``."""
-    probe_deadline = time.monotonic() + max(0.0, timeout)
-    try:
-        health = _probe_http(
-            "GET", f"{base_url}/health", timeout=timeout, deadline=probe_deadline
+    probe_deadline = time.monotonic() + timeout
+
+    def request(
+        method: str, path: str, limit: float, *, headers: dict[str, str] | None = None,
+    ) -> HttpResponse:
+        now = time.monotonic()
+        deadline = min(probe_deadline, now + limit)
+        return _probe_http(
+            method, base_url + path, headers=headers, timeout=max(0.0, deadline - now),
+            deadline=deadline,
         )
+
+    try:
+        health = request("GET", "/health", _HEALTH_PROBE_TIMEOUT_SECONDS)
     except _ProbeTooLargeError as exc:
         raise _AutoStartError(str(exc)) from exc
     except TransportError:
@@ -1037,13 +1073,25 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _HEALTH_P
     instance_id = raw_instance_id or None
 
     try:
-        manifest = _probe_http(
-            "GET", f"{base_url}/tool-manifest", timeout=timeout, deadline=probe_deadline
+        manifest = request(
+            "GET",
+            "/tool-manifest",
+            _MANIFEST_PROBE_TIMEOUT_SECONDS,
+            headers={
+                "X-Loopback-Token": token,
+                "Accept": "application/json",
+                "X-Shotwright-Fresh-Readiness": "true",
+            },
         )
     except _ProbeTooLargeError as exc:
         raise _AutoStartError(str(exc)) from exc
     except TransportError as exc:
         raise _AutoStartError(f"service at {base_url} did not answer /tool-manifest: {exc}") from exc
+    if manifest.status == 401:
+        raise _AutoStartError(
+            f"existing Shotwright server at {base_url} rejected ${TOKEN_ENV}; "
+            "ensure the server and MCP client share the same token"
+        )
     if manifest.status != 200:
         raise _AutoStartError(
             f"service at {base_url} answered /tool-manifest with HTTP {manifest.status}; it is not Shotwright"
@@ -1058,12 +1106,11 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _HEALTH_P
         raise _AutoStartError(f"service at {base_url} /tool-manifest is not Shotwright")
 
     try:
-        auth_probe = _probe_http(
+        auth_probe = request(
             "POST",
-            f"{base_url}/health",
+            "/health",
+            _HEALTH_PROBE_TIMEOUT_SECONDS,
             headers={"X-Loopback-Token": token, "Accept": "application/json"},
-            timeout=timeout,
-            deadline=probe_deadline,
         )
     except _ProbeTooLargeError as exc:
         raise _AutoStartError(str(exc)) from exc
@@ -1219,9 +1266,12 @@ def _ensure_server_running(
     log_dir: Path | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Connect to a healthy server or launch and own ``shotwright-serve``."""
-    state = _probe_server_state(base_url, token)
+    deadline = time.monotonic() + startup_timeout
+    state = _probe_server_state(base_url, token, timeout=startup_timeout)
     if state == "ready":
         return None
+    if time.monotonic() >= deadline:
+        raise _AutoStartError(f"timed out after {startup_timeout:g}s probing /health at {base_url}")
 
     try:
         config_root = ensure_root_directory(_resolve_autostart_log_dir(settings_path, log_dir))
@@ -1270,7 +1320,6 @@ def _ensure_server_running(
         else:
             child_job.close()
 
-    deadline = time.monotonic() + startup_timeout
     while True:
         exit_code = process.poll()
         if exit_code is not None:
@@ -1278,9 +1327,7 @@ def _ensure_server_running(
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 try:
-                    race_probe = _probe_server_state(
-                        base_url, token, timeout=min(_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
-                    )
+                    race_probe = _probe_server_state(base_url, token, timeout=remaining)
                 except _AutoStartError as error:
                     _release_process(process)
                     tail = _read_log_tail(log_path, start_offset, token)
@@ -1303,9 +1350,7 @@ def _ensure_server_running(
                 f"Log: {log_path}\nLast output:\n{tail}"
             )
         try:
-            probe = _probe_server_state(
-                base_url, token, timeout=min(_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
-            )
+            probe = _probe_server_state(base_url, token, timeout=remaining)
         except _AutoStartError as error:
             _stop_owned_server(process)
             tail = _read_log_tail(log_path, start_offset, token)
@@ -1337,7 +1382,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--settings", help="settings.toml; the server address is read from it")
     parser.add_argument(
         "--timeout", type=float, default=_DEFAULT_TIMEOUT_SECONDS,
-        help="seconds to wait for the orchestrator per request (default: %(default)s)",
+        help=(
+            "seconds to wait per request and for MCP startup "
+            f"(default: %(default)s, startup capped at {_STARTUP_TIMEOUT_SECONDS:g}s)"
+        ),
     )
     parser.add_argument(
         "--no-auto-start", action="store_true",
@@ -1380,6 +1428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url,
                 token,
                 settings_path=resolved.path,
+                startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
                 log_dir=log_dir,
             )
         except _AutoStartError as error:
