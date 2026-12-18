@@ -462,7 +462,7 @@ class TimelineAssembler:
             font_relative = overlay_record.font_relative if overlay_record is not None else None
             if not font_relative:
                 raise _invalid(
-                    f"Shot {entry.ref!r} on_playback clock has no project font; "
+                    f"Shot {shot_id!r} on_playback clock has no project font; "
                     "run install_default_overlay_font or set a licensed font_relative"
                 )
             try:

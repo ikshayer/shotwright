@@ -16,8 +16,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
+import psutil
+
 from orchestrator.domain.entities import GenerationRun, Job, Location
 from orchestrator.jobs.lease import WorkerControl
+from orchestrator.jobs.process_lifetime import process_tree_exited
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -108,6 +111,7 @@ class _Supervisor(WorkerControl):
         self._stop = threading.Event()
         self._attempt: threading.Thread | None = None
         self._process: subprocess.Popen[bytes] | None = None
+        self._known_descendants: list[psutil.Process] = []
         self._popen = popen
         self._stop_reason: JobErrorKind | None = None
         self._epoch: object | None = None
@@ -174,6 +178,8 @@ class _Supervisor(WorkerControl):
         with self._lock:
             if self._stop.is_set():
                 raise _CancelledBeforeLaunch("render stopped before Blender launch")
+            if self._process is not None and self._process.poll() is None:
+                raise RuntimeError("previous Blender subprocess is still running")
             factory = self._popen if popen is None else popen
             process = factory(command, **kwargs)  # type: ignore[arg-type]
             self._process = process
@@ -181,8 +187,31 @@ class _Supervisor(WorkerControl):
 
     def clear_process(self, process: subprocess.Popen[bytes]) -> None:
         with self._lock:
-            if self._process is process:
+            # A subsequent encoder can replace Blender while Blender's children
+            # still live. Only confirm_stopped may retire the captured identities.
+            if self._process is process and (
+                getattr(process, "returncode", None) is not None or process.poll() is not None
+            ):
                 self._process = None
+
+    def snapshot_descendants(self) -> None:
+        """Record any live recursive descendants while the child is still running."""
+        with self._lock:
+            process_tree_exited(self._process, self._known_descendants)
+
+    def confirm_stopped(self) -> bool:
+        """Confirm without killing that the Blender attempt thread and process tree exited."""
+        with self._lock:
+            attempt, process = self._attempt, self._process
+            if attempt is not None and attempt.is_alive():
+                return False
+            # psutil.Process.is_running() checks the captured PID and creation
+            # time, so a reused PID does not keep the original attempt alive.
+            if not process_tree_exited(process, self._known_descendants):
+                return False
+            self._known_descendants.clear()
+            self._process = None
+            return True
 
     def unload(self) -> None:
         reason = JobErrorKind.CANCELLED if self._attempt is None else None

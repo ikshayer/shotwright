@@ -29,12 +29,15 @@ from orchestrator.adapters.comfyui.profiles import (
 )
 from orchestrator.adapters.comfyui.runtime import COMFYUI_VERSION
 from orchestrator.jobs.lease import PynvmlProbe
-from orchestrator.platform.settings import Settings
+from orchestrator.platform.containment import ContainmentError, ensure_root_directory
+from orchestrator.platform.settings import Settings, default_settings_dir
 from orchestrator.platform.runtime_locations import resolve_runtime_directory
 
 _OUTPUT_LIMIT = 64 * 1024
 _BINARY_TIMEOUT_SECONDS = 8.0
 _BLENDER_TIMEOUT_SECONDS = 90.0
+_BINARY_CACHE_FILENAME = "binary_verification_cache.json"
+_BINARY_CACHE_LOCK = threading.Lock()
 
 
 def _summarize_check_pins(check: dict[str, Any], *, include_pins: bool) -> dict[str, Any]:
@@ -141,6 +144,108 @@ def resolve_ffprobe_path(ffmpeg_exe: Path) -> Path:
     return configured_ffprobe
 
 
+def _binary_cache_path() -> Path:
+    return default_settings_dir() / _BINARY_CACHE_FILENAME
+
+
+def _executable_identity(executable: Path) -> tuple[str, int, int] | None:
+    try:
+        stat = executable.stat()
+    except OSError:
+        return None
+    return (str(executable), stat.st_size, stat.st_mtime_ns)
+
+
+def _binary_cache_key(name: str, expected: str, executable: Path) -> str:
+    return f"{name}:{expected}:{executable}"
+
+
+def _read_cached_binary_check(
+    name: str, executable: Path, expected: str,
+) -> dict[str, Any] | None:
+    identity = _executable_identity(executable)
+    if identity is None:
+        return None
+    cache_path = _binary_cache_path()
+    with _BINARY_CACHE_LOCK:
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        return None
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get(_binary_cache_key(name, expected, executable))
+    if not isinstance(entry, dict):
+        return None
+    if (
+        entry.get("path") != identity[0]
+        or entry.get("size") != identity[1]
+        or entry.get("mtime_ns") != identity[2]
+        or entry.get("expected") != expected
+        or entry.get("status") not in {"ok", "blocked"}
+        or not isinstance(entry.get("message"), str)
+    ):
+        return None
+    return _check(
+        f"binary_{name}",
+        entry["status"],
+        entry["message"],
+        path=str(executable),
+        version_output=entry.get("version_output"),
+        version=entry.get("version"),
+        expected=expected,
+        cached=True,
+        verified=True,
+    )
+
+
+def _write_cached_binary_check(
+    name: str,
+    executable: Path,
+    expected: str,
+    *,
+    status: str,
+    message: str,
+    version_output: str | None = None,
+    version: str | None = None,
+) -> None:
+    if status not in {"ok", "blocked"}:
+        return
+    identity = _executable_identity(executable)
+    if identity is None:
+        return
+    cache_path = _binary_cache_path()
+    key = _binary_cache_key(name, expected, executable)
+    with _BINARY_CACHE_LOCK:
+        entries: dict[str, Any] = {}
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("schema_version") == 1 and isinstance(raw.get("entries"), dict):
+                entries = dict(raw["entries"])
+        except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+            entries = {}
+        entries[key] = {
+            "name": name,
+            "expected": expected,
+            "path": identity[0],
+            "size": identity[1],
+            "mtime_ns": identity[2],
+            "status": status,
+            "message": message,
+            "version_output": version_output,
+            "version": version,
+        }
+        payload = json.dumps({"schema_version": 1, "entries": entries}, indent=2, sort_keys=True) + "\n"
+        try:
+            cache_root = ensure_root_directory(cache_path.parent)
+            cache_root.write_text(cache_path.name, payload)
+        except (OSError, ContainmentError):
+            pass
+
+
 def check_binary(
     name: str,
     configured: Path,
@@ -158,30 +263,55 @@ def check_binary(
             path=str(configured),
         )
     if not run_probe:
+        cached = _read_cached_binary_check(name, executable, expected)
+        if cached is not None:
+            return cached
         return _check(
-            f"binary_{name}", "ok",
-            f"Found {executable}. Version was not probed.",
-            path=str(executable), expected=expected,
+            f"binary_{name}", "unverified",
+            f"Found {executable}, but its version has not been verified against {expected}.",
+            path=str(executable), expected=expected, verified=False,
         )
     try:
         return_code, output = _run_bounded([str(executable), argument], _BINARY_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
         return _check(
             f"binary_{name}", "blocked", f"Could not read the executable version: {exc}",
             path=str(executable),
+        )
+    except OSError as exc:
+        message = f"Could not read the executable version: {exc}"
+        _write_cached_binary_check(
+            name, executable, expected, status="blocked", message=message,
+        )
+        return _check(
+            f"binary_{name}", "blocked", message,
+            path=str(executable), verified=True,
         )
     identity = output.decode("utf-8", errors="replace").strip()
     first_line = identity.splitlines()[0] if identity else "(no version output)"
     found_version = _version_token(name, first_line)
     expected_components = tuple(expected.split("."))
     matches = return_code == 0 and found_version == expected_components
-    return _check(
-        f"binary_{name}", "ok" if matches else "blocked",
+    status = "ok" if matches else "blocked"
+    version_text = ".".join(found_version) if found_version else None
+    message = (
         f"Found {executable}. Version output: {first_line}"
         if matches else
-        f"Found {executable}, but expected version text {expected!r}. Version output: {first_line}",
+        f"Found {executable}, but expected version text {expected!r}. Version output: {first_line}"
+    )
+    _write_cached_binary_check(
+        name,
+        executable,
+        expected,
+        status=status,
+        message=message,
+        version_output=first_line,
+        version=version_text,
+    )
+    return _check(
+        f"binary_{name}", status, message,
         path=str(executable), version_output=first_line,
-        version=".".join(found_version) if found_version else None, expected=expected,
+        version=version_text, expected=expected, verified=True,
     )
 
 
@@ -424,24 +554,44 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
 
 
 def check_pinned_image_weights(settings: Settings) -> dict[str, Any]:
-    """Check whether all pinned image weights for the default profile exist on disk."""
+    """Check whether all pinned image weights for the default profile exist on disk with expected sizes."""
     pins = PROFILES[settings.image_models.default_profile].pins
     paths = [settings.image_models.weights_dir / pin.category / pin.file_name for pin in pins]
-    missing = [str(path) for path in paths if not path.is_file()]
-    pin_map = {
-        f"{pin.category}/{pin.file_name}": {
+    missing: list[str] = []
+    wrong_size: list[str] = []
+    pin_map: dict[str, dict[str, Any]] = {}
+    for pin, path in zip(pins, paths, strict=True):
+        present = path.is_file()
+        observed_size: int | None = None
+        if present:
+            try:
+                observed_size = path.stat().st_size
+            except OSError:
+                present = False
+        size_matches = present and (pin.bytes is None or observed_size == pin.bytes)
+        if not present:
+            missing.append(str(path))
+        elif not size_matches:
+            wrong_size.append(str(path))
+        pin_map[f"{pin.category}/{pin.file_name}"] = {
             "path": str(path),
-            "present": path.is_file(),
-            "size_matches": path.is_file(),
+            "present": present,
+            "size_matches": size_matches,
         }
-        for pin, path in zip(pins, paths, strict=True)
-    }
+    blocked_parts = []
+    if missing:
+        blocked_parts.append(f"Missing {len(missing)} file(s)")
+    if wrong_size:
+        blocked_parts.append(f"size mismatch on {len(wrong_size)} file(s)")
+    message = (
+        f"{'; '.join(blocked_parts)} for image profile {settings.image_models.default_profile}."
+        if blocked_parts else
+        f"All {len(pins)} expected weight files for {settings.image_models.default_profile} exist with expected sizes. Hashes were not rechecked."
+    )
     return _check(
-        "pinned_model_weights", "blocked" if missing else "ok",
-        f"Missing {len(missing)} file(s) for image profile {settings.image_models.default_profile}."
-        if missing else
-        f"All {len(pins)} expected weight files for {settings.image_models.default_profile} exist. Hashes were not rechecked.",
-        profile=settings.image_models.default_profile, missing=missing, pins=pin_map,
+        "pinned_model_weights", "blocked" if (missing or wrong_size) else "ok",
+        message,
+        profile=settings.image_models.default_profile, missing=missing, wrong_size=wrong_size, pins=pin_map,
     )
 
 

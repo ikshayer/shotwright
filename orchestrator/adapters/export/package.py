@@ -14,12 +14,15 @@ from orchestrator.domain.entities import Episode, EpisodeOutput, Export, Project
 from orchestrator.domain.state import (
     ReviewApprovalError,
     check_cut_approval,
+    check_dependency_freshness,
     check_review_approval,
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.service.approval import dependency_fences
 from orchestrator.service.credits import cut_publication_blockers
+from orchestrator.service.dependencies import validated_cascades
 from orchestrator.service.timeline import (
     validate_cut_input_manifest,
     validate_cut_input_manifest_identity,
@@ -234,8 +237,13 @@ def _bind_cut(
     _shots, input_manifest_path, input_manifest_sha256 = validate_cut_input_manifest(
         store, selected, timeline,
     )
+    pending_ids = {p["cascade_id"] for p in store.cascades(pending_only=True)}
+    pending = any(p["cascade_id"] in pending_ids for p in validated_cascades(store))
+    fences = dependency_fences(store)
     try:
-        check_cut_approval(pending=False, shots=_shots)
+        check_cut_approval(pending=pending, shots=_shots)
+        for shot in _shots:
+            check_dependency_freshness(shot, invalidated=fences)
     except ReviewApprovalError as exc:
         raise _invalid(f"gate-C approval is blocked by a Shot state: {exc}") from exc
     return BoundCut(

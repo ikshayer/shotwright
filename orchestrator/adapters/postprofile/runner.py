@@ -103,6 +103,7 @@ class DegradeRequest(BaseModel):
     run_id: str
     degrade_seed: int = Field(ge=0)
     master_relative: str
+    master_output_id: str | None = None
     font_relative: str | None = None
     camera_profile: CameraProfile
     profile: PostProfileSpec
@@ -111,6 +112,13 @@ class DegradeRequest(BaseModel):
     @classmethod
     def _safe_id(cls, value: str) -> str:
         if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("identifier must match [A-Za-z0-9_-]+")
+        return value
+
+    @field_validator("master_output_id")
+    @classmethod
+    def _safe_optional_id(cls, value: str | None) -> str | None:
+        if value is not None and not _IDENTIFIER.fullmatch(value):
             raise ValueError("identifier must match [A-Za-z0-9_-]+")
         return value
 

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from click.testing import CliRunner
 
 import orchestrator.api.cli as cli
@@ -1137,15 +1138,16 @@ def test_pydantic_default_weights_dir_not_treated_as_explicitly_configured(
     custom_root.mkdir()
     monkeypatch.setattr(ImageModelSettings.model_fields["weights_dir"], "default", default_dir)
 
-    s = _isolated_settings(
-        tmp_path,
-        image_models={"weights_dir": default_dir},
-        models={"model_roots": [custom_root]},
-    )
+    # models.model_roots is now rejected at validation (audit batch 2, T1), so it can no
+    # longer be the explicit root this test contrasts the default against.
+    with pytest.raises(ValidationError):
+        _isolated_settings(tmp_path, models={"model_roots": [custom_root]})
+    s = _isolated_settings(tmp_path, image_models={"weights_dir": default_dir})
     ctx = setup_mod.SetupContext(settings=s, prefer_configured=False)
     # Since weights_dir equals the Pydantic field default and prefer_configured is False,
-    # it must not be promoted ahead of explicit models.model_roots.
-    assert ctx.model_search_roots() == [custom_root]
+    # it must not be promoted into the search roots as if explicitly configured.
+    assert default_dir not in ctx.model_search_roots()
+    assert custom_root not in ctx.model_search_roots()
 
 
 # --- Regression tests for Round-2 Findings 3 and 4 --------------------------------------

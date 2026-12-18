@@ -11,9 +11,12 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import subprocess
 import threading
 from ctypes import wintypes
-from typing import Protocol
+from typing import Any, Protocol
+
+import psutil
 
 _LOGGER = logging.getLogger(__name__)
 _IS_WINDOWS = os.name == "nt"
@@ -270,6 +273,57 @@ class ChildProcessJob:
             self._handle = None
         if handle is not None:
             self._api.close_handle(handle)
+
+
+def is_popen_process(process: object) -> bool:
+    """Recognize genuine Popen children even when the launch factory is substituted."""
+    try:
+        return any(
+            candidate.__module__ == subprocess.__name__
+            and candidate.__qualname__ == "Popen"
+            for candidate in type(process).__mro__
+        )
+    except Exception:  # noqa: BLE001 - malformed test doubles are not child processes.
+        return False
+
+
+def process_tree_exited(
+    process: Any | None,
+    known_descendants: list[psutil.Process],
+) -> bool:
+    """Confirm whether a child process and every observed descendant have exited."""
+    if process is not None:
+        if is_popen_process(process):
+            if process.poll() is None:
+                try:
+                    discovered = psutil.Process(process.pid).children(recursive=True)
+                    known_descendants.extend(
+                        child for child in discovered if child not in known_descendants
+                    )
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.AccessDenied:
+                    return False
+                return False
+        elif process.poll() is None:
+            return False
+    for child in list(known_descendants):
+        try:
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                try:
+                    discovered = child.children(recursive=True)
+                    known_descendants.extend(
+                        grandchild for grandchild in discovered
+                        if grandchild not in known_descendants
+                    )
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+                return False
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error:
+            return False
+    return True
 
 
 def create_child_kill_on_close_job() -> ChildProcessJob | None:

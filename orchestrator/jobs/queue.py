@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Protocol, TypeVar
 
 from orchestrator.domain.entities import Job
+from orchestrator.jobs.gpu_slot import GpuSlotBusy
 from orchestrator.jobs.journal import append_job, stamp_job_state
-from orchestrator.jobs.lease import GpuLease, NvmlProbe, current_process_identity
+from orchestrator.jobs.lease import GpuLease, LeaseAttempt, NvmlProbe, current_process_identity
 from orchestrator.platform.containment import ATOMIC_WRITE_DIRECTORY, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
 from orchestrator.platform.settings import Settings
@@ -43,7 +44,16 @@ def _budget_seconds(value: object, mapping: str, key: str) -> float:
 
 def _raise_walk_error(error: OSError) -> None:
     """A project-size scan must not silently undercount an unreadable subtree."""
+    if isinstance(error, FileNotFoundError):
+        return
     raise error
+
+
+def _safe_file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
 class SystemHostResources:
@@ -97,6 +107,9 @@ class JobQueue:
         self.attempt_limit = attempt_limit
         self._budget_lock = threading.Lock()
         self._watch_context = threading.local()
+        self._recovery_lock = threading.Lock()
+        self._recovery_stop = threading.Event()
+        self._recovery_threads: dict[str, threading.Thread] = {}
 
     def preflight(self, job: Job) -> None:
         memory = self.nvml.device_memory()
@@ -157,7 +170,7 @@ class JobQueue:
                         if os.path.normcase(name) != os.path.normcase(ATOMIC_WRITE_DIRECTORY)
                     ]
                 project_size_bytes += sum(
-                    (Path(current) / name).stat().st_size for name in filenames
+                    _safe_file_size(Path(current) / name) for name in filenames
                 )
             project_size = project_size_bytes / 1024**3
             if project_size + job.required_disk_gb > self.settings.budget.disk_ceiling_gb:
@@ -200,6 +213,9 @@ class JobQueue:
         deadline = self.clock() + self.settings.budget.per_shot_wall_clock_seconds
         last_error: JobError | None = None
         retry_policy = None
+        acquired_here = False
+        attempt: LeaseAttempt | None = None
+        release_failed = False
         while True:
             now = self.clock()
             if now >= deadline:
@@ -215,10 +231,29 @@ class JobQueue:
                 break
             # Lease contention consumes the ordinary wall-clock allowance, not the
             # GPU-minute ledger. GPU allowance is recomputed once the lease is held.
-            self.lease.acquire(timeout_seconds=max(0.0, deadline - self.clock()))
-            acquired_here = True
+            acquired_here = False
             release_failed = False
+            watch_thread: threading.Thread | None = None
+            watch_done: threading.Event | None = None
+            retained_after_cuda_error = False
             try:
+                if job.attempts >= self.settings.budget.retries_per_shot + 1:
+                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "per-shot attempt ceiling reached",
+                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+                job.attempts += 1
+                try:
+                    self.lease.acquire(timeout_seconds=max(0.0, deadline - self.clock()))
+                except GpuSlotBusy as exc:
+                    raise JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        str(exc) or "shared GPU execution slot is busy",
+                        job_id=job.job_id,
+                        shot_id=job.shot_id,
+                        run_id=job.run_id,
+                        cause=exc,
+                    ) from exc
+                acquired_here = True
+                attempt = self.lease.attempt
                 # Recorded the moment the lease is held, not after preflight: a preflight that
                 # fails while the release then also fails left a terminal record claiming no
                 # holder for a lease that was genuinely still held.
@@ -241,10 +276,6 @@ class JobQueue:
                 if start >= attempt_deadline:
                     raise JobError(JobErrorKind.BUDGET_EXCEEDED, "GPU-minute budget exhausted before worker start",
                                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                if job.attempts >= self.settings.budget.retries_per_shot + 1:
-                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "per-shot attempt ceiling reached",
-                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                job.attempts += 1
                 self._persist(job)
                 self.preflight(job)
                 self._transition(job, "running")
@@ -254,11 +285,23 @@ class JobQueue:
                     try:
                         result = self._watch(worker_fn, job, attempt_deadline)
                     finally:
-                        del self._watch_context.startup_allowance_seconds
-                        del self._watch_context.deadline_message
+                        watch_thread = getattr(self._watch_context, "worker_thread", None)
+                        watch_done = getattr(self._watch_context, "worker_done", None)
+                        for attr in (
+                            "startup_allowance_seconds",
+                            "deadline_message",
+                            "worker_thread",
+                            "worker_done",
+                        ):
+                            if hasattr(self._watch_context, attr):
+                                delattr(self._watch_context, attr)
                 except JobError as error:
                     last_error = JobError.from_exception(error, job_id=job.job_id,
                                                          shot_id=job.shot_id, run_id=job.run_id)
+                    retained_after_cuda_error = (
+                        last_error.kind is JobErrorKind.OUT_OF_MEMORY
+                        or "cuda error" in last_error.message.lower()
+                    )
                     if (last_error.kind is JobErrorKind.INTERNAL
                             and "watchdog could not confirm worker stopped" in last_error.message):
                         try:
@@ -274,8 +317,7 @@ class JobQueue:
                     try:
                         self._release_lease(
                             job,
-                            after_cuda_error=(last_error.kind is JobErrorKind.OUT_OF_MEMORY
-                                              or "cuda error" in last_error.message.lower()),
+                            after_cuda_error=retained_after_cuda_error,
                         )
                     except Exception:
                         release_failed = True
@@ -323,6 +365,10 @@ class JobQueue:
                 else:
                     last_error = JobError.from_exception(exc, job_id=job.job_id,
                                                          shot_id=job.shot_id, run_id=job.run_id)
+                retained_after_cuda_error = retained_after_cuda_error or (
+                    last_error.kind is JobErrorKind.OUT_OF_MEMORY
+                    or "cuda error" in last_error.message.lower()
+                )
                 if (last_error.kind is JobErrorKind.INTERNAL
                         and "watchdog could not confirm worker stopped" in last_error.message):
                     release_failed = True
@@ -331,8 +377,7 @@ class JobQueue:
                     try:
                         self._release_lease(
                             job,
-                            after_cuda_error=(last_error.kind is JobErrorKind.OUT_OF_MEMORY
-                                              or "cuda error" in last_error.message.lower()),
+                            after_cuda_error=retained_after_cuda_error,
                         )
                         acquired_here = False
                     except Exception as release_error:  # noqa: BLE001 - keep release failure as the terminal cause.
@@ -357,6 +402,17 @@ class JobQueue:
                     time.sleep(retry_policy.delay_before_retry(job.attempts))
                 self._transition(job, "queued", error=last_error)
         assert last_error is not None
+        if acquired_here and release_failed and attempt is not None and self.lease.mark_retained(
+            attempt, job_id=job.job_id, lease_holder_pid=job.lease_holder_pid, reason=last_error.message,
+        ):
+            job.gpu_slot_retained = True
+            self._start_retained_slot_recovery(
+                job_id=job.job_id,
+                attempt=attempt,
+                watch_thread=watch_thread,
+                watch_done=watch_done,
+                after_cuda_error=retained_after_cuda_error,
+            )
         # The pid is NOT cleared here. `_release_lease` clears it exactly when a release
         # succeeds, so a terminal record still naming a pid means the lease is genuinely
         # still held by it — which is precisely the case an operator has to clean up.
@@ -393,6 +449,96 @@ class JobQueue:
         )
         job.lease_holder_pid = None
 
+    def _worker_tree_exited(self) -> bool:
+        worker = self.lease.worker
+        confirm_stopped = getattr(worker, "confirm_stopped", None)
+        if callable(confirm_stopped):
+            try:
+                return bool(confirm_stopped())
+            except Exception:  # noqa: BLE001 - unconfirmed stop keeps slot retained.
+                return False
+        if worker.pid() is None:
+            return True
+        try:
+            return bool(worker.terminate())
+        except Exception:  # noqa: BLE001 - unconfirmed stop keeps slot retained.
+            return False
+
+    def _snapshot_worker_descendants(self) -> None:
+        snapshot = getattr(self.lease.worker, "snapshot_descendants", None)
+        if callable(snapshot):
+            try:
+                snapshot()
+            except Exception:  # noqa: BLE001 - best-effort descendant capture.
+                pass
+
+    def _start_retained_slot_recovery(
+        self,
+        *,
+        job_id: str,
+        watch_thread: threading.Thread | None,
+        watch_done: threading.Event | None,
+        after_cuda_error: bool,
+        attempt: LeaseAttempt | None = None,
+    ) -> None:
+        """Watch a retained worker/process tree and release the GPU slot once its exit is confirmed."""
+        retained = attempt if attempt is not None else self.lease.attempt
+        if retained is None:
+            return
+        try:
+            with self.lease.retained_attempt(retained) as release:
+                if release is None:
+                    return
+                self._snapshot_worker_descendants()
+        except (JobError, OSError, ValueError):
+            # The project record may be temporarily unreadable. Retry under the
+            # same guard in the watcher without masking the original job error.
+            pass
+
+        def recover() -> None:
+            interval = 0.02
+            try:
+                while not self._recovery_stop.is_set():
+                    try:
+                        # Even a stop probe can mutate the supervisor or terminate
+                        # a legacy worker. Pin the same attempt through release.
+                        with self.lease.retained_attempt(retained) as release:
+                            if release is None:
+                                return
+                            self._snapshot_worker_descendants()
+                            if ((watch_done is None or watch_done.is_set())
+                                    and (watch_thread is None or not watch_thread.is_alive())
+                                    and self._worker_tree_exited()):
+                                release(
+                                    self.settings.resources.vram_floor_mb,
+                                    self.settings.resources.vram_release_timeout_seconds,
+                                    after_cuda_error=after_cuda_error,
+                                )
+                                return
+                    except Exception:  # noqa: BLE001 - keep watching if release precondition still fails.
+                        pass
+                    if watch_done is not None and not watch_done.is_set():
+                        watch_done.wait(0.05)
+                        continue
+                    if watch_thread is not None and watch_thread.is_alive():
+                        watch_thread.join(timeout=0.05)
+                        continue
+                    self._recovery_stop.wait(interval)
+                    interval = min(0.25, interval * 1.5)
+            finally:
+                with self._recovery_lock:
+                    if self._recovery_threads.get(job_id) is threading.current_thread():
+                        self._recovery_threads.pop(job_id)
+
+        with self._recovery_lock:
+            thread = threading.Thread(
+                target=recover,
+                name=f"gpu-slot-recovery-{job_id}",
+                daemon=True,
+            )
+            self._recovery_threads[job_id] = thread
+            thread.start()
+
     def _watch(self, worker_fn: Callable[[Job], T], job: Job, deadline: float) -> T:
         """Run work in a managed thread; detect stalls and require confirmed worker stop."""
         result: list[T] = []
@@ -413,6 +559,8 @@ class JobQueue:
                 done.set()
 
         thread = threading.Thread(target=invoke, name=f"job-{job.job_id}", daemon=True)
+        self._watch_context.worker_thread = thread
+        self._watch_context.worker_done = done
         last_progress = job.progress
         startup_started = self.clock()
         last_change = startup_started
@@ -433,12 +581,10 @@ class JobQueue:
                 # Adapter supervisors expose a nonblocking stop request; the held-lease
                 # cleanup below joins and verifies shutdown. Legacy worker controls without
                 # that seam must synchronously confirm termination before the attempt retires.
-                request_stop = getattr(self.lease.worker, "request_queue_stop", None)
-                if callable(request_stop):
-                    request_stop()
-                elif not self.lease.worker.terminate():
-                    raise JobError(JobErrorKind.INTERNAL,
-                                   "watchdog could not confirm worker stopped before hard deadline")
+                self._stop_worker_fail_closed(
+                    message="watchdog could not confirm worker stopped before hard deadline",
+                    prefer_request_stop=True,
+                )
                 raise JobError(JobErrorKind.BUDGET_EXCEEDED, deadline_message)
             if configured_floor > 0:
                 if not startup_complete:
@@ -462,8 +608,16 @@ class JobQueue:
             if time.monotonic() - last_heartbeat >= heartbeat_interval:
                 try:
                     self.lease.heartbeat()
-                except RuntimeError:
+                except (RuntimeError, OSError):
                     pass
+                except JobError as exc:
+                    self._stop_worker_fail_closed(
+                        message="watchdog could not confirm worker stopped after lease heartbeat failure",
+                        cause=exc,
+                        done=done,
+                        prefer_request_stop=True,
+                    )
+                    raise
                 last_heartbeat = time.monotonic()
             current_progress = float(job.progress)
             now_monotonic = time.monotonic()
@@ -485,10 +639,37 @@ class JobQueue:
             raise JobError.from_exception(error, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
         return result[0] if result else None  # type: ignore[return-value]
 
+    def _stop_worker_fail_closed(
+        self,
+        *,
+        message: str,
+        cause: BaseException | None = None,
+        done: threading.Event | None = None,
+        prefer_request_stop: bool = False,
+    ) -> None:
+        """Stop the worker and fail closed on any stop/terminate error or unconfirmed exit."""
+        request_stop = getattr(self.lease.worker, "request_queue_stop", None) if prefer_request_stop else None
+        try:
+            if callable(request_stop):
+                request_stop()
+                if done is not None and not done.wait(0.5) and not self.lease.worker.terminate():
+                    raise JobError(JobErrorKind.INTERNAL, message, cause=cause) from cause
+            elif not self.lease.worker.terminate():
+                raise JobError(JobErrorKind.INTERNAL, message, cause=cause) from cause
+        except JobError as stop_exc:
+            if "watchdog could not confirm worker stopped" in stop_exc.message:
+                raise
+            raise JobError(JobErrorKind.INTERNAL, message, cause=stop_exc) from stop_exc
+        except Exception as stop_exc:  # noqa: BLE001 - fail closed when worker stop/terminate raises.
+            raise JobError(JobErrorKind.INTERNAL, message, cause=stop_exc) from stop_exc
+        if done is not None and not done.wait(0.5):
+            raise JobError(JobErrorKind.INTERNAL, message, cause=cause) from cause
+
     def _fail_throughput_stall(self) -> None:
-        if not self.lease.worker.terminate():
-            raise JobError(JobErrorKind.INTERNAL,
-                           "throughput watchdog could not confirm worker stopped")
+        self._stop_worker_fail_closed(
+            message="throughput watchdog could not confirm worker stopped",
+            prefer_request_stop=False,
+        )
         raise JobError(JobErrorKind.BUDGET_EXCEEDED,
                        "VRAM thrash suspected: job progress rate fell below configured floor")
 

@@ -1159,6 +1159,28 @@ class NativeBackend:
             safe = False
         return safe
 
+    def process_tree_exited(self) -> bool:
+        """Confirm without killing that tracked H3 native processes and descendants exited."""
+        with self._launch_lock:
+            for process, tree in list(self._children.values()):
+                poll_fn = getattr(process, "poll", None)
+                if callable(poll_fn) and poll_fn() is None:
+                    return False
+                if tree is not None:
+                    tree.refresh()
+                    if getattr(tree, "_unverifiable", None) or tree._live():
+                        return False
+                self._forget_process(process)
+            if self._active is not None:
+                poll_fn = getattr(self._active, "poll", None)
+                if callable(poll_fn) and poll_fn() is None:
+                    return False
+                self._active = None
+            if self._children:
+                return False
+            self._unsafe_cleanup = False
+            return True
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

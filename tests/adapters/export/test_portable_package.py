@@ -214,6 +214,7 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
             filter_graph_hash="a" * 64,
             postprofile_spec_sha256=postprofile_spec_sha256(current_spec),
             pinned_binaries={"ffmpeg": "fixture-build"}, frame_count=6, output_fps=12,
+            source_master_output_id=f"master-{shot_id}",
         ), expected_version=1)
 
     timeline = Timeline(

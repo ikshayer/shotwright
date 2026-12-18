@@ -627,6 +627,7 @@ class ShotOutput(Entity):
     profile_semver: str | None = None
     filter_graph_hash: str | None = None
     postprofile_spec_sha256: str | None = None
+    source_master_output_id: str | None = Field(None, min_length=1, pattern=r"^[A-Za-z0-9_-]+$")
     pinned_binaries: dict[str, str] | None = None
     frame_count: StrictInt | None = Field(None, gt=0)
     output_fps: StrictInt | None = Field(None, gt=0)
@@ -661,9 +662,11 @@ class ShotOutput(Entity):
         if (self.frame_count is None) != (self.output_fps is None):
             raise ValueError("degraded output timing must provide both frame_count and output_fps or neither")
         if self.kind is not ShotOutputKind.DEGRADED and (
-            self.frame_count is not None or self.output_fps is not None
+            self.frame_count is not None
+            or self.output_fps is not None
+            or self.source_master_output_id is not None
         ):
-            raise ValueError(f"{self.kind.value} output may not carry degraded output timing")
+            raise ValueError(f"{self.kind.value} output may not carry degraded output timing or master binding")
         if self.kind not in {
             ShotOutputKind.SCENE, ShotOutputKind.MASTER, ShotOutputKind.PREVIEW,
         } and self.camera_profile_id is not None:
@@ -1631,6 +1634,7 @@ class Job(Entity):
     required_ram_gb: float = Field(0.0, ge=0)
     required_disk_gb: float = Field(0.0, ge=0)
     lease_holder_pid: int | None = None
+    gpu_slot_retained: bool = False
     state: str = "queued"
     progress: float = Field(0.0, ge=0, le=1)
     attempts: int = Field(0, ge=0)

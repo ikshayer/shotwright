@@ -14,6 +14,7 @@ import os
 import re
 import struct
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,7 +24,13 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from orchestrator.adapters.tts.core import sha256_file
+from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.domain.entities import AudioPostProfile
+from orchestrator.jobs.process_lifetime import (
+    ChildProcessJob,
+    create_child_kill_on_close_job,
+    is_popen_process,
+)
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
@@ -48,6 +55,8 @@ __all__ = [
 ]
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]+$"
+_FFMPEG_TIMEOUT_SECONDS = 120.0
+_POLL_SECONDS = 0.25
 
 
 class AudioPostRequestError(ValueError):
@@ -176,14 +185,46 @@ def capture_ffmpeg_identity(ffmpeg_exe: Path, popen: Callable[..., Any] | None =
     try:
         proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                      stderr=subprocess.PIPE, shell=False)
-        stdout, stderr = proc.communicate()
     except OSError as exc:
         raise JobError(JobErrorKind.WORKER_UNREACHABLE, f"could not launch {argv[0]}: {exc}",
                        cause=exc) from exc
-    if proc.returncode != 0:
+    windows_job: ChildProcessJob | None = None
+    if is_popen_process(proc):
+        windows_job = create_child_kill_on_close_job()
+        if windows_job is not None:
+            try:
+                windows_job.assign(int(proc._handle))  # type: ignore[attr-defined]
+            except BaseException:
+                if proc.poll() is None:
+                    _stop_ffmpeg_process(proc, windows_job)
+                    raise
+                windows_job.close()
+                windows_job = None
+    try:
+        stdout, stderr = proc.communicate(timeout=_FFMPEG_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        _stop_ffmpeg_process(proc, windows_job)
+        raise JobError(
+            JobErrorKind.BUDGET_EXCEEDED,
+            f"{Path(argv[0]).name} -version did not finish within {_FFMPEG_TIMEOUT_SECONDS:g} s; killed",
+        ) from None
+    except BaseException:
+        if getattr(proc, "poll", lambda: 0)() is None:
+            _stop_ffmpeg_process(proc, windows_job)
+        raise
+    finally:
+        if windows_job is not None:
+            windows_job.close()
+    return _validate_ffmpeg_identity(argv[0], proc.returncode, stdout, stderr)
+
+
+def _validate_ffmpeg_identity(
+    executable: str, returncode: int | None, stdout: bytes | None, stderr: bytes | None,
+) -> str:
+    if returncode != 0:
         detail = (stderr or b"").decode("utf-8", errors="replace")[-1000:]
         raise JobError(JobErrorKind.WORKER_UNREACHABLE,
-                       f"{Path(argv[0]).name} -version exited {proc.returncode}: {detail}")
+                       f"{Path(executable).name} -version exited {returncode}: {detail}")
     identity = normalize_ffmpeg_identity((stdout or b"").decode("utf-8", errors="replace"))
     if not identity.startswith("ffmpeg version "):
         raise JobError(JobErrorKind.WORKER_UNREACHABLE, "FFmpeg did not return a version banner")
@@ -211,9 +252,16 @@ class AudioPostAdapter:
         # Looked up when the adapter is built, not bound at import (see capture_ffmpeg_identity).
         self.popen = popen or subprocess.Popen
         self.ffmpeg_exe = settings.binaries.ffmpeg_exe
+        self._active_lock = threading.Lock()
+        self._active_processes: dict[int, tuple[Any, ChildProcessJob | None]] = {}
+        self._closed = False
 
     def close(self) -> None:
-        return None
+        with self._active_lock:
+            self._closed = True
+            active = list(self._active_processes.values())
+        for proc, windows_job in active:
+            _stop_ffmpeg_process(proc, windows_job)
 
     def invoke(self, request: Any, job: Any, *, queue: Any = None,
                cancel: Callable[[], bool] | None = None) -> Any:
@@ -240,7 +288,7 @@ class AudioPostAdapter:
         if sha256_file(source) != request.take_sha256:
             raise run.error(JobErrorKind.CORRUPT_ARTIFACT,
                             f"source take {request.take_asset_id!r} no longer matches its registered checksum")
-        identity = self._identity(run)
+        identity = self._identity(run, cancel=cancel)
         pinned = (profile.pinned_binaries or {}).get("ffmpeg")
         if pinned is None or normalize_ffmpeg_identity(pinned) != identity:
             raise run.error(JobErrorKind.INVALID_MANIFEST,
@@ -269,9 +317,14 @@ class AudioPostAdapter:
         }
         try:
             self._raise_if_cancelled(run, cancel)
-            pass1 = self._run(run, build_command(
-                self.ffmpeg_exe, source=source, filter_graph=request.graph(LOUDNORM_MEASURE),
-                output=None, codec=profile.encode.codec, sample_rate=profile.encode.sample_rate))
+            pass1 = self._run(
+                run,
+                build_command(
+                    self.ffmpeg_exe, source=source, filter_graph=request.graph(LOUDNORM_MEASURE),
+                    output=None, codec=profile.encode.codec, sample_rate=profile.encode.sample_rate,
+                ),
+                cancel=cancel,
+            )
             try:
                 measurement = parse_loudnorm_report(pass1)
             except LoudnessMeasurementError as exc:
@@ -281,8 +334,9 @@ class AudioPostAdapter:
             report.update(filter_graph=graph, filter_graph_hash=graph_hash,
                           pass1_measurement=measurement.as_record())
             self._raise_if_cancelled(run, cancel)
-            self._encode(run, source, partial, graph, profile)
-            measured = self._measure(run, self.root.resolve(partial))
+            self._encode(run, source, partial, graph, profile, cancel=cancel)
+            self._raise_if_cancelled(run, cancel)
+            measured = self._measure(run, self.root.resolve(partial), cancel=cancel)
             if abs(measured - TARGET_LUFS) > LOUDNESS_TOLERANCE_LU:
                 raise run.error(JobErrorKind.CORRUPT_ARTIFACT,
                                 f"encoded take measures {measured:.1f} LUFS, more than "
@@ -313,26 +367,39 @@ class AudioPostAdapter:
 
     # -- passes ------------------------------------------------------------------------
 
-    def _identity(self, run: _Run) -> str:
+    def _identity(self, run: _Run, *, cancel: Callable[[], bool] | None = None) -> str:
+        argv = [str(self.ffmpeg_exe), "-hide_banner", "-version"]
+        stdout, stderr, returncode = self._communicate_supervised(
+            run,
+            argv,
+            cancel=cancel,
+            cwd=None,
+            launch_error_prefix=f"could not launch {argv[0]}",
+        )
         try:
-            return capture_ffmpeg_identity(self.ffmpeg_exe, self.popen)
+            return _validate_ffmpeg_identity(argv[0], returncode, stdout, stderr)
         except JobError as exc:
             raise run.error(exc.kind, exc.message, exc) from exc
 
     def _encode(self, run: _Run, source: Path, partial: str, graph: str,
-                profile: AudioPostProfile) -> None:
+                profile: AudioPostProfile, *, cancel: Callable[[], bool] | None = None) -> None:
         def write(target: Path) -> None:
-            self._run(run, build_command(
-                self.ffmpeg_exe, source=source, filter_graph=graph, output=target,
-                codec=profile.encode.codec, sample_rate=profile.encode.sample_rate))
+            self._run(
+                run,
+                build_command(
+                    self.ffmpeg_exe, source=source, filter_graph=graph, output=target,
+                    codec=profile.encode.codec, sample_rate=profile.encode.sample_rate,
+                ),
+                cancel=cancel,
+            )
 
         try:
             self.root.write_with(partial, write)
         except OSError as exc:
             raise self._os_error(run, exc) from exc
 
-    def _measure(self, run: _Run, encoded: Path) -> float:
-        stderr = self._run(run, _measure_command(self.ffmpeg_exe, encoded))
+    def _measure(self, run: _Run, encoded: Path, *, cancel: Callable[[], bool] | None = None) -> float:
+        stderr = self._run(run, _measure_command(self.ffmpeg_exe, encoded), cancel=cancel)
         try:
             return parse_integrated_loudness(stderr)
         except LoudnessMeasurementError as exc:
@@ -375,23 +442,104 @@ class AudioPostAdapter:
                             f"encoded take is {facts}, expected format/channels/rate {expected}")
         return facts
 
-    def _run(self, run: _Run, argv: list[str]) -> str:
-        """Run one FFmpeg process, append its output to the log, and return its stderr."""
+    def _is_stopped(self, cancel: Callable[[], bool] | None) -> bool:
+        with self._active_lock:
+            closed = self._closed
+        return closed or (cancel is not None and cancel())
+
+    def _communicate_supervised(
+        self,
+        run: _Run,
+        argv: list[str],
+        *,
+        cancel: Callable[[], bool] | None = None,
+        cwd: Path | None = None,
+        launch_error_prefix: str = "FFmpeg launch failed",
+    ) -> tuple[bytes, bytes, int | None]:
+        """Run one FFmpeg process with supervision, timeout, cancellation, and tree cleanup."""
+        with self._active_lock:
+            if self._closed:
+                raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran")
+        self._raise_if_cancelled(run, cancel)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "shell": False,
+        }
+        if cwd is not None:
+            popen_kwargs["cwd"] = cwd
         try:
-            proc = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, shell=False, cwd=self.root.path)
-            stdout, stderr = proc.communicate()
+            proc = self.popen(argv, **popen_kwargs)
         except OSError as exc:
-            raise run.error(JobErrorKind.WORKER_UNREACHABLE, f"FFmpeg launch failed: {exc}", exc) from exc
-        text = (stderr or b"").decode("utf-8", errors="replace")
+            raise run.error(JobErrorKind.WORKER_UNREACHABLE, f"{launch_error_prefix}: {exc}", exc) from exc
+
+        windows_job: ChildProcessJob | None = None
+        if is_popen_process(proc):
+            windows_job = create_child_kill_on_close_job()
+            if windows_job is not None:
+                try:
+                    windows_job.assign(int(proc._handle))  # type: ignore[attr-defined]
+                except BaseException:
+                    if proc.poll() is None:
+                        _stop_ffmpeg_process(proc, windows_job)
+                        raise
+                    windows_job.close()
+                    windows_job = None
+
+        proc_key = id(proc)
+        with self._active_lock:
+            closed_early = self._closed
+            if not closed_early:
+                self._active_processes[proc_key] = (proc, windows_job)
+        if closed_early:
+            _stop_ffmpeg_process(proc, windows_job)
+            raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran")
+
+        deadline = time.monotonic() + _FFMPEG_TIMEOUT_SECONDS
+        try:
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    if self._is_stopped(cancel):
+                        _stop_ffmpeg_process(proc, windows_job)
+                        raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran") from None
+                    if time.monotonic() >= deadline:
+                        _stop_ffmpeg_process(proc, windows_job)
+                        raise run.error(
+                            JobErrorKind.BUDGET_EXCEEDED,
+                            f"FFmpeg did not finish within {_FFMPEG_TIMEOUT_SECONDS:g} s; killed",
+                        ) from None
+        except BaseException:
+            if getattr(proc, "poll", lambda: 0)() is None:
+                _stop_ffmpeg_process(proc, windows_job)
+            raise
+        finally:
+            with self._active_lock:
+                self._active_processes.pop(proc_key, None)
+            if windows_job is not None:
+                windows_job.close()
+
+        if self._is_stopped(cancel):
+            raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran")
+        return stdout or b"", stderr or b"", proc.returncode
+
+    def _run(self, run: _Run, argv: list[str], *, cancel: Callable[[], bool] | None = None) -> str:
+        """Run one FFmpeg pass, log its output, and map non-zero exit codes."""
+        stdout, stderr, returncode = self._communicate_supervised(
+            run, argv, cancel=cancel, cwd=self.root.path,
+        )
+        text = stderr.decode("utf-8", errors="replace")
         run.log.append(f"$ {subprocess.list2cmdline(argv)}\n{text}\n"
-                       f"{(stdout or b'').decode('utf-8', errors='replace')}")
-        if proc.returncode != 0:
+                       f"{stdout.decode('utf-8', errors='replace')}")
+        if returncode != 0:
             tail = text[-3000:]
             disk_full = any(marker in tail.lower() for marker in
                             ("no space left on device", "enospc", "error -28", "error 112"))
             raise run.error(JobErrorKind.DISK_EXHAUSTED if disk_full else JobErrorKind.INTERNAL,
-                            f"FFmpeg exited with status {proc.returncode}: {tail}")
+                            f"FFmpeg exited with status {returncode}: {tail}")
         return text
 
     # -- files -------------------------------------------------------------------------
@@ -439,4 +587,21 @@ class AudioPostAdapter:
 
 def _is_cancel(exc: BaseException) -> bool:
     return isinstance(exc, JobError) and exc.kind is JobErrorKind.CANCELLED
+
+
+def _stop_ffmpeg_process(proc: Any, windows_job: ChildProcessJob | None) -> None:
+    """Terminate the owned Windows Job Object (if any), kill the process tree, and reap pipes."""
+    if windows_job is not None:
+        try:
+            windows_job.terminate()
+        except OSError:
+            pass
+    try:
+        kill_process_tree(proc)
+    except Exception:  # noqa: BLE001 - best-effort cleanup when stopping hung children.
+        pass
+    try:
+        proc.communicate(timeout=1)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
 

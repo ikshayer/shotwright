@@ -298,20 +298,23 @@ def revision_impact(
         candidates = (shot for shot in shots if before.location_id in shot.dependencies or shot.location_id == before.location_id)
     elif isinstance(before, CameraProfile):
         diff = diff_camera_profile(before, after)
-        def uses_camera(shot: Shot) -> bool:
-            return (
-                shot.camera_profile_version is None
-                and (shot.camera_id == before.camera_id or shot.camera_profile == before.camera_id)
-            )
+
+        def references_camera(shot: Shot) -> bool:
+            return shot.camera_id == before.camera_id or shot.camera_profile == before.camera_id
 
         if diff.requires_rebuild:
-            candidates = (shot for shot in shots if uses_camera(shot))
+            candidates = (
+                shot for shot in shots
+                if shot.camera_profile_version is None and references_camera(shot)
+            )
         elif diff.post_only:
             # This is a candidate selector only. The service additionally checks the
             # latest degraded receipt's derived-spec hash before planning a post cascade.
+            # Pinned framing freezes only rebuild-triggering fields; post-only changes
+            # still affect every shot referencing this CameraProfile.
             candidates = (
                 shot for shot in shots
-                if uses_camera(shot)
+                if references_camera(shot)
                 and shot.status in {ShotStatus.REVIEW, ShotStatus.APPROVED}
             )
         else:

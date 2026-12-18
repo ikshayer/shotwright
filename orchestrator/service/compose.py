@@ -40,10 +40,11 @@ from orchestrator.adapters.postprofile.overlay_fit import (
     validate_in_recording_overlays,
 )
 from orchestrator.adapters.postprofile.runner import DegradeRequest
-from orchestrator.domain.base import Invalidation
+from orchestrator.domain.base import Invalidation, ShotStatus
 from orchestrator.domain.entities import (
     Asset,
     CameraProfile,
+    Episode,
     GenerationRun,
     Location,
     PostProfile,
@@ -53,6 +54,7 @@ from orchestrator.domain.entities import (
     ShotOutputKind,
 )
 from orchestrator.domain.invalidation import field_invalidation
+from orchestrator.domain.state import TransitionContext, check_transition
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.containment import ContainmentError
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
@@ -520,6 +522,72 @@ def postprofile_spec_sha256(spec: PostProfileSpec) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def degraded_matches_latest_master(
+    store: ProjectStore, shot: Shot, degraded: ShotOutput,
+) -> tuple[bool, ShotOutput | None]:
+    """Check whether `degraded` came from the latest MASTER of `shot.version`."""
+    outputs = store.list_shot_outputs(
+        shot.shot_id, episode_id=shot.episode_id, record_version=shot.version,
+    )
+    masters = [row for row in outputs if row.kind is ShotOutputKind.MASTER]
+    if not masters:
+        return (degraded.source_master_output_id is None, None)
+    latest_master = masters[-1]
+    if degraded.source_master_output_id is not None:
+        return (degraded.source_master_output_id == latest_master.output_id, latest_master)
+    # Ledger order cannot prove which MASTER an unbound legacy DEGRADED output came from.
+    return (False, latest_master)
+
+
+def revoke_episode_cut_gate(store: ProjectStore, episode_id: str) -> bool:
+    """Clear any Episode cut-approval gate; return True when a gate was cleared."""
+    episode, token = store.load_with_version(Episode, episode_id)
+    if (
+        episode.approved_cut_version is None
+        and episode.approved_cut_output_id is None
+        and episode.approval_review_id is None
+    ):
+        return False
+    store.save(
+        episode.model_copy(update={
+            "approved_cut_version": None,
+            "approved_cut_output_id": None,
+            "approval_review_id": None,
+        }),
+        expected_version=token,
+    )
+    return True
+
+
+def invalidate_current_shot_for_new_master(
+    store: ProjectStore,
+    *,
+    episode_id: str,
+    shot_id: str,
+    record_version: int,
+) -> Shot | None:
+    """Move a current REVIEW/APPROVED Shot to POST_STALE and clear any stale cut gate."""
+    shot, token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
+    if shot.version != record_version:
+        return None
+    if shot.status not in {ShotStatus.REVIEW, ShotStatus.APPROVED, ShotStatus.POST_STALE}:
+        return None
+    if shot.status is ShotStatus.POST_STALE:
+        revoked = revoke_episode_cut_gate(store, episode_id)
+        return shot if revoked else None
+    check_transition(shot.status, ShotStatus.POST_STALE, TransitionContext())
+    updated = shot.model_copy(update={
+        "status": ShotStatus.POST_STALE,
+        "approval_review_id": None,
+    })
+    store.validate_entity_payload(updated)
+    # Revoke the cut gate before updating the Shot so a mid-operation failure never
+    # leaves an approved cut pointing at a POST_STALE Shot, and retries remain safe.
+    revoke_episode_cut_gate(store, episode_id)
+    store.update(updated, expected_version=token)
+    return store.load(Shot, shot_id, episode_id=episode_id)
+
+
 def current_degraded_output(store: ProjectStore, shot: Shot) -> ShotOutput:
     """Return the latest output only when the Shot and its post spec are current."""
     from orchestrator.domain.base import ShotStatus
@@ -541,9 +609,21 @@ def current_degraded_output(store: ProjectStore, shot: Shot) -> ShotOutput:
             f"Shot {shot.shot_id!r}@{shot.version} has no DEGRADED output for cut approval or export",
             shot_id=shot.shot_id,
         )
+    latest = outputs[-1]
+    matches_master, latest_master = degraded_matches_latest_master(store, shot, latest)
+    if not matches_master:
+        master_detail = (
+            f"latest MASTER output {latest_master.output_id!r}"
+            if latest_master is not None else "any current MASTER output"
+        )
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r}@{shot.version} latest DEGRADED output {latest.output_id!r} "
+            f"is not derived from {master_detail}; run degrade_media again before cut approval or export",
+            shot_id=shot.shot_id,
+        )
     _camera, _profile, current_spec = derive_postprofile_spec_for_shot(store, shot)
     current_hash = postprofile_spec_sha256(current_spec)
-    latest = outputs[-1]
     if latest.postprofile_spec_sha256 != current_hash:
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
@@ -1134,6 +1214,7 @@ def compose_degrade_request(
         run_id=run_id,
         degrade_seed=shot.degrade_seed,
         master_relative=masters[-1].relative_path,
+        master_output_id=masters[-1].output_id,
         font_relative=overlay.font_relative if overlay is not None else None,
         camera_profile=camera_profile,
         profile=profile,

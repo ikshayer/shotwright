@@ -368,6 +368,17 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                     cause=cause,
                 ) from exc
             continue
+        if entity_type == "MasterInvalidation":
+            try:
+                _validate_master_invalidation_cascade(store, plan)
+            except Exception as exc:
+                cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"cascade {plan['cascade_id']} has invalid master invalidation payload; cause: {cause}",
+                    cause=cause,
+                ) from exc
+            continue
         cls = _ENTITY_TYPES.get(entity_type)
         if cls is None:
             raise JobError(
@@ -408,6 +419,19 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 cause=cause,
             ) from exc
     return plans
+
+
+def _validate_master_invalidation_cascade(
+    store: ProjectStore,
+    plan: dict[str, Any],
+) -> None:
+    """Validate a master-triggered Shot/cut invalidation cascade."""
+    before = plan["before"]
+    episode_id = before["episode_id"]
+    shot_id = before["shot_id"]
+    shot_version = before["shot_version"]
+    store.load(Episode, episode_id)
+    store.load(Shot, shot_id, episode_id=episode_id, version=shot_version)
 
 
 def _validate_location_structure_cascade(
@@ -1376,7 +1400,7 @@ def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
         _revoke_gates(store, plan, revoked)
         phase = "upstream commit"
         upstream_committed = (
-            False if plan["entity_type"] == "LocationStructure"
+            False if plan["entity_type"] in {"LocationStructure", "MasterInvalidation"}
             else _commit_upstream(store, plan)
         )
         phase = "Shot staleness"

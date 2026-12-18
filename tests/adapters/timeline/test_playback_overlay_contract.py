@@ -314,6 +314,7 @@ def _degrade(studio: _Studio, spec: _ShotSpec) -> ShotOutput:
         postprofile_spec_sha256=result.postprofile_spec_sha256,
         pinned_binaries=result.pinned_binaries, frame_count=result.frame_count,
         output_fps=result.output_fps,
+        source_master_output_id=f"master-{spec.shot_id}",
     )
     _append(studio.store, spec.shot_id, output)
     return output

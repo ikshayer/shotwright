@@ -107,9 +107,17 @@ class OverlaySpec(BaseModel):
         return value
 
 
+_MAX_OVERLAY_POSITION_LENGTH = 128
+
+
 def _validate_overlay_position(value: StrictInt | StrictStr) -> StrictInt | StrictStr:
-    if isinstance(value, str) and not re.fullmatch(r"[A-Za-z0-9_()+*/. -]+", value):
-        raise ValueError("overlay position contains unsupported filter syntax")
+    if isinstance(value, str):
+        if len(value) > _MAX_OVERLAY_POSITION_LENGTH:
+            raise ValueError(
+                f"overlay position expression exceeds maximum length of {_MAX_OVERLAY_POSITION_LENGTH} characters"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9_()+*/. -]+", value):
+            raise ValueError("overlay position contains unsupported filter syntax")
     return value
 
 

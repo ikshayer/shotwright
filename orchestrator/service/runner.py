@@ -574,9 +574,15 @@ class JobRunner:
         # Lock-free fast path: once a project is reconciled, never wait behind another
         # project's reconciliation (the HTTP event loop reaches this through `invoke`).
         if project_id in self._reconciled_projects:
+            project_store = store or self.store_for(project_id)
+            if project_store.temp_cleanup_pending():
+                project_store.cleanup_stale_temp_files(blocking=False)
             return
         with self._reconcile_lock:
             if project_id in self._reconciled_projects:
+                project_store = store or self.store_for(project_id)
+                if project_store.temp_cleanup_pending():
+                    project_store.cleanup_stale_temp_files(blocking=False)
                 return
             self.reconcile_project(project_id, store=store)
             self._reconciled_projects.add(project_id)
@@ -729,6 +735,16 @@ class JobRunner:
         except Exception as exc:  # noqa: BLE001 - staging recovery is reported and retried before the next build.
             report["errors"].append({
                 "location_staging_recovery": f"{type(exc).__name__}: {exc}",
+            })
+
+        try:
+            project_store.cleanup_stale_temp_files(blocking=False)
+            if project_store.temp_cleanup_pending():
+                report["store_temp_cleanup_skipped"] = True
+        except Exception as exc:  # noqa: BLE001 - report temp cleanup failures safely.
+            report["errors"].append({
+                "resource": "store_temp_files",
+                "message": f"store temp cleanup failed: {type(exc).__name__}: {exc}",
             })
 
         runtime_report = cleanup_orphan_runtimes(root)
@@ -2356,13 +2372,30 @@ class JobRunner:
                                  "bound Shot content version no longer exists; restore its project history", job,
                                  cause=exc) from exc
             camera_binding = _camera_profile_binding(request, bound_shot, kind, job)
+            existing = store.list_shot_outputs(shot.shot_id, episode_id=shot.episode_id)
+            master_binding: dict[str, str] = {}
+            if kind is ShotOutputKind.DEGRADED:
+                body = _payload_body(request.payload)
+                source_master_id = _payload_value(body, "master_output_id")
+                if not isinstance(source_master_id, str) or not source_master_id:
+                    master_relative = _payload_value(body, "master_relative")
+                    if isinstance(master_relative, str) and master_relative:
+                        matching_masters = [
+                            row for row in existing
+                            if row.record_version == request.record_version
+                            and row.kind is ShotOutputKind.MASTER
+                            and row.relative_path == master_relative
+                        ]
+                        if len(matching_masters) == 1:
+                            source_master_id = matching_masters[0].output_id
+                if isinstance(source_master_id, str) and source_master_id:
+                    master_binding["source_master_output_id"] = source_master_id
             output = ShotOutput(
                 output_id=uuid.uuid4().hex, episode_id=shot.episode_id, shot_id=shot.shot_id,
                 record_version=request.record_version, kind=kind,
                 relative_path=result.artifact_path, content_sha256=digest,
-                **camera_binding, **provenance,
+                **camera_binding, **master_binding, **provenance,
             )
-            existing = store.list_shot_outputs(shot.shot_id, episode_id=shot.episode_id)
             # Ledger tokens are contiguous and append-only, so row count is its head token.
             store.append_shot_output(output, expected_version=len(existing))
             if shot.version == request.record_version:
@@ -2379,36 +2412,58 @@ class JobRunner:
                     except TransitionError as exc:
                         raise _lifecycle_job_error(exc, job) from exc
 
-                delivered = store.list_shot_outputs(
-                    shot.shot_id,
-                    episode_id=shot.episode_id,
-                    record_version=shot.version,
-                    kind=ShotOutputKind.DEGRADED,
-                )
-                if delivered and shot.status is ShotStatus.BUILDING:
-                    target = ShotStatus.REVIEW
-                    if kind is ShotOutputKind.DEGRADED:
-                        from orchestrator.service.compose import (
-                            derive_postprofile_spec_for_shot,
-                            postprofile_spec_sha256,
-                        )
+                if kind is ShotOutputKind.DEGRADED and shot.status is ShotStatus.BUILDING:
+                    from orchestrator.service.compose import (
+                        degraded_matches_latest_master,
+                        derive_postprofile_spec_for_shot,
+                        postprofile_spec_sha256,
+                        revoke_episode_cut_gate,
+                    )
 
-                        _camera, _profile, current_spec = derive_postprofile_spec_for_shot(
-                            store, shot,
+                    delivered = store.list_shot_outputs(
+                        shot.shot_id,
+                        episode_id=shot.episode_id,
+                        record_version=shot.version,
+                        kind=ShotOutputKind.DEGRADED,
+                    )
+                    if delivered:
+                        matches_master, _latest_master = degraded_matches_latest_master(
+                            store, shot, delivered[-1],
                         )
-                        current_hash = postprofile_spec_sha256(current_spec)
-                        if delivered[-1].postprofile_spec_sha256 != current_hash:
+                        target = ShotStatus.REVIEW
+                        if not matches_master:
                             target = ShotStatus.POST_STALE
+                        else:
+                            _camera, _profile, current_spec = derive_postprofile_spec_for_shot(
+                                store, shot,
+                            )
+                            current_hash = postprofile_spec_sha256(current_spec)
+                            if delivered[-1].postprofile_spec_sha256 != current_hash:
+                                target = ShotStatus.POST_STALE
+                        try:
+                            check_transition(shot.status, target)
+                        except TransitionError as exc:
+                            raise _lifecycle_job_error(exc, job) from exc
+                        updated = shot.model_copy(update={
+                            "status": target,
+                            **({"approval_review_id": None}
+                               if target is ShotStatus.POST_STALE else {}),
+                        })
+                        if target is ShotStatus.POST_STALE:
+                            revoke_episode_cut_gate(store, shot.episode_id)
+                        store.update(updated, expected_version=token)
+                elif kind is ShotOutputKind.MASTER:
+                    from orchestrator.service.compose import invalidate_current_shot_for_new_master
+
                     try:
-                        check_transition(shot.status, target)
+                        invalidate_current_shot_for_new_master(
+                            store,
+                            episode_id=shot.episode_id,
+                            shot_id=shot.shot_id,
+                            record_version=request.record_version,
+                        )
                     except TransitionError as exc:
                         raise _lifecycle_job_error(exc, job) from exc
-                    updated = shot.model_copy(update={
-                        "status": target,
-                        **({"approval_review_id": None}
-                           if target is ShotStatus.POST_STALE else {}),
-                    })
-                    store.update(updated, expected_version=token)
 
     def _is_cancelled(self, key: tuple[str, str]) -> bool:
         with self._condition:

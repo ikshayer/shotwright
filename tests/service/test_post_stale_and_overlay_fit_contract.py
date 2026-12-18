@@ -263,12 +263,17 @@ def _add_master(root: ProjectRoot, store: ProjectStore, shot_id: str,
 
 def _add_degraded(root: ProjectRoot, store: ProjectStore, shot_id: str,
                   spec_sha: str | None) -> None:
-    n = len(store.list_shot_outputs(shot_id, episode_id=EPISODE))
+    existing = store.list_shot_outputs(shot_id, episode_id=EPISODE)
+    n = len(existing)
+    masters = [o for o in existing if o.kind is ShotOutputKind.MASTER]
+    # A DEGRADED output is bound to the MASTER it was made from (the latest one so far).
+    master_id = masters[-1].output_id if masters else None
     _append_output(
         root, store, shot_id, ShotOutputKind.DEGRADED,
         f"post/{shot_id}/v0001/seed-{n}/degraded.mp4", f"degraded {n}".encode(),
         profile_semver="0.2.0", filter_graph_hash="a" * 64, postprofile_spec_sha256=spec_sha,
         pinned_binaries={"ffmpeg": "fixture"}, frame_count=24, output_fps=12,
+        source_master_output_id=master_id,
     )
 
 

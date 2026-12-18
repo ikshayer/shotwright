@@ -18,6 +18,7 @@ from types import MappingProxyType
 import psutil
 
 from orchestrator.adapters.worker_supervision import kill_process_tree
+from orchestrator.jobs.process_lifetime import process_tree_exited
 from orchestrator.jobs.lease import ComfyWorkerControl
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -531,6 +532,37 @@ class OwnedComfyWorker(ComfyWorkerControl):
 
     def mark_unsafe_stop(self) -> None:
         self._unsafe_stop = True
+
+    def snapshot_descendants(self) -> None:
+        """Record any live recursive descendants while the child is still running."""
+        with self._lock:
+            process_tree_exited(self._child, self._known_descendants)
+
+    def confirm_stopped(self) -> bool:
+        """Confirm without killing that any owned ComfyUI process tree and threads exited."""
+        notify_state = False
+        with self._lock:
+            attempt, callback = self._attempt_thread, self._callback_thread
+            if (attempt is not None and attempt.is_alive()) or (
+                callback is not None and callback.is_alive()
+            ):
+                return False
+            child = self._child
+            had_owned_tree = child is not None or bool(self._known_descendants)
+            if not process_tree_exited(child, self._known_descendants):
+                return False
+            if self._log_stream is not None:
+                self._log_stream.close()
+                self._log_stream = None
+            self._endpoint_verified = False
+            self._unsafe_stop = False
+            if had_owned_tree:
+                self._child = None
+                self._known_descendants.clear()
+                notify_state = True
+        if notify_state and self.runtime_process_state is not None:
+            self.runtime_process_state("stopped", None)
+        return True
 
     def _stop_child(self) -> bool:
         with self._lock:

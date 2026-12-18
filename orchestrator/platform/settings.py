@@ -65,9 +65,31 @@ class BinariesSettings(_Section):
 
 class ModelsSettings(_Section):
     extra_model_paths_file: Path | None = Field(
-        None, description="extra_model_paths.yaml that lets weights live on another volume."
+        None, description="Deprecated; forbidden under the pinned-weights policy."
     )
-    model_roots: list[Path] = Field(default_factory=list, description="Additional directories holding model weights.")
+    model_roots: list[Path] = Field(
+        default_factory=list, description="Deprecated; forbidden under the pinned-weights policy."
+    )
+
+    @field_validator("extra_model_paths_file")
+    @classmethod
+    def _reject_extra_model_paths_file(cls, value: Path | None) -> Path | None:
+        if value is not None:
+            raise ValueError(
+                "ambient extra_model_paths_file is forbidden under the pinned-weights policy; "
+                "remove it and configure explicit pinned paths such as image_models.weights_dir"
+            )
+        return value
+
+    @field_validator("model_roots")
+    @classmethod
+    def _reject_model_roots(cls, value: list[Path]) -> list[Path]:
+        if value:
+            raise ValueError(
+                "ambient model_roots are forbidden under the pinned-weights policy; "
+                "remove them and configure explicit pinned paths such as image_models.weights_dir"
+            )
+        return value
 
 
 #: Names of the pinned still-image model profiles. The profile contents live with the
@@ -796,11 +818,16 @@ def check_paths_exist(settings: Settings) -> list[SettingIssue]:
     if not settings.project_root.is_dir():
         issues.append(SettingIssue("project_root", f"{settings.project_root} is not a directory; create it or change the setting"))
     extra = settings.models.extra_model_paths_file
-    if extra is not None and not extra.is_file():
-        issues.append(SettingIssue("models.extra_model_paths_file", f"{extra} does not exist"))
-    for index, root in enumerate(settings.models.model_roots):
-        if not root.is_dir():
-            issues.append(SettingIssue(f"models.model_roots.{index}", f"{root} is not a directory"))
+    if extra is not None:
+        issues.append(SettingIssue(
+            "models.extra_model_paths_file",
+            "ambient extra_model_paths_file is forbidden under the pinned-weights policy; remove it",
+        ))
+    if settings.models.model_roots:
+        issues.append(SettingIssue(
+            "models.model_roots",
+            "ambient model_roots are forbidden under the pinned-weights policy; remove them",
+        ))
     return issues
 
 

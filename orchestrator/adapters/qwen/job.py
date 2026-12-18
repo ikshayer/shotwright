@@ -120,6 +120,16 @@ class QwenAudioReviewWorkerControl:
         with self._lock:
             return attempt.cleanup_verified
 
+    def confirm_stopped(self) -> bool:
+        """Confirm nonblockingly whether the active Qwen attempt finished with verified cleanup."""
+        with self._lock:
+            attempt = self._attempt
+            if attempt is None:
+                return self._last_cleanup_verified
+            if not attempt.finished.is_set():
+                return False
+            return attempt.cleanup_verified
+
     def unload(self) -> None:
         if not self.terminate():
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,

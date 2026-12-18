@@ -146,10 +146,13 @@ def record_review(
         return review
 
 
-def _fences(store: ProjectStore) -> tuple[tuple[str, str, int], ...]:
+def dependency_fences(store: ProjectStore) -> tuple[tuple[str, str, int], ...]:
     return tuple(sorted({(row["episode_id"], row["shot_id"], row["version"])
                          for plan in validated_cascades(store) for row in plan["affected"]
                          if row.get("scope", "rebuild") != "post"}))
+
+
+_fences = dependency_fences
 
 
 def _domain_error(exc: ReviewApprovalError | TransitionError) -> JobError:
@@ -437,6 +440,20 @@ def _current_cut_output(
     return cut, timeline, timeline_token, shots
 
 
+def _check_cut_shots(store: ProjectStore, episode_id: str, shots: tuple[Shot, ...]) -> None:
+    fences = dependency_fences(store)
+    episode_shots = _shot_snapshot(store, episode_id)
+    try:
+        check_cut_approval(pending=False, shots=shots)
+        check_episode_shots_for_cut(episode_shots)
+        for shot in shots:
+            check_dependency_freshness(shot, invalidated=fences)
+        for shot in episode_shots:
+            check_dependency_freshness(shot, invalidated=fences)
+    except ReviewApprovalError as exc:
+        raise _domain_error(exc) from exc
+
+
 def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
                     review_id: str, expected_version: int,
                     agent_may_approve: bool = False) -> Episode:
@@ -454,11 +471,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
             target_version=cut_version, episode_id=episode_id,
             agent_may_approve=agent_may_approve,
         )
-        try:
-            check_cut_approval(pending=False, shots=shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, shots)
         current, current_token = store.load_with_version(Episode, episode_id)
         if current_token != token or current != episode:
             raise VersionConflict(f"episodes/{episode_id}/episode.json", expected_version,
@@ -477,11 +490,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
             target_version=cut.timeline_store_version, episode_id=episode_id,
             agent_may_approve=agent_may_approve,
         )
-        try:
-            check_cut_approval(pending=False, shots=current_shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, current_shots)
         _blocked_pending(store)
         current_cut, _current_timeline, current_cut_version, current_shots = _current_cut_output(
             store, episode_id, cut_output_id,
@@ -491,11 +500,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
                 JobErrorKind.INVALID_MANIFEST,
                 f"cut {cut_output_id!r} is not of the current Timeline",
             )
-        try:
-            check_cut_approval(pending=False, shots=current_shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, current_shots)
         updated = current.model_copy(update={
             "approved_cut_version": cut.timeline_store_version,
             "approved_cut_output_id": cut.output_id,

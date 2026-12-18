@@ -400,7 +400,7 @@ def test_setup_status_http_cli_mcp_and_read_only(
         assert resp.status_code == 200, resp.text
         body = resp.json()
         by_stage = {row["stage"]: row for row in body["stages"]}
-        assert by_stage["blender"]["status"] == "ready"
+        assert by_stage["blender"]["status"] == "unverified"  # present, version not yet probed
         assert by_stage["ffmpeg"]["status"] == "missing"
         assert by_stage["comfyui"]["status"] == "skipped"
         assert by_stage["qwen_review"]["status"] == "skipped"

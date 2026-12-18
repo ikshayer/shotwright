@@ -175,7 +175,12 @@ def _runtime_owner_status(root: ProjectRoot, relative: str) -> tuple[str, str]:
 
 def _remove_tree(root: ProjectRoot, directory: Path, project_root: Path) -> None:
     """Delete entries via their contained parent; reparse points are leaves."""
-    for entry in os.scandir(directory):
+    with os.scandir(directory) as iterator:
+        entries = list(iterator)
+    # Remove the ownership marker last so a partial removal failure keeps the
+    # runtime directory identifiable for subsequent orphan cleanup passes.
+    entries.sort(key=lambda item: (item.name == RUNTIME_OWNER_FILE, item.name))
+    for entry in entries:
         child = Path(entry.path)
         relative = child.relative_to(root.path).as_posix()
         if _is_link_or_reparse(child):

@@ -188,6 +188,7 @@ def _seed_wired_route_records(
                     pinned_binaries={"ffmpeg": "fixture-build"},
                     frame_count=24,
                     output_fps=12,
+                    source_master_output_id="seed-master",
                 ),
                 expected_version=2,
             )

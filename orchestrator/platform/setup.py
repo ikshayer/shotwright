@@ -83,8 +83,8 @@ SETUP_EXIT_FAILED = 1
 SETUP_EXIT_USAGE = 2
 SETUP_EXIT_INCOMPLETE = 3
 
-StageStatusCode = Literal["ready", "skipped", "missing", "misconfigured"]
-WizardStageResultCode = Literal["ready", "pointed", "skipped", "missing", "misconfigured"]
+StageStatusCode = Literal["ready", "unverified", "skipped", "missing", "misconfigured"]
+WizardStageResultCode = Literal["ready", "unverified", "pointed", "skipped", "missing", "misconfigured"]
 StageChoiceKind = Literal["found", "point", "install", "skip"]
 
 _SKIP_DIR_NAMES = frozenset({".git", "__pycache__", ".venv", "python_embeded", "node_modules"})
@@ -323,6 +323,7 @@ class InstallTarget:
     pin: WeightPinSpec
     root: Path
     relative_path: str
+    explicit_user_path: bool = False
 
     @property
     def path(self) -> Path:
@@ -539,6 +540,11 @@ def _download_target(
     final_path = root.resolve(target.relative_path)
     if is_symlink_or_junction(target.root / relative):
         raise SetupInstallError(f"Destination for {pin.label} is a symlink or junction.")
+    if target.explicit_user_path and final_path.exists():
+        raise SetupInstallError(
+            f"Refusing to overwrite existing file at explicit configured path {final_path} for {pin.label}; "
+            "move or rename it or update settings to point to a different path."
+        )
     temporary_relative = (relative.parent / f".{relative.name}.{uuid.uuid4().hex}.part").as_posix()
     try:
         request = _download_request_for_pin(pin, token)
@@ -593,6 +599,11 @@ def _download_target(
         final_path = root.resolve(target.relative_path)
         if is_symlink_or_junction(target.root / relative):
             raise SetupInstallError(f"Destination for {pin.label} became a symlink or junction.")
+        if target.explicit_user_path and final_path.exists():
+            raise SetupInstallError(
+                f"Refusing to overwrite existing file at explicit configured path {final_path} for {pin.label}; "
+                "move or rename it or update settings to point to a different path."
+            )
         root.write_with(
             target.relative_path,
             lambda contained_target: os.replace(temporary_path, contained_target),
@@ -763,7 +774,6 @@ class SetupContext:
         default_comfy = _field_default(BinariesSettings, "comfyui_root")
         if self.prefer_configured or self.settings.image_models.weights_dir != default_weights:
             candidates.append(self.settings.image_models.weights_dir)
-        candidates.extend(self.settings.models.model_roots)
         if self.prefer_configured or self.settings.binaries.comfyui_root != default_comfy:
             candidates.append(self.settings.binaries.comfyui_root / "ComfyUI" / "models")
         candidates.extend(_WINDOWS_WEIGHTS_FALLBACKS if os.name == "nt" else _POSIX_WEIGHTS_FALLBACKS)
@@ -1127,21 +1137,30 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             next_step="Run `shotwright setup` or point binaries.blender_exe at blender.exe.",
         )
     configured = settings.binaries.blender_exe
-    resolved = doctor.resolve_executable(configured)
-    if resolved is None:
-        if configured.exists():
+    blender_check = doctor.check_blender_binary(configured, run_probe=ctx.run_probes)
+    if blender_check["status"] == "blocked":
+        if doctor.resolve_executable(configured) is None:
+            if configured.exists():
+                return _stage_status(
+                    spec, "misconfigured",
+                    f"Configured binaries.blender_exe ({configured}) is not an executable file.",
+                    next_step="Point binaries.blender_exe at blender.exe.",
+                )
             return _stage_status(
-                spec, "misconfigured",
-                f"Configured binaries.blender_exe ({configured}) is not an executable file.",
-                next_step="Point binaries.blender_exe at blender.exe.",
+                spec, "missing", f"Blender executable not found at {configured}.",
+                next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
             )
         return _stage_status(
-            spec, "missing", f"Blender executable not found at {configured}.",
-            next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
+            spec, "misconfigured", blender_check["message"],
+            next_step=(
+                "Install Blender 5.2.0 and run `shotwright doctor` or "
+                "`shotwright setup --stage blender` to verify."
+            ),
         )
+    resolved = blender_check["path"]
     render_device = doctor.check_blender_render_device(settings, run_probe=ctx.run_probes)
-    reason = f"Blender executable found at {resolved}. {render_device['message']}"
     if render_device["status"] == "blocked":
+        reason = f"Blender executable found at {resolved}. {render_device['message']}"
         return StageStatus(
             stage=spec.stage_id,
             label=spec.label,
@@ -1158,6 +1177,28 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             source=spec.sources,
             render_device=render_device,
         )
+    if blender_check["status"] == "unverified":
+        reason = (
+            f"Blender executable is present at {resolved}, but its version has not been "
+            f"verified against 5.2.0. {render_device['message']}"
+        )
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="unverified",
+            reason=reason,
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step=(
+                "Run `shotwright doctor` or `shotwright setup --stage blender` "
+                "to verify Blender 5.2.0."
+            ),
+            source=spec.sources,
+            render_device=render_device,
+        )
+    reason = f"Blender executable found at {resolved}. {render_device['message']}"
     return StageStatus(
         stage=spec.stage_id,
         label=spec.label,
@@ -1316,28 +1357,59 @@ def _status_ffmpeg(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "skipped", "FFmpeg/FFprobe stage was skipped during setup.",
             next_step="Run `shotwright setup` or point binaries.ffmpeg_exe at ffmpeg.",
         )
-    ffmpeg_check = doctor.check_binary("ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1", run_probe=False)
-    if ffmpeg_check["status"] != "ok":
-        if settings.binaries.ffmpeg_exe.exists():
+    ffmpeg_check = doctor.check_binary(
+        "ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1", run_probe=ctx.run_probes,
+    )
+    if ffmpeg_check["status"] == "blocked":
+        if doctor.resolve_executable(settings.binaries.ffmpeg_exe) is None:
+            if settings.binaries.ffmpeg_exe.exists():
+                return _stage_status(
+                    spec, "misconfigured",
+                    f"Configured binaries.ffmpeg_exe ({settings.binaries.ffmpeg_exe}) is not an executable file.",
+                    next_step="Point binaries.ffmpeg_exe at ffmpeg.",
+                )
             return _stage_status(
-                spec, "misconfigured",
-                f"Configured binaries.ffmpeg_exe ({settings.binaries.ffmpeg_exe}) is not an executable file.",
-                next_step="Point binaries.ffmpeg_exe at ffmpeg.",
+                spec, "missing", f"FFmpeg executable not found at {settings.binaries.ffmpeg_exe}.",
+                next_step="Install FFmpeg 8.1.1 and point binaries.ffmpeg_exe at it.",
             )
         return _stage_status(
-            spec, "missing", f"FFmpeg executable not found at {settings.binaries.ffmpeg_exe}.",
-            next_step="Install FFmpeg 8.1.1 and point binaries.ffmpeg_exe at it.",
+            spec, "misconfigured", ffmpeg_check["message"],
+            next_step=(
+                "Install FFmpeg 8.1.1 and run `shotwright doctor` or "
+                "`shotwright setup --stage ffmpeg` to verify."
+            ),
         )
     ffprobe_path = doctor.resolve_ffprobe_path(settings.binaries.ffmpeg_exe)
-    ffprobe_check = doctor.check_binary("ffprobe", ffprobe_path, "-version", "8.1.1", run_probe=False)
-    if ffprobe_check["status"] == "ok":
+    ffprobe_check = doctor.check_binary(
+        "ffprobe", ffprobe_path, "-version", "8.1.1", run_probe=ctx.run_probes,
+    )
+    if ffprobe_check["status"] == "blocked":
+        if doctor.resolve_executable(ffprobe_path) is None:
+            return _stage_status(
+                spec, "misconfigured", f"Found FFmpeg at {ffmpeg_check['path']}, but ffprobe is missing.",
+                next_step="Ensure ffprobe sits beside binaries.ffmpeg_exe or on PATH.",
+            )
         return _stage_status(
-            spec, "ready", f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) found.",
-            next_step="None.",
+            spec, "misconfigured", ffprobe_check["message"],
+            next_step=(
+                "Install FFprobe 8.1.1 beside binaries.ffmpeg_exe and run `shotwright doctor` "
+                "or `shotwright setup --stage ffmpeg` to verify."
+            ),
+        )
+    if ffmpeg_check["status"] == "unverified" or ffprobe_check["status"] == "unverified":
+        return _stage_status(
+            spec,
+            "unverified",
+            f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) are present, "
+            "but version verification has not run against 8.1.1.",
+            next_step=(
+                "Run `shotwright doctor` or `shotwright setup --stage ffmpeg` "
+                "to verify FFmpeg/FFprobe 8.1.1."
+            ),
         )
     return _stage_status(
-        spec, "misconfigured", f"Found FFmpeg at {ffmpeg_check['path']}, but ffprobe is missing.",
-        next_step="Ensure ffprobe sits beside binaries.ffmpeg_exe or on PATH.",
+        spec, "ready", f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) found.",
+        next_step="None.",
     )
 
 
@@ -1825,7 +1897,7 @@ def _file_target(pin: WeightPinSpec, root: Path, relative_path: str | None = Non
 
 
 def _explicit_file_target(pin: WeightPinSpec, path: Path) -> InstallTarget:
-    return _file_target(pin, path.parent, path.name)
+    return InstallTarget(pin=pin, root=path.parent, relative_path=path.name, explicit_user_path=True)
 
 
 def _install_targets_for_stage(settings: Settings, stage_id: str) -> tuple[InstallTarget, ...]:
@@ -1886,6 +1958,13 @@ def _plan_stage_install(
         existing = _verified_target_path(target, hasher=hasher)
         if existing is not None:
             reusable[target] = existing
+        elif target.explicit_user_path:
+            present = _target_path_if_present(target)
+            if present is not None:
+                raise SetupInstallError(
+                    f"Refusing to overwrite existing file at explicit configured path {present} "
+                    f"for {target.pin.label}; move or rename it or update settings to point to a different path."
+                )
     spaces = _preflight_install_space(targets, set(reusable))
     return targets, reusable, spaces
 
@@ -2890,7 +2969,7 @@ def _status_freesound(settings: Settings, ctx: SetupContext) -> StageStatus:
             next_step="Set FREESOUND_CLIENT_ID/SECRET env vars, configure [freesound], and run `shotwright freesound-login`.",
         )
     presence = {
-        key: bool((env_name := settings.credentials.get(key)) and env_name in os.environ)
+        key: bool((env_name := settings.credentials.get(key)) and (os.environ.get(env_name) or "").strip())
         for key in ("freesound_client_id", "freesound_client_secret")
     }
     token_present = bool(policy.token_file and policy.token_file.is_file())
@@ -3286,7 +3365,11 @@ def get_setup_status(
     ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
     stages = [spec.status_fn(settings, ctx).as_dict() for spec in STAGE_REGISTRY]
     has_misconfigured = any(row["status"] == "misconfigured" for row in stages)
-    required_ready = all(row["status"] == "ready" for row in stages if not row["optional"])
+    required_ready = all(
+        row["status"] in {"ready", "unverified"}
+        for row in stages
+        if not row["optional"]
+    )
     token_value = os.environ.get(TOKEN_ENV, "")
     token_configured = bool(token_value) and is_valid_token(token_value)
     if has_misconfigured:
@@ -3295,12 +3378,23 @@ def get_setup_status(
         overall = "ready"
     else:
         overall = "incomplete"
+    warnings = [
+        {
+            "stage": row["stage"],
+            "status": row["status"],
+            "message": row["reason"],
+            "next_step": row["next_step"],
+        }
+        for row in stages
+        if row["status"] == "unverified"
+    ]
     return {
         "status": overall,
         "project_root": str(settings.project_root),
         "project_root_exists": settings.project_root.is_dir(),
         "token_configured": token_configured,
         "stages": stages,
+        "warnings": warnings,
         **job_session_lifetime_status(),
     }
 

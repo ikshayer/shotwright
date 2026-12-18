@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
@@ -59,7 +60,11 @@ from orchestrator.domain.entities import (
     StyleBible,
     Timeline,
 )
-from orchestrator.jobs.gpu_slot import GpuExecutionSlot
+from orchestrator.jobs.gpu_slot import (
+    GpuExecutionSlot,
+    list_retained_gpu_slots,
+    retained_gpu_slot_status,
+)
 from orchestrator.jobs.journal import (
     TERMINAL_STATES,
     canonical_job_id,
@@ -68,7 +73,12 @@ from orchestrator.jobs.journal import (
     read_job as read_job_record,
     read_job_records,
 )
-from orchestrator.jobs.lease import GpuLease, LazyNvmlProbe, PynvmlProbe
+from orchestrator.jobs.lease import (
+    GpuLease,
+    LazyNvmlProbe,
+    PynvmlProbe,
+    process_identity_status,
+)
 from orchestrator.jobs.process_lifetime import (
     ensure_process_job_object,
     job_session_lifetime_status,
@@ -78,6 +88,7 @@ from orchestrator.platform.containment import (
     ContainmentError,
     ProjectRoot,
     ValidatedUpload,
+    is_symlink_or_junction,
     validate_upload,
 )
 from orchestrator.platform.doctor import run_doctor
@@ -792,7 +803,7 @@ class OperationContext:
         blockers = []
         for stage in ("blender", "location_sandbox"):
             row = rows.get(stage)
-            if row is None or row.get("status") != "ready":
+            if row is None or row.get("status") not in {"ready", "unverified"}:
                 reason = row.get("reason", "readiness status is unavailable") if row else "readiness status is unavailable"
                 next_step = row.get("next_step", "") if row else ""
                 if stage == "location_sandbox" and "unavailable on this platform" in reason.lower():
@@ -829,9 +840,17 @@ class OperationContext:
                     "create_project", "reconcile_jobs", "cancel_job", "cancel_h3_candidate",
                 }
                 or not isinstance(project_id, str)
-                or project_id in self._reconciled_projects
                 or not callable(ensure_reconciled)
                 or self.root is None):
+            return
+        if project_id in self._reconciled_projects:
+            project_path = self.root.resolve(project_id)
+            if project_path.is_dir() and ProjectStore.has_pending_temp_cleanup(project_path):
+                project_root = ProjectRoot(
+                    project_path,
+                    use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
+                )
+                ProjectStore(project_root).cleanup_stale_temp_files(blocking=False)
             return
         project_path = self.root.resolve(project_id)
         if not project_path.is_dir():
@@ -843,6 +862,29 @@ class OperationContext:
         if project_root.resolve("project.json").is_file():
             ensure_reconciled(project_id, store=ProjectStore(project_root))
             self._reconciled_projects.add(project_id)
+
+    def _retained_gpu_slots_status(self) -> list[dict[str, Any]]:
+        queues: list[JobQueue] = list(getattr(self, "job_queues", {}).values())
+        runtime = getattr(self, "_runtime", None)
+        if runtime is None:
+            queue_for = getattr(self.job_runner, "queue_for", None)
+            if isinstance(queue_for, _DefaultRuntime):
+                runtime = queue_for
+        if runtime is not None:
+            queues.extend(getattr(runtime, "_queues", {}).copy().values())
+        retained = list_retained_gpu_slots(
+            self.root.path if self.root is not None else None,
+            additional_roots=(queue.root.path for queue in queues),
+        )
+        seen_jobs = {entry.get("job_id") for entry in retained}
+        for queue in queues:
+            slot = getattr(getattr(queue, "lease", None), "execution_slot", None)
+            retained_info = getattr(slot, "retained_info", None)
+            info = retained_info() if callable(retained_info) else None
+            if info is not None and info.get("job_id") not in seen_jobs:
+                retained.append(info)
+                seen_jobs.add(info.get("job_id"))
+        return retained
 
     def invoke(self, operation: str, data: dict[str, Any]) -> Any:
         declared = next((item for item in OPERATIONS if item.name == operation), None)
@@ -856,18 +898,31 @@ class OperationContext:
         self.ensure_project_reconciled(operation, data)
         if operation == "health":
             lifetime = job_session_lifetime_status()
+            retained_slots = self._retained_gpu_slots_status()
+            slot_retained = bool(retained_slots)
             if data.get("detailed"):
                 report = run_doctor(
                     self.settings,
                     deep=False,
                     include_pins=bool(data.get("include_pins", False)),
                 )
-                return {"service": "shotwright", **report, **lifetime}
+                payload = {
+                    "service": "shotwright",
+                    **report,
+                    **lifetime,
+                    "gpu_slot_retained": slot_retained,
+                    "retained_gpu_slots": retained_slots,
+                }
+                if slot_retained and payload.get("status") == "ok":
+                    payload["status"] = "degraded"
+                return payload
             return {
                 "service": "shotwright",
-                "status": "ok",
+                "status": "degraded" if slot_retained else "ok",
                 "instance_id": self.instance_id,
                 **lifetime,
+                "gpu_slot_retained": slot_retained,
+                "retained_gpu_slots": retained_slots,
             }
         if operation == "doctor":
             return run_doctor(
@@ -2090,7 +2145,16 @@ class OperationContext:
                 }
             return row.get("status") == "ready", row
 
-        ffmpeg_ready, ffmpeg_row = stage_status("ffmpeg")
+        ffmpeg_row = rows.get("ffmpeg")
+        if ffmpeg_row is None:
+            ffmpeg_ready = False
+            ffmpeg_row = {
+                "status": "misconfigured",
+                "reason": "setup status did not report this stage",
+                "next_step": "Call pipeline_setup_status and configure ffmpeg.",
+            }
+        else:
+            ffmpeg_ready = ffmpeg_row.get("status") in {"ready", "unverified"}
         if not ffmpeg_ready:
             reason = str(ffmpeg_row.get("reason", ffmpeg_row.get("status", "unavailable")))
             next_step = str(ffmpeg_row.get("next_step", "configure ffmpeg"))
@@ -2393,6 +2457,26 @@ def _format_job_report(
             payload["retryable"] = False
     else:
         payload["retryable"] = None
+    payload.setdefault("gpu_slot_retained", False)
+    job_id = payload.get("job_id")
+    if project_root is not None and isinstance(job_id, str):
+        live_slot_state = retained_gpu_slot_status(project_root.path, job_id)
+        if live_slot_state == "retained":
+            payload["gpu_slot_retained"] = True
+            payload["gpu_slot_recovery"] = "watching_worker_exit"
+        elif live_slot_state == "released":
+            payload["gpu_slot_retained"] = False
+            payload["gpu_slot_recovery"] = "released"
+            payload["lease_holder_pid"] = None
+        elif payload.get("gpu_slot_retained"):
+            owner_pid = payload.get("owner_pid")
+            owner_create_time = payload.get("owner_create_time")
+            if owner_pid != os.getpid() and process_identity_status(owner_pid, owner_create_time) == "dead":
+                payload["gpu_slot_retained"] = False
+                payload["gpu_slot_recovery"] = "released"
+                payload["lease_holder_pid"] = None
+            else:
+                payload["gpu_slot_recovery"] = "watching_worker_exit"
     if not include_traceback:
         if isinstance(payload.get("error_message"), str):
             payload["error_message"] = _sanitize_job_error_paths(
@@ -2567,6 +2651,33 @@ class _ServerActivity:
             return max(0.0, now - self._last_activity)
 
 
+def _sweep_startup_temp_files(root: ProjectRoot, settings: Settings) -> None:
+    """Clean stale store temp files across existing projects before serving commands."""
+    if not root.path.is_dir():
+        return
+    try:
+        entries = list(os.scandir(root.path))
+    except OSError as exc:
+        _LOGGER.warning("startup store temp-file scan failed for %s: %s", root.path, exc)
+        return
+    for entry in entries:
+        entry_path = Path(entry.path)
+        if is_symlink_or_junction(entry_path) or not entry.is_dir(follow_symlinks=False):
+            continue
+        try:
+            project_path = root.resolve(entry.name)
+            project_root = ProjectRoot(
+                project_path,
+                use_windows_share_delete_reads=settings.use_windows_share_delete_reads,
+            )
+            if project_root.resolve("project.json").is_file():
+                ProjectStore(project_root).cleanup_stale_temp_files(blocking=True)
+        except Exception as exc:  # noqa: BLE001 - startup cleanup failure must be logged without masking other projects.
+            _LOGGER.warning(
+                "startup store temp-file cleanup failed for project %r: %s", entry.name, exc,
+            )
+
+
 def create_app(
     settings: Settings,
     token: str,
@@ -2585,6 +2696,7 @@ def create_app(
         configured.project_root,
         use_windows_share_delete_reads=configured.use_windows_share_delete_reads,
     )
+    _sweep_startup_temp_files(root, configured)
     if job_runner is None:
         runtime = _DefaultRuntime(configured, root)
         job_runner = JobRunner(
@@ -3044,6 +3156,9 @@ class _CpuWorker:
 
     def pid(self) -> int | None:
         return None
+
+    def confirm_stopped(self) -> bool:
+        return True
 
 
 class _RuntimeAdapter:

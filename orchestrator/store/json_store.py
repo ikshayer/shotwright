@@ -83,7 +83,11 @@ from orchestrator.domain.state import (
     check_revision,
     check_transition,
 )
-from orchestrator.platform.containment import ContainmentError, ProjectRoot
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    is_symlink_or_junction,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind
 
 E = TypeVar("E", bound=Entity)
@@ -92,6 +96,8 @@ _ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _VERSION_FILE = re.compile(r"^v(\d{4,})\.json$")
 _LIFECYCLE_FILE = re.compile(r"^v(\d{4,})\.lifecycle\.(\d{8,})\.json$")
 _SHOT_OUTPUT_FILE = re.compile(r"^o(\d{8,})-([A-Za-z0-9_-]+)\.json$")
+_SHOT_OUTPUT_TEMP_FILE = re.compile(r"^o(\d{8,})-([A-Za-z0-9_-]+)\.json\.([0-9a-f]{32})\.tmp$")
+_STORE_TEMP_FILE = re.compile(r"^.+\.json\.[0-9a-f]{32}\.tmp$")
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.02
 _LIFECYCLE_FIELDS = frozenset({
@@ -238,6 +244,7 @@ class ProjectStore:
     _locks: ClassVar[dict[Path, Any]] = {}
     _locks_guard: ClassVar[threading.Lock] = threading.Lock()
     _commands_local: ClassVar[threading.local] = threading.local()
+    _pending_temp_cleanups: ClassVar[set[Path]] = set()
 
     def __init__(self, root: ProjectRoot) -> None:
         self._root = root
@@ -885,6 +892,7 @@ class ProjectStore:
         if type(plan.get("expected_version")) is not int or plan["expected_version"] < 1:
             raise _invalid("cascade expected_version must be a positive token")
         location_structure = plan["entity_type"] == "LocationStructure"
+        master_invalidation = plan["entity_type"] == "MasterInvalidation"
         if location_structure:
             before, after = plan["before"], plan["after"]
             if (
@@ -912,6 +920,20 @@ class ProjectStore:
                 or prior_hashes != sorted(set(prior_hashes))
             ):
                 raise _invalid("malformed LocationStructure prior structure hashes")
+        elif master_invalidation:
+            before, after = plan["before"], plan["after"]
+            if (
+                set(before) != {"episode_id", "shot_id", "shot_version"}
+                or set(after) != {"episode_id", "shot_id", "shot_version", "output_id"}
+                or not isinstance(before.get("episode_id"), str) or not before["episode_id"]
+                or not isinstance(before.get("shot_id"), str) or not before["shot_id"]
+                or type(before.get("shot_version")) is not int or before["shot_version"] < 1
+                or after.get("episode_id") != before["episode_id"]
+                or after.get("shot_id") != before["shot_id"]
+                or after.get("shot_version") != before["shot_version"]
+                or not isinstance(after.get("output_id"), str) or not after["output_id"]
+            ):
+                raise _invalid("malformed MasterInvalidation cascade identity")
         if (not isinstance(plan.get("episode_ids"), list)
                 or any(not isinstance(x, str) or not x for x in plan["episode_ids"])):
             raise _invalid("cascade episode_ids must be strings")
@@ -919,8 +941,8 @@ class ProjectStore:
             raise _invalid("cascade episode_ids must be sorted and unique")
         if not isinstance(plan.get("affected"), list):
             raise _invalid("cascade affected must be a list")
-        if location_structure and not plan["affected"]:
-            raise _invalid("LocationStructure cascade must affect at least one Shot")
+        if (location_structure or master_invalidation) and not plan["affected"]:
+            raise _invalid(f"{plan['entity_type']} cascade must affect at least one Shot")
         allowed_scopes = {"location_structure"} if location_structure else {"post"}
         seen: set[tuple[str, str]] = set()
         for row in plan["affected"]:
@@ -934,12 +956,23 @@ class ProjectStore:
                     or type(row["version"]) is not int or row["version"] < 1
                     or ("scope" in row and row["scope"] not in allowed_scopes)
                     or (location_structure and row.get("scope") != "location_structure")
+                    or (master_invalidation and row.get("scope") != "post")
                     ):
                 raise _invalid("malformed affected Shot reference in cascade plan")
             key = (row["episode_id"], row["shot_id"])
             if key in seen or row["episode_id"] not in plan["episode_ids"]:
                 raise _invalid("duplicate or unlisted affected Shot in cascade plan")
             seen.add(key)
+        if master_invalidation and (
+            plan["episode_ids"] != [before["episode_id"]]
+            or plan["affected"] != [{
+                "episode_id": before["episode_id"],
+                "shot_id": before["shot_id"],
+                "version": before["shot_version"],
+                "scope": "post",
+            }]
+        ):
+            raise _invalid("MasterInvalidation cascade targets must match its Shot identity")
 
     # -- guards ----------------------------------------------------------------------
 
@@ -1092,41 +1125,129 @@ class ProjectStore:
         return f"{cls._episode_output_directory(episode_id)}/o{token:08d}-{output_id}.json"
 
     def _shot_output_files(self, directory: str) -> list[tuple[int, str]]:
-        path = self._resolve(directory)
-        if not path.exists():
-            return []
-        if not path.is_dir():
-            raise _invalid(f"ShotOutput ledger path is not a directory: {directory}")
-        found: list[tuple[int, str]] = []
-        for item in path.iterdir():
-            match = _SHOT_OUTPUT_FILE.fullmatch(item.name)
-            if match is None:
-                raise _invalid(f"unexpected entry in ShotOutput ledger: {item.name!r}")
-            token = int(match.group(1))
-            found.append((token, f"{directory}/{item.name}"))
-        found.sort()
-        for expected, (token, relative) in enumerate(found, start=1):
-            if token != expected:
-                raise _invalid(f"{relative} does not advance the ShotOutput ledger token exactly once")
-        return found
+        return self._ledger_output_files(directory, ledger_label="ShotOutput")
 
     def _episode_output_files(self, directory: str) -> list[tuple[int, str]]:
+        return self._ledger_output_files(directory, ledger_label="EpisodeOutput")
+
+    def _ledger_output_files(self, directory: str, *, ledger_label: str) -> list[tuple[int, str]]:
         path = self._resolve(directory)
         if not path.exists():
             return []
         if not path.is_dir():
-            raise _invalid(f"EpisodeOutput ledger path is not a directory: {directory}")
+            raise _invalid(f"{ledger_label} ledger path is not a directory: {directory}")
         found: list[tuple[int, str]] = []
-        for item in path.iterdir():
-            match = _SHOT_OUTPUT_FILE.fullmatch(item.name)
-            if match is None:
-                raise _invalid(f"unexpected entry in EpisodeOutput ledger: {item.name!r}")
-            found.append((int(match.group(1)), f"{directory}/{item.name}"))
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if _SHOT_OUTPUT_TEMP_FILE.fullmatch(entry.name) is not None:
+                    if is_symlink_or_junction(Path(entry.path)) or entry.is_dir(follow_symlinks=False):
+                        raise _invalid(f"unexpected entry in {ledger_label} ledger: {entry.name!r}")
+                    temp_path = self._resolve(f"{directory}/{entry.name}")
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                match = _SHOT_OUTPUT_FILE.fullmatch(entry.name)
+                if match is None:
+                    raise _invalid(f"unexpected entry in {ledger_label} ledger: {entry.name!r}")
+                token = int(match.group(1))
+                found.append((token, f"{directory}/{entry.name}"))
         found.sort()
         for expected, (token, relative) in enumerate(found, start=1):
             if token != expected:
-                raise _invalid(f"{relative} does not advance the EpisodeOutput ledger token exactly once")
+                raise _invalid(f"{relative} does not advance the {ledger_label} ledger token exactly once")
         return found
+
+    def cleanup_stale_temp_files(self, *, blocking: bool = True) -> list[str]:
+        """Remove leftover `_atomic_write` temp files in store metadata directories."""
+        removed: list[str] = []
+        store_dirs = (
+            "_journal/cascades",
+            "assets/registry",
+            "episodes",
+            "locations",
+            "camera_profiles",
+            "post_profiles",
+            "audio_post_profiles",
+            "references/style_bible",
+            "references/entries",
+            "reviews",
+            "generations",
+            "generated/h3/candidates",
+            "exports",
+        )
+        skipped_episode_dirs = frozenset({"renders", "media", "frames"})
+
+        def sweep_file(relative: str, entry_path: Path, is_dir: bool) -> None:
+            if is_dir or is_symlink_or_junction(entry_path):
+                return
+            if _STORE_TEMP_FILE.fullmatch(entry_path.name) is None:
+                return
+            try:
+                resolved = self._resolve(relative)
+                resolved.unlink(missing_ok=True)
+                removed.append(relative)
+            except (OSError, JobError):
+                pass
+
+        def sweep_tree(base_relative: str) -> None:
+            base_path = self._root.path / base_relative
+            if not base_path.exists() or is_symlink_or_junction(base_path) or not base_path.is_dir():
+                return
+            try:
+                resolved_base = self._resolve(base_relative)
+            except JobError:
+                return
+            stack: list[tuple[str, Path]] = [(base_relative, resolved_base)]
+            while stack:
+                rel_dir, dir_path = stack.pop()
+                try:
+                    with os.scandir(dir_path) as entries:
+                        items = list(entries)
+                except OSError:
+                    continue
+                for item in items:
+                    item_path = Path(item.path)
+                    if is_symlink_or_junction(item_path):
+                        continue
+                    rel_item = f"{rel_dir}/{item.name}"
+                    if item.is_dir(follow_symlinks=False):
+                        if item.name in skipped_episode_dirs:
+                            continue
+                        stack.append((rel_item, item_path))
+                    else:
+                        sweep_file(rel_item, item_path, False)
+
+        if not self._lock.acquire(blocking=blocking):
+            with self._locks_guard:
+                self._pending_temp_cleanups.add(self._root.path.resolve())
+            return []
+        try:
+            try:
+                with os.scandir(self._root.path) as root_entries:
+                    for item in root_entries:
+                        sweep_file(item.name, Path(item.path), item.is_dir(follow_symlinks=False))
+            except OSError:
+                pass
+            for rel_dir in store_dirs:
+                sweep_tree(rel_dir)
+            with self._locks_guard:
+                self._pending_temp_cleanups.discard(self._root.path.resolve())
+        finally:
+            self._lock.release()
+        return sorted(removed)
+
+    @classmethod
+    def has_pending_temp_cleanup(cls, root_path: Path) -> bool:
+        """Whether a previous nonblocking temp-file sweep was skipped due to lock contention."""
+        resolved = root_path.resolve()
+        with cls._locks_guard:
+            return resolved in cls._pending_temp_cleanups
+
+    def temp_cleanup_pending(self) -> bool:
+        """Whether this project still needs a retry of a skipped temp-file sweep."""
+        return self.has_pending_temp_cleanup(self._root.path)
 
     def _read_shot_output(self, relative: str, *, token: int, episode_id: str,
                           shot_id: str) -> tuple[ShotOutput, int]:

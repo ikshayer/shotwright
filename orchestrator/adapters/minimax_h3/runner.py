@@ -132,6 +132,28 @@ class H3WorkerControl:
             self._unsafe = not safe
         return safe
 
+    def confirm_stopped(self) -> bool:
+        """Confirm that any active H3 attempt thread and backend child tree exited."""
+        with self._lock:
+            attempt = self._attempt
+        if attempt is not None and attempt.is_alive():
+            return False
+        checker = getattr(self._backend, "process_tree_exited", None)
+        if callable(checker):
+            try:
+                safe = bool(checker())
+            except BaseException:  # noqa: BLE001
+                safe = False
+        else:
+            try:
+                safe = bool(self._backend.stop())
+            except BaseException:  # noqa: BLE001
+                safe = False
+        if safe:
+            with self._lock:
+                self._unsafe = False
+        return safe
+
     def respawn(self) -> int:
         """Re-arm future work under a fresh epoch; persistent coordinator is this process."""
         with self._lock:

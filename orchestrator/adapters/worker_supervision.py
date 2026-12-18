@@ -13,12 +13,12 @@ from typing import Any
 
 import psutil
 
+from orchestrator.jobs.process_lifetime import is_popen_process, process_tree_exited
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 
 TERMINATE_GRACE_SECONDS = 5.0
 ATTEMPT_DRAIN_SECONDS = 10.0
-_POPEN_PROCESS_TYPE = subprocess.Popen
 
 
 @dataclass
@@ -41,7 +41,7 @@ def kill_process_tree(
 ) -> bool:
     """Terminate and confirm a process tree, retaining captured descendants across retries."""
     descendants = known_descendants if known_descendants is not None else []
-    if process is not None and isinstance(process, _POPEN_PROCESS_TYPE) and process.poll() is None:
+    if process is not None and is_popen_process(process) and process.poll() is None:
         # Only a real child is swept: an injected test double's pid names nothing of ours.
         try:
             discovered = psutil.Process(process.pid).children(recursive=True)
@@ -185,6 +185,28 @@ class PerJobWorkerControl:
         with self._lock:
             self._unsafe = not stopped
         return stopped
+
+    def snapshot_descendants(self) -> None:
+        """Record any live recursive descendants while the child is still running."""
+        with self._lock:
+            if self._attempt is not None:
+                process_tree_exited(self._attempt.process, self._attempt.known_descendants)
+
+    def confirm_stopped(self) -> bool:
+        """Confirm without killing that the active attempt and its process tree exited."""
+        with self._lock:
+            attempt = self._attempt
+            if attempt is None:
+                return not self._unsafe
+            if not attempt.finished.is_set() or (
+                attempt.thread is not threading.current_thread() and attempt.thread.is_alive()
+            ):
+                return False
+            if not process_tree_exited(attempt.process, attempt.known_descendants):
+                return False
+            self._unsafe = False
+            attempt.known_descendants.clear()
+            return True
 
     def unload(self) -> None:
         if not self.terminate():

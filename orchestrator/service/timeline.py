@@ -454,6 +454,8 @@ def _validate_timeline_shape(timeline: Timeline) -> None:
 
 
 def _delivered_output(store: ProjectStore, shot: Shot) -> ShotOutput:
+    from orchestrator.service.compose import degraded_matches_latest_master
+
     outputs = store.list_shot_outputs(
         shot.shot_id,
         episode_id=shot.episode_id,
@@ -464,7 +466,14 @@ def _delivered_output(store: ProjectStore, shot: Shot) -> ShotOutput:
         raise _invalid(
             f"Shot '{shot.shot_id}' has no degraded output; run degrade_media first"
         )
-    return outputs[-1]
+    latest = outputs[-1]
+    matches_master, _latest_master = degraded_matches_latest_master(store, shot, latest)
+    if not matches_master:
+        raise _invalid(
+            f"Shot '{shot.shot_id}' degraded output does not match its latest MASTER output; "
+            "run degrade_media again"
+        )
+    return latest
 
 
 def cut_input_manifest_path(episode_id: str, output_id: str) -> str:

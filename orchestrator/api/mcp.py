@@ -39,6 +39,7 @@ from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.jobs.process_lifetime import (
     JOBS_OUTLIVE_AI_SESSION_ENV,
     ChildProcessJob,
+    is_popen_process,
 )
 from orchestrator.platform.containment import ContainmentError, ensure_root_directory
 from orchestrator.platform.loopback_token import (
@@ -125,7 +126,6 @@ def _is_timeout_error(error: BaseException) -> bool:
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
 _PROBE_CHUNK_BYTES = 16 * 1024
 _LOG_TAIL_MAX_BYTES = 64 * 1024
-_POPEN_PROCESS_TYPE = subprocess.Popen
 _WINDOWS_AUTOSTART_BOOTSTRAP = (
     "import subprocess, sys\n"
     "if sys.stdin.buffer.read(1) != b'\\x01': raise SystemExit(125)\n"
@@ -526,6 +526,15 @@ def tools_from_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         description = tool.get("description", "")
         if tool.get("asynchronous"):
             description += _ASYNC_SUFFIX
+        stage_warnings = tool.get("stage_warnings")
+        if isinstance(stage_warnings, list) and stage_warnings:
+            notes = "; ".join(
+                f"{item['stage']} is unverified ({item.get('next_step') or 'run `shotwright doctor`'})"
+                for item in stage_warnings
+                if isinstance(item, dict) and isinstance(item.get("stage"), str)
+            )
+            if notes:
+                description += f" Warning: {notes}"
         tools.append({
             "name": TOOL_PREFIX + tool["name"],
             "description": description,
@@ -1428,7 +1437,7 @@ def _force_kill_process_tree(
                 )
             else:
                 return
-    if isinstance(process, _POPEN_PROCESS_TYPE):
+    if is_popen_process(process):
         stopped = kill_process_tree(
             process,
             grace_seconds=_CHILD_STOP_TIMEOUT_SECONDS,
@@ -1465,7 +1474,7 @@ def _stop_owned_server(
     if process is None:
         return
     if process.poll() is not None:
-        if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants:
+        if is_popen_process(process) or known_descendants:
             _force_kill_process_tree(process, known_descendants=known_descendants)
         _release_process(process)
         return
@@ -1476,13 +1485,13 @@ def _stop_owned_server(
             pass
         try:
             process.wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
-            if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants:
+            if is_popen_process(process) or known_descendants:
                 _force_kill_process_tree(process, known_descendants=known_descendants)
             _release_process(process)
             return
         except subprocess.TimeoutExpired:
             pass
-    if isinstance(process, _POPEN_PROCESS_TYPE) or known_descendants or process.poll() is None:
+    if is_popen_process(process) or known_descendants or process.poll() is None:
         _force_kill_process_tree(process, known_descendants=known_descendants)
     _release_process(process)
 
@@ -1592,7 +1601,7 @@ def _ensure_server_running(
             raise
 
         known_descendants: list[psutil.Process] = []
-        if os.name == "nt" and isinstance(process, _POPEN_PROCESS_TYPE):
+        if os.name == "nt" and is_popen_process(process):
             try:
                 bootstrap_job = ChildProcessJob(kill_on_close=False)
                 bootstrap_job.assign(int(process._handle))  # type: ignore[attr-defined]
