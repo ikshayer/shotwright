@@ -49,6 +49,7 @@ from orchestrator.jobs.journal import (
     JOB_DIRECTORY,
     TERMINAL_STATES,
     append_job,
+    canonical_job_id,
     discover_job_ids,
     job_record_lock,
     read_job,
@@ -64,11 +65,16 @@ from orchestrator.jobs.lease import (
 )
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
-from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.containment import AppendDeadlineExceeded, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
 from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import camera_profile_for_render, compose_degrade_request
-from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    CommandDeadlineExceeded,
+    ProjectStore,
+    RecordNotFound,
+    VersionConflict,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -427,8 +433,10 @@ class JobRunner:
                 with job_record_lock(root, job.job_id, blocking=False):
                     if time.monotonic() >= deadline:
                         return False
-                    append_job(root, job, lock_held=True)
+                    append_job(root, job, lock_held=True, append_deadline=deadline)
                 return True
+            except AppendDeadlineExceeded:
+                return False
             except ProcessLockBusy:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -452,12 +460,15 @@ class JobRunner:
         *,
         owner_status: str,
         project_lock: threading.Lock | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Replay a job's saved terminal hook and append its failed snapshot.
 
         The caller holds this job's per-record process lock and has checked that the
         current runner is not tracking it.
         """
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CommandDeadlineExceeded("job recovery deadline expired before recovery started")
         root = project_store._root
         latest = read_job(root, job.job_id)
         if latest is None:
@@ -487,29 +498,36 @@ class JobRunner:
         shot_protectors: list[dict[str, Any]] = []
         receipts_replayed = False
         try:
-            saved_request = _read_recovery_request(root, job.job_id)
-            recovered_request = _restore_adapter_request(saved_request)
-            if owner_status == "dead" and recovered_request.kind is AdapterKind.LOCATION_BUILD:
-                from orchestrator.adapters.blender.location_builder import (
-                    recover_location_run_from_durable_artifacts,
-                )
+            with project_store.command_deadline(deadline):
+                saved_request = _read_recovery_request(root, job.job_id)
+                recovered_request = _restore_adapter_request(saved_request)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise CommandDeadlineExceeded("job recovery deadline expired while loading its saved request")
+                if owner_status == "dead" and recovered_request.kind is AdapterKind.LOCATION_BUILD:
+                    from orchestrator.adapters.blender.location_builder import (
+                        recover_location_run_from_durable_artifacts,
+                    )
 
-                recover_location_run_from_durable_artifacts(
-                    project_store, job, recovered_request,
+                    recover_location_run_from_durable_artifacts(
+                        project_store, job, recovered_request,
+                    )
+                if _recovery_applies_shot_failure(recovered_request):
+                    shot_protectors = _other_jobs_protecting_shot(
+                        root, job, recovered_request,
+                    )
+                self._persist_recovered_terminal(
+                    project_store,
+                    job,
+                    recovered_request,
+                    error,
+                    apply_shot_failure=not shot_protectors,
+                    project_lock=project_lock,
                 )
-            if _recovery_applies_shot_failure(recovered_request):
-                shot_protectors = _other_jobs_protecting_shot(
-                    root, job, recovered_request,
-                )
-            self._persist_recovered_terminal(
-                project_store,
-                job,
-                recovered_request,
-                error,
-                apply_shot_failure=not shot_protectors,
-                project_lock=project_lock,
-            )
-            receipts_replayed = True
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise CommandDeadlineExceeded("job recovery deadline expired before terminal state persistence")
+                receipts_replayed = True
+        except CommandDeadlineExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001 - keep recovery failure visible and retryable.
             recovery_failure = f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
 
@@ -524,7 +542,9 @@ class JobRunner:
             if job.state != "running":
                 job.state = "running"
                 try:
-                    append_job(root, job, lock_held=True)
+                    append_job(root, job, lock_held=True, append_deadline=deadline)
+                except AppendDeadlineExceeded:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - previous nonterminal snapshot stays retryable.
                     recovery_failure += (
                         f"; could not retain running state: {type(exc).__name__}: {exc}"
@@ -537,7 +557,7 @@ class JobRunner:
             }
 
         _apply_job_failure(job, error, self.settings)
-        append_job(root, job, lock_held=True)
+        append_job(root, job, lock_held=True, append_deadline=deadline)
         return {
             "status": "failed",
             "job": job,
@@ -994,11 +1014,30 @@ class JobRunner:
         *,
         wait_timeout: float | None = None,
         deadline: float | None = None,
+        job_id_is_canonical: bool = False,
+        release_command: Callable[[], None] | None = None,
     ) -> Job:
+        """Register cancellation, then release a caller's version guard before waiting.
+
+        A caller supplying release_command holds the project command through the
+        decision and also closes it on early returns and exceptions.
+        The overall deadline bounds persistence, while wait_timeout limits waiting
+        for an active worker to stop.
+        """
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError("cancel deadline must be finite")
+        worker_deadline = deadline
+        if wait_timeout is not None:
+            if not math.isfinite(wait_timeout):
+                raise ValueError("cancel wait timeout must be finite")
+            timeout_deadline = time.monotonic() + max(wait_timeout, 0.0)
+            worker_deadline = (
+                timeout_deadline if deadline is None else min(deadline, timeout_deadline)
+            )
         store = self.store_for(project_id)
         root = store._root
+        if not job_id_is_canonical:
+            job_id = canonical_job_id(root, job_id)
         key = (project_id, job_id)
         wait_for_adapter_stop = False
         recover_untracked_self = False
@@ -1006,13 +1045,19 @@ class JobRunner:
         # Use the same lock the worker holds while it decides whether to publish
         # a completed result or process a cancellation.
         with self._condition:
+            if key in self._submitting and release_command is not None:
+                # submit() holds this same project command through enqueue. Only a
+                # previous queued cancellation can still be writing its snapshot.
+                release_command()
+                release_command = None
             while key in self._submitting:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     # Preserve cancellation for work already queued or active, but do
                     # not wait beyond the caller's shutdown deadline for submission.
-                    if (any((pending_project, pending_job.job_id) == key
-                            for pending_project, _, pending_job in self._pending)
+                    if (key in self._submitting
+                            or any((pending_project, pending_job.job_id) == key
+                                   for pending_project, _, pending_job in self._pending)
                             or key in self._active):
                         self._cancelled.add(key)
                     record = read_job(root, job_id)
@@ -1109,6 +1154,8 @@ class JobRunner:
                         # dispatcher path journals cancelled only after that hook runs.
                     if not journal_queued_cancel:
                         self._condition.notify_all()
+        if release_command is not None:
+            release_command()
         if journal_queued_cancel:
             write_timed_out = False
             try:
@@ -1137,16 +1184,30 @@ class JobRunner:
                         self._cancelled.discard(key)
                     self._condition.notify_all()
         if recover_untracked_self:
-            with job_record_lock(root, job_id):
+            project_lock = self._project_lock_for(project_id)
+
+            def current_job_state() -> Job:
+                record = read_job(root, job_id)
+                if record is None:
+                    raise RecordNotFound(f"job {job_id!r} does not exist")
+                return Job.model_validate(record)
+
+            def recover_with_record_lock(
+                *, recovery_project_lock: threading.Lock | None,
+            ) -> Job:
                 with self._condition:
                     if self._job_is_tracked_locked(key):
                         raise self._job_owner_conflict(
                             job, "job became tracked by this runner before recovery"
                         )
-                outcome = self._recover_job_locked(
-                    store, job, owner_status="untracked_self",
-                    project_lock=self._project_lock_for(project_id),
-                )
+                try:
+                    outcome = self._recover_job_locked(
+                        store, job, owner_status="untracked_self",
+                        project_lock=recovery_project_lock,
+                        deadline=deadline,
+                    )
+                except (CommandDeadlineExceeded, AppendDeadlineExceeded):
+                    return current_job_state()
                 if outcome["status"] == "recovery_failed":
                     raise self._job_owner_conflict(
                         outcome["job"],
@@ -1154,11 +1215,47 @@ class JobRunner:
                         f"{outcome['message']}. Retry cancellation after addressing the failure.",
                     )
                 return outcome["job"]
+
+            if deadline is None:
+                with job_record_lock(root, job_id):
+                    return recover_with_record_lock(recovery_project_lock=project_lock)
+
+            # A cancellation deadline also bounds the recovery path. Retry the
+            # per-job OS lock nonblocking so a concurrent journal writer cannot make
+            # this API request wait forever; if the project serializer is occupied,
+            # return the latest journal state without disturbing recovery.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return current_job_state()
+                try:
+                    with job_record_lock(root, job_id, blocking=False):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return current_job_state()
+                        if not project_lock.acquire(
+                            timeout=min(remaining, threading.TIMEOUT_MAX),
+                        ):
+                            return current_job_state()
+                        try:
+                            if time.monotonic() >= deadline:
+                                return current_job_state()
+                            # The project lock is already held. Passing None prevents
+                            # the audio-review hook from trying to acquire it again.
+                            return recover_with_record_lock(recovery_project_lock=None)
+                        finally:
+                            project_lock.release()
+                except ProcessLockBusy:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return current_job_state()
+                    time.sleep(min(0.01, remaining))
         if wait_for_adapter_stop:
-            deadline = None if wait_timeout is None else time.monotonic() + max(wait_timeout, 0.0)
             with self._condition:
                 while key in self._active:
-                    remaining = None if deadline is None else deadline - time.monotonic()
+                    remaining = (
+                        None if worker_deadline is None else worker_deadline - time.monotonic()
+                    )
                     if remaining is not None and remaining <= 0:
                         break
                     self._condition.wait(remaining)
@@ -1586,10 +1683,14 @@ class JobRunner:
                                         status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed")
                 except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
                     exc.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
-            self._persist_take_terminal(
-                store, job, request,
-                status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc,
-            )
+            # A CPU job can be cancelled after the dispatcher claims it but before
+            # its adapter is invoked. It has no generation run yet; writing a terminal
+            # take receipt here would invent a run for work that never began.
+            if not (exc.kind is JobErrorKind.CANCELLED and job.attempts == 0):
+                self._persist_take_terminal(
+                    store, job, request,
+                    status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc,
+                )
             if request.kind in _PROP_KINDS:
                 self._persist_prop_terminal(
                     store, job, request, exc,
@@ -1689,6 +1790,8 @@ class JobRunner:
             from orchestrator.service.props import persist_prop_terminal
 
             persist_prop_terminal(store, job, request, error, status=status)
+        except CommandDeadlineExceeded:
+            raise
         except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
             error.add_note(
                 f"prop terminal GenerationRun persistence failed: "
@@ -1718,6 +1821,8 @@ class JobRunner:
                         "retryable": error.retryable, "remediation": error.remediation,
                     }],
                 )
+        except CommandDeadlineExceeded:
+            raise
         except Exception as report_error:  # noqa: BLE001 - keep the primary failure and annotate the record.
             message = (
                 f"audio review terminal report persistence failed: "
@@ -1743,6 +1848,8 @@ class JobRunner:
         try:
             persist_terminal = _take_persistence(request.kind)[1]
             persist_terminal(store, job, request.payload["request"], status=status)
+        except CommandDeadlineExceeded:
+            raise
         except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
             error.add_note(f"take terminal GenerationRun persistence failed: "
                            f"{type(receipt_error).__name__}: {receipt_error}")
@@ -2988,6 +3095,8 @@ def _fail_shot_after_job_error(
             if shot.version != request.record_version or shot.status is not ShotStatus.BUILDING:
                 return None
             _transition_loaded_shot(store, shot, token, ShotStatus.FAILED)
+    except CommandDeadlineExceeded:
+        raise
     except Exception as exc:  # noqa: BLE001 - report the secondary failure on the originating job.
         return exc
     return None

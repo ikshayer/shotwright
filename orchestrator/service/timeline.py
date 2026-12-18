@@ -217,7 +217,13 @@ def assemble_episode(
     playback_overlay_fonts = _playback_overlay_font_bindings(
         store, selected_shots, shot_profiles=shot_profiles,
     )
-    credits, cut_blockers = collect_cut_credits_and_blockers(store, selected_shots)
+    selected_deliveries = {
+        shot.shot_id: outputs[shot.shot_id]
+        for shot in selected_shots
+    }
+    credits, cut_blockers = collect_cut_credits_and_blockers(
+        store, selected_shots, delivered_outputs=selected_deliveries,
+    )
     credits = _include_audio_credits(store, credits, audio_asset_bindings)
     if cut_blockers:
         raise _invalid("episode has unsupported rights metadata: " + "; ".join(cut_blockers))
@@ -262,7 +268,8 @@ def assemble_episode(
         credit_duration = len(cards) * credit_card_duration_sec
         render_cut = Timeline(episode_id=episode_id, entries=entries)
 
-    if credits["entries"] or credits["publication_blockers"]:
+    if (credits["entries"] or credits["publication_blockers"]
+            or credits.get("external_masters")):
         credit_manifest_path = f"episodes/{episode_id}/outputs/cuts/{output_id}.credits.json"
         plain_text_path = f"episodes/{episode_id}/outputs/cuts/{output_id}.credits.txt"
         snapshot = {

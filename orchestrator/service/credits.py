@@ -4,8 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from orchestrator.domain.entities import (
@@ -15,6 +16,7 @@ from orchestrator.domain.entities import (
     GenerationRun,
     Location,
     Shot,
+    ShotOutput,
     ShotOutputKind,
     Timeline,
 )
@@ -35,6 +37,7 @@ _STABLE_AUDIO_MODEL_LICENSE = (
 )
 _STABLE_AUDIO_CREDIT = "Generated with Stable Audio 3 Medium, Stability AI Community License"
 _TTS_PENDING_LICENSE = "Generated speech; rights classification pending creator decision"
+_EXTERNAL_MASTER_CLEARANCE_PREFIX = "cleared: "
 _GENERATED_AUDIO_LICENSES = frozenset({
     _STABLE_AUDIO_LICENSE,
     "procedural",
@@ -258,64 +261,213 @@ def cut_publication_blockers(store: ProjectStore, cut: EpisodeOutput) -> list[st
     if cut.credit_manifest_path is None:
         if cut.credit_manifest_sha256 is not None:
             raise _invalid("cut receipt has a credit-manifest hash without a manifest path")
-        return []
-    if cut.credit_manifest_sha256 is None:
-        raise _invalid("cut receipt has a credit-manifest path without its SHA-256")
-    try:
-        manifest_bytes = store._root.read_bytes(cut.credit_manifest_path)
-        if hashlib.sha256(manifest_bytes).hexdigest() != cut.credit_manifest_sha256:
-            raise ValueError("credit manifest bytes do not match the cut receipt checksum")
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
-        raise _invalid(
-            f"cut {cut.output_id!r} publication blockers cannot be verified: {exc}", cause=exc,
-        ) from exc
-    if not isinstance(manifest, dict):
-        raise _invalid(f"cut {cut.output_id!r} credit manifest is not a JSON object")
-    blockers = manifest.get("publication_blockers")
-    if not isinstance(blockers, list) or any(not isinstance(item, str) for item in blockers):
-        raise _invalid(f"cut {cut.output_id!r} credit manifest has invalid publication blockers")
+        manifest = None
+        blockers: list[str] = []
+    else:
+        if cut.credit_manifest_sha256 is None:
+            raise _invalid("cut receipt has a credit-manifest path without its SHA-256")
+        try:
+            manifest_bytes = store._root.read_bytes(cut.credit_manifest_path)
+            if hashlib.sha256(manifest_bytes).hexdigest() != cut.credit_manifest_sha256:
+                raise ValueError("credit manifest bytes do not match the cut receipt checksum")
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            raise _invalid(
+                f"cut {cut.output_id!r} publication blockers cannot be verified: {exc}", cause=exc,
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise _invalid(f"cut {cut.output_id!r} credit manifest is not a JSON object")
+        stored_blockers = manifest.get("publication_blockers")
+        if not isinstance(stored_blockers, list) or any(not isinstance(item, str) for item in stored_blockers):
+            raise _invalid(f"cut {cut.output_id!r} credit manifest has invalid publication blockers")
+        blockers = list(stored_blockers)
+
+    for blocker in _pinned_external_master_blockers(store, cut, manifest):
+        if blocker not in blockers:
+            blockers.append(blocker)
     return blockers
+
+
+def _pinned_external_master_blockers(
+    store: ProjectStore,
+    cut: EpisodeOutput,
+    credit_manifest: dict[str, Any] | None,
+) -> list[str]:
+    """Recheck external-master clearance against this cut's pinned Shot inputs."""
+    from orchestrator.service.timeline import _read_cut_input_manifest
+
+    reassemble = (
+        f"Cut {cut.output_id!r} external-master rights cannot be derived from its pinned inputs; "
+        "reassemble it with assemble_cut to record verifiable rights coverage"
+    )
+    try:
+        input_manifest, _relative, _digest = _read_cut_input_manifest(store, cut)
+    except (JobError, OSError, ValueError, TypeError) as exc:
+        return [f"{reassemble} ({exc})"]
+
+    rows = input_manifest.get("shot_outputs")
+    if not isinstance(rows, list):
+        return [reassemble]
+    blockers: list[str] = []
+    coverage = credit_manifest.get("external_masters") if credit_manifest is not None else None
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "shot_id", "output_id", "record_version", "relative_path",
+            "content_sha256", "postprofile_spec_sha256",
+        }:
+            return [reassemble]
+        shot_id = row.get("shot_id")
+        record_version = row.get("record_version")
+        if (
+            not isinstance(shot_id, str)
+            or type(record_version) is not int
+            or record_version < 1
+        ):
+            return [reassemble]
+        try:
+            shot = store.load(Shot, shot_id, episode_id=cut.episode_id, version=record_version)
+            delivered_candidates = store.list_shot_outputs(
+                shot_id,
+                episode_id=cut.episode_id,
+                record_version=record_version,
+                kind=ShotOutputKind.DEGRADED,
+            )
+        except (RecordNotFound, JobError, OSError, ValueError) as exc:
+            return [f"{reassemble} ({exc})"]
+        delivered_matches = [
+            output for output in delivered_candidates
+            if output.output_id == row.get("output_id")
+            and output.relative_path == row.get("relative_path")
+            and output.content_sha256 == row.get("content_sha256")
+            and output.postprofile_spec_sha256 == row.get("postprofile_spec_sha256")
+        ]
+        if len(delivered_matches) != 1:
+            return [reassemble]
+        try:
+            external_masters = _external_masters_for_selected_output(
+                store, shot, delivered_matches[0], include_all=False,
+            )
+        except (JobError, OSError, ValueError, TypeError) as exc:
+            return [f"{reassemble} ({exc})"]
+        for master in external_masters:
+            provenance = master.external_master
+            if provenance is None:
+                continue
+            matched_coverage = (
+                isinstance(coverage, list)
+                and any(
+                    isinstance(item, dict)
+                    and item.get("shot_id") == shot_id
+                    and item.get("shot_version") == record_version
+                    and item.get("output_id") == master.output_id
+                    and item.get("master_path") == master.relative_path
+                    and item.get("master_sha256") == master.content_sha256
+                    and item.get("rights_basis") == provenance.rights_basis
+                    for item in coverage
+                )
+            )
+            if not matched_coverage:
+                blockers.append(
+                    f"External master {master.output_id!r} for Shot {shot_id!r} is missing from "
+                    f"cut {cut.output_id!r}'s credit manifest; reassemble it to record rights coverage"
+                )
+            rights_basis = provenance.rights_basis
+            cleared = (
+                rights_basis.startswith(_EXTERNAL_MASTER_CLEARANCE_PREFIX)
+                and bool(rights_basis[len(_EXTERNAL_MASTER_CLEARANCE_PREFIX):].strip())
+            )
+            if not cleared:
+                blockers.append(
+                    f"External master {master.output_id!r} for Shot {shot_id!r} has no explicit "
+                    "cleared rights basis; verify rights and record 'cleared: <basis>' "
+                    f"(recorded basis: {rights_basis!r})"
+                )
+    return list(dict.fromkeys(blockers))
 
 
 def collect_credits_for_shots(store: ProjectStore, shots: Sequence[Shot]) -> dict[str, Any]:
     """Traverse exact persisted scene plans and current Shot references, not project inventory."""
-    credits, _cut_blockers = _collect_credits_for_shots(store, shots)
+    credits, _cut_blockers = _collect_credits_for_shots(
+        store, shots, include_all_external_masters=True,
+    )
     return credits
 
 
 def collect_cut_credits_and_blockers(
-    store: ProjectStore, shots: Sequence[Shot],
+    store: ProjectStore,
+    shots: Sequence[Shot],
+    *,
+    delivered_outputs: Mapping[str, ShotOutput] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Collect shot credits together with blockers that prevent cut assembly."""
-    return _collect_credits_for_shots(store, shots)
+    """Collect selected-shot credits bound to the exact degraded receipts used by a cut."""
+    if delivered_outputs is None:
+        # Callers that perform preflight validation may already have composed the cut
+        # but not retained its output map. Timeline selection uses the latest
+        # same-version DEGRADED receipt, so resolve that same receipt here.
+        delivered_outputs = {}
+        for shot in shots:
+            rows = store.list_shot_outputs(
+                shot.shot_id,
+                episode_id=shot.episode_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.DEGRADED,
+            )
+            if rows:
+                delivered_outputs[shot.shot_id] = rows[-1]
+    return _collect_credits_for_shots(
+        store, shots, delivered_outputs=delivered_outputs,
+    )
 
 
 def _collect_credits_for_shots(
-    store: ProjectStore, shots: Sequence[Shot],
+    store: ProjectStore,
+    shots: Sequence[Shot],
+    *,
+    delivered_outputs: Mapping[str, ShotOutput] | None = None,
+    include_all_external_masters: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     records: dict[str, dict[str, Any]] = {}
     shot_rows: list[dict[str, Any]] = []
     publication_blockers: list[str] = []
     cut_blockers: list[str] = []
+    external_master_credits: list[dict[str, Any]] = []
     for shot in shots:
-        outputs = store.list_shot_outputs(
+        scene_outputs = store.list_shot_outputs(
             shot.shot_id, episode_id=shot.episode_id, record_version=shot.version,
             kind=ShotOutputKind.SCENE,
         )
-        if not outputs:
+        delivered = delivered_outputs.get(shot.shot_id) if delivered_outputs is not None else None
+        external_outputs = _external_masters_for_selected_output(
+            store, shot, delivered, include_all=include_all_external_masters,
+        )
+        selected_external_master = delivered is not None and bool(external_outputs)
+        output = None if selected_external_master else (scene_outputs[-1] if scene_outputs else None)
+        if output is None and not external_outputs:
             raise _invalid(f"Shot {shot.shot_id!r} version {shot.version} has no built scene output")
-        output = outputs[-1]
         try:
-            scene_bytes = store._root.read_bytes(output.relative_path)
-            if hashlib.sha256(scene_bytes).hexdigest() != output.content_sha256:
-                raise ValueError("scene output bytes do not match their immutable ShotOutput checksum")
-            artifact = json.loads(scene_bytes.decode("utf-8"))
+            if output is None:
+                # An imported MASTER can be degraded and delivered without a pipeline
+                # SCENE output. Its retained rights basis is the provenance available
+                # for the externally authored picture. A pipeline SCENE for this Shot
+                # is not a rights source for the selected external master.
+                artifact = {
+                    "plan": {
+                        "schema_version": 1,
+                        "shot_id": shot.shot_id,
+                        "shot_version": shot.version,
+                        "scene": {"objects": [], "materials": [], "environment": None},
+                    },
+                }
+            else:
+                scene_bytes = store._root.read_bytes(output.relative_path)
+                if hashlib.sha256(scene_bytes).hexdigest() != output.content_sha256:
+                    raise ValueError("scene output bytes do not match their immutable ShotOutput checksum")
+                artifact = json.loads(scene_bytes.decode("utf-8"))
             plan = artifact.get("plan") if isinstance(artifact, dict) else None
-            if (output.kind is not ShotOutputKind.SCENE
+            if (output is not None and (output.kind is not ShotOutputKind.SCENE
                     or output.shot_id != shot.shot_id
                     or output.episode_id != shot.episode_id
-                    or output.record_version != shot.version):
+                    or output.record_version != shot.version)):
                 raise ValueError("SCENE receipt identity does not match the selected Shot content version")
             if (not isinstance(plan, dict) or plan.get("schema_version") != 1
                     or plan.get("shot_id") != shot.shot_id
@@ -346,10 +498,43 @@ def _collect_credits_for_shots(
             shot_rows.append({
                 "shot_id": shot.shot_id,
                 "shot_version": shot.version,
-                "scene_output_id": output.output_id,
-                "scene_output_path": output.relative_path,
-                "scene_output_sha256": output.content_sha256,
+                "scene_output_id": output.output_id if output is not None else None,
+                "scene_output_path": output.relative_path if output is not None else None,
+                "scene_output_sha256": output.content_sha256 if output is not None else None,
             })
+            shot_external_masters: list[dict[str, Any]] = []
+            for master in external_outputs:
+                provenance = master.external_master
+                if provenance is None:
+                    continue
+                rights_basis = provenance.rights_basis
+                clearance_basis = rights_basis[len(_EXTERNAL_MASTER_CLEARANCE_PREFIX):].strip()
+                cleared = (
+                    rights_basis.startswith(_EXTERNAL_MASTER_CLEARANCE_PREFIX)
+                    and bool(clearance_basis)
+                )
+                record = {
+                    "shot_id": shot.shot_id,
+                    "shot_version": shot.version,
+                    "output_id": master.output_id,
+                    "master_path": master.relative_path,
+                    "master_sha256": master.content_sha256,
+                    "source_scene_path": provenance.source_scene_path,
+                    "source_scene_sha256": provenance.source_scene_sha256,
+                    "rights_basis": rights_basis,
+                    "rights_status": "cleared" if cleared else "not_cleared",
+                }
+                shot_external_masters.append(record)
+                external_master_credits.append(record)
+                if not cleared:
+                    blocker = (
+                        f"External master {master.output_id!r} for Shot {shot.shot_id!r} "
+                        "has no explicit cleared rights basis; record it as 'cleared: <basis>' "
+                        f"after verifying rights (recorded basis: {rights_basis!r})"
+                    )
+                    if blocker not in publication_blockers:
+                        publication_blockers.append(blocker)
+            shot_rows[-1]["external_masters"] = shot_external_masters
             for obj in object_rows:
                 if not isinstance(obj, dict):
                     raise TypeError("scene object row is invalid")
@@ -459,12 +644,14 @@ def _collect_credits_for_shots(
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise _invalid(f"Shot {shot.shot_id!r} scene provenance is invalid: {exc}", cause=exc) from exc
 
-        # Shot-level still/audio references are part of the delivered shot's provenance.
-        for asset_id in shot.asset_ids:
-            used.setdefault(asset_id, (None, None, None))
+        # Shot references are bound to pipeline output. An imported external master has
+        # its own retained source-scene and rights-basis provenance.
+        if not selected_external_master:
+            for asset_id in shot.asset_ids:
+                used.setdefault(asset_id, (None, None, None))
         # audio_refs are project-relative paths; include only a registered exact path
         # match so arbitrary path text never becomes an asset identity.
-        if shot.audio_refs:
+        if not selected_external_master and shot.audio_refs:
             registry_dir = store._root.resolve("assets/registry")
             registry_files = sorted(registry_dir.glob("*.json")) if registry_dir.is_dir() else []
             for audio_ref in shot.audio_refs:
@@ -519,11 +706,106 @@ def _collect_credits_for_shots(
     lines: list[str] = []
     for row in assets:
         lines.extend(format_asset_credit_lines(row))
+    for master_credit in external_master_credits:
+        lines.extend([
+            f"External master: {master_credit['output_id']}",
+            f"Master path: {master_credit['master_path']}",
+            f"Master SHA-256: {master_credit['master_sha256']}",
+            f"Source scene: {master_credit['source_scene_path']}",
+            f"Source scene SHA-256: {master_credit['source_scene_sha256']}",
+            f"Rights status: {master_credit['rights_status']}",
+            f"Rights basis: {master_credit['rights_basis']}",
+            "",
+        ])
     return {
         "schema_version": 1, "entries": assets, "shot_versions": shot_rows,
+        "external_masters": external_master_credits,
         "publication_blockers": blockers,
         "plain_text": "\n".join(lines).rstrip() + ("\n" if lines else ""),
     }, cut_blockers
+
+
+def _external_masters_for_selected_output(
+    store: ProjectStore,
+    shot: Shot,
+    delivered: ShotOutput | None,
+    *,
+    include_all: bool,
+) -> list[ShotOutput]:
+    """Bind an external MASTER to the exact DEGRADED receipt selected for a cut.
+
+    PostProfile's adjacent metadata records its source master. The selected degraded
+    output path, checksum, Shot identity, and spec hash must all agree before that path
+    is resolved to a same-version MASTER receipt. Episode-credit inspection can request
+    all external masters registered for this exact Shot version when it has no cut.
+    """
+    masters = store.list_shot_outputs(
+        shot.shot_id,
+        episode_id=shot.episode_id,
+        record_version=shot.version,
+        kind=ShotOutputKind.MASTER,
+    )
+    external_masters = [master for master in masters if master.external_master is not None]
+    if delivered is None and include_all:
+        return external_masters
+    if delivered is None:
+        return []
+    # Ordinary pipeline-only cuts may have a DEGRADED receipt without any MASTER
+    # ledger entry (for example, a direct encode fixture). There is no external rights
+    # record to bind in that case, so do not require PostProfile metadata just to prove
+    # the absence of external masters. When external receipts do exist, keep resolving
+    # the metadata path against the exact same-version MASTER ledger below.
+    if not external_masters:
+        return []
+    if (
+        delivered.kind is not ShotOutputKind.DEGRADED
+        or delivered.shot_id != shot.shot_id
+        or delivered.episode_id != shot.episode_id
+        or delivered.record_version != shot.version
+    ):
+        raise _invalid(
+            f"Selected DEGRADED receipt does not match Shot {shot.shot_id!r}@{shot.version}"
+        )
+
+    metadata_relative = str(PurePosixPath(delivered.relative_path).parent / "metadata.json")
+    try:
+        metadata = json.loads(store._root.read_text(metadata_relative, encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise _invalid(
+            f"Selected DEGRADED receipt {delivered.output_id!r} has no readable PostProfile metadata: {exc}",
+            cause=exc,
+        ) from exc
+    if not isinstance(metadata, dict):
+        raise _invalid(
+            f"Selected DEGRADED receipt {delivered.output_id!r} has invalid PostProfile metadata"
+        )
+    expected_metadata = {
+        "status": "completed",
+        "shot_id": shot.shot_id,
+        "shot_version": shot.version,
+        "output_path": delivered.relative_path,
+        "output_sha256": delivered.content_sha256,
+        "postprofile_spec_sha256": delivered.postprofile_spec_sha256,
+    }
+    mismatches = [
+        key for key, expected in expected_metadata.items()
+        if metadata.get(key) != expected
+    ]
+    master_path = metadata.get("master_path")
+    if mismatches or not isinstance(master_path, str) or not master_path.strip():
+        detail = ", ".join(mismatches) if mismatches else "master_path"
+        raise _invalid(
+            f"Selected DEGRADED receipt {delivered.output_id!r} has inconsistent PostProfile metadata: {detail}"
+        )
+
+    matches = [master for master in masters if master.relative_path == master_path]
+    if len(matches) != 1:
+        raise _invalid(
+            f"Selected DEGRADED receipt {delivered.output_id!r} names {master_path!r}, "
+            f"which does not resolve to exactly one same-version MASTER receipt"
+        )
+    selected_master = matches[0]
+    return [selected_master] if selected_master.external_master is not None else []
 
 
 def _scene_surface_material(

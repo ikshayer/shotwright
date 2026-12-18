@@ -26,6 +26,7 @@ from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.platform.runtime_locations import LEGACY_RUNTIME_PATHS, resolve_runtime_directory
 
 from .core import H3Request, H3Result, H3SetupError, build_api_graph
@@ -329,7 +330,8 @@ class NativeBackend:
     def _contained_env(self, temp_rel: str) -> dict[str, str]:
         self.root.make_dir(temp_rel)
         temp = str(self.root.resolve(temp_rel))
-        env = {key: value for key, value in os.environ.items()
+        env = scrub_worker_environment(sensitive_names=self.settings.credentials.values())
+        env = {key: value for key, value in env.items()
                if key.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}}
         env.update({"TEMP": temp, "TMP": temp, "TMPDIR": temp,
                     "HOME": temp, "USERPROFILE": temp, "HF_HUB_OFFLINE": "1",
@@ -340,8 +342,12 @@ class NativeBackend:
         existing = self._children.get(id(process))
         if existing is not None and existing[1] is not None:
             return existing[1]
-        helper = _load_helper(self.runtime_directory)
-        tree = helper.OwnedProcessTree(process)
+        # Process identity tracking is independent of the model runtime. FFmpeg
+        # preparation and CPU-only ownership checks use this same supervisor before
+        # any pinned H3 files are inspected.
+        from . import local_h3
+
+        tree = local_h3.OwnedProcessTree(process)
         tree.refresh()
         self._children[id(process)] = (process, tree)
         return tree
@@ -712,6 +718,7 @@ class NativeBackend:
                     raise JobError(JobErrorKind.CANCELLED, "H3 supervisor launch blocked by stop or close")
                 process = self._launch_popen(command, cwd=root.path, stdin=subprocess.DEVNULL, stdout=log,
                                              stderr=subprocess.STDOUT, shell=False,
+                                             env=self._contained_env(run_rel + "/temp"),
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 self._active = process
                 self._tree = self._owned_tree(process)

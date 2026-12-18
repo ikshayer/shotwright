@@ -32,6 +32,7 @@ from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .worker import EXIT_DISK_EXHAUSTED
 
@@ -145,6 +146,9 @@ class MatFuseAdapter:
                 "TORCH_HOME": str(temp / "cache" / "torch"),
                 "CUDA_CACHE_PATH": str(temp / "cache" / "cuda"),
             })
+            environment = scrub_worker_environment(
+                environment, sensitive_names=self.settings.credentials.values(),
+            )
 
             def spawn():
                 try:

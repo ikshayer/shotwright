@@ -838,7 +838,7 @@ def test_assemble_cut_is_in_the_manifest_without_the_creator_setting(
     all_ready_client: TestClient,
 ) -> None:
     """Not creator-only: it is discoverable with ``agent_may_approve`` off."""
-    response = all_ready_client.get("/tool-manifest")
+    response = all_ready_client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     tools = {tool["name"]: tool for tool in response.json()["tools"]}
     assert "assemble_cut" in tools

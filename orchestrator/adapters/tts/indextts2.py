@@ -32,6 +32,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.runtime_locations import resolve_runtime_directory
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
 from .core import (
@@ -694,7 +695,9 @@ class IndexTTS2Adapter:
         })
         argv = [str(repo_dir / INDEXTTS2_PYTHON), "-B", "-I", str(WORKER_SCRIPT),
                 str(self.root.resolve(request_rel))]
-        environment = os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+        environment = scrub_worker_environment(os.environ | {
+            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+        }, sensitive_names=self.settings.credentials.values())
         stdout_path, stderr_path = self.root.resolve(files.stdout), self.root.resolve(files.stderr)
         loaded_at: float | None = None
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:

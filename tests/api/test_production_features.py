@@ -16,7 +16,12 @@ from orchestrator.domain.entities import Project
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.store.json_store import ProjectStore
 
-from .conftest import operations
+from .conftest import TOKEN, TOKEN_HEADER, operations
+
+
+def _authed_get(client, *args, **kwargs):
+    """Provider and media reads spawn work, so they need the loopback token (A3)."""
+    return client.get(*args, headers={TOKEN_HEADER: TOKEN}, **kwargs)
 
 
 @pytest.fixture
@@ -81,11 +86,11 @@ def test_category_operation_and_repeated_category_search_query(app, client, monk
     assert "list_asset_categories" in names
     assert "asset_preview" in names
     categories = _op(app, "list_asset_categories")
-    response = client.get(categories.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "asset_type": "model"})
+    response = _authed_get(client, categories.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "asset_type": "model"})
     assert response.status_code == 200, response.text
     assert response.json()["categories"][0]["slug"] == "dfe0e21f-ebb5-57e6-b76e-1b2c58bae1a3"
     search = _op(app, "search_assets")
-    response = client.get(search.path.replace("{project_id}", "p1"), params=[("provider", "polyhaven"), ("q", "chair"), ("asset_type", "model"), ("categories", "dfe0e21f-ebb5-57e6-b76e-1b2c58bae1a3")])
+    response = _authed_get(client, search.path.replace("{project_id}", "p1"), params=[("provider", "polyhaven"), ("q", "chair"), ("asset_type", "model"), ("categories", "dfe0e21f-ebb5-57e6-b76e-1b2c58bae1a3")])
     assert response.status_code == 200, response.text
     assert response.json()["results"][0]["source_asset_id"] == "chair-safe"
 
@@ -94,7 +99,7 @@ def test_preview_http_is_binary_decoded_and_has_exact_mime(app, client, monkeypa
     _seed(app.state.settings.project_root)
     _install(monkeypatch)
     route = _op(app, "asset_preview")
-    response = client.get(route.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "source_asset_id": "chair-safe"})
+    response = _authed_get(client, route.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "source_asset_id": "chair-safe"})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].split(";")[0] == "image/png"
     assert response.content == _PNG
@@ -106,7 +111,7 @@ def test_browser_uses_only_local_preview_url_and_keeps_credits_escaped(app, clie
     _seed(app.state.settings.project_root)
     _install(monkeypatch)
     browser = _op(app, "asset_browser")
-    response = client.get(browser.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "q": "chair", "asset_type": "model", "limit": 5, "page": 1})
+    response = _authed_get(client, browser.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "q": "chair", "asset_type": "model", "limit": 5, "page": 1})
     assert response.status_code == 200, response.text
     body = response.text
     assert "/assets/preview?" in body or "/assets/preview/" in body
@@ -121,7 +126,7 @@ def test_categories_bad_request_and_unauthorized_mutation_guard(app, client, mon
     _seed(app.state.settings.project_root)
     _install(monkeypatch)
     search = _op(app, "search_assets")
-    bad = client.get(search.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "q": "chair", "asset_type": "model", "categories": "../private"})
+    bad = _authed_get(client, search.path.replace("{project_id}", "p1"), params={"provider": "polyhaven", "q": "chair", "asset_type": "model", "categories": "../private"})
     assert bad.status_code == 422
     acquire = _op(app, "acquire_asset")
     no_token = client.post(acquire.path.replace("{project_id}", "p1"), content=b"not-json")
@@ -136,7 +141,7 @@ def test_read_only_category_and_preview_do_not_change_registry(app, client, monk
     for name, params in (("list_asset_categories", {"provider": "polyhaven", "asset_type": "model"}),
                          ("asset_preview", {"provider": "polyhaven", "source_asset_id": "chair-safe"})):
         route = _op(app, name)
-        response = client.get(route.path.replace("{project_id}", "p1"), params=params)
+        response = _authed_get(client, route.path.replace("{project_id}", "p1"), params=params)
         assert response.status_code == 200, response.text
     after = sorted(path.relative_to(store._root.path).as_posix() for path in store._root.path.rglob("*") if path.is_file())
     assert after == before
@@ -154,7 +159,7 @@ def test_blank_browser_form_does_not_fetch_categories_or_search(app, client, mon
     _seed(app.state.settings.project_root)
     _install(monkeypatch)
     browser = _op(app, "asset_browser")
-    response = client.get(browser.path.replace("{project_id}", "p1"),
+    response = _authed_get(client, browser.path.replace("{project_id}", "p1"),
                           params={"provider": "polyhaven", "asset_type": "model"})
     assert response.status_code == 200, response.text
     assert FakeHTTP.instances == []

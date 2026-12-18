@@ -40,6 +40,11 @@ from .conftest import TOKEN, TOKEN_HEADER, operations
 from .test_mcp_adapter import AppTransport, _all_ready_setup_status, _rpc
 from .test_parity import _cli, _command_names
 
+
+def _authed_get(client, *args, **kwargs):
+    """Provider reads call out to providers, so they need the loopback token (A3)."""
+    return client.get(*args, headers={TOKEN_HEADER: TOKEN}, **kwargs)
+
 SEARCH = "search_freesound"
 ACQUIRE = "acquire_freesound_sound"
 
@@ -112,7 +117,7 @@ def test_search_returns_typed_results_filtered_by_licence(
         sound_meta(2, license_url=BY3_URL_HTTP, name="Three"),
         sound_meta(3, license_url="https://creativecommons.org/licenses/by-nc/4.0/", name="NC"),
     ])
-    response = client.get(
+    response = _authed_get(client,
         _url(app, SEARCH), params={"q": "rain", "licence": "any", "limit": 5, "page": 1}
     )
     assert response.status_code == 200, response.text
@@ -135,7 +140,7 @@ def test_search_validates_the_query_before_any_provider_io(
 ) -> None:
     _seed_project(app.state.settings.project_root)
     fake_type = _install_fake(monkeypatch, [])
-    response = client.get(_url(app, SEARCH), params=params)
+    response = _authed_get(client, _url(app, SEARCH), params=params)
     assert response.status_code == 422, response.text
     assert not _touched(fake_type)
 
@@ -144,7 +149,7 @@ def test_search_of_an_unknown_project_is_404_before_provider_io(
     app: FastAPI, client: TestClient, monkeypatch
 ) -> None:
     fake_type = _install_fake(monkeypatch, [])
-    response = client.get(_url(app, SEARCH, "missing"), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH, "missing"), params={"q": "rain"})
     assert response.status_code == 404, response.text
     assert not _touched(fake_type)
 
@@ -154,7 +159,7 @@ def test_a_missing_token_file_is_422_provider_configuration_error(
 ) -> None:
     """No fake: the real HTTP layer finds no token file, and the mapped response must say so."""
     _seed_project(app.state.settings.project_root)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code == 422, response.text
     body = response.json()
     assert body["error"] == "provider_configuration_error"
@@ -179,7 +184,7 @@ def test_a_configuration_error_from_the_service_maps_to_422(
         module = importlib.import_module(name)
         if hasattr(module, "FreesoundHTTP"):
             monkeypatch.setattr(module, "FreesoundHTTP", Broken)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code == 422, response.text
     assert response.json()["error"] == "provider_configuration_error"
 
@@ -201,7 +206,7 @@ def test_provider_rate_limit_is_reported_with_its_closed_kind(
         module = importlib.import_module(name)
         if hasattr(module, "FreesoundHTTP"):
             monkeypatch.setattr(module, "FreesoundHTTP", Limited)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code in (409, 422, 429), response.text
     assert response.json()["kind"] == "provider_rate_limit"
 

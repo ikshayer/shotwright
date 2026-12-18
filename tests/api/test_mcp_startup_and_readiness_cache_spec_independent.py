@@ -285,9 +285,10 @@ def test_second_listing_within_cache_window_does_not_rerun_readiness(
 def test_plain_http_manifest_requests_share_cached_status(
     client: TestClient, readiness: _Readiness,
 ) -> None:
-    assert client.get("/tool-manifest").status_code == 200
+    auth = {TOKEN_HEADER: TOKEN}
+    assert client.get("/tool-manifest", headers=auth).status_code == 200
     first = readiness.full_calls
-    assert client.get("/tool-manifest").status_code == 200
+    assert client.get("/tool-manifest", headers=auth).status_code == 200
     assert readiness.full_calls == first
 
 
@@ -452,7 +453,7 @@ def test_setup_status_tool_is_fresh_for_all_stages_and_refreshes_cache(
 def test_setup_status_http_route_returns_every_stage_fresh(
     client: TestClient, readiness: _Readiness,
 ) -> None:
-    assert client.get("/tool-manifest").status_code == 200
+    assert client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).status_code == 200
     readiness.statuses["matfuse"] = "misconfigured"
     response = client.get("/setup-status", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
@@ -476,7 +477,7 @@ def test_setup_status_http_route_returns_every_stage_fresh(
 def test_fresh_readiness_request_without_valid_token_is_rejected(
     client: TestClient, readiness: _Readiness, params: dict[str, str], headers: dict[str, str],
 ) -> None:
-    assert client.get("/tool-manifest").status_code == 200
+    assert client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).status_code == 200
     full_before = readiness.full_calls
     stage_before = len(readiness.stage_calls)
 
@@ -490,7 +491,7 @@ def test_fresh_readiness_request_without_valid_token_is_rejected(
 def test_fresh_readiness_request_with_token_forces_new_check(
     client: TestClient, readiness: _Readiness,
 ) -> None:
-    assert client.get("/tool-manifest").status_code == 200
+    assert client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).status_code == 200
     full_before = readiness.full_calls
     response = client.get("/tool-manifest", params={"fresh": "true"}, headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200

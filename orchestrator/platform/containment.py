@@ -20,10 +20,13 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from _thread import LockType
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -54,7 +57,32 @@ class ContainedReadError(PermissionError):
             getattr(cause, "filename", None),
         )
         self.__cause__ = cause
-_APPEND_LOCK = threading.Lock()
+
+
+class AppendDeadlineExceeded(TimeoutError):
+    """A contained append ran out of time before it started writing."""
+
+
+# Writers share a lock across ProjectRoot instances for the same resolved file.
+# The registry guard never spans I/O. Only active writers/waiters retain a lock.
+_APPEND_LOCKS: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
+_APPEND_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _hold_append_lock(lock: LockType, deadline: float | None) -> Iterator[None]:
+    if deadline is None:
+        lock.acquire()
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+            raise AppendDeadlineExceeded("append lock deadline expired")
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AppendDeadlineExceeded("append lock deadline expired")
+        yield
+    finally:
+        lock.release()
 
 
 class AtomicWriteError(OSError):
@@ -322,22 +350,28 @@ class ProjectRoot:
         target = self._prepare_file(relative)
         return target.open("ab")
 
-    def append_line(self, relative: str, text: str) -> Path:
-        """Append one UTF-8 line to a contained file and close it before returning."""
+    def append_line(self, relative: str, text: str, *, deadline: float | None = None) -> Path:
+        """Append a whole UTF-8 line, bounding lock waits by a monotonic deadline."""
         if not isinstance(text, str):
             raise TypeError("line text must be a string")
         if "\n" in text or "\r" in text:
             raise ValueError("line text must not contain embedded line breaks")
+        line = (text + "\n").encode("utf-8")
         target = self._prepare_file(relative)
-        with _APPEND_LOCK, target.open("a+b") as stream:
+        with _hold_append_lock(_APPEND_LOCKS_GUARD, deadline):
+            lock = _APPEND_LOCKS.setdefault(target, threading.Lock())
+        with _hold_append_lock(lock, deadline), target.open("a+b") as stream:
             stream.seek(0, os.SEEK_END)
             if stream.tell() > 0:
                 stream.seek(-1, os.SEEK_END)
                 if stream.read(1) != b"\n":
-                    stream.seek(0, os.SEEK_END)
-                    stream.write(b"\n")
+                    line = b"\n" + line
             stream.seek(0, os.SEEK_END)
-            stream.write((text + "\n").encode("utf-8"))
+            # A timeout must not even seal a torn tail. Once writing starts, finish
+            # the tail separator and complete snapshot together, then flush and close.
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AppendDeadlineExceeded("append deadline expired before writing")
+            stream.write(line)
             stream.flush()
         return target
 

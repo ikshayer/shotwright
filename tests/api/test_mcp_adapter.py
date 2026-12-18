@@ -171,7 +171,7 @@ def server(app_transport: AppTransport) -> mcp.McpServer:
 def test_tool_manifest_matches_builder_and_is_a_fresh_meta_route(
     app: FastAPI, client: TestClient
 ) -> None:
-    first = client.get("/tool-manifest")
+    first = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert first.status_code == 200
     assert first.json() == _build_manifest(app)
     assert "/tool-manifest" not in app.openapi()["paths"]
@@ -187,14 +187,16 @@ def test_tool_manifest_matches_builder_and_is_a_fresh_meta_route(
         methods=["GET"],
         name="added_after_first_request",
     )
-    second = client.get("/tool-manifest")
+    second = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert second.status_code == 200
     assert second.json() == _build_manifest(app)
     assert "added_after_first_request" in _tool_map(second.json())
 
 
-def test_tool_manifest_is_a_read_and_needs_no_token(client: TestClient) -> None:
-    response = client.get("/tool-manifest")
+def test_tool_manifest_is_a_read_that_needs_the_token(client: TestClient) -> None:
+    # It can run readiness probes when its cache expires, so it is authenticated (A3).
+    assert client.get("/tool-manifest").status_code == 401
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
 
 

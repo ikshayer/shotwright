@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import stat
 import subprocess
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -233,15 +234,295 @@ def check_blender_appcontainer_readiness(blender_exe: Path) -> None:
         )
 
 
+def _remove_profile_reparse(path: Path) -> None:
+    """Remove only a reparse entry itself, never the target it points to."""
+    info = path.lstat()
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse = (
+        stat.S_ISLNK(info.st_mode)
+        or bool(attributes & 0x400)
+        or bool(getattr(info, "st_reparse_tag", 0))
+    )
+    if not reparse:
+        raise ValueError(f"profile path is no longer a reparse entry: {path}")
+    is_directory = stat.S_ISDIR(info.st_mode) or bool(attributes & 0x10)
+    if is_directory:
+        # Remove the link entry without resolving or traversing its target.
+        os.rmdir(path)
+    else:
+        os.unlink(path)
+
+
+def _is_reparse_entry(path: Path, info: os.stat_result) -> bool:
+    attributes = getattr(info, "st_file_attributes", 0)
+    return (
+        is_symlink_or_junction(path)
+        or stat.S_ISLNK(info.st_mode)
+        or bool(attributes & 0x400)
+        or bool(getattr(info, "st_reparse_tag", 0))
+    )
+
+
+def _profile_candidate(root: ProjectRoot, relative: str) -> Path:
+    parts = relative.split("/")
+    parent = root.path if len(parts) == 1 else root.resolve("/".join(parts[:-1]))
+    return parent / parts[-1]
+
+
+def _profile_child_name(name: str) -> str:
+    """Validate an enumerated leaf without imposing ProjectRoot's caller-name rules."""
+    if (not name or name in {".", ".."} or "\x00" in name or "/" in name or "\\" in name
+            or (os.name == "nt" and ":" in name)):
+        raise ValueError(f"invalid enumerated AppContainer profile entry name: {name!r}")
+    return name
+
+
+def _remove_profile_file_at(parent: Path, name: str) -> None:
+    """Unlink a real directory entry without resolving its leaf name."""
+    candidate = parent / _profile_child_name(name)
+    info = candidate.lstat()
+    if _is_reparse_entry(candidate, info):
+        raise ValueError(f"refusing to follow reparse entry while removing profile file: {name}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"profile file entry is not a regular file: {name}")
+    try:
+        candidate.unlink()
+    except PermissionError as original_error:
+        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1) or not bool(
+            info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+        )
+        if info.st_nlink != 1 or not readonly:
+            raise original_error
+        current = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, current)
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise original_error
+        os.chmod(candidate, current.st_mode | stat.S_IWRITE)
+        candidate.unlink()
+
+
+def _remove_profile_directory_at(parent: Path, name: str) -> None:
+    """Remove an empty real directory without resolving its leaf name."""
+    candidate = parent / _profile_child_name(name)
+    info = candidate.lstat()
+    if _is_reparse_entry(candidate, info):
+        raise ValueError(f"refusing to follow reparse entry while removing profile directory: {name}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"profile directory entry is not a directory: {name}")
+    try:
+        candidate.rmdir()
+    except PermissionError as original_error:
+        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1)
+        if not readonly:
+            raise original_error
+        current = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, current)
+            or not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise original_error
+        os.chmod(candidate, current.st_mode | stat.S_IWRITE)
+        candidate.rmdir()
+
+
+def _remove_profile_file(root: ProjectRoot, relative: str) -> None:
+    """Unlink one contained file, clearing read-only only for a regular single link."""
+    candidate = _profile_candidate(root, relative)
+    initial = candidate.lstat()
+    if _is_reparse_entry(candidate, initial):
+        raise ValueError(f"refusing to follow reparse entry while removing profile file: {relative}")
+    root.resolve(relative)  # containment check; operate on the lexical leaf without following it.
+    try:
+        candidate.unlink()
+        return
+    except PermissionError as original_error:
+        info = candidate.lstat()
+        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1) or not bool(
+            info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+        )
+        if (
+            _is_reparse_entry(candidate, info)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or not readonly
+        ):
+            raise original_error
+
+        # Re-resolve and re-check immediately before changing attributes. Never chmod a
+        # link, reparse entry, or multiply-linked file: another name may be a real input.
+        current = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, current)
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise original_error
+        root.resolve(relative)
+        after_resolve = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, after_resolve)
+            or not stat.S_ISREG(after_resolve.st_mode)
+            or after_resolve.st_nlink != 1
+            or (after_resolve.st_dev, after_resolve.st_ino) != (current.st_dev, current.st_ino)
+        ):
+            raise original_error
+        os.chmod(candidate, after_resolve.st_mode | stat.S_IWRITE)
+        candidate.unlink()
+
+
+def _remove_profile_directory(root: ProjectRoot, relative: str) -> None:
+    """Remove an empty contained directory, clearing only its read-only DOS flag."""
+    candidate = _profile_candidate(root, relative)
+    initial = candidate.lstat()
+    if _is_reparse_entry(candidate, initial):
+        raise ValueError(f"refusing to follow reparse entry while removing profile directory: {relative}")
+    root.resolve(relative)  # containment check; rmdir does not traverse the leaf entry.
+    try:
+        candidate.rmdir()
+        return
+    except PermissionError as original_error:
+        info = candidate.lstat()
+        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1)
+        if _is_reparse_entry(candidate, info) or not stat.S_ISDIR(info.st_mode) or not readonly:
+            raise original_error
+        current = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, current)
+            or not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise original_error
+        root.resolve(relative)
+        after_resolve = candidate.lstat()
+        if (
+            _is_reparse_entry(candidate, after_resolve)
+            or not stat.S_ISDIR(after_resolve.st_mode)
+            or (after_resolve.st_dev, after_resolve.st_ino) != (current.st_dev, current.st_ino)
+        ):
+            raise original_error
+        os.chmod(candidate, after_resolve.st_mode | stat.S_IWRITE)
+        candidate.rmdir()
+
+
+def _ensure_profile_directory(root: ProjectRoot, relative: str) -> Path:
+    """Repair file/reparse cache path components below an AppContainer profile root."""
+    parts = relative.split("/")
+    for index, part in enumerate(parts):
+        current_relative = "/".join(parts[:index + 1])
+        parent = root.path if index == 0 else root.resolve("/".join(parts[:index]))
+        candidate = parent / part
+        if is_symlink_or_junction(candidate):
+            _remove_profile_reparse(candidate)
+        else:
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None and _is_reparse_entry(candidate, info):
+                raise ValueError(f"unsupported reparse point in AppContainer profile cache: {candidate}")
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"profile cache component is not a regular file or directory: {candidate}")
+                _remove_profile_file(root, current_relative)
+            elif info is not None:
+                root.resolve(current_relative)
+        created = root.make_dir(current_relative)
+        expected = parent / part
+        if os.path.normcase(str(created)) != os.path.normcase(str(expected)):
+            raise ValueError(f"profile cache path is redirected by a reparse point: {expected}")
+    return root.resolve(relative)
+
+
+def _clear_profile_cache(root: ProjectRoot, relative: str) -> None:
+    """Clear cache contents without following links or leaving the profile root."""
+    parent_relative, _, leaf_name = relative.rpartition("/")
+    parent = root.resolve(parent_relative) if parent_relative else root.path
+    if os.name == "nt":
+        # Prefix the contained, absolute parent once, before enumeration. Keep the
+        # prefix through every lstat, chmod and deletion so Win32 cannot strip a
+        # trailing dot or space and accidentally address a different entry.
+        path = str(parent)
+        parent = Path("\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path)
+    cache = parent / _profile_child_name(leaf_name)
+    pending = [(cache, False)]
+    while pending:
+        current, visited = pending.pop()
+        if is_symlink_or_junction(current):
+            _remove_profile_reparse(current)
+            continue
+        # A failed lookup of an enumerated name must fail the whole cleanup.
+        info = current.lstat()
+        if _is_reparse_entry(current, info):
+            raise ValueError(f"unsupported reparse point in AppContainer profile cache: {current}")
+        if stat.S_ISDIR(info.st_mode):
+            if visited:
+                if current != cache:
+                    _remove_profile_directory_at(current.parent, current.name)
+                continue
+            pending.append((current, True))
+            for child in current.iterdir():
+                pending.append((current / _profile_child_name(child.name), False))
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"profile cache entry is not a regular file or directory: {current}")
+            _remove_profile_file_at(current.parent, current.name)
+
+
 def prepare_profile_caches(profile_name: str) -> Path:
-    """Create the persistent NVIDIA cache folders without changing their ACLs."""
+    """Repair old profile cache paths and clear stale, persistent cache contents.
+
+    New Location workers use per-phase caches inside their cleaned staging folders.
+    Clearing the profile's NVIDIA subtree also removes residue left by a prior author
+    script or an interrupted build. Path repair is rooted at the profile itself, so a
+    malformed cache cannot cause cleanup to alter sibling packages or its target.
+    """
     local_app_data = os.environ.get("LOCALAPPDATA")
     if not local_app_data:
         raise JobError(JobErrorKind.WORKER_UNREACHABLE, "LOCALAPPDATA is unavailable for the AppContainer profile.")
-    root = ProjectRoot(local_app_data)
-    package = f"Packages/{profile_name}/AC/NVIDIA"
-    root.make_dir(f"{package}/OptixCache")
-    return root.make_dir(f"{package}/ComputeCache")
+    try:
+        local_root = ProjectRoot(local_app_data)
+        packages_path = local_root.path / "Packages"
+        if is_symlink_or_junction(packages_path):
+            raise ValueError(
+                "LOCALAPPDATA/Packages is a reparse point; refusing to repair above the profile"
+            )
+        if not packages_path.is_dir():
+            raise ValueError("LOCALAPPDATA/Packages is missing or is not a regular directory")
+
+        packages_root = ProjectRoot(packages_path)
+        profile_path = packages_root.resolve(profile_name)
+        profile_entry = packages_root.path / profile_name
+        if is_symlink_or_junction(profile_entry):
+            raise ValueError(
+                "AppContainer profile directory is a reparse point; refusing to repair above the profile"
+            )
+        if not profile_path.is_dir():
+            raise ValueError("AppContainer profile directory is missing or is not a regular directory")
+
+        root = ProjectRoot(profile_path)
+        ac_relative = "AC"
+        _ensure_profile_directory(root, ac_relative)
+        # The AppContainer SID has persistent write access to all of AC, not just its
+        # NVIDIA subtree. Clear the whole author-writable profile before and after a
+        # run so state cannot accumulate on the profile volume.
+        _clear_profile_cache(root, ac_relative)
+        nvidia_relative = "AC/NVIDIA"
+        _ensure_profile_directory(root, nvidia_relative)
+        for name in ("OptixCache", "ComputeCache"):
+            cache_path = _ensure_profile_directory(root, f"{nvidia_relative}/{name}")
+        return cache_path
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.WORKER_UNREACHABLE,
+            f"could not repair or clear AppContainer profile caches: {exc}",
+            cause=exc,
+        ) from exc
 
 
 def grant_run_access(path: Path, sid: str, *, writable: bool) -> None:
@@ -285,6 +566,12 @@ class AppContainerProcess:
     _kernel32: object
     returncode: int | None = None
     _closed: bool = False
+    _close_requested: bool = False
+
+    def _close_process_handle(self) -> None:
+        if self.process_handle:
+            self._kernel32.CloseHandle(self.process_handle)
+            self.process_handle = 0
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -298,9 +585,13 @@ class AppContainerProcess:
         if code.value != _STILL_ACTIVE:
             self.returncode = int(code.value)
             self.close_job()
+            if self._close_requested:
+                self._close_process_handle()
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
         if timeout is not None and timeout < 0:
             raise ValueError("timeout must be nonnegative")
         milliseconds = _INFINITE if timeout is None else min(0xFFFFFFFE, int(timeout * 1000))
@@ -312,6 +603,11 @@ class AppContainerProcess:
         code = self.poll()
         if code is None:
             raise _win_error("GetExitCodeProcess")
+        # poll() normally releases this handle when _close_requested is set. Keep
+        # wait() independently correct if another path cached returncode while the
+        # handle was retained after close(). The helper is idempotent.
+        if self._close_requested:
+            self._close_process_handle()
         return code
 
     def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
@@ -320,7 +616,14 @@ class AppContainerProcess:
 
     def terminate(self) -> None:
         if self.poll() is None:
-            self.job.terminate(1)
+            if not self._closed:
+                self.job.terminate(1)
+            else:
+                terminate_process = self._kernel32.TerminateProcess
+                terminate_process.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                terminate_process.restype = wintypes.BOOL
+                if not terminate_process(self.process_handle, 1) and self.poll() is None:
+                    raise _win_error("TerminateProcess")
 
     def kill(self) -> None:
         self.terminate()
@@ -331,10 +634,14 @@ class AppContainerProcess:
             self.job.close()
 
     def close(self) -> None:
+        if self.poll() is None:
+            # Closing the kill-on-close Job asks Windows to stop the process, but
+            # keep the process handle so retained worker control can poll/kill it.
+            self._close_requested = True
+            self.close_job()
+            return
         self.close_job()
-        if self.process_handle:
-            self._kernel32.CloseHandle(self.process_handle)
-            self.process_handle = 0
+        self._close_process_handle()
 
 
 def launch_appcontainer_process(

@@ -86,21 +86,41 @@ def job_record_lock(
         yield
 
 
-def append_job(root: ProjectRoot, job: Job, *, lock_held: bool = False) -> None:
-    """Append a complete snapshot, using the per-job OS lock unless already held."""
+def append_job(
+    root: ProjectRoot,
+    job: Job,
+    *,
+    lock_held: bool = False,
+    append_deadline: float | None = None,
+) -> None:
+    """Append a snapshot. Timed callers acquire the per-job OS lock before calling."""
     if lock_held:
-        _append_job(root, job)
+        _append_job(root, job, deadline=append_deadline)
         return
+    if append_deadline is not None:
+        raise ValueError("a timed journal append requires the per-job lock to be held")
     with job_record_lock(root, job.job_id):
         _append_job(root, job)
 
 
-def _append_job(root: ProjectRoot, job: Job) -> None:
+def _append_job(root: ProjectRoot, job: Job, *, deadline: float | None = None) -> None:
     """Append one snapshot; caller holds the cross-process job-record lock."""
     job.log_path = f"{JOB_DIRECTORY}/{job.job_id}.jsonl"
     record = job.model_dump(mode="json")
     _validate_record(record)
-    root.append_line(f"{JOB_DIRECTORY}/{job.job_id}.jsonl", json.dumps(record, sort_keys=True))
+    root.append_line(job.log_path, json.dumps(record, sort_keys=True), deadline=deadline)
+
+
+def canonical_job_id(root: ProjectRoot, job_id: str) -> str:
+    """Get the Windows directory entry's spelling without replaying the journal."""
+    if os.name != "nt":
+        return job_id
+    # ProjectRoot resolves this particular filename via the OS. Do not choose
+    # among case-folded directory matches or adopt an unrelated link target's ID.
+    journal = root.resolve(f"{JOB_DIRECTORY}/{job_id}.jsonl")
+    if journal.suffix.casefold() == ".jsonl" and journal.stem.casefold() == job_id.casefold():
+        return journal.stem
+    return job_id
 
 
 def read_job(root: ProjectRoot, job_id: str) -> dict[str, Any] | None:

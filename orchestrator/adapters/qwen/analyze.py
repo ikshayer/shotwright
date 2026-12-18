@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,6 +20,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 _PROJECT_ENV = "SHOTWRIGHT_QWEN_PROJECT_ROOT"
 _RUNTIME_ENV = "SHOTWRIGHT_QWEN_RUNTIME_DIR"
@@ -529,10 +530,13 @@ def _process_created_utc(process: subprocess.Popen) -> str | None:
     return dt.datetime.fromtimestamp(epoch, dt.UTC).isoformat()
 
 
-def _gpu_memory_sample() -> dict:
+def _gpu_memory_sample(sensitive_names: Collection[str] = ()) -> dict:
     command = ["nvidia-smi", "--query-gpu=index,name,uuid,memory.used,memory.free",
                "--format=csv,noheader,nounits"]
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+    proc = subprocess.run(
+        command, capture_output=True, text=True, timeout=5, check=False,
+        env=scrub_worker_environment(sensitive_names=sensitive_names),
+    )
     if proc.returncode:
         raise RuntimeError(f"nvidia-smi failed ({proc.returncode}): {proc.stderr[-500:]}")
     rows = []
@@ -552,7 +556,8 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                    resources_rel: str, analysis_prompt: str | None = None, *,
                    should_stop: Callable[[], bool] | None = None,
                    project_root: Path | str | None = None,
-                   runtime_directory: Path | str | None = None) -> tuple[dict, dict]:
+                   runtime_directory: Path | str | None = None,
+                   sensitive_names: Collection[str] = ()) -> tuple[dict, dict]:
     """Launch only the isolated runtime worker and enforce the 900s/low-RAM limits."""
     _validate_analysis_prompt(analysis_prompt)
     worker_project = Path(project_root).expanduser().resolve(strict=False) if project_root is not None else PROJECT.path
@@ -576,8 +581,15 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
         "TRITON_CACHE_DIR": str(cache / "triton"), "TORCH_EXTENSIONS_DIR": str(cache / "extensions"),
         _PROJECT_ENV: str(worker_project), _RUNTIME_ENV: str(worker_runtime),
     })
-    child_env.pop("PYTHONPATH", None); child_env.pop("PYTHONHOME", None)
-    gpu_before = _gpu_memory_sample()
+    child_env = scrub_worker_environment(child_env, sensitive_names=sensitive_names)
+
+    def gpu_sample() -> dict:
+        # Keep the sampler's no-argument call shape when there are no configured
+        # credential variable names. Besides preserving the existing test seam, this
+        # avoids threading an empty option through the subprocess boundary.
+        return _gpu_memory_sample(sensitive_names) if sensitive_names else _gpu_memory_sample()
+
+    gpu_before = gpu_sample()
     _load_process_tree_module()
     project.append_line(resources_rel, json.dumps({"event": "gpu_baseline", "gpu_device": gpu_before}, separators=(",", ":")))
     import threading
@@ -656,7 +668,7 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                 process_memory = tree.sample()
                 rss_rows = process_memory["processes"]
                 worker_rss = process_memory["aggregate_memory_bytes"]["rss"]
-                gpu_now = _gpu_memory_sample()
+                gpu_now = gpu_sample()
                 elapsed = time.monotonic() - began if should_stop is None else now - began
                 sample = {"elapsed_seconds": elapsed, "available_ram_bytes": available,
                           "owned_worker_rss_bytes": worker_rss, "owned_processes": rss_rows,
@@ -711,7 +723,7 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
     stderr_text = stderr_tail.decode("utf-8", errors="replace")
     project.write_text(stdout_rel, stdout_text)
     project.write_text(stderr_rel, stderr_text)
-    gpu_after = _gpu_memory_sample()
+    gpu_after = gpu_sample()
     project.append_line(resources_rel, json.dumps({"event": "gpu_post", "gpu_device": gpu_after}, separators=(",", ":")))
     result_path = project.resolve(result_rel)
     worker_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else None

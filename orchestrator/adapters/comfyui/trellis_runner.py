@@ -204,6 +204,7 @@ class TrellisAdapter:
             self._command, self.transport, popen=popen, profile=self.profile,
             runtime_dir=root.resolve(self._runtime_rel),
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            sensitive_names=settings.credentials.values(),
             runtime_process_state=self._runtime_process_state,
         )
 

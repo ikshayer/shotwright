@@ -140,7 +140,7 @@ def test_generate_stable_audio_is_an_mcp_tool_without_a_caller_asset_id(capture_
 
     assert {"generate_stable_audio", "inspect_stable_audio"} <= {
         str(item.get("name", "")).lower().replace("-", "_") for item in _manifest(app)}
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
     tools = {tool["name"]: tool for tool in mcp.tools_from_manifest(response.json())}
     assert "pipeline_inspect_stable_audio" in tools

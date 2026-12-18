@@ -28,6 +28,7 @@ from orchestrator.platform.containment import ProjectRoot, inspect_venv_interpre
 from orchestrator.platform.runtime_locations import (
     LEGACY_RUNTIME_PATHS, default_repository_root, resolve_runtime_directory,
 )
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 MODEL = "local_models"
 RUNTIME = "local_runtime"
@@ -321,13 +322,11 @@ def archive_previous_acquisition() -> dict[str, Any] | None:
 
 
 def download_env(invocation: str, role: str) -> dict[str, str]:
-    env = os.environ.copy()
+    env = scrub_worker_environment()
     env.pop("CCTV_H3_AUDIO_DIAGNOSTIC", None)
     for key in list(env):
         upper = key.upper()
-        if upper in ("PYTHONHOME", "PYTHONPATH", "AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS",
-                     "HF_HUB_ENABLE_HF_TRANSFER", "HF_ENDPOINT") or upper.startswith("HF_XET_") or any(
-                         word in upper for word in ("TOKEN", "API_KEY", "SECRET", "PASSWORD")):
+        if upper in {"HF_HUB_ENABLE_HF_TRANSFER", "HF_ENDPOINT"} or upper.startswith("HF_XET_"):
             env.pop(key, None)
     directories = {"HF_HOME": "cache/hf", "HF_HUB_CACHE": "cache/hf/hub", "HF_XET_CACHE": "cache/xet",
                    "XDG_CACHE_HOME": "cache/xdg", "TORCH_HOME": "cache/torch",
@@ -873,7 +872,10 @@ def command(
     timeout: int = 180,
     evidence_root: ProjectRoot | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    result = subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout, check=False,
+        env=scrub_worker_environment(),
+    )
     (evidence_root or _runtime_project()).write_text(
         run_rel + "/" + name + ".log",
         json.dumps(args) + "\n" + result.stdout + "\n" + result.stderr,
@@ -1019,13 +1021,9 @@ def build_graph(info: dict[str, Any], input_name: str, prompt: str, *, staged: b
                    "max_value": maximum, "value": seed, "repeatability_measured": False}
 
 def clean_env(run_rel: str, *, output_root: ProjectRoot | None = None) -> dict[str, str]:
-    env = os.environ.copy()
+    env = scrub_worker_environment()
     contained_output_root = output_root or _runtime_project()
     env.pop("CCTV_H3_AUDIO_DIAGNOSTIC", None)
-    for key in list(env):
-        upper = key.upper()
-        if upper in ("PYTHONHOME", "PYTHONPATH", "AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS") or any(word in upper for word in ("TOKEN", "API_KEY", "SECRET", "PASSWORD")):
-            env.pop(key, None)
     for key, leaf in {"TEMP": "temp", "TMP": "temp", "TMPDIR": "temp", "HF_HOME": "cache/hf",
                       "XDG_CACHE_HOME": "cache/xdg", "TORCH_HOME": "cache/torch",
                       "CUDA_CACHE_PATH": "cache/cuda", "PYTHONPYCACHEPREFIX": "cache/pycache",

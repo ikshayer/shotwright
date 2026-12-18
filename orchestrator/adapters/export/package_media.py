@@ -6,7 +6,6 @@ import errno
 import hashlib
 import json
 import math
-import os
 import subprocess
 import time
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from pathlib import Path
 
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 _INPUT_OPTIONS = ("-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm")
 _SILENCE = "anullsrc=r=48000:cl=mono"
@@ -60,7 +60,7 @@ class DeliveryEvidence:
 def encode_delivery(
     ffmpeg: Path, *, source: Path, output: Path, temporary_directory: Path,
     expected_resolution: tuple[int, int], expected_frame_rate: int, expected_sar: str,
-    timeline_has_audio: bool, budget_seconds: float,
+    timeline_has_audio: bool, budget_seconds: float, sensitive_names: tuple[str, ...] = (),
 ) -> DeliveryEvidence:
     """Verify the bound cut and make a playable MP4 in the private package stage."""
     if not math.isfinite(budget_seconds) or budget_seconds <= 0:
@@ -69,7 +69,7 @@ def encode_delivery(
     ffmpeg = _resolve_executable(ffmpeg)
     sibling = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
     ffprobe = sibling if ffmpeg.is_absolute() and sibling.is_file() else Path("ffprobe")
-    env = os.environ.copy()
+    env = scrub_worker_environment(sensitive_names=sensitive_names)
     env.update({key: str(temporary_directory) for key in ("TMP", "TEMP", "TMPDIR")})
 
     raw_identity = _run(

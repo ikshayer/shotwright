@@ -26,7 +26,15 @@ class MasterImportBody(BaseModel):
     source_scene_path: str = Field(min_length=1, max_length=1024)
     source_scene_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     blender_version: str = Field(min_length=1, max_length=256)
-    rights_basis: str = Field(min_length=1, max_length=2048)
+    rights_basis: str = Field(
+        min_length=1,
+        max_length=2048,
+        description=(
+            "Rights evidence for the external scene and video. This value is always recorded. "
+            "Publication clearance requires it to start exactly with `cleared: ` followed by "
+            "nonblank evidence; any other value remains recorded and blocks publication."
+        ),
+    )
 
     @field_validator("video_path", "source_scene_path")
     @classmethod

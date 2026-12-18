@@ -24,6 +24,7 @@ from orchestrator.jobs.runtime_ownership import record_runtime_owner
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .audio_workflow import (
     StableAudioRequest,
@@ -79,6 +80,7 @@ class StableAudioAdapter:
             runtime_dir=root.resolve(self._runtime_rel),
             port=settings.binaries.comfyui_port,
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            sensitive_names=settings.credentials.values(),
             runtime_process_state=self._runtime_process_state,
         )
 
@@ -554,7 +556,10 @@ class StableAudioAdapter:
         ]
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, check=False, timeout=self._remaining_budget())
+                                    stderr=subprocess.DEVNULL, check=False, timeout=self._remaining_budget(),
+                                    env=scrub_worker_environment(
+                                        sensitive_names=self.settings.credentials.values(),
+                                    ))
         except (OSError, subprocess.SubprocessError, TimeoutError):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                            "FFmpeg could not convert the Stable Audio FLAC") from None
@@ -581,6 +586,9 @@ class StableAudioAdapter:
             result = subprocess.run(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", check=False, timeout=self._remaining_budget(),
+                env=scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                ),
             )
         except (OSError, subprocess.SubprocessError, TimeoutError):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,

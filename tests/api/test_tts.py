@@ -158,7 +158,7 @@ def test_tts_operations_have_exact_registry_methods_paths_and_manifest(tts_api) 
         for item in _manifest(app)
     }
     assert "generate_indextts2_speech" in names
-    manifest_response = client.get("/tool-manifest")
+    manifest_response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert manifest_response.status_code == 200, manifest_response.text
 
 
@@ -166,7 +166,7 @@ def test_indextts2_manifest_offers_reference_emotion_and_explains_vector_weights
     client, *_ = tts_api
     from orchestrator.api import mcp
 
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
     tools = mcp.tools_from_manifest(response.json())
     tool = next(item for item in tools if item.get("name") == "pipeline_generate_indextts2_speech")
@@ -395,7 +395,7 @@ def test_piper_speech_is_removed_from_surfaces_and_setup_registry(tts_api) -> No
     assert not any(isinstance(path, str) and path.endswith("/speech/piper") for path in route_paths)
     assert "generate_piper_speech" not in {op.name for op in OPERATIONS}
 
-    manifest_response = client.get("/tool-manifest")
+    manifest_response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert manifest_response.status_code == 200, manifest_response.text
     manifest_payload = manifest_response.json()
     manifest_names = {tool["name"] for tool in manifest_payload["tools"]}

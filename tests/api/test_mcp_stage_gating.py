@@ -84,7 +84,7 @@ def test_unready_required_stage_hides_tool_from_manifest_and_mcp_list(
 ) -> None:
     app = _make_app(settings, {"trellis": status})
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest_response = client.get("/tool-manifest")
+        manifest_response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
         assert manifest_response.status_code == 200
         manifest = manifest_response.json()
         assert "generate_prop_mesh" not in _tool_names(manifest)
@@ -124,7 +124,7 @@ def test_ready_required_stage_publishes_its_tool(settings: Settings) -> None:
     # Other stages may be unavailable; this operation only depends on TRELLIS.
     app = _make_app(settings, {spec.stage_id: "skipped" for spec in STAGE_REGISTRY} | {"trellis": "ready"})
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         assert "generate_prop_mesh" in _tool_names(manifest)
         assert "generate_prop_mesh" not in manifest["hidden_tools"]
         listed = mcp.McpServer(_AppTransport(client)).handle(_rpc("tools/list"))
@@ -233,7 +233,7 @@ def test_hidden_h3_call_reports_every_blocking_stage(settings: Settings) -> None
     statuses = {"minimax_h3": "misconfigured", "ffmpeg": "missing"}
     app = _make_app(settings, statuses)
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         assert "generate_h3_candidate" not in _tool_names(manifest)
         blockers = manifest["hidden_tools"]["generate_h3_candidate"]
         blocker_rows = {row["stage"]: row for row in blockers}
@@ -283,7 +283,7 @@ def test_operations_without_stage_requirements_remain_published(settings: Settin
     assert all(not declarations[name].requires_stages for name in no_stage_names)
 
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         assert no_stage_names <= _tool_names(manifest)
         listed = mcp.McpServer(_AppTransport(client)).handle(_rpc("tools/list"))
         assert listed is not None
@@ -294,7 +294,7 @@ def test_operations_without_stage_requirements_remain_published(settings: Settin
 def test_stable_audio_tool_is_hidden_when_ffmpeg_is_missing(settings: Settings) -> None:
     app = _make_app(settings, {"ffmpeg": "missing"})
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         assert "generate_stable_audio" not in _tool_names(manifest)
         blockers = manifest["hidden_tools"]["generate_stable_audio"]
         assert {row["stage"] for row in blockers} >= {"ffmpeg"}

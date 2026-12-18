@@ -520,7 +520,7 @@ def prepare_body_only(world: World, kind: str, **extra: Any) -> tuple[str, dict[
 
 
 def _manifest_names(client: TestClient) -> set[str]:
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     return {tool["name"] for tool in response.json()["tools"]}
 
@@ -1151,7 +1151,7 @@ def test_r5_cancel_job_reports_an_active_cancellation_request(
     monkeypatch.setattr(
         runner,
         "cancel",
-        lambda *_args: Job(job_id="active1", type="generate_media", state="running"),
+        lambda *_args, **_kwargs: Job(job_id="active1", type="generate_media", state="running"),
     )
 
     response = _cancel(client, "active1")
@@ -1188,7 +1188,7 @@ def test_r5_cancel_job_rejects_extra_fields(client: TestClient, world: World) ->
 def test_r5_cancel_job_is_not_creator_only(client: TestClient, world: World) -> None:
     _job(world, "queued3", "queued")
     runner = client.app.state.context.job_runner
-    runner.cancel = lambda *_args: Job(
+    runner.cancel = lambda *_args, **_kwargs: Job(
         job_id="queued3", type="generate_media", state="cancelled",
     )
     assert _cancel(client, "queued3").status_code == 200
@@ -1709,7 +1709,7 @@ def test_rubric_operations_and_review_fields_are_removed(
     assert {op.name for op in ROUTE_OPERATIONS}.isdisjoint(removed)
     assert {op.name for op in operations(app)}.isdisjoint(removed)
 
-    manifest_response = client.get("/tool-manifest")
+    manifest_response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert manifest_response.status_code == 200, manifest_response.text
     assert {tool["name"] for tool in manifest_response.json()["tools"]}.isdisjoint(removed)
 

@@ -17,6 +17,7 @@ import importlib.resources
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import socket
@@ -50,6 +51,7 @@ from orchestrator.platform.settings import (
     default_settings_dir,
     resolve_settings,
 )
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 TOOL_PREFIX = "pipeline_"
 _FRESH_SETUP_STATUS_HEADER = "X-Shotwright-Fresh-Readiness"
@@ -60,12 +62,66 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 )
 
 _DEFAULT_TIMEOUT_SECONDS = 120.0
+_LONG_OPERATION_TIMEOUT_SECONDS = 600.0
 _STARTUP_TIMEOUT_SECONDS = 30.0
 _LOOPBACK_CONNECT_TIMEOUT_SECONDS = 0.1
 _HEALTH_PROBE_TIMEOUT_SECONDS = 2.0
 _MANIFEST_PROBE_TIMEOUT_SECONDS = 15.0
 _STARTUP_POLL_INTERVAL_SECONDS = 0.05
 _CHILD_STOP_TIMEOUT_SECONDS = 5.0
+_PATH_SEGMENT_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{number}" for number in range(10)}
+    | {f"LPT{number}" for number in range(10)}
+    | {f"COM{digit}" for digit in "¹²³"}
+    | {f"LPT{digit}" for digit in "¹²³"}
+)
+_PATH_SEGMENT_INVALID_CHARS = frozenset('<>:"/\\|?*') | {chr(code) for code in range(32)}
+_PATH_SEGMENT_SHORT_NAME = re.compile(r"~\d")
+_LONG_SYNCHRONOUS_PATHS = (
+    ("POST", "/projects/{project_id}/assets/acquire"),
+    ("POST", "/projects/{project_id}/assets/freesound/acquire"),
+    ("POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register"),
+    ("POST", "/projects/{project_id}/export"),
+)
+
+
+def _path_segment_problem(segment: str) -> str | None:
+    """Return why a routed value is not a safe, single filesystem segment."""
+    if segment in {"", ".", ".."}:
+        return "must be one non-empty path segment other than '.' or '..'"
+    if any(character in _PATH_SEGMENT_INVALID_CHARS for character in segment):
+        return "must not contain a separator, control character, or Windows-invalid path character"
+    if segment != segment.rstrip(" ."):
+        return "must not end in a dot or space"
+    if segment.split(".", 1)[0].upper() in _PATH_SEGMENT_RESERVED_NAMES:
+        return "must not be a reserved Windows device name"
+    if _PATH_SEGMENT_SHORT_NAME.search(segment):
+        return "must not use a Windows 8.3 short-name alias"
+    return None
+
+
+def _path_template_matches(template: str, path: str) -> bool:
+    template_parts = template.strip("/").split("/")
+    path_parts = path.strip("/").split("/")
+    return len(template_parts) == len(path_parts) and all(
+        expected.startswith("{") and expected.endswith("}") or expected == actual
+        for expected, actual in zip(template_parts, path_parts)
+    )
+
+
+def _is_timeout_error(error: BaseException) -> bool:
+    current: Any = error
+    while True:
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return True
+        if isinstance(current, urllib.error.URLError):
+            reason = current.reason
+            if isinstance(reason, str):
+                return "timed out" in reason.lower() or "timeout" in reason.lower()
+            current = reason
+            continue
+        return False
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
 _PROBE_CHUNK_BYTES = 16 * 1024
 _LOG_TAIL_MAX_BYTES = 64 * 1024
@@ -298,6 +354,15 @@ class LoopbackTransport:
                             pass
                         break
                 request_timeout = max(self._timeout, min(max(wait_sec, 0.0), 300.0) + 30.0)
+            elif any(
+                method.upper() == long_method
+                and _path_template_matches(template, path)
+                for long_method, template in _LONG_SYNCHRONOUS_PATHS
+            ):
+                # These operations are synchronous on the server and cannot be
+                # cancelled when the MCP client disconnects. Give them a longer
+                # bounded client deadline so normal downloads and validation finish.
+                request_timeout = max(self._timeout, _LONG_OPERATION_TIMEOUT_SECONDS)
             else:
                 request_timeout = self._timeout
             try:
@@ -314,6 +379,11 @@ class LoopbackTransport:
         except (OSError, http.client.HTTPException) as error:
             # URLError, refused connections and timeouts are all OSError. The token is
             # sent as a header and never appears in the URL or in these messages.
+            if _is_timeout_error(error):
+                raise TransportError(
+                    "the request to the orchestrator timed out; the operation may still be "
+                    "running; check report_jobs / list before retrying"
+                ) from error
             raise TransportError(
                 f"cannot reach the orchestrator server at {self._base_url}; it may not be "
                 f"running ({type(error).__name__}: {error})"
@@ -777,10 +847,10 @@ def _route(
         # Encoding alone does not keep a value inside its segment: the server decodes
         # %2F back to "/" before matching routes, so "p/assets/categories" would reach a
         # different operation with the same verb than the tool the client approved.
-        if segment in {"", ".", ".."} or "/" in segment:
+        problem = _path_segment_problem(segment)
+        if problem is not None:
             raise ValueError(
-                f"argument {key!r} must be a single path segment: not empty, '.' or '..', "
-                "and without '/'"
+                f"argument {key!r} must be a single safe path segment: {problem}"
             )
         path = path.replace("{" + key + "}", quote(segment, safe=""))
     query: list[tuple[str, str]] = []
@@ -1430,6 +1500,7 @@ def _ensure_server_running(
     token: str,
     *,
     settings_path: Path | None,
+    sensitive_names: Sequence[str] = (),
     startup_timeout: float = _STARTUP_TIMEOUT_SECONDS,
     log_dir: Path | None = None,
 ) -> subprocess.Popen[bytes] | None:
@@ -1450,7 +1521,15 @@ def _ensure_server_running(
 
     instance_id = secrets.token_hex(16)
     command = _launch_server_command(settings_path)
-    env = os.environ.copy()
+    # This trusted service child needs only the credentials named by its Settings,
+    # plus its per-instance auth and lifetime controls. Do not copy unrelated tokens,
+    # cloud credentials, or Python path injection into its environment. Explicitly
+    # configured Freesound names are allowed here; ordinary workers still remove them.
+    configured_credentials = tuple(dict.fromkeys(sensitive_names))
+    env = scrub_worker_environment(
+        sensitive_names=configured_credentials,
+        allow_sensitive=configured_credentials,
+    )
     env[TOKEN_ENV] = token
     env[INSTANCE_ID_ENV] = instance_id
     env[JOBS_OUTLIVE_AI_SESSION_ENV] = "true"
@@ -1663,6 +1742,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url,
                 token,
                 settings_path=resolved.path,
+                sensitive_names=tuple(settings.credentials.values()),
                 startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
                 log_dir=log_dir,
             )

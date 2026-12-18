@@ -29,6 +29,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .profile import (
     PostProfileSpec,
@@ -562,7 +563,10 @@ class PostProfileAdapter:
                         with log_path.open("wb") as log_file:
                             try:
                                 proc = self.popen(command, stdin=subprocess.DEVNULL, stdout=log_file,
-                                                  stderr=subprocess.STDOUT, shell=False, cwd=self.root.path)
+                                                  stderr=subprocess.STDOUT, shell=False, cwd=self.root.path,
+                                                  env=scrub_worker_environment(
+                                                      sensitive_names=self.settings.credentials.values(),
+                                                  ))
                             except OSError as exc:
                                 raise _LaunchFailure(exc) from exc
                             code = proc.wait()
@@ -758,8 +762,20 @@ class PostProfileAdapter:
     ) -> Any:
         if stage == "ntsc-pipe":
             with self._verified_ntsc_pipe_for_launch(request):
-                return self.popen(command, shell=False, cwd=self.root.path, **streams)
-        return self.popen(command, shell=False, cwd=self.root.path, **streams)
+                return self.popen(
+                    command, shell=False, cwd=self.root.path,
+                    env=scrub_worker_environment(
+                        sensitive_names=self.settings.credentials.values(),
+                    ),
+                    **streams,
+                )
+        return self.popen(
+            command, shell=False, cwd=self.root.path,
+            env=scrub_worker_environment(
+                sensitive_names=self.settings.credentials.values(),
+            ),
+            **streams,
+        )
 
     def _run_analog_pipeline(
         self,
@@ -1063,7 +1079,10 @@ class PostProfileAdapter:
         proc = None
         try:
             proc = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, shell=False)
+                              stderr=subprocess.PIPE, shell=False,
+                              env=scrub_worker_environment(
+                                  sensitive_names=self.settings.credentials.values(),
+                              ))
             while True:
                 control = self._control_error(request, cancel, deadline)
                 if control is not None:

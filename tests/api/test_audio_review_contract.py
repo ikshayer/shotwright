@@ -1172,7 +1172,7 @@ def summary_of(env: Env, name: str) -> str:
 
 @pytest.mark.parametrize("name", sorted(SUMMARY_ROUTES))
 def test_r6_operations_are_in_the_tool_manifest_and_not_creator_only(env: Env, name: str) -> None:
-    response = env.client.get("/tool-manifest")
+    response = env.client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     assert name in {tool["name"] for tool in response.json()["tools"]}
 
@@ -1206,7 +1206,18 @@ def test_r6_get_and_list_summaries_only_describe_their_own_operation(env: Env) -
 
 
 def test_r6_the_cli_waits_and_prints_job_id_state_and_audio_review_id(
-        env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+        env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # The CLI builds its own OperationContext; give its new backend readiness check the
+    # same deterministic ready-stage fixture as the HTTP environment, leaving the fake
+    # worker to exercise the actual queued operation.
+    monkeypatch.setattr(
+        app_module,
+        "get_setup_status_for_stages",
+        lambda _settings, stage_ids: [
+            {"stage": stage, "status": "ready", "reason": "test override"}
+            for stage in stage_ids
+        ],
+    )
     code = cli_module.main(["review-audio", "--project-id", PID, "--data", json.dumps(output_body()),
                             "--json"], settings=env.settings)
     captured = capsys.readouterr()
@@ -1221,7 +1232,16 @@ def test_r6_the_cli_waits_and_prints_job_id_state_and_audio_review_id(
     assert not staged_files(printed["audio_review_id"])
 
 
-def test_r6_the_cli_reports_a_failed_job_as_a_failure(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+def test_r6_the_cli_reports_a_failed_job_as_a_failure(
+        env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(
+        app_module,
+        "get_setup_status_for_stages",
+        lambda _settings, stage_ids: [
+            {"stage": stage, "status": "ready", "reason": "test override"}
+            for stage in stage_ids
+        ],
+    )
     env.fake.raise_in_probe = QwenSetupError("runtime missing")
     code = cli_module.main(["review-audio", "--project-id", PID, "--data", json.dumps(output_body()),
                             "--json"], settings=env.settings)

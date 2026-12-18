@@ -49,7 +49,7 @@ def _rpc() -> dict[str, Any]:
 def _tools(settings: Settings, statuses: dict[str, str]) -> tuple[dict[str, Any], set[str]]:
     app = create_app(settings, TOKEN, setup_status_provider=_status_provider(statuses))
     with TestClient(app, base_url=LOOPBACK_BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         response = mcp.McpServer(_Transport(client)).handle(_rpc())
         assert response is not None
         listed = {row["name"] for row in response["result"]["tools"]}

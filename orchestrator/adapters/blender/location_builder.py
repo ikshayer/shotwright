@@ -8,7 +8,10 @@ import math
 import ntpath
 import os
 import re
+import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -313,7 +316,7 @@ def _sweep_stale_staging(root: ProjectRoot) -> None:
                 f"could not recover or remove abandoned Location staging {relative}: {exc}",
                 cause=exc,
             ) from exc
-        # NVIDIA OptiX/CUDA caches live outside this journal and are deliberately retained.
+        # Per-phase NVIDIA caches live inside this stage and are removed with it.
 
 
 def _merge_staging_cleanup_result(
@@ -1412,7 +1415,7 @@ class LocationBuildAdapter:
                 staged_asset_sources[asset_id] = (source_path, asset.file_path or "")
 
             identity = ensure_appcontainer_profile(self.settings.location_sandbox.profile_name)
-            cache_path = prepare_profile_caches(self.settings.location_sandbox.profile_name)
+            profile_cache_path = prepare_profile_caches(self.settings.location_sandbox.profile_name)
             _sweep_stale_staging(self.root)
             with _location_staging_lock(self.root):
                 stage_rel = _register_staging(self.root, {
@@ -1427,9 +1430,12 @@ class LocationBuildAdapter:
             for directory in (
                 "input", "input/assets", "work", "work/author", "work/author/config",
                 "work/author/config/scripts", "work/author/config/datafiles", "work/author/config/extensions",
-                "work/author/temp", "work/inspection", "work/inspection/config",
+                "work/author/temp", "work/author/cache", "work/author/localappdata",
+                "work/inspection", "work/inspection/config",
                 "work/inspection/config/scripts", "work/inspection/config/datafiles",
-                "work/inspection/config/extensions", "work/inspection/temp", "work/inspection/previews",
+                "work/inspection/config/extensions", "work/inspection/temp", "work/inspection/cache",
+                "work/inspection/localappdata",
+                "work/inspection/previews",
                 "work/hostlogs",
             ):
                 stage_root.make_dir(directory)
@@ -1489,7 +1495,9 @@ class LocationBuildAdapter:
             check_blender_appcontainer_readiness(self.settings.binaries.blender_exe)
             deadline = time.monotonic() + float(self.settings.location_sandbox.wall_clock_seconds)
             author_environment = self._sandbox_environment(
-                stage_root=stage_root, cache_path=cache_path, phase="author",
+                stage_root=stage_root,
+                cache_path=stage_root.resolve("work/author/cache"),
+                phase="author",
             )
 
             grant_run_access(stage_root.resolve("input"), identity.sid_text, writable=False)
@@ -1506,6 +1514,10 @@ class LocationBuildAdapter:
                 author_argv, stage_root.resolve("work/author"), author_environment,
                 author_stdout_path, author_stderr_path, identity, queue, job, cancel, deadline,
                 progress_range=(0.10, 0.50),
+                profile_name=self.settings.location_sandbox.profile_name,
+                profile_cache_path=profile_cache_path,
+                stage_root=stage_root,
+                phase="author",
             )
             job.progress = max(job.progress, 0.50)
             author_stdout, author_stderr = _read_tail(author_stdout_path), _read_tail(author_stderr_path)
@@ -1562,7 +1574,9 @@ class LocationBuildAdapter:
             _safe_remove_tree(author_folder)
             grant_run_access(stage_root.resolve("work/inspection"), identity.sid_text, writable=True)
             inspection_environment = self._sandbox_environment(
-                stage_root=stage_root, cache_path=cache_path, phase="inspection",
+                stage_root=stage_root,
+                cache_path=stage_root.resolve("work/inspection/cache"),
+                phase="inspection",
             )
             phase = "inspection_run"
             report["failure_phase"] = phase
@@ -1577,6 +1591,10 @@ class LocationBuildAdapter:
                 inspect_argv, stage_root.resolve("work/inspection"), inspection_environment,
                 inspect_stdout_path, inspect_stderr_path, identity, queue, job, cancel, deadline,
                 progress_range=(0.60, 0.95),
+                profile_name=self.settings.location_sandbox.profile_name,
+                profile_cache_path=profile_cache_path,
+                stage_root=stage_root,
+                phase="inspection",
             )
             job.progress = max(job.progress, 0.95)
             inspect_stdout, inspect_stderr = _read_tail(inspect_stdout_path), _read_tail(inspect_stderr_path)
@@ -1789,6 +1807,10 @@ class LocationBuildAdapter:
         job: Job,
         cancel: Callable[[], bool] | None,
         deadline: float,
+        profile_name: str,
+        profile_cache_path: Path,
+        stage_root: ProjectRoot,
+        phase: str,
         progress_range: tuple[float, float] | None = None,
     ) -> int:
         attempt = self._control.begin()
@@ -1798,8 +1820,37 @@ class LocationBuildAdapter:
             job.progress = max(job.progress, start_progress)
         else:
             start_progress, end_progress = 0.0, 0.0
+
+        def check_disk_reserve() -> None:
+            minimum_gib = float(self.settings.budget.min_free_disk_gb)
+            volumes: dict[str, tuple[str, Path]] = {}
+            for label, path in (
+                ("Location staging", stage_root.path),
+                ("AppContainer profile", profile_cache_path),
+            ):
+                drive = path.drive.casefold() if path.drive else str(path.anchor).casefold()
+                volumes.setdefault(drive, (label, path))
+            for label, path in volumes.values():
+                try:
+                    available_gib = shutil.disk_usage(path).free / (1024**3)
+                except OSError as exc:
+                    raise self._error(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"could not monitor free disk space for {label}: {exc}",
+                        job,
+                        cause=exc,
+                    ) from exc
+                if available_gib < minimum_gib:
+                    raise self._error(
+                        JobErrorKind.DISK_EXHAUSTED,
+                        f"Location build stopped because free disk space on the {label} volume fell below "
+                        f"the configured minimum of {minimum_gib:g} GiB (available {available_gib:.2f} GiB)",
+                        job,
+                    )
+
         try:
             try:
+                check_disk_reserve()
                 process = self._control.launch(
                     attempt,
                     lambda: launch_appcontainer_process(
@@ -1822,6 +1873,11 @@ class LocationBuildAdapter:
                 ) from exc
             last_progress_tick = time.monotonic()
             while process.poll() is None:
+                try:
+                    check_disk_reserve()
+                except JobError:
+                    self._control.terminate()
+                    raise
                 if self._cancelled(cancel) or attempt.stopped:
                     self._control.terminate()
                     raise self._error(JobErrorKind.CANCELLED, "Location build cancelled", job)
@@ -1847,11 +1903,59 @@ class LocationBuildAdapter:
                 job.progress = max(job.progress, end_progress)
             return process.wait()
         finally:
-            if process is not None:
-                if process.poll() is None:
-                    self._control.terminate()
-                process.close()
-            attempt.finished.set()
+            primary_error = sys.exc_info()[1]
+            cleanup_errors: list[BaseException] = []
+            tree_stopped = True
+            try:
+                if process is not None:
+                    tree_stopped = process.poll() is not None
+                    if not tree_stopped:
+                        tree_stopped = self._control.terminate()
+                    process.close()
+                    if process.poll() is None:
+                        try:
+                            process.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            tree_stopped = False
+                    if process.poll() is None:
+                        tree_stopped = False
+            except BaseException as cleanup_error:
+                tree_stopped = False
+                cleanup_errors.append(cleanup_error)
+            if not tree_stopped:
+                cleanup_errors.append(self._error(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        "Location Blender process tree did not stop; persistent profile caches were retained",
+                        job,
+                    ))
+            else:
+                try:
+                    phase_root = stage_root.resolve(f"work/{phase}")
+                    for cache_name in ("cache", "localappdata"):
+                        _safe_remove_tree(phase_root / cache_name)
+                except BaseException as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
+                try:
+                    prepare_profile_caches(profile_name)
+                except BaseException as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
+            try:
+                if cleanup_errors:
+                    if primary_error is None:
+                        first_error = cleanup_errors.pop(0)
+                        for secondary_error in cleanup_errors:
+                            first_error.add_note(
+                                "another Location cleanup action failed: "
+                                f"{type(secondary_error).__name__}: {secondary_error}"
+                            )
+                        raise first_error
+                    for cleanup_error in cleanup_errors:
+                        primary_error.add_note(
+                            "Location cache cleanup also failed: "
+                            f"{type(cleanup_error).__name__}: {cleanup_error}"
+                        )
+            finally:
+                attempt.finished.set()
 
     def _persist_exception_report(
         self,
@@ -1991,15 +2095,19 @@ class LocationBuildAdapter:
         self, *, stage_root: ProjectRoot, cache_path: Path, phase: str,
     ) -> dict[str, str]:
         source = os.environ
-        allowed = ("PATH", "SystemRoot", "WINDIR", "LOCALAPPDATA", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
+        allowed = ("PATH", "SystemRoot", "WINDIR", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
         environment = {key: source[key] for key in allowed if source.get(key)}
         if phase not in {"author", "inspection"}:
             raise ValueError(f"unknown Location sandbox phase {phase!r}")
         resources = str(stage_root.resolve(f"work/{phase}"))
         config = str(stage_root.resolve(f"work/{phase}/config"))
         temp_dir = str(stage_root.resolve(f"work/{phase}/temp"))
+        local_app_data = str(stage_root.resolve(f"work/{phase}/localappdata"))
         environment.update({
+            "LOCALAPPDATA": local_app_data,
+            "XDG_CACHE_HOME": str(cache_path),
             "CUDA_CACHE_PATH": str(cache_path),
+            "OPTIX_CACHE_PATH": str(cache_path),
             "BLENDER_USER_RESOURCES": resources,
             "BLENDER_USER_CONFIG": config,
             "BLENDER_USER_SCRIPTS": str(stage_root.resolve(f"work/{phase}/config/scripts")),
@@ -2010,8 +2118,6 @@ class LocationBuildAdapter:
             "TMPDIR": temp_dir,
             "PYTHONDONTWRITEBYTECODE": "1",
         })
-        if environment.get("LOCALAPPDATA") != source.get("LOCALAPPDATA"):
-            raise JobError(JobErrorKind.WORKER_UNREACHABLE, "AppContainer must retain the real LOCALAPPDATA value")
         return environment
 
     def _read_inspection_report(self, stage_root: ProjectRoot, job: Job) -> dict[str, Any]:

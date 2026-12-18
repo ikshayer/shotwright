@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -129,6 +130,10 @@ class VersionConflict(Exception):
 
 class CommandInProgress(RuntimeError):
     """A nested service command was attempted on the same project thread."""
+
+
+class CommandDeadlineExceeded(TimeoutError):
+    """A command could not acquire its project lock before its inherited deadline."""
 
 
 class RecordNotFound(LookupError):
@@ -240,21 +245,66 @@ class ProjectStore:
             self._lock = self._locks.setdefault(root.path.resolve(), threading.RLock())
 
     @contextmanager
-    def command(self) -> Iterator[None]:
-        """Serialize one complete service command for this resolved project."""
+    def command_deadline(self, deadline: float | None) -> Iterator[None]:
+        """Apply a deadline to ProjectStore commands made in this thread."""
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError("command deadline must be finite")
+        root = self._root.path.resolve()
+        deadlines = dict(getattr(self._commands_local, "deadlines", {}))
+        previous = deadlines.get(root)
+        deadlines[root] = deadline if previous is None else (
+            previous if deadline is None else min(previous, deadline)
+        )
+        self._commands_local.deadlines = deadlines
+        try:
+            yield
+        finally:
+            deadlines = dict(getattr(self._commands_local, "deadlines", {}))
+            if previous is None:
+                deadlines.pop(root, None)
+            else:
+                deadlines[root] = previous
+            self._commands_local.deadlines = deadlines
+
+    @contextmanager
+    def _store_lock(self, deadline: float | None = None) -> Iterator[None]:
+        root = self._root.path.resolve()
+        inherited = getattr(self._commands_local, "deadlines", {}).get(root)
+        if inherited is not None:
+            deadline = inherited if deadline is None else min(deadline, inherited)
+        if deadline is None:
+            self._lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise CommandDeadlineExceeded(
+                    f"could not acquire the project store lock before its deadline for {root}"
+                )
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def command(self, *, deadline: float | None = None) -> Iterator[None]:
+        """Serialize one service command, honoring any cancellation deadline in scope."""
         active = getattr(self._commands_local, "roots", set())
         root = self._root.path.resolve()
         if root in active:
             raise CommandInProgress(f"a service command is already active for {root}")
-        with self._lock:
-            active = set(getattr(self._commands_local, "roots", set()))
-            active.add(root)
-            self._commands_local.roots = active
-            try:
-                yield
-            finally:
-                active.remove(root)
+        inherited = getattr(self._commands_local, "deadlines", {}).get(root)
+        if inherited is not None:
+            deadline = inherited if deadline is None else min(deadline, inherited)
+        with self.command_deadline(deadline):
+            with self._store_lock(deadline):
+                active = set(getattr(self._commands_local, "roots", set()))
+                active.add(root)
                 self._commands_local.roots = active
+                try:
+                    yield
+                finally:
+                    active.remove(root)
+                    self._commands_local.roots = active
 
     # -- reads -----------------------------------------------------------------------
 
@@ -280,7 +330,7 @@ class ProjectStore:
         version: int | None = None,
     ) -> tuple[E, int]:
         """Load an entity and the mutation token from one locked snapshot."""
-        with self._lock:
+        with self._store_lock():
             layout = self._checked_layout(cls, record_id, episode_id)
             place = layout.place(record_id, episode_id)
             if not layout.versioned:
@@ -301,7 +351,7 @@ class ProjectStore:
             raise RecordNotFound(
                 f"Timeline for Episode {episode_id!r} store version {store_version!r} does not exist"
             )
-        with self._lock:
+        with self._store_lock():
             current, current_version = self.load_with_version(Timeline, episode_id)
             # A snapshot above the head token is an orphan from a save whose head write
             # failed. It was never a committed cut and the next save replaces it, so a
@@ -337,7 +387,7 @@ class ProjectStore:
         self, cls: type[Entity], record_id: str | None, *, episode_id: str | None = None
     ) -> list[int]:
         """Stored version numbers, ascending. Empty if the record does not exist."""
-        with self._lock:
+        with self._store_lock():
             layout = self._checked_layout(cls, record_id, episode_id)
             if not layout.versioned:
                 raise _invalid(f"{cls.__name__} is not versioned")
@@ -345,7 +395,7 @@ class ProjectStore:
 
     def ids(self, cls: type[Entity], *, episode_id: str | None = None) -> list[str]:
         """Ids of stored records of a per-id versioned type (sorted)."""
-        with self._lock:
+        with self._store_lock():
             layout = _layout_for(cls)
             if not layout.versioned:
                 raise _invalid(f"{cls.__name__} cannot be enumerated")
@@ -358,7 +408,7 @@ class ProjectStore:
 
     def list_generation_runs(self) -> tuple[GenerationRun, ...]:
         """Read and validate all immutable GenerationRun receipts in stable order."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("generations")
             if not directory.is_dir():
                 return ()
@@ -379,7 +429,7 @@ class ProjectStore:
 
     def episode_ids(self) -> list[str]:
         """Sorted ids for Episodes with a project-local episode.json manifest."""
-        with self._lock:
+        with self._store_lock():
             episodes = self._resolve("episodes")
             if not episodes.is_dir():
                 return []
@@ -401,7 +451,7 @@ class ProjectStore:
         whose episode.json is missing must still be found, so that the revision is
         refused when the plan loads that Episode, instead of the Shot being skipped.
         """
-        with self._lock:
+        with self._store_lock():
             episodes = self._resolve("episodes")
             if not episodes.is_dir():
                 return []
@@ -412,7 +462,7 @@ class ProjectStore:
 
     def list_reviews(self) -> list[Review]:
         """Read every project Review in creation order."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("reviews")
             try:
                 entries = tuple(directory.iterdir())
@@ -436,7 +486,7 @@ class ProjectStore:
         Ledger filenames carry the output id, so other receipts are never read: a
         damaged artifact elsewhere in the episode cannot block this lookup.
         """
-        with self._lock:
+        with self._store_lock():
             self.load(Episode, episode_id)
             matches: list[ShotOutput | EpisodeOutput] = []
             for shot_id in self.ids(Shot, episode_id=episode_id):
@@ -460,9 +510,36 @@ class ProjectStore:
                 raise _invalid(f"output id {output_id!r} is ambiguous in Episode {episode_id!r}")
             return matches[0]
 
+    def find_output_id_spelling(self, episode_id: str, output_id: str) -> str | None:
+        """Find a persisted output-id spelling from receipt filenames only.
+
+        This supports Windows API path canonicalization without opening or verifying
+        the selected receipt. The service operation remains responsible for reading
+        that receipt and preserving its corruption/error classification.
+        """
+        with self._store_lock():
+            self.load(Episode, episode_id)
+            spellings: set[str] = set()
+            directories = [
+                self._resolve(self._shot_output_directory(episode_id, shot_id))
+                for shot_id in self.ids(Shot, episode_id=episode_id)
+            ]
+            directories.append(self._resolve(self._episode_output_directory(episode_id)))
+            for directory in directories:
+                if not directory.is_dir():
+                    continue
+                for entry in directory.iterdir():
+                    match = _SHOT_OUTPUT_FILE.fullmatch(entry.name)
+                    if match is None:
+                        continue
+                    candidate = match.group(2)
+                    if candidate.casefold() == output_id.casefold():
+                        spellings.add(candidate)
+            return next(iter(spellings)) if len(spellings) == 1 else None
+
     def list_h3_candidates(self, shot_id: str, *, episode_id: str) -> tuple[H3Candidate, ...]:
         """List immutable candidate receipts for a Shot in stable filename order."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("generated/h3/candidates")
             if not directory.is_dir():
                 return ()
@@ -478,7 +555,7 @@ class ProjectStore:
         """Append an immutable output receipt using its per-Shot ledger token."""
         if type(expected_version) is not int or expected_version < 0:
             raise _invalid("ShotOutput expected_version must be a non-negative ledger token")
-        with self._lock:
+        with self._store_lock():
             try:
                 output = ShotOutput.model_validate(output.model_dump(mode="python"))
             except (ValidationError, AttributeError, TypeError) as exc:
@@ -525,7 +602,7 @@ class ProjectStore:
         kind: ShotOutputKind | None = None,
     ) -> tuple[ShotOutput, ...]:
         """Return verified output receipts in append order."""
-        with self._lock:
+        with self._store_lock():
             if record_version is not None and (type(record_version) is not int or record_version < 1):
                 raise _invalid("record_version must be a positive Shot content version")
             try:
@@ -555,7 +632,7 @@ class ProjectStore:
         """Append an immutable episode-cut receipt with its own ledger token."""
         if type(expected_version) is not int or expected_version < 0:
             raise _invalid("EpisodeOutput expected_version must be a non-negative ledger token")
-        with self._lock:
+        with self._store_lock():
             try:
                 output = EpisodeOutput.model_validate(output.model_dump(mode="python"))
             except (ValidationError, AttributeError, TypeError) as exc:
@@ -603,7 +680,7 @@ class ProjectStore:
 
     def list_episode_outputs(self, episode_id: str) -> tuple[EpisodeOutput, ...]:
         """Return verified cut receipts in append order."""
-        with self._lock:
+        with self._store_lock():
             self.load(Episode, episode_id)
             directory = self._episode_output_directory(episode_id)
             found = self._episode_output_files(directory)
@@ -650,7 +727,7 @@ class ProjectStore:
             raise _invalid("PostProfile records are immutable; a changed chain needs a new name")
         if isinstance(entity, Export) and expected_version != 0:
             raise _invalid("Export receipts are immutable; only expected_version=0 creation is allowed")
-        with self._lock:
+        with self._store_lock():
             creating = False
             try:
                 current, actual = self._read_record(type(entity), relative)
@@ -685,7 +762,7 @@ class ProjectStore:
         if isinstance(entity, Shot) and entity.status is not ShotStatus.DRAFT:
             raise _invalid("a new Shot must be draft")
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             existing = self._versions_in(directory)
             if existing:
                 head, token = self._read_version_snapshot(type(entity), directory, existing[-1])
@@ -695,7 +772,7 @@ class ProjectStore:
     def update(self, entity: VersionedEntity, *, expected_version: int) -> None:
         """Append a lifecycle snapshot for the current content version."""
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             head, token = self._head_checked(entity, directory, expected_version)
             validated = self.validate_entity_payload(entity)
             if validated.version != head.version or validated.supersedes != head.supersedes:
@@ -707,7 +784,7 @@ class ProjectStore:
     def revise(self, entity: VersionedEntity, *, expected_version: int) -> None:
         """Append a content successor; mutation token advances independently."""
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             _, token = self._validate_revision_locked(entity, expected_version)
             target = self._version_path(directory, entity.version)
             if self._resolve(target).exists():
@@ -719,12 +796,12 @@ class ProjectStore:
         self, entity: VersionedEntity, *, expected_version: int,
     ) -> tuple[VersionedEntity, int]:
         """Validate CAS, payload, successor policy, and path containment without writing."""
-        with self._lock:
+        with self._store_lock():
             return self._validate_revision_locked(entity, expected_version)
 
     def validate_entity_payload(self, entity: Entity) -> Entity:
         """Revalidate a model instance and its declared paths without writing."""
-        with self._lock:
+        with self._store_lock():
             try:
                 validated = type(entity).model_validate(entity.model_dump(mode="python"))
             except (ValidationError, TypeError, ValueError) as exc:
@@ -746,7 +823,7 @@ class ProjectStore:
 
     def record_cascade(self, plan: dict[str, Any]) -> None:
         """Append an opaque cascade plan after validating its journal envelope."""
-        with self._lock:
+        with self._store_lock():
             self._validate_cascade_plan(plan)
             cascade_id = plan["cascade_id"]
             relative = f"_journal/cascades/{cascade_id}.json"
@@ -756,7 +833,7 @@ class ProjectStore:
 
     def cascades(self, *, pending_only: bool = False) -> tuple[dict[str, Any], ...]:
         """Return validated immutable plans, including completed history by default."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("_journal/cascades")
             if not directory.exists():
                 return ()
@@ -788,7 +865,7 @@ class ProjectStore:
             return tuple(plan for plan in plans if not pending_only or plan["cascade_id"] not in completed)
 
     def complete_cascade(self, cascade_id: str) -> None:
-        with self._lock:
+        with self._store_lock():
             plans = {p["cascade_id"] for p in self.cascades()}
             if cascade_id not in plans:
                 raise _invalid(f"cannot complete unknown cascade {cascade_id}")

@@ -557,7 +557,9 @@ def test_cancelled_before_dispatch_has_no_generation_run(
     env.runner.drain()
     job = app.state.context.job_runner.wait("p1", submitted.json()["job_id"])
 
-    assert cancellations and cancellations[0].state == "cancelled"
+    # cancel() may return the queued journal snapshot if the dispatcher already claimed
+    # the job; drain/wait below verifies the authoritative terminal outcome.
+    assert cancellations
     assert job.state == "cancelled"
     assert fake.calls == []
     assert job.run_id

@@ -977,7 +977,7 @@ def test_r4_summaries_reach_the_cli_help(name: str) -> None:
 def test_r4_operations_are_not_creator_only_so_the_manifest_lists_them(
     client: TestClient, name: str,
 ) -> None:
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers=AUTH)
     assert response.status_code == 200
     assert name in {tool["name"] for tool in response.json()["tools"]}
 

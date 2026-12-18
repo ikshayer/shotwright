@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Protocol
@@ -39,6 +39,7 @@ from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.runtime_locations import default_repository_root, resolve_runtime_directory
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 # The repository root remains the default contained project for the standalone helper.
 ROOT = default_repository_root()
@@ -68,18 +69,21 @@ def _sha(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _contained_env(root: ProjectRoot, work_rel: str) -> dict[str, str]:
+def _contained_env(root: ProjectRoot, work_rel: str,
+                   sensitive_names: Collection[str] = ()) -> dict[str, str]:
     temp = root.make_dir(f"{work_rel}/temp")
     cache = root.make_dir(f"{work_rel}/cache")
     env = os.environ.copy()
     env.update(TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp), XDG_CACHE_HOME=str(cache),
                PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    return env
+    return scrub_worker_environment(env, sensitive_names=sensitive_names)
 
 
-def _run(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+def _run(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900,
+         sensitive_names: Collection[str] = ()) -> subprocess.CompletedProcess[str]:
     command = _local_protocol_command(command)
-    process = subprocess.Popen(command, cwd=root.path, env=_contained_env(root, work_rel), text=True,
+    process = subprocess.Popen(command, cwd=root.path,
+                               env=_contained_env(root, work_rel, sensitive_names), text=True,
                                encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -105,9 +109,11 @@ def _require_disk_space(root: ProjectRoot) -> int:
     return free
 
 
-def _run_bytes(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900) -> bytes:
+def _run_bytes(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900,
+               sensitive_names: Collection[str] = ()) -> bytes:
     command = _local_protocol_command(command)
-    process = subprocess.Popen(command, cwd=root.path, env=_contained_env(root, work_rel),
+    process = subprocess.Popen(command, cwd=root.path,
+                               env=_contained_env(root, work_rel, sensitive_names),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
@@ -252,9 +258,11 @@ def _validate_native_result(item: dict, *, prompt: str, cap: int, modality: str,
 
 class NativeBackend:
     """FFmpeg preparation plus the packaged analyzer and configured isolated worker."""
-    def __init__(self, root: ProjectRoot, runtime_dir: Path | None = None):
+    def __init__(self, root: ProjectRoot, runtime_dir: Path | None = None,
+                 sensitive_names: Collection[str] = ()):
         self.root = root
         self.runtime_dir = resolve_runtime_directory("qwen_review", runtime_dir)
+        self.sensitive_names = tuple(sensitive_names)
         self.analyzer_path = Path(__file__).with_name("analyze.py").resolve()
         self._analyzer = None
 
@@ -279,12 +287,13 @@ class NativeBackend:
             command.extend(["-probesize", "32", "-analyzeduration", "0", "-f", input_format])
         command.append(str(source))
         result = _run(command,
-                      root=self.root, work_rel=work_rel)
+                      root=self.root, work_rel=work_rel, sensitive_names=self.sensitive_names)
         data = json.loads(result.stdout)
         probe_command = command
         self.last_probe = {"command": _local_protocol_command(probe_command), "exit_code": result.returncode,
                            "stderr": result.stderr,
-                           "version": _run(["ffprobe", "-version"], root=self.root, work_rel=work_rel).stdout.splitlines()[0],
+                           "version": _run(["ffprobe", "-version"], root=self.root, work_rel=work_rel,
+                                           sensitive_names=self.sensitive_names).stdout.splitlines()[0],
                            "streams_format": data}
         streams = data.get("streams", [])
         audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
@@ -345,18 +354,20 @@ class NativeBackend:
                        "-c:v", "ffv1", "-fps_mode", "passthrough", "-c:a", "pcm_f32le", str(out)]
         prepared_process: list[subprocess.CompletedProcess[str]] = []
         def run_prepare(_: Path) -> None:
-            prepared_process.append(_run(command, root=self.root, work_rel=work_rel))
+            prepared_process.append(_run(command, root=self.root, work_rel=work_rel,
+                                         sensitive_names=self.sensitive_names))
         self.root.write_with(out_rel, run_prepare)
         proc = prepared_process[0]
         # Capture native float PCM as bytes for objective metrics.
         pcm = _run_bytes(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(out), "-map", "0:a:0",
-                          "-f", "f32le", "-acodec", "pcm_f32le", "-"], root=self.root, work_rel=work_rel)
+                          "-f", "f32le", "-acodec", "pcm_f32le", "-"], root=self.root, work_rel=work_rel,
+                          sensitive_names=self.sensitive_names)
         try:
             metrics = _metrics(pcm, info.sample_rate, info.channels)
         except (ValueError, OverflowError) as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"prepared native PCM is corrupt: {exc}", cause=exc) from exc
         prepared_probe = _run(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(out)],
-                              root=self.root, work_rel=work_rel)
+                              root=self.root, work_rel=work_rel, sensitive_names=self.sensitive_names)
         probe_data = json.loads(prepared_probe.stdout)
         out_audio = next((stream for stream in probe_data.get("streams", []) if stream.get("codec_type") == "audio"), None)
         out_video = next((stream for stream in probe_data.get("streams", []) if stream.get("codec_type") == "video"), None)
@@ -370,7 +381,9 @@ class NativeBackend:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"prepared joint window has fewer than {required_frames} decoder-budget frames")
         prep = {"sample_interval": [first, last], "requested_interval_seconds": [window.start_seconds, window.end_seconds],
-                "ffmpeg_command": command, "ffmpeg_version": _run(["ffmpeg", "-version"], root=self.root, work_rel=work_rel).stdout.splitlines()[0],
+                "ffmpeg_command": command, "ffmpeg_version": _run(["ffmpeg", "-version"], root=self.root,
+                                                                      work_rel=work_rel,
+                                                                      sensitive_names=self.sensitive_names).stdout.splitlines()[0],
                 "ffprobe_command": ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(out)],
                 "ffmpeg_exit_code": proc.returncode, "ffmpeg_stdout": proc.stdout,
                 "ffmpeg_stderr": proc.stderr, "ffprobe": probe_data,
@@ -426,6 +439,7 @@ class NativeBackend:
                 items, modality, max_new_tokens,
                 max(spec.duration_seconds for spec in windows), result_rel, stdout_rel, stderr_rel,
                 resources_rel, prompt, project_root=self.root.path, runtime_directory=self.runtime_dir,
+                sensitive_names=self.sensitive_names,
                 **supervised_kwargs,
             )
         except BaseException as interruption:  # noqa: BLE001 - supervisor has completed its cleanup path
@@ -570,7 +584,9 @@ class QwenAdapter:
         self.runtime_dir = resolve_runtime_directory(
             "qwen_review", self.settings.qwen_review.runtime_dir,
         )
-        self.backend = backend or NativeBackend(self.root, self.runtime_dir)
+        self.backend = backend or NativeBackend(
+            self.root, self.runtime_dir, sensitive_names=self.settings.credentials.values(),
+        )
         self.native = isinstance(self.backend, NativeBackend)
         if self.native and self.backend.runtime_dir.resolve(strict=False) != self.runtime_dir.resolve(strict=False):
             raise QwenSetupError(
@@ -622,7 +638,10 @@ class QwenAdapter:
             if _sha(media_path) != expected_sha256:
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                                "staged source media does not match the verified SHA-256")
-        if self.native:
+        # A dry run probes media and records the window plan only. It does not need the
+        # isolated model interpreter or weights, so an operator can plan work before the
+        # native runtime is installed or selected.
+        if self.native and not request.dry_run:
             analyzer = self.backend.analyzer_path
             runtime = self.backend.runtime_dir
             env_python = runtime / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")

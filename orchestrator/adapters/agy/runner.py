@@ -34,6 +34,7 @@ from orchestrator.jobs.process_lifetime import ChildProcessJob
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.service.audio_review import MAX_AGY_INTERVAL_SECONDS
 
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
@@ -88,6 +89,9 @@ def _is_broken_stdin_write(error: BaseException) -> bool:
 class SubprocessBackend:
     """Run only an owned process tree and retain bounded stdout/stderr tails."""
 
+    def __init__(self, sensitive_names: Sequence[str] = ()) -> None:
+        self.sensitive_names = tuple(sensitive_names)
+
     def run(self, command: Sequence[str], *, cwd: Path, stdin_text: str,
             timeout_sec: int, cancel: Callable[[], bool] | None = None) -> CommandOutcome:
         args = [str(item) for item in command]
@@ -111,6 +115,7 @@ class SubprocessBackend:
             process = subprocess.Popen(
                 args, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=scrub_worker_environment(sensitive_names=self.sensitive_names),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 start_new_session=os.name != "nt",
             )
@@ -238,8 +243,9 @@ class AgyRunner:
         self.root, self.settings = root, settings
         self.stage_root = repository_root or root
         self.stage_created_for: str | None = None
-        self.backend = backend or SubprocessBackend()
-        self._media_process = SubprocessBackend()
+        sensitive_names = tuple(settings.credentials.values())
+        self.backend = backend or SubprocessBackend(sensitive_names)
+        self._media_process = SubprocessBackend(sensitive_names)
     def run(self, snapshot: dict[str, Any], *, audio_review_id: str,
             source_path: Path, cancel: Callable[[], bool] | None = None,
             stage_owner_id: str | None = None) -> dict[str, Any]:

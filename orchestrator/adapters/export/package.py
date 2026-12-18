@@ -102,6 +102,7 @@ def export_project(
             expected_sar=selected.output.sample_aspect_ratio,
             timeline_has_audio=bool(selected.timeline.audio_tracks),
             budget_seconds=settings.budget.per_shot_wall_clock_seconds,
+            sensitive_names=tuple(settings.credentials.values()),
         )
         _remove_stage_directory(root, f"{stage}/.media-tmp")
         copied.append(_file_evidence(staged_root, _DELIVERY))

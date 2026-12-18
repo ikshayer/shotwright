@@ -39,7 +39,11 @@ from orchestrator.service.runner import ResultNotFinished
 from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
 from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
-from orchestrator.store.json_store import RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    CommandDeadlineExceeded,
+    RecordNotFound,
+    VersionConflict,
+)
 
 
 class MissingAdapter(Exception):
@@ -115,7 +119,7 @@ _PROMOTED = ("expected", "actual", "current", "limit", "observed", "remediation"
 #: Exception types :func:`describe` maps. Transport-specific failures (a missing token,
 #: a malformed request body) are mapped by the surface that can raise them.
 MAPPED: tuple[type[BaseException], ...] = (
-    VersionConflict, RecordNotFound, ContainmentError, UploadRejected,
+    VersionConflict, RecordNotFound, CommandDeadlineExceeded, ContainmentError, UploadRejected,
     H3RequestError, H3SetupError, TtsRequestError, TtsSetupError, AudioPostRequestError,
     FreesoundRequestError,
     StableAudioRequestError, StableAudioSetupError, AudioReviewSetupError,
@@ -157,6 +161,15 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
     ``None`` means "this is not a request failure" and must not be turned into a tidy
     response: over HTTP it stays an unhandled error, which is a 500 and a bug to fix.
     """
+    if isinstance(exc, CommandDeadlineExceeded):
+        # A request budget can expire while cancellation validates a path-bound
+        # record or waits for the project store lock. Do not expose the exception's
+        # absolute project path in an HTTP error body.
+        return 503, error_body(
+            "request_timeout",
+            "the cancellation request exceeded its time budget while waiting for project state",
+            field="cancellation",
+        )
     if isinstance(exc, ReferenceRequestError):
         return 422, error_body("validation_error", str(exc), field="reference")
     if isinstance(exc, PropRequestError):

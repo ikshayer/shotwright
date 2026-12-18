@@ -12,6 +12,7 @@ import html
 import logging
 import math
 import ntpath
+import os
 import posixpath
 import re
 import signal
@@ -43,7 +44,12 @@ from orchestrator.adapters.freesound.models import (
 from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
+    Asset,
+    AudioPostProfile,
+    CameraProfile,
     Episode,
+    GenerationRun,
+    H3Candidate,
     Location,
     PostProfile,
     Project,
@@ -54,14 +60,26 @@ from orchestrator.domain.entities import (
     Timeline,
 )
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot
-from orchestrator.jobs.journal import TERMINAL_STATES, discover_job_ids, elapsed_seconds, read_job as read_job_record, read_job_records
+from orchestrator.jobs.journal import (
+    TERMINAL_STATES,
+    canonical_job_id,
+    discover_job_ids,
+    elapsed_seconds,
+    read_job as read_job_record,
+    read_job_records,
+)
 from orchestrator.jobs.lease import GpuLease, LazyNvmlProbe, PynvmlProbe
 from orchestrator.jobs.process_lifetime import (
     ensure_process_job_object,
     job_session_lifetime_status,
 )
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
-from orchestrator.platform.containment import ProjectRoot, ValidatedUpload, validate_upload
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    ValidatedUpload,
+    validate_upload,
+)
 from orchestrator.platform.doctor import run_doctor
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
@@ -85,6 +103,7 @@ from orchestrator.service.perfedit import (
 from orchestrator.service.compose import compose_render_request
 from orchestrator.service.credits import collect_cut_credits_and_blockers
 from orchestrator.service.timeline import (
+    _delivered_output,
     _audio_asset_bindings,
     _include_audio_credits,
     compose_timeline,
@@ -174,7 +193,11 @@ from orchestrator.service.tts import (
     effective_indextts2_settings,
     inspect_tts,
 )
-from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    ProjectStore,
+    RecordNotFound,
+    VersionConflict,
+)
 
 from .errors import (
     MAPPED,
@@ -202,6 +225,17 @@ from .routes import (
 _LOGGER = logging.getLogger(__name__)
 _WAIT_SLOT_LIMIT = 8
 _WAIT_SLOTS = threading.BoundedSemaphore(_WAIT_SLOT_LIMIT)
+_CANCEL_WAIT_TIMEOUT_SECONDS = 5.0
+_CANONICAL_JOB_ID = object()
+_PATH_SEGMENT_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{number}" for number in range(10)}
+    | {f"LPT{number}" for number in range(10)}
+    | {f"COM{digit}" for digit in "¹²³"}
+    | {f"LPT{digit}" for digit in "¹²³"}
+)
+_PATH_SEGMENT_INVALID_CHARS = frozenset('<>:"/\\|?*') | {chr(code) for code in range(32)}
+_PATH_SEGMENT_SHORT_NAME = re.compile(r"~\d")
 _SPACED_ABSOLUTE_PATH_TEXT = re.compile(
     r"(?P<plain_path>(?<![\w.])(?:[A-Za-z]:[\\/]"
     r"|\\\\[^\\/\r\n]+?[\\/][^\\/\r\n]+?[\\/]"
@@ -283,10 +317,53 @@ async def _run_wait_operation(
 #: Verbs that require the loopback token. Kept in step with Operation.mutating by a
 #: startup check in create_app, because the middleware cannot consult the table.
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ASSET_BROWSER_COOKIE = "shotwright_asset_session"
+_ASSET_BROWSER_COOKIE_TTL_SECONDS = 300
 
 
-#: Read operations that are authenticated like writes; see _read_spawns_processes.
-TOKEN_GATED_READS = frozenset({"doctor"})
+#: Read operations that can launch probes, call providers, or invoke media tools.
+#: Their route paths are matched before FastAPI routing by _read_spawns_processes.
+TOKEN_GATED_READS = frozenset({
+    "doctor",
+    "setup_status",
+    "search_assets",
+    "list_asset_categories",
+    "asset_browser",
+    "asset_preview",
+    "search_freesound",
+    "inspect_take_pauses",
+    "inspect_output",
+    "contact_sheet",
+    "measure_output",
+    "measure_asset",
+})
+
+
+def _path_segment_problem(value: object) -> str | None:
+    """Return why an API path identifier is not one safe filesystem segment."""
+    if not isinstance(value, str):
+        return "must be a string path segment"
+    if value in {"", ".", ".."}:
+        return "must be one non-empty path segment other than '.' or '..'"
+    if any(character in _PATH_SEGMENT_INVALID_CHARS for character in value):
+        return "must not contain a separator, control character, or Windows-invalid path character"
+    if value != value.rstrip(" ."):
+        return "must not end in a dot or space"
+    if value.split(".", 1)[0].upper() in _PATH_SEGMENT_RESERVED_NAMES:
+        return "must not be a reserved Windows device name"
+    if _PATH_SEGMENT_SHORT_NAME.search(value):
+        return "must not use a Windows 8.3 short-name alias"
+    return None
+
+
+def _path_template_matches(template: str, path: str) -> bool:
+    """Match a simple FastAPI route template without treating encoded slashes as separators."""
+    template_parts = template.strip("/").split("/")
+    path_parts = path.strip("/").split("/")
+    return len(template_parts) == len(path_parts) and all(
+        expected.startswith("{") and expected.endswith("}") or expected == actual
+        for expected, actual in zip(template_parts, path_parts)
+    )
 
 
 def _read_spawns_processes(request: Request) -> bool:
@@ -296,16 +373,221 @@ def _read_spawns_processes(request: Request) -> bool:
     Origin. It cannot read the answer, but it would still make the server spawn
     Blender, ffmpeg and GPU probes, so these reads are authenticated like writes.
     """
-    if request.url.path in {f"/{name}" for name in TOKEN_GATED_READS}:
+    if request.url.path == "/tool-manifest":
+        # Even the plain discovery route can run probes when its readiness cache expires.
         return True
-    if request.url.path == "/tool-manifest" and (
-        request.headers.get(_FRESH_SETUP_STATUS_HEADER, "").lower() == "true"
-        or _REFRESH_SETUP_OPERATION_HEADER in request.headers
-        or request.query_params.get("fresh") == "true"
-        or "refresh_operation" in request.query_params
+    if request.url.path == "/health" and "detailed" in request.query_params:
+        return True
+    return any(
+        operation.method == "GET"
+        and operation.name in TOKEN_GATED_READS
+        and _path_template_matches(operation.path, request.url.path)
+        for operation in OPERATIONS
+    )
+
+
+def _asset_browser_cookie_value(token: str, project_id: str) -> str:
+    """Mint a short-lived cookie bound to this loopback token and one project path."""
+    expires_at = int(time.time()) + _ASSET_BROWSER_COOKIE_TTL_SECONDS
+    bound_project = project_id.casefold() if os.name == "nt" else project_id
+    payload = f"{expires_at}\n{bound_project}".encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    signature = hmac.new(token.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{signature}"
+
+
+def _valid_asset_browser_cookie(request: Request, token: str) -> bool:
+    """Accept the scoped browser cookie only for asset browser and preview GETs."""
+    parts = request.url.path.split("/")
+    if (
+        request.method != "GET"
+        or len(parts) != 5
+        or parts[1] != "projects"
+        or parts[3] != "assets"
+        or parts[4] not in {"browser", "preview"}
     ):
-        return True
-    return request.url.path == "/health" and "detailed" in request.query_params
+        return False
+    # ASGI scope.path is already percent-decoded; do not decode a literal percent
+    # sequence a second time before comparing the project-bound cookie.
+    project_id = parts[2]
+    supplied = request.cookies.get(_ASSET_BROWSER_COOKIE, "")
+    try:
+        encoded, signature = supplied.rsplit(".", 1)
+        payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+        expiry_text, bound_project = payload.split("\n", 1)
+        expiry = int(expiry_text)
+    except (ValueError, UnicodeError, binascii.Error):
+        return False
+    if re.fullmatch(r"[0-9a-f]{64}", signature) is None:
+        return False
+    expected_signature = hmac.new(
+        token.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected_signature):
+        return False
+    now = int(time.time())
+    if expiry < now or expiry > now + _ASSET_BROWSER_COOKIE_TTL_SECONDS + 5:
+        return False
+    requested_project = project_id.casefold() if os.name == "nt" else project_id
+    return hmac.compare_digest(bound_project.encode("utf-8"), requested_project.encode("utf-8"))
+
+
+def _validate_and_canonicalize_path_ids(
+    context: Any,
+    operation: Operation,
+    data: dict[str, Any],
+    deadline: float | None = None,
+) -> None:
+    """Reject aliases and canonicalize an existing project to its persisted identifier."""
+    path_ids = [
+        part[1:-1]
+        for part in operation.path.split("/")
+        if part.startswith("{") and part.endswith("}")
+    ]
+    # create_project has no path parameter, but its body field names the same root folder.
+    if operation.name == "create_project" and "project_id" in data:
+        path_ids.append("project_id")
+    for field in path_ids:
+        value = data.get(field)
+        problem = _path_segment_problem(value)
+        if problem is not None:
+            raise ContainmentError(str(value), f"{field} {problem}")
+        if context.root is None:
+            continue
+        if field == "project_id":
+            project_path = context.root.resolve(value)
+            if not project_path.is_dir():
+                continue
+            project_root = ProjectRoot(
+                project_path,
+                use_windows_share_delete_reads=context.settings.use_windows_share_delete_reads,
+            )
+            try:
+                # Read the project head without taking ProjectStore.command's lock. A
+                # cancel request's deadline begins before this validation, and project
+                # work can hold that lock across copies and media checks.
+                stored_project = ProjectStore(project_root)._read(Project, "project.json")
+            except RecordNotFound:
+                continue
+            stored_id = stored_project.project_id
+            stored_problem = _path_segment_problem(stored_id)
+            if stored_problem is not None:
+                raise ContainmentError(
+                    str(stored_id), f"stored project_id {stored_problem}",
+                )
+            same_project_id = (
+                stored_id.casefold() == value.casefold()
+                if os.name == "nt"
+                else stored_id == value
+            )
+            if not same_project_id:
+                raise ContainmentError(
+                    value,
+                    "does not match the project_id recorded in project.json; "
+                    "the project directory identity is inconsistent",
+                )
+            data[field] = stored_id
+            continue
+        if os.name == "nt":
+            _canonicalize_existing_path_id(
+                context, operation, data, field, value, deadline=deadline,
+            )
+
+
+def _canonicalize_existing_path_id(
+    context: Any,
+    operation: Operation,
+    data: dict[str, Any],
+    field: str,
+    value: str,
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Use the persisted spelling when a Windows path lookup found an existing id."""
+    project_id = data.get("project_id")
+    if not isinstance(project_id, str) or context.root is None:
+        return
+    project_path = context.root.resolve(project_id)
+    if not project_path.is_dir():
+        return
+    project_root = ProjectRoot(
+        project_path,
+        use_windows_share_delete_reads=context.settings.use_windows_share_delete_reads,
+    )
+    if field == "job_id":
+        data[field] = canonical_job_id(project_root, value)
+        if operation.name in {"cancel_job", "cancel_h3_candidate"}:
+            # Direct invoke callers skip HTTP path validation. Only reuse a lookup
+            # made here for this exact project/job pair, never a wire-supplied flag.
+            data["_canonical_job"] = (_CANONICAL_JOB_ID, project_id, data[field])
+        return
+
+    store = ProjectStore(project_root)
+    episode_id = data.get("episode_id")
+    entity_specs: dict[str, tuple[tuple[type[Any], str], ...]] = {
+        "episode_id": ((Episode, "episode_id"),),
+        "shot_id": ((Shot, "shot_id"),),
+        "asset_id": ((Asset, "asset_id"),),
+        "location_id": ((Location, "location_id"),),
+        "camera_id": ((CameraProfile, "camera_id"),),
+        "reference_id": ((Reference, "reference_id"),),
+        "script_id": ((Script, "script_id"),),
+        "candidate_id": ((H3Candidate, "candidate_id"),),
+        "run_id": ((GenerationRun, "run_id"),),
+        "turntable_run_id": ((GenerationRun, "run_id"),),
+    }
+
+    if field == "profile_name":
+        if operation.name == "create_post_profile":
+            entity_specs[field] = ((PostProfile, "name"),)
+        elif operation.name == "create_audio_post_profile":
+            entity_specs[field] = ((AudioPostProfile, "name"),)
+
+    def canonicalize_from_store() -> None:
+        for entity_type, id_field in entity_specs.get(field, ()):
+            try:
+                record = store.load(
+                    entity_type,
+                    value,
+                    episode_id=episode_id if entity_type in {Shot, Script} else None,
+                )
+            except RecordNotFound:
+                continue
+            persisted = getattr(record, id_field, None)
+            if isinstance(persisted, str) and persisted.casefold() == value.casefold():
+                data[field] = persisted
+                return
+
+        if field == "output_id" and isinstance(episode_id, str):
+            persisted = store.find_output_id_spelling(episode_id, value)
+            if persisted is not None:
+                data[field] = persisted
+        elif field == "audio_review_id":
+            directory = store._root.resolve("audio_reviews")
+            if directory.is_dir():
+                for path in directory.glob("*.json"):
+                    persisted = path.stem
+                    if persisted.casefold() != value.casefold():
+                        continue
+                    try:
+                        review = read_audio_review(store, persisted)
+                    except JobError:
+                        # Canonicalization is only a path lookup. Let the operation
+                        # itself read a corrupt record so its transport handler can
+                        # report the artifact error with the established 422 response.
+                        continue
+                    stored_id = review.get("audio_review_id") if isinstance(review, dict) else None
+                    if isinstance(stored_id, str) and stored_id.casefold() == value.casefold():
+                        data[field] = stored_id
+                    return
+
+    if deadline is None:
+        canonicalize_from_store()
+    else:
+        # Cancellation path IDs are read before dispatch. Carry the HTTP request's
+        # budget into every ProjectStore lock taken during this validation pass.
+        with store.command(deadline=deadline):
+            canonicalize_from_store()
 _REFERENCE_OPERATIONS = frozenset({
     "create_reference", "upload_reference", "list_references", "get_reference",
     "revise_reference", "remove_reference", "sample_references", "get_style_bible",
@@ -526,10 +808,11 @@ class OperationContext:
         """Reconcile an existing project once per process before its first mutation.
 
         Reconciliation fails dead jobs, moves Shots and deletes orphan runtimes, so it
-        runs only ahead of mutating operations, which the HTTP surface authenticates;
-        reads stay side-effect free because they need no token. It can wait on job locks,
-        so the HTTP surface calls it from a worker thread before the operation itself
-        runs; afterwards it is a cheap no-op.
+        runs ahead of ordinary mutating operations which the HTTP surface authenticates;
+        reads stay side-effect free because they need no token. Cancellation routes skip
+        whole-project reconciliation and use JobRunner.cancel's bounded per-job checks.
+        Reconciliation can wait on job locks, so the HTTP surface calls it from a worker
+        thread before other mutations; afterwards it is a cheap no-op.
         """
         project_id = data.get("project_id")
         ensure_reconciled = getattr(self.job_runner, "ensure_project_reconciled", None)
@@ -539,7 +822,12 @@ class OperationContext:
                 or (declared.creator_only
                     and self.actor == "agent"
                     and not self.settings.approvals.agent_may_approve)
-                or operation in {"create_project", "reconcile_jobs"}
+                # JobRunner.cancel has its own owner checks and bounded untracked-self
+                # recovery. Whole-project reconciliation can wait on unrelated job
+                # locks, so cancellation routes leave it to the explicit reconcile API.
+                or operation in {
+                    "create_project", "reconcile_jobs", "cancel_job", "cancel_h3_candidate",
+                }
                 or not isinstance(project_id, str)
                 or project_id in self._reconciled_projects
                 or not callable(ensure_reconciled)
@@ -981,10 +1269,20 @@ class OperationContext:
                 raise RuntimeError("default JobRunner was not configured")
             store = self._store(data["project_id"])
             previous = read_job_record(store._root, data["job_id"])
-            job = self.job_runner.cancel(data["project_id"], data["job_id"])
+            cancel_deadline = data.get("_cancel_deadline")
+            if not isinstance(cancel_deadline, (int, float)) or isinstance(cancel_deadline, bool):
+                cancel_deadline = time.monotonic() + _CANCEL_WAIT_TIMEOUT_SECONDS
+            job = self.job_runner.cancel(
+                data["project_id"], data["job_id"],
+                wait_timeout=_CANCEL_WAIT_TIMEOUT_SECONDS,
+                deadline=float(cancel_deadline),
+                job_id_is_canonical=data.get("_canonical_job") == (
+                    _CANONICAL_JOB_ID, data["project_id"], data["job_id"],
+                ),
+            )
             requested = (
-                previous is not None
-                and previous.get("state") not in TERMINAL_STATES
+                (previous is not None and previous.get("state") not in TERMINAL_STATES)
+                or (previous is None and job.state not in TERMINAL_STATES)
             )
             return {
                 "job_id": job.job_id,
@@ -1227,7 +1525,14 @@ class OperationContext:
             store = self._store(data["project_id"])
             body = H3CancelBody.model_validate({key: value for key, value in data.items()
                                                 if key in H3CancelBody.model_fields})
-            with store.command():
+            cancel_deadline = data.get("_cancel_deadline")
+            if not isinstance(cancel_deadline, (int, float)) or isinstance(cancel_deadline, bool):
+                cancel_deadline = time.monotonic() + _CANCEL_WAIT_TIMEOUT_SECONDS
+            cancel_deadline = float(cancel_deadline)
+            # Keep the version check and cancellation decision in one command.
+            # The runner can release it before waiting for journal or recovery locks.
+            with contextlib.ExitStack() as command:
+                command.enter_context(store.command(deadline=cancel_deadline))
                 shot, token = store.load_with_version(Shot, data["shot_id"], episode_id=data["episode_id"])
                 if token != body.expected_version:
                     raise VersionConflict(f"episodes/{data['episode_id']}/shots/{data['shot_id']}",
@@ -1238,7 +1543,15 @@ class OperationContext:
                         or record.get("shot_id") != data["shot_id"]
                         or record.get("episode_id") != data["episode_id"]):
                     raise H3RequestError("job is not bound to this H3 candidate, Shot, and Episode")
-                job = self.job_runner.cancel(data["project_id"], data["job_id"])
+                job = self.job_runner.cancel(
+                    data["project_id"], data["job_id"],
+                    wait_timeout=_CANCEL_WAIT_TIMEOUT_SECONDS,
+                    deadline=cancel_deadline,
+                    job_id_is_canonical=data.get("_canonical_job") == (
+                        _CANONICAL_JOB_ID, data["project_id"], data["job_id"],
+                    ),
+                    release_command=command.close,
+                )
             return {"job_id": job.job_id, "state": job.state, "cancellation_requested": True}
         if operation == "generate_h3_candidate":
             if self.job_runner is None:
@@ -1336,7 +1649,13 @@ class OperationContext:
                     entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
                 )
             ]
-            credits, cut_blockers = collect_cut_credits_and_blockers(store, selected)
+            selected_outputs = {
+                shot.shot_id: _delivered_output(store, shot)
+                for shot in selected
+            }
+            credits, cut_blockers = collect_cut_credits_and_blockers(
+                store, selected, delivered_outputs=selected_outputs,
+            )
             if cut_blockers:
                 raise JobError(
                     JobErrorKind.INVALID_MANIFEST,
@@ -2155,6 +2474,7 @@ def _asset_browser_html(data: dict[str, Any]) -> str:
     search = data.get("search")
     rows: list[str] = []
     project_id = quote(str(data.get("project_id", "")), safe="")
+    browser_action = html.escape(f"/projects/{project_id}/assets/browser", quote=True)
     if isinstance(search, dict):
         credit_url = search.get("credit_url", "")
         if _safe_asset_href(credit_url):
@@ -2204,7 +2524,7 @@ def _asset_browser_html(data: dict[str, Any]) -> str:
             options.append(f'<label><input type="checkbox" name="categories" value="{html.escape(slug, quote=True)}"{checked}>{label}{count_text}</label>')
         category_controls = '<fieldset><legend>Categories</legend>' + "".join(options) + "</fieldset>"
     return ('<!doctype html><html><head><meta charset=\"utf-8\"><title>Asset browser</title></head><body>'
-            f'<form method="get"><label>Provider <select name="provider">{provs}</select></label><label>Search <input name="q" value="{html.escape(str(data.get("q", "")), quote=True)}"></label><label>Type <select name="asset_type">{types}</select></label>{category_controls}<button type="submit">Search</button></form><ul>{"".join(rows)}</ul></body></html>')
+            f'<form method="get" action="{browser_action}"><label>Provider <select name="provider">{provs}</select></label><label>Search <input name="q" value="{html.escape(str(data.get("q", "")), quote=True)}"></label><label>Type <select name="asset_type">{types}</select></label>{category_controls}<button type="submit">Search</button></form><ul>{"".join(rows)}</ul></body></html>')
 
 
 def _safe_asset_href(value: Any) -> bool:
@@ -2328,6 +2648,17 @@ def create_app(
 
     @app.middleware("http")
     async def enforce_loopback_policy(request: Request, call_next: Any) -> Any:
+        if (
+            request.method == "POST"
+            and any(
+                operation.name in {"cancel_job", "cancel_h3_candidate"}
+                and _path_template_matches(operation.path, request.url.path)
+                for operation in OPERATIONS
+            )
+        ):
+            # The budget covers path/project validation and the subsequent cancellation
+            # wait, including time spent behind a held project store lock.
+            request.state.cancel_deadline = time.monotonic() + _CANCEL_WAIT_TIMEOUT_SECONDS
         # Amendment 2 (DNS rebinding). A cross-site simple GET carries no Origin and
         # reads need no token, so an Origin-only check leaves every read exposed: a
         # page whose DNS re-points to 127.0.0.1 is same-origin to the browser, so CORS
@@ -2372,9 +2703,16 @@ def create_app(
             supplied = request.headers.get("X-Loopback-Token", "")
             # Compared as bytes: compare_digest rejects a str containing non-ASCII,
             # which a client controls, and that would be a 500 instead of a 401.
-            if not hmac.compare_digest(supplied.encode("utf-8"),
-                                       str(app.state.loopback_token).encode("utf-8")):
+            header_valid = hmac.compare_digest(
+                supplied.encode("utf-8"), str(app.state.loopback_token).encode("utf-8"),
+            )
+            cookie_valid = (
+                _valid_asset_browser_cookie(request, str(app.state.loopback_token))
+                if not header_valid else False
+            )
+            if not header_valid and not cookie_valid:
                 return _error(401, "unauthorized", "a valid loopback token is required")
+            request.state.loopback_token_authenticated = header_valid
         activity.begin_request()
         try:
             return await call_next(request)
@@ -2510,50 +2848,63 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
         # Path values are always present; optional form fields are dropped when unset so
         # the operation can tell "not supplied" from a real value.
         data.update({key: value for key, value in values.items() if value is not None})
+        if operation.name in {"cancel_job", "cancel_h3_candidate"}:
+            data["_cancel_deadline"] = getattr(
+                request.state,
+                "cancel_deadline",
+                time.monotonic() + _CANCEL_WAIT_TIMEOUT_SECONDS,
+            )
         if files:
             data["uploads"] = [await _describe_upload(item) for item in files]
-        # First-use reconciliation (mutating operations only) can wait on job locks and
-        # delete orphan runtimes; keep it off the event loop. Later calls return at once.
+        # Reject traversal and path aliases before project reconciliation, locking or
+        # dispatch. Existing project ids are replaced with the identifier in project.json
+        # so all HTTP state and lock keys use one canonical spelling.
+        await run_in_threadpool(
+            _validate_and_canonicalize_path_ids,
+            context,
+            operation,
+            data,
+            data.get("_cancel_deadline") if operation.name in {
+                "cancel_job", "cancel_h3_candidate",
+            } else None,
+        )
+        # First-use reconciliation for ordinary mutations can wait on job locks and
+        # delete orphan runtimes; keep it off the event loop. Cancellation skips it so
+        # the request deadline covers only the targeted job's bounded cancel path.
         await run_in_threadpool(context.ensure_project_reconciled, operation.name, data)
         if operation.name == "wait_for_job":
             return await _run_wait_operation(operation.invoke, context, data)
-        if operation.name in {"export", "doctor", "setup_status", "sample_references", "upload_reference",
-                              "register_external_master",
-                              "generate_episode_sound", "search_freesound",
-                              "acquire_freesound_sound",
-                              "reconcile_jobs"} or operation.returns_images or (
-                                  operation.name == "health" and data.get("detailed")
-                              ):
-            # Media and environment probes must leave the API event loop responsive.
-            return await run_in_threadpool(operation.invoke, context, data)
-        if operation.name in _PROP_OPERATIONS:
-            # Prop submissions verify artifacts and register_prop copies and revalidates a
-            # GLB under the store lock; neither may block polling or cancellation.
-            result = await run_in_threadpool(operation.invoke, context, data)
-            if operation.name in ASYNC_ADAPTER_OPERATIONS:
-                return JSONResponse(status_code=202, content=result)
-            return result
-        if operation.name in {"inspect_output", "contact_sheet", "measure_output", "measure_asset"}:
-            # Frame decoding runs off the event loop.
-            result = await run_in_threadpool(operation.invoke, context, data)
-            if operation.name in {"inspect_output", "contact_sheet"}:
-                if not isinstance(result, bytes):
-                    raise RuntimeError(f"{operation.name} service returned non-binary image data")
-                return Response(
-                    content=result,
-                    media_type="image/png",
-                    headers={"X-Content-Type-Options": "nosniff"},
-                )
-            return result
         try:
-            result = operation.invoke(context, data)
+            # OperationContext.dispatch is synchronous. Keep every operation off the
+            # event loop by default, including newly added operations, and opt into
+            # custom bounded execution only for the long-poll wait operation above.
+            result = await run_in_threadpool(operation.invoke, context, data)
         except JobError as exc:
             if (operation.name == "get_audio_review"
                     and exc.kind is JobErrorKind.CORRUPT_ARTIFACT):
                 return _error(422, JobErrorKind.CORRUPT_ARTIFACT.value, exc.message)
             raise
+        if operation.name in {"inspect_output", "contact_sheet"}:
+            if not isinstance(result, bytes):
+                raise RuntimeError(f"{operation.name} service returned non-binary image data")
+            return Response(
+                content=result,
+                media_type="image/png",
+                headers={"X-Content-Type-Options": "nosniff"},
+            )
         if operation.name == "asset_browser":
-            return HTMLResponse(content=_asset_browser_html(result), media_type="text/html")
+            response = HTMLResponse(content=_asset_browser_html(result), media_type="text/html")
+            if getattr(request.state, "loopback_token_authenticated", False):
+                project_id = str(data.get("project_id", ""))
+                response.set_cookie(
+                    _ASSET_BROWSER_COOKIE,
+                    _asset_browser_cookie_value(str(app.state.loopback_token), project_id),
+                    max_age=_ASSET_BROWSER_COOKIE_TTL_SECONDS,
+                    path=f"/projects/{quote(project_id, safe='')}/assets",
+                    httponly=True,
+                    samesite="strict",
+                )
+            return response
         if operation.name == "asset_preview":
             try:
                 image_bytes = base64.b64decode(result["data_base64"], validate=True)

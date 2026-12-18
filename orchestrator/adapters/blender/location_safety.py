@@ -114,6 +114,32 @@ def _inside_temporary_location_staging(root: str, candidate: str) -> bool:
     return _inside(staging_root, candidate)
 
 
+def _is_unc_path(raw_path: str, *, expanded: bool = False) -> bool:
+    """Recognize Windows UNC/device paths without treating raw Blender ``//`` as UNC.
+
+    Blender uses a leading ``//`` for paths relative to the current blend file.
+    Preserve that exact raw spelling for ``bpy.path.abspath``. Every other pair of
+    leading slash or backslash characters is a UNC/device prefix, including the
+    mixed forms Windows accepts. After abspath has expanded Blender-relative syntax,
+    either slash spelling at the root is UNC.
+    """
+    normalized = raw_path.replace("/", "\\")
+    lowered = normalized.casefold()
+    if normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        return True
+    if (
+        not expanded
+        and raw_path.startswith("//")
+        and (len(raw_path) == 2 or raw_path[2] not in "/\\")
+    ):
+        return False
+    if normalized.startswith("\\\\"):
+        return True
+    # NT object-manager/device names can use a single leading slash. Treat them as
+    # external even when their spelling does not contain the usual two separators.
+    return lowered.startswith(("\\??\\", "\\device\\", "\\global??\\"))
+
+
 def _resolved_file_rejection(
     bpy: Any,
     allowed_root: str,
@@ -125,15 +151,37 @@ def _resolved_file_rejection(
     require_directory: bool = False,
 ) -> dict[str, Any] | None:
     raw = str(raw_path or "")
-    if not raw or raw.startswith("<") or raw.casefold() in {"bfont", "builtin"}:
+    if not raw:
         return None
-    try:
-        path = bpy.path.abspath(raw, library=library)
-        exists = os.path.isdir(path) if require_directory else os.path.isfile(path)
-        contained = _inside(allowed_root, path)
-        transient = _inside_temporary_location_staging(allowed_root, path)
-    except (OSError, RuntimeError, TypeError, ValueError):
+    # Blender exposes one real pseudo-path for its built-in font. Do not let an
+    # arbitrary datablock use the same spelling to bypass containment.
+    if (
+        raw.casefold() == "<builtin>"
+        and kind == "external_path"
+        and owner.casefold().startswith("font:")
+    ):
+        return None
+    if _is_unc_path(raw):
         path, exists, contained, transient = raw, False, False, False
+    else:
+        try:
+            path = bpy.path.abspath(raw, library=library)
+            # Test the expanded spelling before any filesystem query. UNC existence
+            # checks themselves can contact a remote SMB server.
+            if _is_unc_path(str(path), expanded=True):
+                exists, contained, transient = False, False, False
+            else:
+                exists = os.path.isdir(path) if require_directory else os.path.isfile(path)
+                contained = _inside(allowed_root, path)
+                transient = _inside_temporary_location_staging(allowed_root, path)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            path, exists, contained, transient = raw, False, False, False
+    try:
+        unc = _is_unc_path(str(path), expanded=True)
+    except (TypeError, ValueError):
+        unc = False
+    if unc:
+        contained = False
     if not contained or not exists or transient:
         return {
             "kind": kind,
@@ -143,6 +191,7 @@ def _resolved_file_rejection(
             "inside_allowed_root": contained,
             "inside_transient_location_staging": transient,
             "exists": exists,
+            "unc": unc,
         }
     return None
 
@@ -158,12 +207,22 @@ def _resolved_directory_rejection(
     raw = str(raw_path or "")
     if not raw:
         return None
-    try:
-        path = bpy.path.abspath(raw)
-        contained = _inside(allowed_root, path)
-        transient = _inside_temporary_location_staging(allowed_root, path)
-    except (OSError, RuntimeError, TypeError, ValueError):
+    if _is_unc_path(raw):
         path, contained, transient = raw, False, False
+    else:
+        try:
+            path = bpy.path.abspath(raw)
+            if _is_unc_path(str(path), expanded=True):
+                # realpath/containment can access a remote share; reject before probing it.
+                contained, transient = False, False
+            else:
+                contained = _inside(allowed_root, path)
+                transient = _inside_temporary_location_staging(allowed_root, path)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            path, contained, transient = raw, False, False
+    unc = _is_unc_path(str(path), expanded=True)
+    if unc:
+        contained = False
     if not contained or transient:
         return {
             "kind": kind,
@@ -172,6 +231,7 @@ def _resolved_directory_rejection(
             "resolved_path": path,
             "inside_allowed_root": contained,
             "inside_transient_location_staging": transient,
+            "unc": unc,
         }
     return None
 
@@ -198,6 +258,21 @@ def _collect_external_file_rejections(bpy: Any, allowed_root: str) -> list[dict[
                 owner=f"{kind}:{getattr(block, 'name', '<unnamed>')}",
                 raw_path=str(getattr(block, "filepath", "") or ""),
                 library=getattr(block, "library", None),
+            )
+            if row is not None:
+                rejected.append(row)
+    for cache_file in getattr(bpy.data, "cache_files", ()):
+        for layer in getattr(cache_file, "layers", ()):
+            row = _resolved_file_rejection(
+                bpy,
+                allowed_root,
+                kind="cache_layer_path",
+                owner=(
+                    f"cache:{getattr(cache_file, 'name', '<unnamed>')}/"
+                    f"{getattr(layer, 'name', '<unnamed>')}"
+                ),
+                raw_path=str(getattr(layer, "filepath", "") or ""),
+                library=getattr(cache_file, "library", None),
             )
             if row is not None:
                 rejected.append(row)
@@ -252,7 +327,8 @@ def _modifier_cache_rejections(bpy: Any, allowed_root: str) -> list[dict[str, An
     rejected: list[dict[str, Any]] = []
     for obj in getattr(bpy.data, "objects", ()):
         for modifier in getattr(obj, "modifiers", ()):
-            if getattr(modifier, "type", "") == "MESH_CACHE":
+            modifier_type = str(getattr(modifier, "type", "") or "")
+            if modifier_type == "MESH_CACHE":
                 raw = str(getattr(modifier, "filepath", "") or "")
                 row = _resolved_file_rejection(
                     bpy,
@@ -263,6 +339,47 @@ def _modifier_cache_rejections(bpy: Any, allowed_root: str) -> list[dict[str, An
                 )
                 if row is not None:
                     rejected.append(row)
+
+            if modifier_type == "NODES":
+                bake_directories = [
+                    ("bake_directory", str(getattr(modifier, "bake_directory", "") or "")),
+                ]
+                bake_directories.extend(
+                    (
+                        f"bakes[{index}].directory",
+                        str(getattr(bake, "directory", "") or ""),
+                    )
+                    for index, bake in enumerate(getattr(modifier, "bakes", ()))
+                )
+                for field, raw in bake_directories:
+                    if not raw:
+                        continue
+                    row = _resolved_directory_rejection(
+                        bpy,
+                        allowed_root,
+                        kind="geometry_nodes_bake_directory",
+                        owner=f"{obj.name}/{modifier.name}/{field}",
+                        raw_path=raw,
+                    )
+                    if row is not None:
+                        rejected.append(row)
+
+            if modifier_type == "OCEAN":
+                seen_paths: set[str] = set()
+                for field in ("filepath", "cache_path", "cache_directory"):
+                    raw = str(getattr(modifier, field, "") or "")
+                    if not raw or raw in seen_paths:
+                        continue
+                    seen_paths.add(raw)
+                    row = _resolved_directory_rejection(
+                        bpy,
+                        allowed_root,
+                        kind="ocean_cache_path",
+                        owner=f"{obj.name}/{modifier.name}/{field}",
+                        raw_path=raw,
+                    )
+                    if row is not None:
+                        rejected.append(row)
 
             domain = getattr(modifier, "domain_settings", None)
             if domain is None:
@@ -313,6 +430,18 @@ def collect_safety_rejections(bpy: Any, allowed_root: str) -> list[dict[str, Any
     for tree in trees:
         for node in getattr(tree, "nodes", ()):
             node_type = str(getattr(node, "bl_idname", type(node).__name__))
+            if node_type == "ShaderNodeTexIES" and str(
+                getattr(node, "mode", "") or ""
+            ).upper() == "EXTERNAL":
+                row = _resolved_file_rejection(
+                    bpy,
+                    allowed_root,
+                    kind="ies_file_path",
+                    owner=f"{tree.name}/{node.name}",
+                    raw_path=str(getattr(node, "filepath", "") or ""),
+                )
+                if row is not None:
+                    rejected.append(row)
             if (
                 node_type in _WRITER_TYPES
                 or "OutputFile" in node_type

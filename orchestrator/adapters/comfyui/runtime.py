@@ -10,7 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -21,6 +21,7 @@ from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.jobs.lease import ComfyWorkerControl
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 COMFYUI_VERSION = "0.44.0"
 
@@ -148,6 +149,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                  popen: Callable[..., subprocess.Popen[bytes]], runtime_dir: Path, server_log: Path,
                  cwd: Path | None = None, port: int | None = None,
                  profile: ComfyUIProfile | None = None,
+                 sensitive_names: Iterable[str] = (),
                  clock: Callable[[], float] = time.monotonic,
                  runtime_process_state: Callable[[str, int | None], None] | None = None) -> None:
         if profile is None:
@@ -170,6 +172,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
         super().__init__([str(profile.python_exe)], port=port, cwd=cwd)
         self.command_factory, self.transport, self._popen, self.clock = command_factory, transport, popen, clock
         self.profile = profile
+        self.sensitive_names = tuple(sensitive_names)
         self.runtime_dir, self.port, self.server_log = runtime_dir, port, server_log
         self.runtime_process_state = runtime_process_state
         self._child: subprocess.Popen[bytes] | None = None
@@ -256,7 +259,10 @@ class OwnedComfyWorker(ComfyWorkerControl):
                     self._log_stream = self.server_log.open("ab", buffering=0)
                     self._child = self._popen(command, cwd=str(self._cwd), stdin=subprocess.DEVNULL,
                                               stdout=self._log_stream, stderr=subprocess.STDOUT, shell=False,
-                                              env=_offline_env(self.runtime_dir, self.profile.extra_env))
+                                              env=_offline_env(
+                                                  self.runtime_dir, self.profile.extra_env,
+                                                  sensitive_names=self.sensitive_names,
+                                              ))
                     self._known_descendants = []
                 except OSError as exc:
                     if self._log_stream is not None:
@@ -582,7 +588,12 @@ def _endpoint_matches(argv: object, runtime_dir: Path, port: int, gpu_device: st
             and actual_port == str(port) and actual_gpu == str(gpu_device))
 
 
-def _offline_env(runtime_dir: Path, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def _offline_env(
+    runtime_dir: Path,
+    extra_env: Mapping[str, str] | None = None,
+    *,
+    sensitive_names: Iterable[str] = (),
+) -> dict[str, str]:
     env = os.environ.copy()
     cache = runtime_dir / "cache"
     env.update({"PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
@@ -592,4 +603,4 @@ def _offline_env(runtime_dir: Path, extra_env: Mapping[str, str] | None = None) 
                 "TRITON_CACHE_DIR": str(cache / "triton"), "CUDA_CACHE_PATH": str(cache / "cuda")})
     if extra_env:
         env.update(extra_env)
-    return env
+    return scrub_worker_environment(env, sensitive_names=sensitive_names)

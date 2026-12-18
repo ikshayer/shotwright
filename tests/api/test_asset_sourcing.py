@@ -23,6 +23,11 @@ from .conftest import TOKEN, TOKEN_HEADER, operations
 from .test_parity import _cli
 
 
+def _authed_get(client, *args, **kwargs):
+    """Provider reads call out to providers, so they need the loopback token (A3)."""
+    return client.get(*args, headers={TOKEN_HEADER: TOKEN}, **kwargs)
+
+
 class FakeHTTP:
     """Small deterministic Poly Haven fixture; no sockets or external tools."""
 
@@ -93,7 +98,7 @@ def test_asset_search_uses_query_fields_and_returns_typed_results(app: FastAPI, 
     _seed_project(app.state.settings.project_root)
     fake_type = _fake_http(monkeypatch)
     op = _op(app, "search_assets")
-    response = client.get(
+    response = _authed_get(client,
         op.path.replace("{project_id}", "p1"),
         params={"provider": "polyhaven", "q": "chair", "asset_type": "texture", "limit": 5, "page": 1},
     )
@@ -109,7 +114,7 @@ def test_asset_browser_escapes_remote_html_and_shows_provider_credit(app: FastAP
     _seed_project(app.state.settings.project_root)
     _fake_http(monkeypatch)
     browser = _op(app, "asset_browser")
-    response = client.get(
+    response = _authed_get(client,
         browser.path.replace("{project_id}", "p1"),
         params={"provider": "polyhaven", "q": "chair", "asset_type": "texture", "limit": 5, "page": 1},
     )
@@ -131,7 +136,7 @@ def test_browser_empty_sketchfab_view_still_shows_saved_credit_and_polyhaven_for
     ), expected_version=0)
     fake_type = _fake_http(monkeypatch)
     browser = _op(app, "asset_browser")
-    response = client.get(
+    response = _authed_get(client,
         browser.path.replace("{project_id}", "p1"),
         params={"provider": "sketchfab", "asset_type": "model", "limit": 5, "page": 1},
     )

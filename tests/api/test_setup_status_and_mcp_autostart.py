@@ -395,8 +395,8 @@ def test_setup_status_http_cli_mcp_and_read_only(
 
     before_entries = sorted(p.name for p in project_root.iterdir())
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        # Read-only GET works without token
-        resp = client.get("/setup-status")
+        # Setup status can run probes, so it needs the token (A3)
+        resp = client.get("/setup-status", headers={TOKEN_HEADER: TOKEN})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         by_stage = {row["stage"]: row for row in body["stages"]}
@@ -409,7 +409,7 @@ def test_setup_status_http_cli_mcp_and_read_only(
         assert by_stage["ffmpeg"]["reason"]
 
         # Present in /tool-manifest and MCP tools/list
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
         assert any(t["name"] == "setup_status" for t in manifest["tools"])
 
         class LocalTransport:

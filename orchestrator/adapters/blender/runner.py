@@ -22,6 +22,7 @@ from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
 from .scene import LocationStructureBinding, RenderRequest, build_scene_plan
@@ -367,7 +368,9 @@ class BlenderAdapter:
                 self.settings.binaries.blender_exe,
                 self.root.resolve(worker_rel), self.root.resolve(plan_rel),
             )
-            environment = os.environ.copy()
+            environment = scrub_worker_environment(
+                sensitive_names=self.settings.credentials.values(),
+            )
             # This unsandboxed worker inherits TEMP/TMP before Blender starts. Keep
             # transient files under the contained scene run; AppContainer builds use
             # Blender's per-profile temp plus the preferences API instead.
@@ -686,7 +689,9 @@ class BlenderAdapter:
                 temp_abs = _forward(self.root.resolve(temp_rel))
                 config_abs = _forward(self.root.resolve(config_rel))
                 cache_abs = _forward(self.root.resolve(cache_rel))
-                env = os.environ.copy()
+                env = scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                )
                 env.update({
                     "TEMP": temp_abs, "TMP": temp_abs, "TMPDIR": temp_abs,
                     "XDG_CACHE_HOME": cache_abs,
@@ -1118,7 +1123,9 @@ class BlenderAdapter:
                     exe, self.root.resolve(script_rel), self.root.resolve(plan_path_rel),
                     vulkan_device=vulkan_device,
                 )
-                env = os.environ.copy()
+                env = scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                )
                 temp_abs = _forward(self.root.resolve(temp_rel))
                 config_abs = _forward(self.root.resolve(config_rel))
                 cache_abs = _forward(self.root.resolve(cache_rel))
@@ -1620,7 +1627,14 @@ class BlenderAdapter:
             )
             if not os.path.isfile(probe):
                 raise ValueError("ffprobe beside configured FFmpeg is unavailable")
-            result = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", str(path)], capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run(
+                [probe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height", "-of", "json", str(path)],
+                capture_output=True, text=True, timeout=30, check=False,
+                env=scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                ),
+            )
             if result.returncode != 0:
                 raise ValueError("ffprobe rejected the HDR/EXR image")
             stream = json.loads(result.stdout)["streams"][0]
@@ -1716,6 +1730,9 @@ class BlenderAdapter:
                             stderr=subprocess.STDOUT,
                             shell=False,
                             cwd=self.root.path,
+                            env=scrub_worker_environment(
+                                sensitive_names=self.settings.credentials.values(),
+                            ),
                         )
                     except OSError as exc:
                         kind = JobErrorKind.DISK_EXHAUSTED if exc.errno == errno.ENOSPC else JobErrorKind.WORKER_UNREACHABLE

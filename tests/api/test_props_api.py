@@ -186,7 +186,7 @@ def test_mcp_reads_the_flagged_prop_image_envelope_and_strips_base64_from_text(p
     server = mcp.McpServer(AppTransport(client))
     listed = server.handle(_rpc("tools/list"))
     assert listed is not None
-    manifest_tool = client.get("/tool-manifest").json()
+    manifest_tool = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
     raw_tool = next(item for item in manifest_tool["tools"] if item["name"] == "get_prop_reference")
     assert raw_tool["returns_images"] is True
 

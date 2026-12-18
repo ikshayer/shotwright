@@ -13,7 +13,7 @@ from orchestrator.api import mcp
 from orchestrator.api.app import create_app
 from orchestrator.api.routes import ASYNC_ADAPTER_OPERATIONS, OPERATIONS
 from orchestrator.domain.entities import Shot
-from tests.api.conftest import TOKEN_HEADER
+from tests.api.conftest import TOKEN, TOKEN_HEADER
 from orchestrator.platform.settings import Settings
 
 TOKEN = "location-build-spec-token"
@@ -90,7 +90,7 @@ def test_tool_is_hidden_unless_both_stages_are_ready(tmp_path: Path, unready: st
     settings = Settings(project_root=tmp_path)
     app = create_app(settings, TOKEN, setup_status_provider=_status_provider({unready: "missing"}))
     with TestClient(app, base_url=BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
     names = {tool["name"] for tool in manifest["tools"]}
     assert "build_location" not in names
     assert manifest["hidden_tools"]["build_location"]
@@ -99,7 +99,7 @@ def test_tool_is_hidden_unless_both_stages_are_ready(tmp_path: Path, unready: st
 def test_tool_is_listed_when_both_stages_are_ready(tmp_path: Path) -> None:
     app = create_app(Settings(project_root=tmp_path), TOKEN, setup_status_provider=_status_provider({}))
     with TestClient(app, base_url=BASE) as client:
-        manifest = client.get("/tool-manifest").json()
+        manifest = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
     assert "build_location" in {tool["name"] for tool in manifest["tools"]}
 
 
