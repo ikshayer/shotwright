@@ -124,6 +124,47 @@ class JobQueue:
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
         self._preflight_host(job, cpu_only=False)
 
+    def preflight_gpu_capacity(self, job: Job) -> None:
+        """Reject only GPU reservations that exceed the device's total VRAM.
+
+        Current free memory is intentionally checked by ``preflight`` only after
+        this job owns the GPU lease. Sampling it at submission time counts VRAM
+        held by Shotwright's own active work and would incorrectly reject jobs
+        that are supposed to wait in the queue.
+        """
+        try:
+            memory = self.nvml.device_memory()
+        except Exception as exc:  # noqa: BLE001 - live admission is repeated after lease acquisition.
+            self._append_warning(
+                job,
+                "Total device VRAM could not be checked at submission "
+                f"({type(exc).__name__}: {exc}); full resource admission will run after GPU lease acquisition.",
+            )
+            return
+        total_mb = memory.total_mb
+        if (
+            isinstance(total_mb, bool)
+            or not isinstance(total_mb, (int, float))
+            or not math.isfinite(total_mb)
+            or total_mb <= 0
+        ):
+            self._append_warning(
+                job,
+                "Total device VRAM probe returned an invalid capacity; full resource admission "
+                "will run after GPU lease acquisition.",
+            )
+            return
+        required_mb = job.required_vram_gb * 1024
+        if required_mb > total_mb:
+            raise JobError(
+                JobErrorKind.OUT_OF_MEMORY,
+                f"GPU request is impossible: {job.required_vram_gb:.2f} GB VRAM required, "
+                f"but the device has {total_mb / 1024:.2f} GB total",
+                job_id=job.job_id,
+                shot_id=job.shot_id,
+                run_id=job.run_id,
+            )
+
     def preflight_cpu(self, job: Job) -> None:
         """Admit a job that the caller has classified as not using a GPU."""
         self._preflight_host(job, cpu_only=True)
@@ -185,18 +226,12 @@ class JobQueue:
             partial_artifacts: Sequence[Path] = (),
             startup_allowance_seconds: float | None = None,
             on_success: Callable[[T], None] | None = None,
+            on_started: Callable[[], None] | None = None,
             cancel_check: Callable[[], bool] | None = None,
             journal_terminal: bool = True) -> T:
         del startup_allowance_seconds  # Deprecated: jobs run until done or cancelled.
         job.current_phase = "queued"
         self._transition(job, "queued")
-        try:
-            self.preflight(job)
-        except JobError as error:
-            if journal_terminal:
-                job.current_phase = "failed"
-                self._transition(job, "failed", error=error)
-            raise
         last_error: JobError | None = None
         acquired_here = False
         attempt: LeaseAttempt | None = None
@@ -243,6 +278,8 @@ class JobQueue:
                 self.preflight(job)
                 job.current_phase = "running"
                 self._transition(job, "running")
+                if on_started is not None:
+                    on_started()
                 try:
                     try:
                         result = self._watch(worker_fn, job)

@@ -85,7 +85,16 @@ class AssetAcquireRequest(_Frozen):
     asset_id: str | None = None
     asset_type: AssetType = "model"
     resolution: Literal["1k", "2k", "4k"] = "1k"
-    map: str = "Diffuse"
+    map: str | None = None
+    maps: list[str] | None = Field(
+        None,
+        max_length=16,
+        description="Optional Poly Haven texture map set; one Asset is registered for each map.",
+    )
+    all_maps: bool = Field(
+        False,
+        description="Acquire each available map for a Poly Haven texture in one call.",
+    )
     format: Literal["auto", "jpg", "png", "hdr", "exr"] = "auto"
     expected_version: int = Field(ge=0)
 
@@ -105,9 +114,22 @@ class AssetAcquireRequest(_Frozen):
 
     @field_validator("map")
     @classmethod
-    def safe_map(cls, value: str) -> str:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+    def safe_map(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
             raise ValueError("map must be a safe identifier")
+        return value
+
+    @field_validator("maps")
+    @classmethod
+    def safe_maps(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("maps must contain at least one map name")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item) for item in value):
+            raise ValueError("maps entries must be safe map names")
+        if len(set(value)) != len(value):
+            raise ValueError("maps entries must be unique")
         return value
 
     @model_validator(mode="after")
@@ -116,6 +138,16 @@ class AssetAcquireRequest(_Frozen):
             raise ValueError("Sketchfab source_asset_id must be a 32 character model UID")
         if self.provider == "sketchfab" and self.asset_type != "model":
             raise ValueError("Sketchfab acquisition supports models only")
+        if self.maps is not None and (self.provider != "polyhaven" or self.asset_type != "texture"):
+            raise ValueError("maps is supported only for Poly Haven textures")
+        if self.all_maps and (self.provider != "polyhaven" or self.asset_type != "texture"):
+            raise ValueError("all_maps is supported only for Poly Haven textures")
+        if self.asset_type == "model" and self.map is not None:
+            raise ValueError("map is supported only for Poly Haven textures or HDRIs")
+        if self.all_maps and self.maps is not None:
+            raise ValueError("send all_maps or maps, not both")
+        if self.map is not None and (self.maps is not None or self.all_maps):
+            raise ValueError("send map for one texture map, or maps/all_maps for a set, not both")
         if self.provider == "polyhaven" and self.asset_type == "model" and self.format not in {"auto", "jpg", "png"}:
             raise ValueError("model format must be auto, jpg or png")
         return self

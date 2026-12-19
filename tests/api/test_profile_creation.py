@@ -42,7 +42,7 @@ from orchestrator.domain.entities import (
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError
-from orchestrator.store.json_store import ProjectStore
+from orchestrator.store.json_store import ProjectStore, RecordNotFound
 from tests.location_support import create_built_location
 
 from .conftest import TOKEN, TOKEN_HEADER, Op, operations
@@ -642,6 +642,33 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     assert selected_spec.identity == selected_profile
     assert selected_spec.identity.name == "selected-profile"
     assert after_selected == before_selected, "PostProfile composition changed the project tree"
+
+
+def test_project_can_be_created_without_an_output_profile_or_implicit_degradation(
+    app: FastAPI,
+    client: TestClient,
+) -> None:
+    from orchestrator.service.compose import compose_post_profile_spec
+
+    create_op = next(op for op in operations(app) if op.name == "create_project")
+    response = client.request(
+        create_op.method,
+        create_op.path,
+        json={"project_id": "photographic-stills", "title": "Photographic stills"},
+        headers={TOKEN_HEADER: TOKEN},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["output_profile"] is None
+    project_dir = ProjectRoot(app.state.settings.project_root).resolve("photographic-stills")
+    store = ProjectStore(ProjectRoot(project_dir))
+    project = store.load(Project)
+    assert project.output_profile is None
+    # Seeded profile records remain available for projects that opt into a look, but
+    # omission must not silently pick one for this photographic stills project.
+    assert store.load(PostProfile, "dvr-2005").name == "dvr-2005"
+    with pytest.raises(RecordNotFound):
+        compose_post_profile_spec(store, store.load(CameraProfile, "dvr-2005"))
 
 
 @pytest.mark.parametrize(

@@ -22,7 +22,7 @@ from orchestrator.adapters.assets.models import (
     AssetSearchResult,
     ProviderConfigurationError,
 )
-from orchestrator.domain.entities import Asset, Project
+from orchestrator.domain.entities import Asset, ModelGeometry, Project
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
@@ -125,26 +125,104 @@ def acquire_asset(
     request: AssetAcquireRequest,
     *,
     http: AssetHTTP | None = None,
-) -> Asset:
+) -> Asset | list[Asset]:
     request = AssetAcquireRequest.model_validate(request.model_dump() if isinstance(request, AssetAcquireRequest) else request)
     _require_project(store)
     if request.expected_version != 0:
         raise AssetRegistrationInvalid("new assets require expected_version=0")
+    set_requested = request.maps is not None or request.all_maps
+    base_asset_id = request.asset_id or uuid.uuid4().hex
     if request.asset_id is None:
-        request = request.model_copy(update={"asset_id": uuid.uuid4().hex})
+        request = request.model_copy(update={"asset_id": base_asset_id})
     _check_duplicate(store, request.asset_id)
     client = http or AssetHTTP(settings)
     if request.provider == "polyhaven":
         result = _acquire_polyhaven(store, settings, client, request)
     else:
         result = _acquire_sketchfab(store, settings, client, request)
-    raw, filename, asset_type, source_url, license_name, attribution, needs_credit, provenance = result
+    results = result if isinstance(result, list) else [result]
+    if set_requested:
+        # A map set is four contained copies at most (provider cache, staging,
+        # registered asset, and any newly populated download cache). Reserve the
+        # aggregate before registering its first map so it cannot partially fail
+        # merely because later maps no longer fit on disk.
+        _check_space(store, sum(len(item[0]) for item in results) * 4, settings)
+    selected_ids: list[str] = []
+    for item in results:
+        source_request = item[7].get("request", {})
+        map_name = source_request.get("map") if isinstance(source_request, dict) else None
+        asset_id = (
+            _texture_map_asset_id(base_asset_id, map_name)
+            if set_requested and isinstance(map_name, str) else request.asset_id
+        )
+        _check_duplicate(store, asset_id)
+        selected_ids.append(asset_id)
+    if len(set(selected_ids)) != len(selected_ids):
+        raise AssetRegistrationInvalid("texture map names produce duplicate Asset IDs; choose a different asset_id prefix")
+    assets: list[Asset] = []
+    for item, selected_id in zip(results, selected_ids):
+        raw, filename, asset_type, source_url, license_name, attribution, needs_credit, provenance = item
+        asset = _register_acquired_asset(
+            store,
+            settings,
+            request=request,
+            asset_id=selected_id,
+            raw=raw,
+            filename=filename,
+            asset_type=asset_type,
+            source_url=source_url,
+            license_name=license_name,
+            attribution=attribution,
+            needs_credit=needs_credit,
+            provenance=provenance,
+            check_space=not set_requested,
+        )
+        assets.append(asset)
+    return assets if set_requested else assets[0]
+
+
+def _texture_map_asset_id(base_id: str, map_name: str) -> str:
+    slug = (re.sub(r"[^A-Za-z0-9_-]+", "_", map_name).strip("_").lower() or "map")[:48].strip("_")
+    suffix = f"_{slug}_{hashlib.sha256(map_name.encode('utf-8')).hexdigest()[:6]}"
+    return f"{base_id[:max(1, 64 - len(suffix))]}{suffix}"
+
+
+def _register_acquired_asset(
+    store: ProjectStore,
+    settings: Settings,
+    *,
+    request: AssetAcquireRequest,
+    asset_id: str,
+    raw: bytes,
+    filename: str,
+    asset_type: str,
+    source_url: str,
+    license_name: str,
+    attribution: str,
+    needs_credit: bool,
+    provenance: dict,
+    check_space: bool,
+) -> Asset:
+    model_geometry = None
     if asset_type == "model":
         try:
+            info = gltf.inspect_glb(
+                raw, max_bytes=settings.upload.max_model_bytes,
+                require_mesh_texture=False, allow_data_uris=True,
+            )
             gltf.validate_glb(raw, max_bytes=settings.upload.max_model_bytes)
+            geometry = gltf.measure_native_bounds(info)
+            if geometry is not None:
+                model_geometry = ModelGeometry.model_validate(geometry)
         except gltf.GltfError:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Provider model is not a valid self-contained GLB") from None
-    _check_space(store, len(raw), settings)
+        except (ValueError, TypeError):
+            # Geometry is advisory. Registration still relies on the strict GLB
+            # validator below; the AI can call measure_asset if cheap bounds were
+            # not present in the file metadata.
+            model_geometry = None
+    if check_space:
+        _check_space(store, len(raw), settings)
     root = store._root
     digest = hashlib.sha256(raw).hexdigest()
     cache_rel = f"assets/provider_cache/{digest}"
@@ -159,19 +237,22 @@ def acquire_asset(
     _contained_write(store, stage_rel, raw)
     if asset_type in {"texture", "hdri"}:
         _validate_image_dimensions(settings, root.resolve(stage_rel), filename)
-    asset_relative = f"assets/models/{request.asset_id}/{filename}"
-    manifest = {**provenance, "asset_id": request.asset_id,
+    storage_name = {"model": "models", "texture": "textures", "hdri": "hdris"}.get(asset_type, asset_type)
+    asset_relative = f"assets/{storage_name}/{asset_id}/{filename}"
+    manifest = {**provenance, "asset_id": asset_id,
                 "conversion_version": gltf.GLTF_PACKER_VERSION, "normalized_size": len(raw),
                 "normalized_asset_path": asset_relative, "normalized_sha256": digest}
-    manifest_path = f"assets/provider_cache/manifests/{request.asset_id}-{uuid.uuid4().hex}.json"
+    manifest_path = f"assets/provider_cache/manifests/{asset_id}-{uuid.uuid4().hex}.json"
     with store._lock:
-        _check_duplicate(store, request.asset_id)
+        _check_duplicate(store, asset_id)
         _contained_write(store, manifest_path, json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         try:
-            asset = register_asset(store, root.resolve(stage_rel), filename=filename, asset_id=request.asset_id,
+            asset = register_asset(
+                store, root.resolve(stage_rel), filename=filename, asset_id=asset_id,
                 asset_type=asset_type, generated=False, source_url=source_url, provider=request.provider,
                 license=license_name, attribution=attribution, attribution_surface_required=needs_credit,
-                expected_version=request.expected_version)
+                expected_version=request.expected_version, model_geometry=model_geometry,
+            )
         except OSError:
             raise JobError(JobErrorKind.DISK_EXHAUSTED, "Project disk failed while registering provider asset") from None
     return asset
@@ -219,24 +300,104 @@ def _acquire_polyhaven(store, settings, http, request):
         provenance["source_files"] = source_files
         return raw, f"{slug}.glb", kind, source_url, "CC0-1.0", attribution, True, provenance
     group = files.get("hdri") if kind == "hdri" else files
-    variants = group.get(request.resolution, {}) if kind == "hdri" and isinstance(group, dict) else {}
-    if kind == "texture" and isinstance(group, dict):
-        variants = group.get(request.map, {}).get(request.resolution, {})
-    if kind == "texture":
-        candidates = [request.format] if request.format != "auto" else ["jpg", "png"]
-        selected = next(((key, variants.get(key)) for key in candidates if isinstance(variants.get(key), dict)), None)
-    else:
+    if kind == "hdri":
+        if request.map is not None and request.map != "hdri":
+            raise JobError(JobErrorKind.PROVIDER_HTTP_4XX, "Invalid HDRI map name; available map name: hdri")
+        variants = group.get(request.resolution, {}) if isinstance(group, dict) else {}
         candidates = [request.format] if request.format != "auto" else ["hdr", "exr"]
         selected = next(((key, variants.get(key)) for key in candidates if isinstance(variants.get(key), dict)), None)
-    if selected is None:
-        raise JobError(JobErrorKind.PROVIDER_HTTP_4XX, f"Requested {kind} variant is unavailable at {request.resolution}")
-    fmt, desc = selected
-    _check_declared_space(store, desc, settings, settings.upload.max_image_bytes)
-    raw = _download_checked(http, desc, settings.upload.max_image_bytes,
-                            store=store, cache_key=f"polyhaven/{slug}/{kind}/{request.resolution}/{request.map}/{fmt}")
-    provenance = _manifest_base("polyhaven", slug, name, attribution, source_url, "CC0-1.0", "https://creativecommons.org/publicdomain/zero/1.0/", request, creator=authors or "Unknown creator")
-    provenance["source_files"] = [_source_file_record(store, f"{request.map}.{fmt}" if kind == "texture" else fmt, raw, desc)]
-    return raw, f"{slug}.{fmt}", kind, source_url, "CC0-1.0", attribution, True, provenance
+        if selected is None:
+            raise JobError(
+                JobErrorKind.PROVIDER_HTTP_4XX,
+                f"Poly Haven HDRI map hdri has no {request.resolution} variant in formats {', '.join(candidates)}",
+            )
+        fmt, desc = selected
+        _check_declared_space(store, desc, settings, settings.upload.max_image_bytes)
+        raw = _download_checked(
+            http, desc, settings.upload.max_image_bytes,
+            store=store, cache_key=f"polyhaven/{slug}/hdri/{request.resolution}/hdri/{fmt}",
+        )
+        provenance = _manifest_base(
+            "polyhaven", slug, name, attribution, source_url, "CC0-1.0",
+            "https://creativecommons.org/publicdomain/zero/1.0/", request, creator=authors or "Unknown creator",
+        )
+        provenance["request"] = {**provenance.get("request", {}), "map": "hdri"}
+        provenance["source_files"] = [_source_file_record(store, f"hdri.{fmt}", raw, desc)]
+        return raw, f"{slug}.{fmt}", kind, source_url, "CC0-1.0", attribution, True, provenance
+
+    available_maps = _polyhaven_texture_maps(group)
+    if not available_maps:
+        raise JobError(
+            JobErrorKind.PROVIDER_HTTP_4XX,
+            f"Poly Haven texture {slug!r} has no supported JPG/PNG maps; available map names: (none)",
+        )
+    default_map = "Diffuse" if "Diffuse" in available_maps else next(iter(available_maps), "Diffuse")
+    requested_maps = (
+        available_maps if request.all_maps
+        else list(request.maps) if request.maps is not None
+        else [request.map or default_map]
+    )
+    invalid_maps = [map_name for map_name in requested_maps if map_name not in available_maps]
+    if invalid_maps:
+        raise JobError(
+            JobErrorKind.PROVIDER_HTTP_4XX,
+            f"Invalid Poly Haven texture map {', '.join(invalid_maps)} for {slug!r}; "
+            f"available map names: {', '.join(available_maps) or '(none)'}",
+        )
+    candidates = [request.format] if request.format != "auto" else ["jpg", "png"]
+    selected_maps: list[tuple[str, str, dict]] = []
+    for map_name in requested_maps:
+        map_entry = group.get(map_name) if isinstance(group, dict) else None
+        variants = map_entry.get(request.resolution, {}) if isinstance(map_entry, dict) else {}
+        selected = next(((key, variants.get(key)) for key in candidates if isinstance(variants.get(key), dict)), None)
+        if selected is None:
+            raise JobError(
+                JobErrorKind.PROVIDER_HTTP_4XX,
+                f"Poly Haven texture map {map_name!r} has no {request.resolution} variant "
+                f"in formats {', '.join(candidates)}; available map names: {', '.join(available_maps)}",
+            )
+        fmt, desc = selected
+        _check_declared_space(store, desc, settings, settings.upload.max_image_bytes)
+        selected_maps.append((map_name, fmt, desc))
+    if request.maps is not None or request.all_maps:
+        total_declared = sum(_declared_size(desc) for _, _, desc in selected_maps)
+        _check_space(store, total_declared * 4, settings)
+    acquired = []
+    for map_name, fmt, desc in selected_maps:
+        raw = _download_checked(
+            http, desc, settings.upload.max_image_bytes,
+            store=store, cache_key=f"polyhaven/{slug}/texture/{request.resolution}/{map_name}/{fmt}",
+        )
+        single_request = request.model_copy(update={
+            "map": map_name, "maps": None, "all_maps": False,
+        })
+        provenance = _manifest_base(
+            "polyhaven", slug, name, attribution, source_url, "CC0-1.0",
+            "https://creativecommons.org/publicdomain/zero/1.0/", single_request,
+            creator=authors or "Unknown creator",
+        )
+        provenance["source_files"] = [_source_file_record(store, f"{map_name}.{fmt}", raw, desc)]
+        acquired.append((raw, f"{slug}-{map_name}.{fmt}", kind, source_url, "CC0-1.0", attribution, True, provenance))
+    return acquired if request.maps is not None or request.all_maps else acquired[0]
+
+
+def _polyhaven_texture_maps(files: object) -> list[str]:
+    """List provider map names with at least one supported resolution/format."""
+    if not isinstance(files, dict):
+        return []
+    maps: list[str] = []
+    for name, resolutions in files.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            continue
+        if not isinstance(resolutions, dict):
+            continue
+        if any(
+            isinstance(variants, dict)
+            and any(fmt in variants and isinstance(variants[fmt], dict) for fmt in ("jpg", "png"))
+            for variants in resolutions.values()
+        ):
+            maps.append(name)
+    return sorted(maps)
 
 
 def _acquire_sketchfab(store, settings, http, request):
@@ -336,7 +497,8 @@ def _pick(value):
 def _manifest_base(provider, source_id, title, attribution, source, license_name, license_url, req, **extra):
     return {"provider": provider, "id": source_id, "title": str(title)[:500], "creator": extra.get("creator", attribution),
             "source_page": source, "license": license_name, "license_url": license_url,
-            "attribution": attribution, "resolution": req.resolution, "map": req.map, "format": req.format}
+            "attribution": attribution, "resolution": req.resolution, "map": req.map,
+            "request": {"map": req.map}, "format": req.format}
 
 
 def _require_project(store):

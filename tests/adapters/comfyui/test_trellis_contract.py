@@ -933,7 +933,7 @@ def test_project_prop_kinds_use_gpu_queue_and_one_attempt(
             self.observed_limits: list[int | None] = []
 
         def run(self, job, invoke, *, cancel_check=None, on_success=None,
-                journal_terminal=True):
+                on_started=None, journal_terminal=True):
             self.observed_limits.append(self.attempt_limit)
             return invoke(job)
 

@@ -142,7 +142,7 @@ from orchestrator.service.inspect import FrameUnavailable, inspect_output as ins
 from orchestrator.service.perception import (
     PerceptionInvalid,
     contact_sheet as build_contact_sheet,
-    measure_asset as measure_audio_asset,
+    measure_asset as measure_project_asset,
     measure_output as measure_project_output,
 )
 from orchestrator.service.audio_review import (
@@ -977,6 +977,7 @@ class OperationContext:
                 location_id=data["location_id"],
                 run_id=data["run_id"],
                 detail=data.get("detail", "summary"),
+                include_logs=bool(data.get("include_logs", False)),
                 objects_offset=int(data.get("objects_offset", 0)),
                 objects_limit=int(data.get("objects_limit", 50)),
             )
@@ -1066,6 +1067,62 @@ class OperationContext:
             return _summarize_location_response(created)
         if operation == "revise_location":
             store = self._store(data["project_id"])
+            if data.get("script_patch") is not None:
+                head, current_token = store.load_with_version(Location, data["location_id"])
+                if current_token != data["expected_version"]:
+                    raise VersionConflict(
+                        f"locations/{data['location_id']}",
+                        data["expected_version"],
+                        current_token,
+                        head,
+                    )
+                revised_script = head.build_script
+                for index, replacement in enumerate(data["script_patch"], start=1):
+                    old_text = (
+                        replacement.old_text if hasattr(replacement, "old_text")
+                        else replacement.get("old_text") if isinstance(replacement, dict)
+                        else None
+                    )
+                    new_text = (
+                        replacement.new_text if hasattr(replacement, "new_text")
+                        else replacement.get("new_text") if isinstance(replacement, dict)
+                        else None
+                    )
+                    if not isinstance(old_text, str) or not old_text:
+                        raise PatchRequestError(f"script_patch[{index - 1}].old_text must be a non-empty exact string")
+                    match_offsets = []
+                    search_from = 0
+                    while True:
+                        match_offset = revised_script.find(old_text, search_from)
+                        if match_offset < 0:
+                            break
+                        match_offsets.append(match_offset)
+                        # Advance by one character so overlapping matches are
+                        # treated as ambiguous too (e.g. "aba" in "ababa").
+                        search_from = match_offset + 1
+                    if len(match_offsets) != 1:
+                        reason = "missing" if not match_offsets else f"ambiguous ({len(match_offsets)} matches)"
+                        raise PatchRequestError(
+                            f"script_patch[{index - 1}] {reason}: old_text must occur exactly once in the current script"
+                        )
+                    if not isinstance(new_text, str) or "\x00" in old_text or "\x00" in new_text:
+                        raise PatchRequestError(f"script_patch[{index - 1}] replacement text must be strings without NUL")
+                    match_offset = match_offsets[0]
+                    revised_script = (
+                        revised_script[:match_offset]
+                        + new_text
+                        + revised_script[match_offset + len(old_text):]
+                    )
+                result = revise_location_fields(
+                    store,
+                    data["location_id"],
+                    changes={"build_script": revised_script},
+                    expected_version=data["expected_version"],
+                )
+                return {
+                    "location": _summarize_location_response(result.location),
+                    "invalidated": list(result),
+                }
             if data.get("changes") is not None:
                 result = revise_location_fields(
                     store,
@@ -1465,7 +1522,7 @@ class OperationContext:
                 raise OutputInspectionInvalid(str(exc)) from exc
         if operation == "measure_asset":
             try:
-                return measure_audio_asset(
+                return measure_project_asset(
                     self._store(data["project_id"]),
                     asset_id=data["asset_id"],
                     ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
@@ -1577,8 +1634,22 @@ class OperationContext:
             return result.model_dump(mode="json")
         if operation == "acquire_asset":
             request = AssetAcquireRequest.model_validate({key: value for key, value in data.items() if key != "project_id"})
-            asset = source_acquire_asset(self._store(data["project_id"]), self.settings, request)
-            return asset.model_dump(mode="json")
+            acquired = source_acquire_asset(self._store(data["project_id"]), self.settings, request)
+            if isinstance(acquired, list):
+                return {"assets": [asset.model_dump(mode="json") for asset in acquired]}
+            payload = acquired.model_dump(mode="json")
+            if acquired.type == "model":
+                if acquired.model_geometry is None:
+                    payload["measurement_note"] = (
+                        "Native model bounds were not available from GLB accessor min/max metadata. "
+                        "Call measure_asset for this Asset to inspect its GLB geometry."
+                    )
+                else:
+                    payload["measurement_note"] = (
+                        "model_geometry gives the native bounds in Shotwright Location metres. "
+                        "Semantic front is unknown; inspect the model or use a turntable before choosing facing."
+                    )
+            return payload
         if operation == "search_freesound":
             request = FreesoundSearchRequest.model_validate({
                 key: value for key, value in data.items()
@@ -2565,7 +2636,7 @@ def _summarize_location_response(location: Location) -> dict[str, Any]:
     payload = location.model_dump(mode="json")
     script = payload.pop("build_script", None)
     if isinstance(script, str):
-        payload["build_script_sha256"] = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        payload["build_script_fingerprint"] = hashlib.sha256(script.encode("utf-8")).hexdigest()[:12]
         payload["build_script_length"] = len(script)
     return payload
 

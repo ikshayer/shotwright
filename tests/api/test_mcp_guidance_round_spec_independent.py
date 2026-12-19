@@ -102,9 +102,12 @@ def test_location_scripts_say_structure_not_props_and_point_to_the_prop_path() -
     text = _resource_text("location-scripts")
     lowered = text.lower()
     assert "structure" in lowered
-    assert re.search(r"(not|never)\b[^.]{0,40}\bprops?", lowered), (
-        "location-scripts must say scripts are not for props"
-    )
+    # S1 softened "never build props" to: sourced/generated models read better than hand-built
+    # prop geometry (scripted architectural connectors and trim remain allowed).
+    assert re.search(
+        r"(not|never)\b[^.]{0,40}\bprops?|hand-built (prop|geometry)|better than hand-built",
+        lowered,
+    ), "location-scripts must steer props away from hand-built script geometry"
     assert "scene-realism" in text or "generate_prop_mesh" in text
 
 

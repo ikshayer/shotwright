@@ -640,18 +640,22 @@ def test_adapter_failure_releases_gpu_lease_and_does_not_attach_partial_result(e
     assert failed.error_kind == JobErrorKind.INTERNAL.value
 
 
-def test_preflight_refusal_surfaces_closed_job_error_and_remediation(env) -> None:
+def test_gpu_admission_shortage_is_reported_after_submission_at_job_start(env) -> None:
     env.host.ram_gb = 0
     _shot(env.store)
 
-    with pytest.raises(JobError) as caught:
-        env.runner.submit("p1", env.request(required_ram_gb=1.0))
+    job = env.runner.submit("p1", env.request(required_ram_gb=1.0))
 
-    assert caught.value.kind is JobErrorKind.OUT_OF_MEMORY
-    assert caught.value.retryable is True
-    assert caught.value.remediation
+    assert job.state == "queued", "a transient RAM shortage must not refuse GPU work at submit"
+    env.runner.drain()
+    failed = env.persisted_job(job.job_id)
+    assert failed.state == "failed"
+    assert failed.error_kind == JobErrorKind.OUT_OF_MEMORY.value
+    assert "free host RAM" in (failed.error_message or "")
+    assert failed.error_message
+    assert env.adapter.invocations == 0, "the worker must not start below its RAM reservation"
     jobs = env.root.resolve("state/jobs")
-    assert not jobs.exists() or not list(jobs.glob("*.json"))
+    assert jobs.exists() and list(jobs.glob("*.jsonl")), "accepted jobs must leave a durable record"
 
 
 def test_cancel_after_submit_before_adapter_start_is_terminal(env) -> None:

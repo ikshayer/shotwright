@@ -15,7 +15,7 @@ import pytest
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import Job
 from orchestrator.jobs.journal import append_job, job_record_lock, read_job
-from orchestrator.jobs.lease import current_process_identity
+from orchestrator.jobs.lease import MemoryReading, current_process_identity
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service.runner import ResultNotFinished
 from tests.service.test_adapter_integration import (  # noqa: F401  (autouse fixture)
@@ -183,6 +183,76 @@ def test_a_legitimately_queued_job_is_not_misreported_as_lost(env) -> None:
     finally:
         env.adapter.release.set()
         env.runner.drain()
+
+
+def test_gpu_submission_queues_while_active_shotwright_work_uses_resources(
+    env,
+) -> None:
+    """Transient free VRAM/RAM at submit must not reject work behind the GPU lease."""
+    _shot(env.store)
+    first = _blocking_submit(env)
+    original_probe = env.nvml.device_memory
+    queued = None
+    try:
+        # Model the active Shotwright job's allocation plus a tight host-memory moment.
+        env.nvml.device_memory = lambda: MemoryReading(  # type: ignore[method-assign]
+            used_mb=10_500, total_mb=11_940, free_mb=1_440,
+        )
+        env.host.ram_gb = 1.5
+        queued = env.runner.submit(
+            "p1", env.request(required_vram_gb=5.0, required_ram_gb=8.0),
+        )
+        queued_state = queued.state
+    finally:
+        env.nvml.device_memory = original_probe  # type: ignore[method-assign]
+        env.host.ram_gb = 20.0
+        env.adapter.release.set()
+        env.runner.drain()
+
+    assert queued is not None
+    assert queued.job_id != first.job_id
+    assert queued_state == "queued", "the second GPU job should wait behind the active lease"
+    assert env.persisted_job(queued.job_id).state == "completed"
+
+
+def test_gpu_submission_rejects_a_reservation_above_physical_device_capacity(env) -> None:
+    """Only a physically impossible VRAM reservation remains a synchronous refusal."""
+    _shot(env.store)
+
+    with pytest.raises(JobError) as caught:
+        env.runner.submit("p1", env.request(required_vram_gb=12.0))
+
+    assert caught.value.kind is JobErrorKind.OUT_OF_MEMORY
+    message = caught.value.message.casefold()
+    assert "total" in message or "physical" in message or "device" in message
+
+
+def test_same_kind_jobs_start_in_fifo_submission_order(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dispatcher thread scheduling must not reorder equal-kind/equal-priority jobs."""
+    _shot(env.store)
+    started: list[str] = []
+    original_invoke = env.adapter.invoke
+
+    def record_start(request, job, *, queue):
+        started.append(job.job_id)
+        return original_invoke(request, job, queue=queue)
+
+    monkeypatch.setattr(env.adapter, "invoke", record_start)
+    submitted = [_blocking_submit(env)]
+    submitted.extend(env.runner.submit("p1", env.request()) for _ in range(5))
+    try:
+        env.adapter.release.set()
+        env.runner.drain()
+    finally:
+        env.adapter.release.set()
+        env.runner.drain()
+
+    assert len({job.type for job in submitted}) == 1
+    assert started == [job.job_id for job in submitted], (
+        "same-kind jobs started in a different order than they were accepted: "
+        f"submitted={[job.job_id for job in submitted]!r}, started={started!r}"
+    )
+    assert all(env.persisted_job(job.job_id).state == "completed" for job in submitted)
 
 
 def test_a_running_tracked_job_is_not_misreported_as_lost(env) -> None:

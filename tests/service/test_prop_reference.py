@@ -268,6 +268,9 @@ def test_project_reference_cancelled_before_dispatch_has_no_receipt_or_output(tm
         def preflight(self, _job) -> None:
             pass
 
+        def preflight_gpu_capacity(self, _job) -> None:
+            pass
+
         def run(self, *_args, **_kwargs):
             self.runs += 1
             raise AssertionError("cancelled queued reference job reached the adapter queue")

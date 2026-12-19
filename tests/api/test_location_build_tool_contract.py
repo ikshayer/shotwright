@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from orchestrator.api.mcp import REFERENCE_RESOURCES
@@ -52,6 +53,14 @@ def test_build_report_getter_returns_hash_verified_preview_images() -> None:
     assert operation.returns_images is True, (
         "build report getter did not expose preview images through MCP"
     )
+    assert operation.request_model is not None
+    query_fields = operation.request_model.model_fields
+    assert "include_logs" in query_fields and query_fields["include_logs"].default is False, (
+        "build report did not make full logs an explicit opt-in"
+    )
+    assert "summary" in operation.summary.casefold() and "log" in operation.summary.casefold(), (
+        "build report tool text did not explain its compact summary and optional logs"
+    )
 
 
 def test_live_location_and_script_descriptions_point_to_current_scene_workflow() -> None:
@@ -102,6 +111,43 @@ def test_location_script_reference_is_registered_and_documents_script_rules() ->
         assert removed not in text, (
             f"Location script resource retained removed term {removed!r}"
         )
+
+
+def test_location_and_scene_references_explain_preview_rendering_and_light_values() -> None:
+    folder = Path(__file__).resolve().parents[2] / "orchestrator" / "api" / "mcp_resources"
+    location = (folder / "location_scripts.md").read_text(encoding="utf-8").casefold()
+    scene = (folder / "scene_realism.md").read_text(encoding="utf-8").casefold()
+
+    for guide_name, guide in (("location_scripts", location), ("scene_realism", scene)):
+        for cue in ("blender_eevee", "640", "samples", "standard"):
+            assert cue in guide, f"{guide_name} guide omitted preview setting {cue!r}"
+    lighting_cues = (
+        "visible_shadow", "transmission", "sun", "sky", "hdri", "window",
+        "practical", "interior", "world", "night", "moonlight", "exposure",
+    )
+    for guide_name, guide in (("location_scripts", location), ("scene_realism", scene)):
+        for cue in lighting_cues:
+            assert cue in guide, f"{guide_name} guide omitted practical lighting guidance {cue!r}"
+        assert "false" in guide, f"{guide_name} guide should show visible_shadow=False for glass"
+        assert any(character.isdigit() for character in guide), (
+            f"{guide_name} lighting advice must include concrete numeric starting points"
+        )
+        assert re.search(r"\b\d+(?:\.\d+)?\s*(?:w|watts)\b", guide), (
+            f"{guide_name} must give numeric light strength in watts"
+        )
+        assert re.search(r"\b[+-]?\d+(?:\.\d+)?\s*ev\b", guide), (
+            f"{guide_name} must give numeric exposure in EV"
+        )
+
+
+def test_location_build_and_report_say_previews_are_structure_only() -> None:
+    build = _operation("build_location").summary.casefold()
+    report = _operation("get_location_build_report").summary.casefold()
+    for description in (build, report):
+        assert "structure" in description
+        assert "only" in description
+        assert "prop" in description or "dressed" in description
+        assert "build_scene" in description
 
 
 

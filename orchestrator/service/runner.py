@@ -79,10 +79,10 @@ from orchestrator.store.json_store import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Location previews with a mean Rec. 709 luma at or below 16/255 are treated as
-# near-black. The value is measured on 8-bit sRGB samples; see the location-scripts
-# reference for the user-facing threshold and warning.
+# Location previews are flagged when most pixels are near black, or the median
+# Rec. 709 luma is at or below this 8-bit sRGB threshold.
 _LOCATION_PREVIEW_NEAR_BLACK_LUMA = 16.0
+_LOCATION_PREVIEW_NEAR_BLACK_FRACTION = 0.75
 
 
 class ResultNotFinished(RuntimeError):
@@ -418,6 +418,12 @@ class JobRunner:
         self._finalizing: set[tuple[str, str]] = set()
         self._active: dict[tuple[str, str], AdapterRequest] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
+        # Threads are launched per queued job. Tickets preserve FIFO at the actual
+        # execution handoff, since neither threading.Lock nor the GPU lease promises
+        # fair acquisition after the dispatcher has popped FIFO entries.
+        self._kind_start_assigned: dict[str, int] = {}
+        self._kind_start_next: dict[str, int] = {}
+        self._kind_start_skipped: dict[str, set[int]] = {}
         # Terminal snapshots retained after a journal failure, including exports
         # whose package rename succeeded before the completed append failed.
         self._failed_unpersisted: dict[tuple[str, str], Job] = {}
@@ -1090,8 +1096,12 @@ class JobRunner:
             # Admission refusal is part of submit's synchronous contract. The id is
             # not persisted or returned until preflight succeeds.
             queue = _kind_queue(self.queue_for, project_id, request.kind)
-            preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
-            preflight(job)
+            if request.kind in _GPU_KINDS:
+                queue.preflight_gpu_capacity(job)
+            elif request.kind in _CPU_KINDS:
+                queue.preflight_cpu(job)
+            else:
+                queue.preflight(job)
             root = store._root
             submission_key = (project_id, job.job_id)
             shutdown_cancelled = False
@@ -1919,8 +1929,118 @@ class JobRunner:
             with self._condition:
                 self._active[key] = request
                 self._active_jobs[key] = job
-            threading.Thread(target=self._execute, args=(project_id, request, job, key),
-                             name=f"adapter-{job.job_id}", daemon=True).start()
+                kind = request.kind.value
+                start_ticket = self._kind_start_assigned.get(kind, 0) + 1
+                self._kind_start_assigned[kind] = start_ticket
+                self._kind_start_next.setdefault(kind, 1)
+            thread = threading.Thread(
+                target=self._execute_ordered,
+                args=(project_id, request, job, key, kind, start_ticket),
+                name=f"adapter-{job.job_id}", daemon=True,
+            )
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001 - preserve the queue if Python cannot start a worker thread.
+                if thread.ident is not None:
+                    # A platform thread implementation may raise after starting. Let
+                    # that worker own its ticket if it actually has an identity.
+                    continue
+                self._advance_start_ticket(kind, start_ticket)
+                error = JobError.from_exception(
+                    exc,
+                    job_id=job.job_id,
+                    shot_id=job.shot_id,
+                    run_id=job.run_id,
+                    origin="runner",
+                )
+                try:
+                    store = self.store_for(project_id)
+                    root = store._root
+                except Exception:  # noqa: BLE001 - terminal state is retained in memory if storage is unavailable.
+                    store = None
+                    root = None
+                self._finalize_execute_failure(
+                    project_id, store, root, request, job, key, error,
+                    project_lock=None,
+                )
+                with self._condition:
+                    self._active.pop(key, None)
+                    self._active_jobs.pop(key, None)
+                    self._condition.notify_all()
+
+    def _advance_start_ticket(self, kind: str, ticket: int) -> None:
+        """Complete a start-order ticket, skipping any earlier failed launches."""
+        with self._condition:
+            next_ticket = self._kind_start_next.get(kind, 1)
+            if ticket < next_ticket:
+                return
+            skipped = self._kind_start_skipped.setdefault(kind, set())
+            skipped.add(ticket)
+            while next_ticket in skipped:
+                skipped.remove(next_ticket)
+                next_ticket += 1
+            self._kind_start_next[kind] = next_ticket
+            self._condition.notify_all()
+
+    def _execute_ordered(
+        self,
+        project_id: str,
+        request: AdapterRequest,
+        job: Job,
+        key: tuple[str, str],
+        kind: str,
+        ticket: int,
+    ) -> None:
+        """Acquire the real start permit in same-kind submission order."""
+        with self._condition:
+            while (
+                self._kind_start_next.get(kind, 1) != ticket
+                and key not in self._cancelled
+            ):
+                self._condition.wait()
+            cancelled_before_start = key in self._cancelled
+        project_lock = self._project_lock_for(project_id)
+        project_locked = False
+        gpu_locked = False
+        ticket_advanced = False
+
+        def mark_started() -> None:
+            nonlocal ticket_advanced
+            if not ticket_advanced:
+                self._advance_start_ticket(kind, ticket)
+                ticket_advanced = True
+
+        try:
+            if cancelled_before_start:
+                self._execute_job(
+                    project_id,
+                    request,
+                    job,
+                    key,
+                    project_lock=None,
+                    gpu_lock_held=False,
+                )
+                return
+            if request.kind is not AdapterKind.AGY_AUDIO_REVIEW:
+                project_locked = self._acquire_lock_until_cancelled(project_lock, key)
+            if request.kind in _GPU_KINDS and project_locked:
+                gpu_locked = self._acquire_lock_until_cancelled(self._gpu_lock, key)
+            self._execute_job(
+                project_id,
+                request,
+                job,
+                key,
+                project_lock=project_lock if project_locked or request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
+                gpu_lock_held=gpu_locked,
+                on_started=mark_started,
+            )
+        finally:
+            if gpu_locked:
+                self._gpu_lock.release()
+            if project_locked:
+                project_lock.release()
+            if not ticket_advanced:
+                self._advance_start_ticket(kind, ticket)
 
     def _finish_cancelled_pending_agy_review(
         self, project_id: str, request: AdapterRequest, job: Job, key: tuple[str, str],
@@ -1975,24 +2095,10 @@ class JobRunner:
                 return False
         return True
 
-    def _execute(self, project_id: str, request: AdapterRequest, job: Job,
-                 key: tuple[str, str]) -> None:
-        project_lock = self._project_lock_for(project_id)
-        if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
-            # The adapter uses this lock only for its store reads and writes.
-            self._execute_job(project_id, request, job, key, project_lock=project_lock)
-        elif self._acquire_lock_until_cancelled(project_lock, key):
-            try:
-                self._execute_job(project_id, request, job, key)
-            finally:
-                project_lock.release()
-        else:
-            # Cancelled while waiting on project_lock; _execute_job checks the sticky
-            # cancellation flag before admission, GPU lock acquisition, or adapter work.
-            self._execute_job(project_id, request, job, key)
-
     def _execute_job(self, project_id: str, request: AdapterRequest, job: Job,
-                     key: tuple[str, str], *, project_lock: threading.Lock | None = None) -> None:
+                     key: tuple[str, str], *, project_lock: threading.Lock | None = None,
+                     gpu_lock_held: bool = False,
+                     on_started: Callable[[], None] | None = None) -> None:
         store: ProjectStore | None = None
         root: ProjectRoot | None = None
         try:
@@ -2054,7 +2160,7 @@ class JobRunner:
             if self._is_cancelled(key):
                 raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
             if request.kind in _GPU_KINDS:
-                if not self._acquire_lock_until_cancelled(self._gpu_lock, key):
+                if not gpu_lock_held and not self._acquire_lock_until_cancelled(self._gpu_lock, key):
                     raise _job_error(
                         JobErrorKind.CANCELLED,
                         "job cancelled while waiting for GPU execution slot",
@@ -2074,6 +2180,7 @@ class JobRunner:
                         value = queue.run(
                             job, invoke_if_not_cancelled,
                             cancel_check=lambda: self._is_cancelled(key),
+                            on_started=on_started,
                             on_success=lambda returned: self._persist_job_success(
                                 store, root, request, job, returned,
                             ),
@@ -2084,7 +2191,8 @@ class JobRunner:
                     finally:
                         queue.attempt_limit = previous_attempt_limit
                 finally:
-                    self._gpu_lock.release()
+                    if not gpu_lock_held:
+                        self._gpu_lock.release()
             else:
                 queue._transition(job, "queued")
                 preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
@@ -2094,6 +2202,8 @@ class JobRunner:
                 job.attempts += 1
                 queue._persist(job)
                 queue._transition(job, "running")
+                if on_started is not None:
+                    on_started()
                 value = invoke_if_not_cancelled(job)
                 self._persist_job_success(store, root, request, job, value)
                 try:
@@ -3137,12 +3247,15 @@ def get_location_build_report(
     location_id: str,
     run_id: str,
     detail: Literal["summary", "objects"] = "summary",
+    include_logs: bool = False,
     objects_offset: int = 0,
     objects_limit: int = 50,
 ) -> dict[str, Any]:
     """Return a verified Location build report and its preview image envelope."""
     if detail not in {"summary", "objects"}:
         raise ValueError("detail must be 'summary' or 'objects'")
+    if type(include_logs) is not bool:
+        raise ValueError("include_logs must be a boolean")
     if objects_offset < 0:
         raise ValueError("objects_offset must be non-negative")
     if objects_limit < 1 or objects_limit > 200:
@@ -3355,7 +3468,7 @@ def get_location_build_report(
             report["staging_cleanup_diagnostics_available"] = True
             # Preserve the original flat diagnostics fields for existing API clients.
             report.update(cleanup_diagnostics)
-    if generation.log_path is not None:
+    if generation.log_path is not None and include_logs:
         if generation.log_path not in generation.output_hashes:
             raise JobError(
                 JobErrorKind.CORRUPT_ARTIFACT,
@@ -3371,10 +3484,19 @@ def get_location_build_report(
             )
         report["log_path"] = generation.log_path
         report["log_text"] = log_bytes.decode("utf-8", "replace")
+    # The report JSON also stores short stdout/stderr tails. Keep one log source
+    # only, and make it opt-in so image-bearing responses stay compact.
+    for duplicate_log_key in (
+        "stdout_tail", "stderr_tail", "stdout", "stderr",
+        "author_stdout_tail", "author_stderr_tail",
+        "inspection_stdout_tail", "inspection_stderr_tail",
+    ):
+        report.pop(duplicate_log_key, None)
     images: list[dict[str, str]] = []
     mime_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
     preview_warnings: list[str] = []
     preview_notes: list[str] = []
+    preview_statistics: list[dict[str, Any]] = []
     preview_records = report.get("previews")
     if not isinstance(preview_records, list):
         preview_records = []
@@ -3383,13 +3505,18 @@ def get_location_build_report(
         if mime_type is None:
             continue
         try:
-            mean_luma = _preview_mean_luma(root.resolve(preview_path))
+            luma = _preview_luma_stats(root.resolve(preview_path))
         except Exception as exc:  # noqa: BLE001 - luminance check is advisory; report must still load.
             note = (
-                f"Could not analyse preview {Path(preview_path).name!r} for mean luminance "
+                f"Could not analyse preview {Path(preview_path).name!r} for luminance "
                 f"({type(exc).__name__})."
             )
             preview_notes.append(note)
+            preview_statistics.append({
+                "name": Path(preview_path).name,
+                "path": preview_path,
+                "analysis_error": type(exc).__name__,
+            })
             for preview_record in preview_records:
                 if isinstance(preview_record, dict) and preview_record.get("path") == preview_path:
                     record_notes = preview_record.get("notes")
@@ -3398,11 +3525,54 @@ def get_location_build_report(
                     preview_record["notes"] = [*record_notes, note]
                     break
             continue
-        if mean_luma <= _LOCATION_PREVIEW_NEAR_BLACK_LUMA:
+        stats = {
+            "name": Path(preview_path).name,
+            "view": next((
+                str(item.get("name")) for item in preview_records
+                if isinstance(item, dict)
+                and Path(str(item.get("path", ""))).name == Path(preview_path).name
+                and item.get("name")
+            ), Path(preview_path).stem),
+            "path": preview_path,
+            "mean_luma_0_255": round(luma["mean"], 2),
+            "median_luma_0_255": round(luma["median"], 2),
+            "near_black_fraction": round(luma["near_black_fraction"], 4),
+            "near_black_threshold_0_255": _LOCATION_PREVIEW_NEAR_BLACK_LUMA,
+            "near_black_fraction_threshold": _LOCATION_PREVIEW_NEAR_BLACK_FRACTION,
+        }
+        preview_statistics.append(stats)
+        underexposed = (
+            luma["median"] <= _LOCATION_PREVIEW_NEAR_BLACK_LUMA
+            or luma["near_black_fraction"] >= _LOCATION_PREVIEW_NEAR_BLACK_FRACTION
+        )
+        if underexposed:
+            light_details = [
+                light for light in report.get("lights", [])
+                if isinstance(light, dict)
+            ] if isinstance(report.get("lights"), list) else []
+            if light_details:
+                descriptions = []
+                for light in light_details:
+                    name = str(light.get("name") or "unnamed light")
+                    kind = str(light.get("type") or "unknown type")
+                    energy = light.get("energy")
+                    unit = "W/m²" if kind.upper() == "SUN" else "W"
+                    strength = f"{energy:g} {unit}" if isinstance(energy, (int, float)) else "strength unknown"
+                    descriptions.append(f"{name} ({kind}, {strength})")
+                lighting_note = (
+                    "lights exist but the view is underexposed; recorded lights: "
+                    + ", ".join(descriptions)
+                    + ". Check aim, occlusion, light strength, world/probe contribution, and exposure."
+                )
+            else:
+                lighting_note = (
+                    "the view is underexposed and no scene light objects were recorded; "
+                    "check world lighting through a light probe or add a light source."
+                )
             warning = (
-                f"Preview {Path(preview_path).name!r} has mean Rec. 709 luma "
-                f"{mean_luma:.1f}/255 (near-black threshold: "
-                f"{_LOCATION_PREVIEW_NEAR_BLACK_LUMA:.0f}/255); the scene probably has no light or world."
+                f"Preview {Path(preview_path).name!r} is underexposed: median Rec. 709 luma "
+                f"{luma['median']:.1f}/255, near-black pixels "
+                f"{luma['near_black_fraction']:.0%}; {lighting_note}"
             )
             preview_warnings.append(warning)
             for preview_record in preview_records:
@@ -3411,7 +3581,9 @@ def get_location_build_report(
                     if not isinstance(record_warnings, list):
                         record_warnings = []
                     preview_record["warnings"] = [*record_warnings, warning]
-                    preview_record["mean_luma"] = round(mean_luma, 2)
+                    preview_record["mean_luma_0_255"] = round(luma["mean"], 2)
+                    preview_record["median_luma_0_255"] = round(luma["median"], 2)
+                    preview_record["near_black_fraction"] = round(luma["near_black_fraction"], 4)
                     break
     if preview_warnings:
         existing_warnings = report.get("warnings")
@@ -3432,11 +3604,24 @@ def get_location_build_report(
             "mime_type": mime_type,
             "data_base64": base64.b64encode(root.read_bytes(relative)).decode("ascii"),
         })
+    image_path_by_name = {
+        Path(relative).name: relative.replace("\\", "/")
+        for relative in generation.output_paths
+        if Path(relative).suffix.lower() in mime_types
+    }
+    image_refs = [
+        {
+            "name": row["name"],
+            "path": image_path_by_name.get(row["name"], row["name"]),
+            "mime_type": row["mime_type"],
+        }
+        for row in images
+    ]
     report["images"] = images
     raw_objects = report.get("objects") if isinstance(report.get("objects"), list) else []
     raw_lights = report.get("lights") if isinstance(report.get("lights"), list) else []
     raw_materials = report.get("materials") if isinstance(report.get("materials"), list) else []
-    report["counts"] = {
+    counts = {
         "objects": len(raw_objects),
         "lights": len(raw_lights),
         "materials": len(raw_materials),
@@ -3449,9 +3634,6 @@ def get_location_build_report(
         report.pop("objects", None)
         report.pop("lights", None)
         report.pop("materials", None)
-        if isinstance(report.get("log_text"), str) and len(report["log_text"]) > 8192:
-            report["log_text"] = report["log_text"][-8192:]
-            report["log_text_truncated"] = True
     else:
         page = raw_objects[objects_offset : objects_offset + objects_limit]
         report["objects"] = page
@@ -3462,11 +3644,28 @@ def get_location_build_report(
             "returned": len(page),
             "has_more": objects_offset + len(page) < len(raw_objects),
         }
-    return report
+    # Put the compact, actionable response before verbose build metadata and image
+    # payloads. MCP clients display this JSON alongside each image.
+    summary = {
+        "status": "succeeded" if report.get("success") else "failed",
+        "success": bool(report.get("success")),
+        "warnings": report.get("warnings", []),
+        "errors": report.get("errors", []),
+        "preview_statistics": preview_statistics,
+        "image_refs": image_refs,
+        "counts": counts,
+        "overall_bounds": report.get("overall_bounds"),
+        "content_bounds": report.get("content_bounds"),
+    }
+    # Keep the existing per-preview metadata after the compact summary; the
+    # summary already carries the normalized per-view statistics and image refs.
+    summary_keys = set(summary)
+    details = {key: value for key, value in report.items() if key not in summary_keys}
+    return summary | details
 
 
-def _preview_mean_luma(path: Path) -> float:
-    """Return mean 8-bit Rec. 709 luma (0-255), normalising 16-bit/float and compositing alpha over black."""
+def _preview_luma_stats(path: Path) -> dict[str, float]:
+    """Return mean, median, and near-black fraction for normalized 8-bit luma."""
     from PIL import Image, ImageStat
 
     with Image.open(path) as preview_image:
@@ -3512,7 +3711,35 @@ def _preview_mean_luma(path: Path) -> float:
         else:
             rgb_image = preview_image.convert("RGB")
         mean_red, mean_green, mean_blue = ImageStat.Stat(rgb_image).mean
-    return 0.2126 * mean_red + 0.7152 * mean_green + 0.0722 * mean_blue
+        mean = 0.2126 * mean_red + 0.7152 * mean_green + 0.0722 * mean_blue
+        histogram = [0] * 256
+        pixel_bytes = rgb_image.tobytes()
+        for offset in range(0, len(pixel_bytes), 3):
+            red, green, blue = pixel_bytes[offset:offset + 3]
+            level = int(round(0.2126 * red + 0.7152 * green + 0.0722 * blue))
+            histogram[level] += 1
+    pixel_count = sum(histogram)
+    if pixel_count <= 0:
+        raise ValueError("preview contains no pixels")
+    median_index = pixel_count // 2
+    cumulative = 0
+    median = 0
+    for level, count in enumerate(histogram):
+        cumulative += count
+        if cumulative > median_index:
+            median = level
+            break
+    near_black_count = sum(histogram[: int(_LOCATION_PREVIEW_NEAR_BLACK_LUMA) + 1])
+    return {
+        "mean": mean,
+        "median": float(median),
+        "near_black_fraction": near_black_count / pixel_count,
+    }
+
+
+def _preview_mean_luma(path: Path) -> float:
+    """Compatibility helper returning mean 8-bit Rec. 709 luma (0-255)."""
+    return _preview_luma_stats(path)["mean"]
 
 
 def _payload_body(payload: Any) -> Any:

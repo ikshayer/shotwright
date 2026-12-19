@@ -19,6 +19,7 @@ from typing import Any, Callable, Literal
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, UnidentifiedImageError
 
+from orchestrator.adapters.assets import gltf
 from orchestrator.domain.entities import (
     Asset,
     EpisodeOutput,
@@ -438,10 +439,33 @@ def measure_asset(
     ffmpeg_exe: str | Path,
     ffprobe_exe: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Measure an audio Asset after checking its project-local checksum."""
+    """Measure local GLB geometry or audio metrics after checksum verification."""
     deadline = _Deadline()
     asset = store.load(Asset, asset_id)
     deadline.check("measure_asset")
+    if asset.type in {"model", "geometry", "mesh"}:
+        if not asset.file_path or Path(asset.file_path).suffix.casefold() != ".glb":
+            raise PerceptionInvalid(
+                f"measure_asset can measure model Asset {asset_id!r} only when it has a local GLB file_path"
+            )
+        source = _verify_asset_file(store, asset, deadline=deadline)
+        try:
+            info = gltf.inspect_glb(
+                source, require_mesh_texture=False, allow_data_uris=True,
+            )
+            geometry = gltf.measure_native_bounds(info, allow_vertex_scan=True)
+        except gltf.GltfError as exc:
+            raise PerceptionInvalid(f"model Asset {asset_id!r} has an unreadable GLB: {exc}") from exc
+        if geometry is None:
+            raise PerceptionInvalid(
+                f"model Asset {asset_id!r} has no measurable POSITION geometry; measure its bounds in Blender"
+            )
+        deadline.check("measure_asset")
+        return {
+            "asset_id": asset_id,
+            "model_geometry": geometry,
+            "units": {"length": "metres"},
+        }
     if asset.type not in _AUDIO_ASSET_TYPES or not asset.file_path:
         raise PerceptionInvalid("measure_asset accepts only audio Assets with a project-local file_path")
     suffix = Path(asset.file_path).suffix.lower()
@@ -452,6 +476,18 @@ def measure_asset(
             f"accepted extensions are {', '.join(sorted(_AUDIO_DEMUXERS))}"
         )
     source = _verify_asset_file(store, asset, deadline=deadline)
+    ffmpeg_setup_message = "FFmpeg is not set up; run shotwright setup --stage ffmpeg"
+    configured_ffmpeg = Path(ffmpeg_exe)
+    if not configured_ffmpeg.is_file() and shutil.which(str(configured_ffmpeg)) is None:
+        raise PerceptionInvalid(ffmpeg_setup_message)
+    if ffprobe_exe is not None and shutil.which(str(ffprobe_exe)) is None:
+        raise PerceptionInvalid(ffmpeg_setup_message)
+    try:
+        _ffprobe_executable(ffmpeg_exe, ffprobe_exe)
+    except JobError as exc:
+        if exc.kind == JobErrorKind.WORKER_UNREACHABLE:
+            raise PerceptionInvalid(ffmpeg_setup_message) from exc
+        raise
     probe = _probe_media(
         source, demuxer=demuxer, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe,
         deadline=deadline, require_video=False,

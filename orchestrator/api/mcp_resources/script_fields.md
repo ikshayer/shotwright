@@ -68,7 +68,7 @@ Location blueprint fields:
   - `position` (`tuple[float, float, float]`, required): `[x, y, z]` in metres.
   - `dimensions` (`tuple[float, float, float]`, required, each `> 0`): target `[w, d, h]` in metres.
   - `rotation` (`tuple[float, float, float]`, default `[0.0, 0.0, 0.0]`): Euler rotation in radians.
-  - `fit_mode` (`"exact" | "contain"`, default `"exact"`): fit mode inside `dimensions`.
+  - `fit_mode` (`"exact" | "contain"`, default `"exact"`): `exact` scales each axis independently to fill `dimensions` and can distort proportions; `contain` scales uniformly to fit inside the box and may leave gaps. For a downloaded real-world-scaled GLB with `model_geometry`, preserve native scale by setting `dimensions` to its measured `dimensions_m` and using `exact`; position and rotate it in Location coordinates. Metadata reports bounds in metres with Location up `+Z`; downloaded model semantic front may be unknown, so inspect its provider preview/source or rotate it in `build_scene` and inspect `render_preview` before choosing facing. `render_prop_turntable` is for generated TRELLIS runs.
   - `surface_detail` (`SurfaceDetail | null`, default `null`): optional `{material_asset_id: str, normal_strength: float 0..1 = 0.35}` MatFuse map overlay.
 - `material_overrides` (`dict[str, PBRTextureSet]`, default `{}`): map from non-blank structure material names (checked against the latest successful build for this Location version) to a `PBRTextureSet`:
   - `maps` (`dict["base_color" | "normal_gl" | "roughness" | "metallic" | "arm", str]`, required): map role to safe asset ID (`base_color` required).

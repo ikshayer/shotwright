@@ -410,28 +410,20 @@ class Project(Entity):
     style_defaults: dict[str, str] = Field(default_factory=dict)
     default_duration_sec: float = Field(180.0, gt=0)
     location_ids: list[str] = Field(default_factory=list)
-    output_profile: str = Field(
-        ...,
+    output_profile: str | None = Field(
+        None,
         min_length=1,
         description=(
-            "Required PostProfile name for project output degradation (no default; e.g. "
-            "'consumer-2002', 'dvr-2005', 'low-light-bw', or a profile created via create_post_profile)."
+            "Optional PostProfile name for output degradation. Omit for a clean, undegraded "
+            "output; no profile is selected implicitly."
         ),
     )
 
-    @model_validator(mode="before")
+    @field_validator("output_profile")
     @classmethod
-    def _require_output_profile(cls, value: Any) -> Any:
-        if isinstance(value, dict):
-            profile = value.get("output_profile")
-            if profile is None or (isinstance(profile, str) and not profile.strip()):
-                raise ValueError(
-                    "Project.output_profile is required (no default profile is assumed). "
-                    "Choose a PostProfile name — create_project seeds 'consumer-2002' "
-                    "(handheld consumer camcorder), 'dvr-2005' (colour DVR security camera), "
-                    "and 'low-light-bw' (night monochrome security camera) — or create one with "
-                    "create_post_profile; see shotwright://references/camera-profile-fields."
-                )
+    def nonblank_optional_output_profile(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("output_profile must be omitted or a nonblank PostProfile name")
         return value
 
 
@@ -778,9 +770,20 @@ class AssetPlacement(BaseModel):
 
     asset_id: str
     position: tuple[float, float, float]
-    dimensions: tuple[float, float, float]
+    dimensions: tuple[float, float, float] = Field(
+        description=(
+            "Target [width, depth, height] in metres. For a real-world-scaled downloaded "
+            "model, use model_geometry.dimensions_m to preserve native scale with fit_mode='exact'."
+        ),
+    )
     rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    fit_mode: Literal["exact", "contain"] = "exact"
+    fit_mode: Literal["exact", "contain"] = Field(
+        "exact",
+        description=(
+            "'exact' scales each axis independently to fill dimensions and can distort proportions; "
+            "'contain' scales uniformly to fit inside dimensions and may leave gaps."
+        ),
+    )
     surface_detail: SurfaceDetail | None = None
 
     @field_validator("asset_id")
@@ -1510,6 +1513,47 @@ class ModelFrame(BaseModel):
         return value
 
 
+class ModelGeometry(BaseModel):
+    """Measured native bounds for a downloaded model, expressed in Location axes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    bounds_min_m: tuple[float, float, float]
+    bounds_max_m: tuple[float, float, float]
+    dimensions_m: tuple[float, float, float]
+    up_axis: Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"] | None = "+Z"
+    front_axis: Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"] | None = None
+    forward_axis_convention: str = (
+        "glTF +Z maps to Location -Y by the Blender glTF import convention; semantic front unknown"
+    )
+    coordinate_system: str = "Shotwright Location axes (Blender Z-up)"
+    measurement_source: str = "glTF POSITION accessor bounds"
+
+    @field_validator("bounds_min_m", "bounds_max_m", "dimensions_m", mode="before")
+    @classmethod
+    def finite_model_vectors(cls, value: object) -> object:
+        if not isinstance(value, (tuple, list)) or len(value) != 3:
+            raise ValueError("model geometry vectors must contain three values")
+        if any(
+            isinstance(item, bool) or not isinstance(item, (int, float))
+            or not math.isfinite(item)
+            for item in value
+        ):
+            raise ValueError("model geometry vectors must contain only finite numbers")
+        return tuple(float(item) for item in value)
+
+    @model_validator(mode="after")
+    def ordered_bounds(self) -> ModelGeometry:
+        expected = tuple(high - low for low, high in zip(self.bounds_min_m, self.bounds_max_m))
+        if any(value < 0 for value in expected) or any(value < 0 for value in self.dimensions_m):
+            raise ValueError("model geometry bounds and dimensions must be nonnegative and ordered")
+        if not any(value > 0 for value in self.dimensions_m):
+            raise ValueError("model geometry must have at least one nonzero dimension")
+        if any(abs(actual - bound) > 1e-5 for actual, bound in zip(self.dimensions_m, expected)):
+            raise ValueError("model geometry dimensions_m must match its bounds")
+        return self
+
+
 class Asset(Entity):
     asset_id: str
     type: str
@@ -1532,6 +1576,7 @@ class Asset(Entity):
     #: consent value except `synthetic`, where no person's voice is involved.
     voice_consent_basis: str | None = None
     model_frame: ModelFrame | None = None
+    model_geometry: ModelGeometry | None = None
 
     @model_validator(mode="after")
     def _human_voice_consent_needs_a_basis(self) -> Asset:

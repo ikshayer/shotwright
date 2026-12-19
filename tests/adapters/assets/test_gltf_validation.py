@@ -7,7 +7,7 @@ import struct
 
 import pytest
 
-from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
+from orchestrator.adapters.assets.gltf import GltfError, inspect_glb, measure_native_bounds
 
 
 def _glb(document: dict, binary: bytes) -> bytes:
@@ -130,3 +130,37 @@ def test_generic_mode_refuses_a_data_uri_shorter_than_its_byte_length() -> None:
     with pytest.raises(GltfError, match="shorter than its byteLength"):
         inspect_glb(_embedded_triangle(buffer_uri=short), require_mesh_texture=False,
                     allow_data_uris=True)
+
+
+def test_native_model_bounds_transform_gltf_y_up_without_guessing_semantic_front() -> None:
+    vertices = (
+        (-1.0, -2.0, -3.0), (1.0, -2.0, -3.0), (1.0, 2.0, -3.0),
+        (-1.0, -2.0, 3.0), (1.0, 2.0, 3.0), (-1.0, 2.0, 3.0),
+    )
+    binary = b"".join(struct.pack("<3f", *vertex) for vertex in vertices)
+    raw = _glb({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(binary)}],
+        "accessors": [{
+            "bufferView": 0,
+            "componentType": 5126,
+            "count": len(vertices),
+            "type": "VEC3",
+            "min": [-1.0, -2.0, -3.0],
+            "max": [1.0, 2.0, 3.0],
+        }],
+    }, binary)
+
+    measured = measure_native_bounds(inspect_glb(raw, require_mesh_texture=False))
+
+    assert measured is not None
+    assert measured["bounds_min_m"] == (-1.0, -3.0, -2.0)
+    assert measured["bounds_max_m"] == (1.0, 3.0, 2.0)
+    assert measured["dimensions_m"] == (2.0, 6.0, 4.0)
+    assert measured["up_axis"] == "+Z", "glTF +Y up must map to Shotwright Location +Z up"
+    assert measured["front_axis"] is None, "geometry bounds do not establish a model's semantic front"

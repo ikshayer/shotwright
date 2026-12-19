@@ -1080,6 +1080,11 @@ def compose_post_profile_spec(
         if shot is not None and shot.post_profile is not None
         else project.output_profile
     )
+    if profile_name is None:
+        raise RecordNotFound(
+            "No output profile is configured for this project or Shot; "
+            "create a PostProfile and set Project.output_profile or Shot.post_profile before degradation"
+        )
     try:
         identity = store.load(PostProfile, profile_name)
     except RecordNotFound as exc:

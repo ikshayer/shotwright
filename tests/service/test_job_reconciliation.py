@@ -1002,6 +1002,9 @@ def test_cancel_pending_audio_review_writes_report_before_terminal_snapshot(
         def preflight(self, _job: Job) -> None:
             pass
 
+        def preflight_gpu_capacity(self, _job: Job) -> None:
+            pass
+
     env.runner.queue_for = lambda _project_id: Queue()
     audio_review_id = "pending-audio-review"
     snapshot = {
@@ -1060,6 +1063,9 @@ def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
         attempt_limit = None
 
         def preflight(self, _job: Job) -> None:
+            pass
+
+        def preflight_gpu_capacity(self, _job: Job) -> None:
             pass
 
         def preflight_cpu(self, _job: Job) -> None:
@@ -1199,6 +1205,9 @@ def test_submission_reservation_closes_journal_to_enqueue_reconciliation_window(
         def preflight(self, _job: Job) -> None:
             pass
 
+        def preflight_gpu_capacity(self, _job: Job) -> None:
+            pass
+
     env.runner.queue_for = lambda _project_id: Queue()
     request = AdapterRequest(
         kind=AdapterKind.AUDIO_REVIEW,
@@ -1279,6 +1288,9 @@ def test_pending_audio_review_report_failure_is_journalled_and_logged(
 
     class Queue:
         def preflight(self, _job: Job) -> None:
+            pass
+
+        def preflight_gpu_capacity(self, _job: Job) -> None:
             pass
 
     def fail_report(*_args, **_kwargs) -> None:

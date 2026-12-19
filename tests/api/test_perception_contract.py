@@ -25,6 +25,7 @@ import io
 import json
 import shutil
 import subprocess
+import struct
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -877,6 +878,41 @@ def add_audio_asset(store: ProjectStore, asset_id: str, data: bytes, relative: s
     return asset
 
 
+def _model_glb(*, accessor_bounds: bool = True) -> bytes:
+    vertices = (
+        (-1.0, -2.0, -3.0), (1.0, -2.0, -3.0), (1.0, 2.0, -3.0),
+        (-1.0, -2.0, 3.0), (1.0, 2.0, 3.0), (-1.0, 2.0, 3.0),
+    )
+    binary = b"".join(struct.pack("<3f", *vertex) for vertex in vertices)
+    position_accessor = {
+        "bufferView": 0,
+        "componentType": 5126,
+        "count": len(vertices),
+        "type": "VEC3",
+    }
+    if accessor_bounds:
+        position_accessor.update({"min": [-1.0, -2.0, -3.0], "max": [1.0, 2.0, 3.0]})
+    document = {
+        "asset": {"version": "2.0", "generator": "S1 measure_asset fixture"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(binary)}],
+        "accessors": [position_accessor],
+    }
+    json_chunk = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    json_chunk += b" " * ((-len(json_chunk)) % 4)
+    binary_chunk = binary + b"\0" * ((-len(binary)) % 4)
+    total_length = 12 + 8 + len(json_chunk) + 8 + len(binary_chunk)
+    return b"".join((
+        struct.pack("<4sII", b"glTF", 2, total_length),
+        struct.pack("<I4s", len(json_chunk), b"JSON"), json_chunk,
+        struct.pack("<I4s", len(binary_chunk), b"BIN\0"), binary_chunk,
+    ))
+
+
 @needs_ffmpeg
 def test_r3_measure_asset_gives_container_and_audio_for_a_wav(
     client: TestClient, world: World, clips: dict[str, bytes],
@@ -893,9 +929,37 @@ def test_r3_measure_asset_gives_container_and_audio_for_a_wav(
     assert not body.get("video")
 
 
-def test_r3_measure_asset_refuses_a_non_audio_asset(client: TestClient, world: World) -> None:
-    add_audio_asset(world.store, "mdl", b"glTF fake", "assets/mdl.glb", type_="model")
-    assert get(client, asset_metrics_url("mdl")).status_code == 422
+def test_r3_measure_asset_measures_native_glb_geometry(client: TestClient, world: World) -> None:
+    add_audio_asset(world.store, "mdl", _model_glb(), "assets/mdl.glb", type_="model")
+    before = tree_bytes(world.root)
+
+    response = get(client, asset_metrics_url("mdl"))
+
+    assert response.status_code == 200, response.text
+    assert tree_bytes(world.root) == before
+    geometry = response.json()["model_geometry"]
+    assert geometry["bounds_min_m"] == [-1.0, -3.0, -2.0]
+    assert geometry["bounds_max_m"] == [1.0, 3.0, 2.0]
+    assert geometry["dimensions_m"] == [2.0, 6.0, 4.0]
+    assert geometry["up_axis"] == "+Z"
+    assert geometry["front_axis"] is None
+    assert response.json()["units"]["length"] == "metres"
+
+
+def test_r3_measure_asset_scans_vertices_when_glb_accessor_bounds_are_missing(
+    client: TestClient, world: World,
+) -> None:
+    add_audio_asset(
+        world.store, "mdl-scan", _model_glb(accessor_bounds=False),
+        "assets/mdl-scan.glb", type_="model",
+    )
+
+    response = get(client, asset_metrics_url("mdl-scan"))
+
+    assert response.status_code == 200, response.text
+    geometry = response.json()["model_geometry"]
+    assert geometry["dimensions_m"] == [2.0, 6.0, 4.0]
+    assert geometry["measurement_source"] == "GLB POSITION accessor vertex scan"
 
 
 def test_r3_measure_asset_refuses_an_audio_asset_without_a_file(client: TestClient,
@@ -964,6 +1028,7 @@ def test_r4_summaries_for_the_measurement_tools_say_what_they_measure(app: Any) 
     assert "flicker" in out or "luma" in out
     asset = summary_of(app, "measure_asset").lower()
     assert "audio" in asset
+    assert "model" in asset
 
 
 @pytest.mark.parametrize("name", sorted(OPERATIONS))

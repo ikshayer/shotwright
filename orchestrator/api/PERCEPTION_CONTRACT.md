@@ -40,7 +40,7 @@ probing, fixed-point timestamps, timeouts with kill. Shared helpers may be moved
 | Operation | Method and path | Query | Returns |
 |---|---|---|---|
 | `measure_output` | `GET /projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics` | `samples: int = 12` (1–60) | metrics JSON |
-| `measure_asset` | `GET /projects/{project_id}/assets/{asset_id}/metrics` | none | metrics JSON (audio assets) |
+| `measure_asset` | `GET /projects/{project_id}/assets/{asset_id}/metrics` | none | metrics JSON (local GLB models or audio assets) |
 
 `measure_output` (video outputs; image outputs get only the `image` block below):
 
@@ -57,11 +57,15 @@ probing, fixed-point timestamps, timeouts with kill. Shared helpers may be moved
 - `image` (image outputs): width, height, mode, and the same luma/saturation/edge
   numbers computed with Pillow.
 
-`measure_asset` accepts only Assets of an audio type with a local `file_path` (else
-422), verifies the Asset's bytes (`store.verify_asset` or the equivalent checksum
-check), and returns `container` and `audio` as above. Accepted audio extensions and
-demuxers: `.wav` → `wav`, `.flac` → `flac`, `.mp3` → `mp3`, `.m4a` → `mov`,
-`.ogg` → `ogg`.
+`measure_asset` verifies the Asset's bytes (`store.verify_asset` or the equivalent
+checksum check). For a model Asset with a local `.glb` `file_path`, it returns measured
+native bounds and dimensions in Shotwright Location metres with the `+Z` up axis.
+Semantic front remains unknown because GLB geometry bounds do not identify which side
+is the front. It reads accessor bounds first and scans validated POSITION vertices when
+needed. For an audio
+Asset with a local `file_path`, it returns `container` and `audio` as above. Accepted
+audio extensions and demuxers: `.wav` → `wav`, `.flac` → `flac`, `.mp3` → `mp3`,
+`.m4a` → `mov`, `.ogg` → `ogg`.
 
 - Every number states its unit in its key or a sibling `units` map.
 - One FFmpeg pass per filter family is fine; the whole call must finish within 120 s

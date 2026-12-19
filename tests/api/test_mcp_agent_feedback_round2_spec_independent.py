@@ -543,7 +543,12 @@ def test_create_location_does_not_echo_the_build_script(
     assert response.status_code == 200, response.text
     assert "build_script" not in _keys(response.json())
     assert "x" * 200 not in response.text
-    assert hashlib.sha256(_SCRIPT.encode()).hexdigest() in response.text
+    fingerprints = _values_for(response.json(), lambda key: "fingerprint" in key.casefold())
+    assert len(fingerprints) == 1 and isinstance(fingerprints[0], str), response.json()
+    assert 8 <= len(fingerprints[0]) <= 16
+    full_hash = hashlib.sha256(_SCRIPT.encode()).hexdigest()
+    assert full_hash.startswith(fingerprints[0])
+    assert full_hash not in response.text
     assert str(len(_SCRIPT)) in {str(v) for v in _values_for(
         response.json(), lambda k: "length" in k.lower())}
     assert store.load(Location, "hall").build_script == _SCRIPT
@@ -563,8 +568,65 @@ def test_revise_location_does_not_echo_the_build_script_and_stores_it(
     assert response.status_code == 200, response.text
     assert "build_script" not in _keys(response.json())
     assert "x" * 200 not in response.text
-    assert hashlib.sha256(new_script.encode()).hexdigest() in response.text
+    fingerprints = _values_for(
+        response.json(), lambda key: "fingerprint" in key.casefold(),
+    )
+    assert len(fingerprints) == 1 and isinstance(fingerprints[0], str), response.json()
+    fingerprint = fingerprints[0]
+    assert 8 <= len(fingerprint) <= 16, f"script fingerprint should be short: {fingerprint!r}"
+    assert hashlib.sha256(new_script.encode()).hexdigest().startswith(fingerprint)
+    assert hashlib.sha256(new_script.encode()).hexdigest() not in response.text
     assert store.load(Location, "hall").build_script == new_script
+
+
+def test_revise_location_applies_exact_script_text_replacements_and_returns_a_fingerprint(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    client.post("/projects/p1/locations/hall", json=_location_body(), headers=_AUTH)
+    expected_script = _SCRIPT.replace("size=2", "size=3", 1)
+
+    response = client.post("/projects/p1/locations/hall/revise", headers=_AUTH, json={
+        "expected_version": 1,
+        "script_patch": [{"old_text": "size=2", "new_text": "size=3"}],
+    })
+
+    assert response.status_code == 200, response.text
+    revised = store.load(Location, "hall")
+    assert revised.build_script == expected_script
+    assert (revised.version, revised.supersedes) == (2, 1)
+    assert "build_script" not in _keys(response.json())
+    fingerprints = _values_for(response.json(), lambda key: "fingerprint" in key.casefold())
+    assert len(fingerprints) == 1
+    assert 8 <= len(fingerprints[0]) <= 16
+    assert hashlib.sha256(expected_script.encode()).hexdigest().startswith(fingerprints[0])
+    assert "x" * 200 not in response.text
+
+
+@pytest.mark.parametrize("script_patch", [
+    [{"old_text": "not present in this script", "new_text": "changed"}],
+    [{"old_text": "x", "new_text": "changed"}],
+    [
+        {"old_text": "size=2", "new_text": "size=3"},
+        {"old_text": "not present in this script", "new_text": "changed"},
+    ],
+])
+def test_revise_location_rejects_missing_or_ambiguous_script_patch_without_mutation(
+    client: TestClient, settings: Settings, script_patch: list[dict[str, str]],
+) -> None:
+    store = _new_store(settings)
+    client.post("/projects/p1/locations/hall", json=_location_body(), headers=_AUTH)
+    before = store.load(Location, "hall")
+
+    response = client.post("/projects/p1/locations/hall/revise", headers=_AUTH, json={
+        "expected_version": 1,
+        "script_patch": script_patch,
+    })
+
+    assert 400 <= response.status_code < 500, response.text
+    after = store.load(Location, "hall")
+    assert after.build_script == before.build_script
+    assert (after.version, after.supersedes) == (before.version, before.supersedes)
 
 
 def test_report_jobs_omits_tracebacks_unless_asked(

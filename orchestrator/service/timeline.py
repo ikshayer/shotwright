@@ -20,6 +20,7 @@ from orchestrator.domain.entities import (
     Asset,
     Episode,
     EpisodeOutput,
+    Project,
     Script,
     Shot,
     ShotOutput,
@@ -197,7 +198,12 @@ def assemble_episode(
         for shot in selected_shots
     }
     first_camera = shot_derivations[first_shot_id][0]
-    profile = compose_post_profile_spec(store, first_camera)
+    project = store.load(Project)
+    profile = (
+        shot_derivations[first_shot_id][1]
+        if project.output_profile is None
+        else compose_post_profile_spec(store, first_camera)
+    )
     font_relative = (
         profile.identity.overlay.font_relative
         if profile.identity.overlay is not None else None

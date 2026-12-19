@@ -5,12 +5,13 @@ lessons from taking an abandoned apartment interior from "obviously CGI" to "loo
 real life" over a series of verified passes. The guidance is ordered by how much each item
 contributed.
 
-## 1. Making props: download or generate, do not code
+## 1. Making props: prefer downloads or generation
 
-Blender location scripts (`build_script`) are **only for the structure of a place** (walls,
-floors, ceilings, stairs, ground, terrain, and simple fixed architectural shapes), **never**
-for props, furniture, or organic objects. Hand-built prop geometry reads immediately as
-CGI. Instead, either:
+For a photograph-like set, keep the Location script focused on architecture (walls, floors,
+ceilings, stairs, ground, terrain, and fixed architectural shapes) and prefer a sourced or
+generated model for props, furniture, and organic objects. Hand-built prop geometry often
+reads as CGI, while real models carry small wear and material variation. This is strong
+craft advice; the script remains yours to direct. For props, either:
 
 - **Download a fitting model** with `search_assets` → `asset_preview` → `acquire_asset`, or
 - **Generate a prop** from a photograph one reviewed step at a time:
@@ -30,6 +31,25 @@ CGI. Instead, either:
      roughness, and specular maps as a material Asset; set `surface_detail` on a model
      placement to overlay normal and roughness while keeping the GLB's own colour and
      metallic maps.
+
+For Poly Haven, textures expose provider map names from that asset's file catalog (common
+examples: `Diffuse`, `nor_gl`, `Roughness`, `AO`, `Metal`) and download as JPG or PNG.
+Use `map` for one, `maps` for a selected set, or `all_maps: true` to acquire all offered
+maps in one call; map sets return one Asset record per map. HDRIs use map `hdri` and format
+`hdr` or `exr`. Invalid map errors list the available names. Assets are stored under
+`assets/models/<id>/`, `assets/textures/<id>/`, or `assets/hdris/<id>/` by type.
+
+Acquired GLB models include `model_geometry` when their bounds can be read cheaply:
+measured native dimensions and bounds in metres; the Location up axis is `+Z`
+(`up_axis: "+Z"`). GLB does not generally declare a semantic front, so its front axis
+(`front_axis`) can be unknown; inspect the provider
+preview/source or rotate it in `build_scene` and inspect `render_preview` before choosing
+facing. (Turntables are for generated TRELLIS runs.) If `model_geometry` is absent, call
+`measure_asset` for local GLB bounds.
+For `AssetPlacement`, `exact` fits each dimension independently and may distort the
+model; `contain` uses uniform scale and may leave gaps. Preserve the native scale of a
+real-world-scaled download by setting `dimensions` to its reported `dimensions_m` and
+using `exact`.
 
 **Jobs run until complete or cancelled.** Monitor `elapsed_sec`, `progress`, and
 `current_phase` with `wait_for_job` (up to 300 s per call; call again while work continues)
@@ -106,10 +126,26 @@ instead of reconstructing the fabric as a mesh.
 
 ## 5. Lighting carries the mood
 
+- Location previews use Blender `BLENDER_EEVEE`, 640×360 PNG at 100%, and the `Standard`
+  view transform. The inspector does not override saved-scene samples or exposure; when
+  a script leaves samples untouched, Blender uses its default. Previews show the built
+  structure and lights, not placed props; build the Shot scene to see the dressed set.
+- EEVEE world/HDRI contribution is indirect through a Light Probe. An interior with no
+  sun or practical source can stay black even with a bright world; place a probe and add
+  a plausible window or lamp source. For a sky/HDRI seen through a window, start World
+  `Strength` at **1.0** (a unitless multiplier, not physical irradiance), capture it in a
+  probe for room contribution, then judge the window and interior together.
+- A sun through a window can start at **1000 W/m²** in clear weather, **500 W/m²** cloudy,
+  or **200 W/m²** overcast. At night, moonlight is about **0.001 W/m²**. For Blender lights in
+  physical units, start near **2.1 W** for an 800 lm bulb, **2.9 W** for 1000 lm, and
+  **4 W** for a 1500 lm PAR38. Keep source size and distance plausible.
+- Start exposure at **0 EV**; **+1 EV doubles** exposure and **-1 EV halves** it. Adjust
+  exposure after checking the whole view, since a bright window can coexist with a dark
+  interior.
 - Practical, dim, warm light: **3000 K through a slight yellow filter**. 2000 K reads
-  orange, not old.
-- Glass fittings should emit from their own glass and not block shadow rays. Keep a bulb
-  *below* an opaque shade's disc, or it shadows the entire room.
+  orange, not old. Transmission glass can block EEVEE shadow rays; for a window pane set
+  `visible_shadow=False` so daylight reaches the room. Keep a bulb below an opaque shade's
+  disc, or it shadows the entire room.
 - Trim per room. After a global change, some rooms (such as kitchen and bathroom) read too
   bright and need their own factor.
 - Translate the director's words into numbers and iterate: "too bright / needs dread" →

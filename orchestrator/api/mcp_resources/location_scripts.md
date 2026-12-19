@@ -17,12 +17,39 @@ revises a reused Location.
 
 ## What the script builds
 
-A Location can describe any indoor or outdoor place. The script creates **only the
-structure of the place**: walls, floors, ceilings, stairs, ground, terrain, simple fixed
-architectural shapes, materials, and practical lights. Use metres, Z up, and put the floor
-or ground datum at Z=0. Add a source comment that names the landmark at the origin. Every
-Location script must light its scene with practical lights, world lighting, or both; the
-preview render does not add automatic lighting.
+A Location can describe any indoor or outdoor place. Use its script to shape the place:
+walls, floors, ceilings, stairs, ground, terrain, fixed architectural shapes, materials,
+and practical lights. For photograph-like props, furniture, and organic objects, sourced or
+generated models usually read better than hand-built geometry; see `scene-realism` for that
+workflow. Use metres, Z up, and put the floor or ground datum at Z=0. Add a source comment
+that names the landmark at the origin. Location previews show the script-built Location,
+materials, and lights. They do not include `Location.placements`; call `build_scene` to add
+placed props, then
+`render_preview` for framing or `render_master` to see the dressed, lit scene.
+
+## Preview renderer and lighting
+
+The Location inspector renders with Blender `BLENDER_EEVEE`, 640×360 PNG at 100%, and
+the `Standard` view transform. It does not override `taa_render_samples` or exposure:
+both come from the saved scene. If the script leaves samples untouched, Blender uses its
+default. The inspector adds no automatic fill light.
+
+For interiors, add practical lights when no light reaches the room from outside. In
+EEVEE, world/HDRI illumination reaches surfaces indirectly through a Light Probe; a
+bright world by itself may leave an interior dark. For a sky or HDRI visible through a
+window, start the World `Strength` at 1.0 (a unitless multiplier, not a physical light
+measurement), capture it in a Light Probe for room contribution, and judge the window and
+interior together. A sun through a window is a clear directional source: use about 1000
+W/m² in clear sun, 500 W/m² when cloudy, or 200 W/m² under overcast sky. Moonlight at
+night can start around 0.001 W/m². For Blender lights in
+physical units, an 800 lm bulb is about 2.1 W, a 1000 lm bulb 2.9 W, and a 1500 lm PAR38
+about 4 W. Use the actual light type and size so nearby surfaces receive believable
+falloff.
+
+Transmission glass can block EEVEE shadow rays and make a room go black. For a window
+pane, set `pane.visible_shadow = False` while leaving it visible to camera rays. Start
+scene exposure at 0 EV; +1 EV doubles the image exposure and -1 EV halves it. Tune the
+saved scene exposure after checking the preview, not the strength of every lamp at once.
 
 Face orientation matters for camera and figure placement checks. On a ray from a point
 to its first surface hit, a **front face** has a normal pointing back toward the ray
@@ -36,11 +63,11 @@ against that vote, so an open surface such as a ground plane is ignored when it 
 produce a strict majority. Reversing normals can therefore change whether a camera or
 figure is treated as embedded in solid material.
 
-**Do not build props, furniture, or organic objects in `build_script`.** Download a
-fitting model (`search_assets` / `acquire_asset`) or generate one
+**Strong realism advice:** Download a fitting model (`search_assets` / `acquire_asset`) or generate one
 (`generate_prop_reference` → `generate_prop_mesh` → `render_prop_turntable` →
 `register_prop`, plus optional `generate_surface_maps`) and place it through
-`AssetPlacement`. See `shotwright://references/scene-realism` for the full prop workflow,
+`AssetPlacement`. Hand-built prop geometry often reads as CGI; scripted architectural
+connectors and trim can still be useful. See `shotwright://references/scene-realism` for the full prop workflow,
 expected job times (jobs run until done or cancelled — inspect `elapsed_sec`, `progress`, and `current_phase` via `wait_for_job` or `report_jobs`), and scene
 dressing rules. The script also does not create cameras, figures, anomalies, or shot
 animation; Shotwright adds placements, material overrides, the environment, shot-specific
@@ -82,14 +109,15 @@ author stage saves it; temporary staging paths are not accepted as durable depen
 
 ## Report and repeatability
 
-The build report records success or failure, Blender exit code, bounded stdout/stderr
-tails, traceback, object names and types, world-space bounds, materials, triangle counts,
-lights, overall bounds, and preview images. Without custom views it renders a top-down
-plan and eye-height perspectives derived from the structure bounds. Previews are small
-EEVEE renders made during the sandboxed run.
-The report warns when a preview's mean Rec. 709 luma is 16 or lower on the 0-255 scale.
-This near-black threshold means the scene probably has no light or world; add practical
-lights or world lighting and rebuild the Location.
+The default `get_location_build_report` response starts with status, warnings, per-view
+mean/median luma and near-black pixel fraction, image references, counts, and bounds.
+Pass `include_logs=true` to include one combined log. The near-black warning uses median
+luma at or below 16/255 or at least 75% of pixels at or below 16/255, so a bright window
+cannot hide a mostly dark view. If scene lights were recorded, the warning lists their
+names, types, and strengths and says the view is underexposed; adjust their aim, occlusion,
+strength, world/probe contribution, or exposure. Without recorded lights, check the
+world/probe or add a source. Previews include a top-down plan and eye-height views derived
+from structure bounds when no custom views are sent.
 
 Shotwright records hashes for the script, declared assets, structure `.blend`, report,
 and previews. Repeating a build with identical inputs is deterministic where Blender

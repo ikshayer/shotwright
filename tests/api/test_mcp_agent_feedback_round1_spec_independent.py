@@ -307,6 +307,11 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
     assert "job_id" in description
     assert "state" in description
     assert "202" in description
+    assert "priority" in description.casefold()
+    assert "fifo" in description.casefold() or "submission order" in description.casefold()
+    status_text = _operation("wait_for_job").summary.casefold()
+    assert "priority" in status_text
+    assert "fifo" in status_text or "submission order" in status_text
 
 
 def test_report_jobs_tool_exposes_both_filters(app: FastAPI) -> None:
@@ -502,23 +507,47 @@ def _png(gray: int) -> bytes:
     return buffer.getvalue()
 
 
-def _seed_build_with_preview(store: ProjectStore, gray: int) -> str:
+def _png_with_bright_window() -> bytes:
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (8, 8), (0, 0, 0))
+    for y in range(2):
+        for x in range(4):
+            image.putpixel((x, y), (255, 255, 255))
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _seed_build_with_preview(
+    store: ProjectStore,
+    gray: int,
+    *,
+    image_bytes: bytes | None = None,
+    lights: list[dict[str, Any]] | None = None,
+    log_text: str | None = None,
+) -> str:
     run_id = f"build-preview-{gray}"
     store.create(make_location("loc1"))
     location = store.load(Location, "loc1")
     root = store._root
     prefix = f"generations/{run_id}"
     root.make_dir(prefix)
+    log_path = f"{prefix}/blender.log"
+    report_payload = {
+        "success": True,
+        "materials": [{"name": "Plaster"}],
+        "lights": lights or [],
+        "overall_bounds": {"min": [-3, -2, 0], "max": [3, 2, 2.7]},
+        "previews": [{"path": f"{prefix}/previews/plan.png"}],
+        "stdout_tail": "LOG_DUPLICATED_STDOUT_TOKEN",
+        "stderr_tail": "LOG_DUPLICATED_STDERR_TOKEN",
+    }
     files = {
         f"{prefix}/structure.blend": b"BLENDER-v500 fake structure",
-        f"{prefix}/previews/plan.png": _png(gray),
-        f"{prefix}/report.json": json.dumps({
-            "success": True,
-            "materials": [{"name": "Plaster"}],
-            "overall_bounds": {"min": [-3, -2, 0], "max": [3, 2, 2.7]},
-            "previews": [{"path": f"{prefix}/previews/plan.png"}],
-        }).encode(),
+        f"{prefix}/previews/plan.png": image_bytes or _png(gray),
+        f"{prefix}/report.json": json.dumps(report_payload).encode(),
     }
+    if log_text is not None:
+        files[log_path] = log_text.encode("utf-8")
     (Path(root.resolve(prefix)) / "previews").mkdir(exist_ok=True)
     hashes = {}
     for path, data in files.items():
@@ -527,6 +556,7 @@ def _seed_build_with_preview(store: ProjectStore, gray: int) -> str:
     store.save(GenerationRun(
         run_id=run_id, tool="blender_location_build", tool_version="test",
         invocation="location=loc1@1", output_paths=list(hashes), output_hashes=hashes,
+        log_path=log_path if log_text is not None else None,
         status="completed", target_kind="location", target_id="loc1",
         input_hashes=location_build_input_hashes(store, location),
         target_version=location.version, completion_order=1,
@@ -562,11 +592,59 @@ def test_normally_lit_preview_has_no_luminance_warning(settings: Settings) -> No
     assert base64.b64decode(report["images"][0]["data_base64"]) == _png(128)
 
 
-def test_location_scripts_reference_says_a_script_must_light_its_scene() -> None:
+def test_a_bright_window_does_not_hide_an_underexposed_view_with_authored_lights(
+    settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    run_id = _seed_build_with_preview(
+        store, 0, image_bytes=_png_with_bright_window(),
+        lights=[{"name": "Ceiling lamp", "type": "POINT", "energy": 60.0}],
+    )
+
+    report = get_location_build_report(store, location_id="loc1", run_id=run_id)
+
+    assert report["images"], "the preview image must remain available with a warning"
+    warnings = " ".join(_warnings(report)).casefold()
+    assert "underexposed" in warnings
+    assert "light exists" in warnings or "lights exist" in warnings
+    assert "ceiling lamp" in warnings and "60" in warnings
+    preview = report["previews"][0]
+    assert "median_luma" in preview or "near_black_fraction" in preview, (
+        "per-view luminance statistics should explain the darkness warning"
+    )
+
+
+def test_location_report_hides_logs_by_default_and_returns_them_once_on_request(
+    settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    full_log = "FULL_BLENDER_LOG_TOKEN\nrender finished\n"
+    run_id = _seed_build_with_preview(store, 128, log_text=full_log)
+
+    summary = get_location_build_report(store, location_id="loc1", run_id=run_id)
+    assert "log_text" not in summary
+    assert "stdout_tail" not in summary and "stderr_tail" not in summary
+    assert "LOG_DUPLICATED_STDOUT_TOKEN" not in json.dumps(summary)
+    assert "LOG_DUPLICATED_STDERR_TOKEN" not in json.dumps(summary)
+    assert summary["success"] is True
+    assert summary["previews"] and summary["images"]
+
+    with_logs = get_location_build_report(
+        store, location_id="loc1", run_id=run_id, include_logs=True,
+    )
+    assert json.dumps(full_log)[1:-1] in json.dumps(with_logs)  # JSON-escaped newlines
+    assert json.dumps(with_logs).count("FULL_BLENDER_LOG_TOKEN") == 1
+    assert "stdout_tail" not in with_logs and "stderr_tail" not in with_logs
+    assert "LOG_DUPLICATED_STDOUT_TOKEN" not in json.dumps(with_logs)
+    assert "LOG_DUPLICATED_STDERR_TOKEN" not in json.dumps(with_logs)
+
+
+def test_location_scripts_reference_explains_preview_has_no_automatic_lighting() -> None:
     text = mcp._read_reference_text(
         next(r for r in mcp.REFERENCE_RESOURCES if r.slug == "location-scripts"),
     ).lower()
-    assert "must light" in text
+    assert "adds no automatic fill light" in text
+    assert "add practical lights" in text
     assert "near-black" in text
     assert "16" in text
 

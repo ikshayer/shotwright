@@ -151,11 +151,15 @@ def test_low_free_ram_still_refuses_admission(tmp_path: Path) -> None:
 
 
 def test_low_free_vram_still_refuses_admission(tmp_path: Path) -> None:
+    # Admission is checked once the job owns the GPU lease (not at submission). Memory the
+    # lease cannot reclaim, e.g. held by another application, must still refuse the job.
     env = build(tmp_path)
     env.nvml.used_mb = 11500
+    env.worker.idle_mb = 11500
     with pytest.raises(JobError) as info:
         env.queue.run(make_job(job_id="no-vram", required_vram_gb=6.0), lambda _j: "never")
     assert info.value.kind is JobErrorKind.OUT_OF_MEMORY
+    assert persisted(env.root, "no-vram")["state"] == "failed"
 
 
 def test_lease_is_released_after_a_long_quiet_job(tmp_path: Path) -> None:

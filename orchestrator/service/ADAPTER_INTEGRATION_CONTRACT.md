@@ -144,9 +144,11 @@ recorded as an amendment there, with the `202` added to the error/response table
 
 Failures keep the existing single error-body shape via `orchestrator/api/errors.py`:
 
-- Admission refusal from `JobQueue.preflight` (insufficient VRAM, RAM or disk) is a
-  `JobError`, already mapped — 409 if retryable, 422 if terminal, carrying `kind`,
-  `retryable` and the remediation hint.
+- A statically impossible GPU VRAM reservation can be refused synchronously by the
+  submit-time capacity check. Dynamic GPU VRAM/RAM and foreign-use admission runs after
+  the GPU lease; its refusal is journalled as a failed job with the normal `JobError`
+  fields and remediation. CPU RAM/disk submit refusals remain synchronous, with the same
+  409 retryable / 422 terminal mapping.
 - A missing adapter stays `501` with its `adapter` key. An adapter that exists but is
   misconfigured is **not** a missing adapter and must not borrow that status.
 - Cancellation is the existing taxonomy value the adapters already use; it is not an
@@ -348,9 +350,12 @@ forces the caller to poll to discover a `404`-shaped failure.
 
 - A missing project or bound record at submit time is **`404`**, mapped from
   `RecordNotFound` as the error table already requires.
-- A `JobQueue.preflight` admission refusal surfaces **synchronously from `submit`** as a
-  `JobError`, mapped 409 retryable / 422 terminal with its remediation hint. Admission is
-  checked before a job id is issued.
+- A GPU submit check rejects only a declared VRAM reservation larger than the device's
+  physical total. Transient free VRAM, foreign usage, and RAM are checked only after the
+  job acquires the GPU lease; this lets Shotwright jobs queue behind one another. A real
+  shortage then fails through the job's terminal status with a clear remediation hint.
+  CPU jobs retain their existing synchronous RAM/disk submit admission and start-time
+  recheck.
 - `202` therefore means *accepted and queued*, not merely *received*.
 - Tests for the wired routes must create the project (and shot) first. The `202`
   assertion does not move; the setup was incomplete.
@@ -394,10 +399,9 @@ alone.
   CLI waits for its job by default, reporting the result, with an explicit opt-out for
   fire-and-forget. A CLI that returns before its work survives is worse than one that
   blocks.
-- **`JobQueue` has no CPU-only preflight path**, so degradation avoids the GPU lease but
-  still probes GPU resources during admission. A CPU-only job can therefore be refused for
-  GPU reasons. That is a jobs-layer change and is not this layer's to make; it is recorded
-  as a follow-up.
+- **Resolved:** `JobQueue.preflight_cpu` is wired for degradation and other CPU kinds.
+  GPU work uses the static total-VRAM check at submit and live resource admission only
+  after acquiring the GPU lease.
 
 Also still open, from FR-21 rather than from here: the PostProfile adapter cannot stop
 FFmpeg mid-run, so a cancelled degradation is recognised only after the process returns
@@ -507,9 +511,8 @@ would be worth less than this failing test.
   should say so, or outputs need a non-shot owner. This needs deciding before FR-10.
 - FR-21 still has no FFmpeg cancellation hook, so a cancelled degradation is noticed only
   after the process returns and its artifact is discarded.
-- `JobRunner` must select `preflight_cpu` for `AdapterKind.degrade`. That path landed in
-  `6256a48` and the runner was explicitly barred from touching the jobs layer while it was
-  in flight, so the two have not been joined up yet.
+- `JobRunner` selects `preflight_cpu` for `AdapterKind.degrade`; GPU submit checks only
+  physical total VRAM and defers free VRAM/RAM admission until after lease acquisition.
 
 ## Amendment 6 — scene assembly is CPU-only; render reports frame progress
 
