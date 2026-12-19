@@ -22,10 +22,9 @@ What follows is Claude-specific, and additional to it.
 
 ## Launching from Claude Code
 
-`codex-main` and `codex-alt` are PowerShell functions in the user's profile that only set
-`CODEX_HOME`; the PowerShell tool runs `-NoProfile`, so set `$env:CODEX_HOME` directly as
-in `AGENTS.md`. `codex-alt` carries the richer tool surface (Playwright, Chrome DevTools,
-Blender, context7).
+`codex-main` is a PowerShell function in the user's profile that only sets `CODEX_HOME`;
+the PowerShell tool runs `-NoProfile`, so set `$env:CODEX_HOME = "$HOME\.codex"` directly as
+in `AGENTS.md`. Use the main account only: do not use `codex-alt`.
 
 Run long implementer and review launches with `run_in_background` and wait for the
 completion notification rather than polling.

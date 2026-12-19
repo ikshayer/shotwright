@@ -132,12 +132,14 @@ sub-agent's report as fact.
 **Spawning sub-agents.** Any agent with a shell can spawn one. Codex:
 
 ```powershell
-$env:CODEX_HOME = "$HOME\.codex-alt"
+$env:CODEX_HOME = "$HOME\.codex"   # main account only; never .codex-alt
 Get-Content -Raw brief.md | codex exec -m <model> -c model_reasoning_effort="<effort>" `
   --sandbox read-only|workspace-write -C <repo> -o out.md -
 ```
 
-- **Always pass `-c model_reasoning_effort=`.** `~/.codex-alt/config.toml` sets Sol and
+- **Use the main Codex account only** (`CODEX_HOME=$HOME\.codex`). Do not use
+  `.codex-alt`; if main is out of quota, switch implementer or wait.
+- **Always pass `-c model_reasoning_effort=`.** `~/.codex/config.toml` sets Sol and
   `high` globally, so a `-m gpt-6-luna` launch without it silently runs Luna at `high`.
 - **Pipe prompts on stdin** (prompt argument `-`), never as an argument: PowerShell 5.1
   word-splits a multi-line argument containing an apostrophe (`don't` became
