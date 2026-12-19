@@ -17,9 +17,6 @@ from orchestrator.domain.invalidation import (
 POST_ONLY_CHANGES = {
     "codec": "mpeg4",
     "bitrate_kbps": 400,
-    "storage_resolution": (320, 240),
-    "display_aspect_ratio": "16:9",
-    "fps": 8.0,
     "decimation_pattern": "3:2",
     "noise_model": {"luma": 4},
     "chroma_smearing": 0.5,
@@ -31,7 +28,11 @@ POST_ONLY_CHANGES = {
     "frame_drop_schedule": [{"type": "drop", "start_frame": 3, "count": 2}],
 }
 REBUILD_CHANGES = {
+    "render_semantics_version": 1,
     "camera_mode": "non_cctv",
+    "storage_resolution": (320, 240),
+    "display_aspect_ratio": "4:3",
+    "fps": 8.0,
     "field_of_view_mm": 24.0,
     "barrel_distortion": 0.2,
     "exposure_ev": -1.0,
@@ -54,7 +55,7 @@ def shot(shot_id, status=ShotStatus.APPROVED, deps=(), **kw) -> Shot:
     if status is ShotStatus.APPROVED:
         kw.setdefault("approval_review_id", "rev-1")
     kw.setdefault("camera_id", "CAM-1")
-    kw.setdefault("camera_profile", "dvr-2005")
+    kw.setdefault("camera_profile", "CAM-1")
     return Shot(
         shot_id=shot_id, episode_id="EP1", duration_sec=5.0,
         status=status, dependencies=list(deps), **kw,
@@ -166,21 +167,26 @@ def test_post_only_profile_change_invalidates_nothing():
     assert not r.revokes_cut_approval
 
 
-def test_rebuild_profile_change_invalidates_only_approved_shots():
+def test_rebuild_profile_change_invalidates_approved_and_review_shots():
     d = diff_camera_profile(profile(), profile(field_of_view_mm=30.0))
     shots = [
         shot("A"), shot("B", ShotStatus.REVIEW), shot("C", ShotStatus.DRAFT),
         shot("D", ShotStatus.STALE), shot("E"),
     ]
     r = shots_invalidated_by_profile(d, shots)
-    assert r.shot_ids == ("A", "E")
+    assert r.shot_ids == ("A", "B", "E")
     assert r.revokes_cut_approval
     assert "field_of_view_mm" in r.reason
 
 
-def test_profile_change_only_invalidates_shots_on_that_camera():
+def test_profile_change_only_invalidates_shots_selecting_that_profile():
     d = diff_camera_profile(profile(), profile(field_of_view_mm=30.0))
-    shots = [shot("A"), shot("B", camera_id="CAM-2")]
+    shots = [
+        # A descriptive camera_id mismatch does not change the selected render profile.
+        shot("A", camera_id="CAM-2", camera_profile="CAM-1"),
+        # A matching descriptive camera_id cannot make another selected profile stale.
+        shot("B", camera_id="CAM-1", camera_profile="CAM-2"),
+    ]
     assert shots_invalidated_by_profile(d, shots).shot_ids == ("A",)
 
 

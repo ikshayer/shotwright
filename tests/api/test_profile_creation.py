@@ -235,7 +235,25 @@ def test_camera_profile_creation_missing_based_on_returns_404(
     assert response.json().get("error") == "not_found", response.text
 
 
-def test_camera_profile_creation_without_based_on_is_refused_and_writes_nothing(
+def test_camera_profile_creation_without_based_on_uses_defaults_when_camera_mode_given(
+    app: FastAPI, client: TestClient,
+) -> None:
+    store = _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {"profile_name": "No Base", "overrides": {"camera_mode": "non_cctv"}}
+
+    response = _post(client, op, body, profile_id="cam-no-base")
+
+    assert response.status_code in (200, 201), response.text
+    created = store.load(CameraProfile, "cam-no-base")
+    assert created.render_semantics_version == 2
+    assert created.storage_resolution == (1920, 1080)
+    assert created.display_aspect_ratio == "16:9"
+    assert created.fps == 24.0
+    assert created.camera_mode == "non_cctv"
+
+
+def test_camera_profile_creation_without_based_on_or_camera_mode_is_refused_and_writes_nothing(
     app: FastAPI, client: TestClient,
 ) -> None:
     _store(app.state.settings.project_root)
@@ -244,10 +262,8 @@ def test_camera_profile_creation_without_based_on_is_refused_and_writes_nothing(
 
     response = _post(client, op, {"profile_name": "No Base"}, profile_id="cam-no-base")
 
-    assert response.status_code == 422, response.text
-    payload = response.json()
-    assert payload.get("error") == "validation_error", payload
-    assert "based_on" in payload.get("message", ""), payload
+    assert 400 <= response.status_code < 500, response.text
+    assert "camera_mode" in response.text, response.text
     assert _tree_snapshot(app.state.settings.project_root) == before
 
 

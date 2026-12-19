@@ -1031,7 +1031,7 @@ class OperationContext:
                 self._store(data["project_id"]),
                 data["camera_id"],
                 profile_name=data["profile_name"],
-                based_on=data["based_on"],
+                based_on=data.get("based_on"),
                 overrides=data.get("overrides", {}),
                 ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
             )
@@ -1460,6 +1460,7 @@ class OperationContext:
                 episode_id=data["episode_id"],
                 record_version=data.get("record_version"),
                 kind=data.get("kind"),
+                latest=data.get("latest", False),
             )
             return [output.model_dump(mode="json") for output in outputs]
         if operation == "register_external_master":
@@ -1806,6 +1807,29 @@ class OperationContext:
                 project_root=project_root,
             )
             formatted["timed_out"] = timed_out
+            formatted["images"] = []
+            result = formatted.get("result")
+            if (
+                not timed_out
+                and formatted.get("state") == "completed"
+                and isinstance(result, dict)
+                and result.get("output_kind") in {"preview", "still"}
+                and isinstance(result.get("output_id"), str)
+                and isinstance(result.get("image_path"), str)
+                and isinstance(formatted.get("episode_id"), str)
+            ):
+                image_bytes = inspect_project_output(
+                    self._store(data["project_id"]),
+                    episode_id=formatted["episode_id"],
+                    output_id=result["output_id"],
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                formatted["images"] = [{
+                    "output_id": result["output_id"],
+                    "image_path": result["image_path"],
+                    "mime_type": "image/png",
+                    "data_base64": base64.b64encode(image_bytes).decode("ascii"),
+                }]
             return formatted
         if operation == "reconcile_jobs":
             reconcile = getattr(self.job_runner, "reconcile_project", None)
@@ -1917,6 +1941,7 @@ class OperationContext:
             kind = {
                 "build_scene": AdapterKind.SCENE,
                 "render_preview": AdapterKind.RENDER,
+                "render_still": AdapterKind.RENDER,
                 "render_master": AdapterKind.RENDER,
                 "generate_media": AdapterKind.GENERATE,
                 "degrade_media": AdapterKind.DEGRADE,
@@ -1926,16 +1951,30 @@ class OperationContext:
                 raise AdapterRequestInvalid(f"{operation} requires shot_id")
             store = self._store(data["project_id"])
             composed_profile = None
-            if operation in {"build_scene", "render_preview", "render_master"}:
-                # Only build_scene composes its own scene; both renders consume the one
+            if operation in {"build_scene", "render_preview", "render_still", "render_master"}:
+                # Only build_scene composes its own scene; all renders consume the one
                 # it persisted, so neither silently re-derives geometry of its own.
+                render_option_names = {
+                    "width", "height", "fps", "display_aspect_ratio", "engine", "samples",
+                    "frame", "adaptive_sampling", "adaptive_threshold", "max_bounces", "denoise",
+                    "denoiser", "eevee_raytracing", "eevee_denoise", "view_transform", "look",
+                    "exposure", "gamma",
+                }
                 payload = compose_render_request(
                     store,
                     shot_id=record_id,
                     episode_id=data.get("episode_id"),
                     run_id=uuid.uuid4().hex,
-                    mode="preview" if operation == "render_preview" else "master",
+                    mode={
+                        "build_scene": "master",
+                        "render_preview": "preview",
+                        "render_still": "still",
+                        "render_master": "master",
+                    }[operation],
                     require_built_scene=operation != "build_scene",
+                    render_options={
+                        key: data[key] for key in render_option_names if key in data
+                    },
                 )
                 record_version = payload.shot_version
                 episode_id = data.get("episode_id")

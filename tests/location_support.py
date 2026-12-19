@@ -39,9 +39,8 @@ DEFAULT_BOUNDS = ((-3.0, -2.0, 0.0), (3.0, 2.0, 2.7))
 DEFAULT_MATERIALS = ("Plaster", "Floor")
 DEFAULT_RUN_ID = "build-loc-test-v1"
 # Canonical worker-plan digest of ``render_request()`` (primitive scene + the fake
-# structure binding). Re-pinned when the plan gained ``location_structure`` and the
-# built-in room shell left the scene; change it only for an intentional plan change.
-STATIC_PLAN_SHA256 = "1504da55c9a8472ee4140150a9ed3e1031179e5fa9710d65ade7415d367883d6"
+# structure binding), re-pinned for S2a (24 fps 1920x1080 16:9, render_semantics_version 2, render_settings, per-asset anchor).
+STATIC_PLAN_SHA256 = "7e3016a1a8d6024602969cb639180e5c48972277c84667df3b05879276952bf0"
 
 
 def _fake_blend_bytes(run_id: str) -> bytes:
@@ -242,15 +241,33 @@ def seed_saved_scene(
         create_built_location(store, structure.location_id)
     expected = structure.model_dump(mode="json")
     root.write_bytes(SAVED_SCENE_BLEND_PATH, SAVED_SCENE_BLEND_BYTES)  # type: ignore[attr-defined]
+    plan = {
+        "shot_id": "shot-1",
+        "shot_version": 2,
+        "run_id": "run-1",
+        "location_structure": expected,
+    }
+    metadata_relative = SAVED_SCENE_BLEND_PATH.rsplit("/", 1)[0] + "/build-metadata.json"
+    metadata = {
+        "schema_version": 1,
+        "shot_id": plan["shot_id"],
+        "shot_version": plan["shot_version"],
+        "run_id": plan["run_id"],
+        "status": "completed",
+    }
+    metadata_text = json.dumps(metadata, sort_keys=True, indent=2, allow_nan=False)
+    root.write_text(metadata_relative, metadata_text)  # type: ignore[attr-defined]
     root.write_text(  # type: ignore[attr-defined]
         SAVED_SCENE_BLEND_PATH.rsplit("/", 1)[0] + "/scene.json",
         json.dumps({
             "schema_version": 2,
-            "plan": {"location_structure": expected},
+            "plan": plan,
             "blend_path": SAVED_SCENE_BLEND_PATH,
             "blend_sha256": SAVED_SCENE_BLEND_SHA256,
             "location_structure": expected,
             "location_current_at_completion": True,
+            "build_metadata_path": metadata_relative,
+            "build_metadata_sha256": hashlib.sha256(metadata_text.encode("utf-8")).hexdigest(),
         }),
     )
 
@@ -302,7 +319,14 @@ class FakeSceneWorkerPopen:
             output.write_bytes(b"BLENDER-v300 static base " + base["key"].encode())
             evidence["sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
         Path(plan["outputs"]["metadata"]).write_text(
-            json.dumps({"status": "completed", "shared_base": evidence}), encoding="utf-8",
+            json.dumps({
+                "status": "completed",
+                "shot_id": plan["shot_id"],
+                "shot_version": plan["shot_version"],
+                "run_id": plan["run_id"],
+                "shared_base": evidence,
+            }),
+            encoding="utf-8",
         )
         self.returncode = 0
         return self

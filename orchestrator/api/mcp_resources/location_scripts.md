@@ -34,18 +34,28 @@ the `Standard` view transform. It does not override `taa_render_samples` or expo
 both come from the saved scene. If the script leaves samples untouched, Blender uses its
 default. The inspector adds no automatic fill light.
 
-For interiors, add practical lights when no light reaches the room from outside. In
-EEVEE, world/HDRI illumination reaches surfaces indirectly through a Light Probe; a
-bright world by itself may leave an interior dark. For a sky or HDRI visible through a
-window, start the World `Strength` at 1.0 (a unitless multiplier, not a physical light
-measurement), capture it in a Light Probe for room contribution, and judge the window and
-interior together. A sun through a window is a clear directional source: use about 1000
-W/m² in clear sun, 500 W/m² when cloudy, or 200 W/m² under overcast sky. Moonlight at
-night can start around 0.001 W/m². For Blender lights in
-physical units, an 800 lm bulb is about 2.1 W, a 1000 lm bulb 2.9 W, and a 1500 lm PAR38
-about 4 W. Use the actual light type and size so nearby surfaces receive believable
-falloff.
+For interiors, add practical lights when no light reaches the room from outside. Begin
+with AgX, exposure 0 EV, and gamma 1.0. For a small room, try a Sun at 15-30 W/m^2 in a
+clear afternoon, 5-15 W/m^2 in low winter sun, and 1-5 W/m^2 for overcast daylight. Use a
+broad low-strength world or HDRI for cloudy fill instead of a hard sun. At night, represent moonlight with 1-2 W/m^2 for a dim visible image at 0 EV. This is a film-lighting approximation, roughly
+1000x literal moon irradiance near 0.001 W/m^2, which will look almost black at 0 EV.
 
+World `Strength` is a unitless multiplier, not a physical light measurement. Start a
+neutral sky/HDRI around 0.1-0.3 and adjust for the image's brightness. In EEVEE, world
+illumination reaches the room indirectly through Light Probes; place and update a probe.
+For a window opening about 2.4 x 1.1 m, a rectangular area light near 20 W can light a
+grey room about 2 m away. In Cycles, place area-light portals at windows and door openings
+to guide environment-light sampling and reduce noise. Portals do not replace the world or
+a light source. EEVEE interiors need ray tracing and denoising for clean indirect light.
+
+For a point practical about 2.2 m from the lit surface, start near 10 W for a 40 W
+incandescent equivalent, 25 W for 60 W, or 50 W for 100 W. These are Blender radiometric
+scene-scale values, not the bulbs' electrical wattage. Use warm colour around 2700-3000 K.
+A tiny Blender 5.2 CPU Cycles probe with an 18% grey card, AgX, 0 EV, and a black world
+measured a 0.41-0.45 sRGB card from a 15-20 W/m^2 sun, about 0.92 sRGB from a 1000 W/m^2
+sun, and 0.46 sRGB from a 20 W window area light at the dimensions and distance above. A
+white world at strength 0.2 measured about 0.38 sRGB. EEVEE uses the same scene-scale
+starting values, but its indirect-light approximation and probes affect the final result.
 Transmission glass can block EEVEE shadow rays and make a room go black. For a window
 pane, set `pane.visible_shadow = False` while leaving it visible to camera rays. Start
 scene exposure at 0 EV; +1 EV doubles the image exposure and -1 EV halves it. Tune the

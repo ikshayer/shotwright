@@ -16,15 +16,18 @@ from .base import Invalidation, ShotStatus
 from .entities import CameraProfile, Location, Script, Shot
 
 
-def field_invalidation(model: type, name: str) -> Invalidation | None:
-    """The 4.4 class of a field, or None if the field carries no tag."""
-    info = model.model_fields.get(name)
+def field_invalidation(model: type | CameraProfile, name: str) -> Invalidation | None:
+    """Read the field tag, using the bound camera's historical semantics when supplied."""
+    model_type = type(model) if isinstance(model, CameraProfile) else model
+    info = model_type.model_fields.get(name)
     if info is None:
         return None
     extra = info.json_schema_extra or {}
     if not isinstance(extra, dict):
         return None
     raw = extra.get("invalidation")
+    if isinstance(model, CameraProfile) and model.render_semantics_version == 1:
+        raw = extra.get("v1_invalidation", raw)
     return Invalidation(raw) if raw else None
 
 
@@ -62,7 +65,7 @@ def diff_camera_profile(before: CameraProfile, after: CameraProfile) -> ProfileD
             continue
         if getattr(before, name) == getattr(after, name):
             continue
-        match field_invalidation(CameraProfile, name):
+        match field_invalidation(after, name):
             case Invalidation.POST_ONLY:
                 post.append(name)
             case Invalidation.REBUILD:
@@ -121,11 +124,12 @@ def shots_invalidated_by_profile(
     diff: ProfileDiff,
     shots: Iterable[Shot],
 ) -> Invalidated:
-    """Apply a CameraProfile diff. Post-only changes invalidate nothing.
+    """Select rendered/reviewable shots affected by a CameraProfile diff.
 
-    Only shots using the changed camera are affected. The previous version
-    invalidated every approved shot passed in, so handing it an episode
-    staled footage from unrelated cameras.
+    Post-only changes invalidate nothing here. Rebuild changes select shots using
+    the changed camera in review, approved, or post-stale state; drafts are not yet
+    rendered and already-stale shots do not need a second stale transition. The
+    pure service selector also preserves unrelated camera shots in mixed episodes.
     """
     if not diff.changed:
         return Invalidated((), "no change")
@@ -138,9 +142,8 @@ def shots_invalidated_by_profile(
     hits = tuple(
         s.shot_id
         for s in shots
-        if s.status is ShotStatus.APPROVED
-        and s.camera_profile_version is None
-        and (s.camera_id == diff.camera_id or s.camera_profile == diff.camera_id)
+        if s.status in {ShotStatus.REVIEW, ShotStatus.APPROVED, ShotStatus.POST_STALE}
+        and s.camera_profile == diff.camera_id
     )
     return Invalidated(hits, f"rebuild-triggering change ({detail})")
 
@@ -300,13 +303,15 @@ def revision_impact(
         diff = diff_camera_profile(before, after)
 
         def references_camera(shot: Shot) -> bool:
-            return shot.camera_id == before.camera_id or shot.camera_profile == before.camera_id
+            # camera_id is descriptive; scene rendering resolves Shot.camera_profile.
+            return shot.camera_profile == before.camera_id
 
         if diff.requires_rebuild:
-            candidates = (
-                shot for shot in shots
-                if shot.camera_profile_version is None and references_camera(shot)
-            )
+            # A profile-version binding records the values used to build the Shot;
+            # it does not exempt that Shot from invalidation when the selected
+            # CameraProfile is revised. The cascade retains outputs and applies
+            # the normal lifecycle transition to each affected Shot.
+            candidates = (shot for shot in shots if references_camera(shot))
         elif diff.post_only:
             # This is a candidate selector only. The service additionally checks the
             # latest degraded receipt's derived-spec hash before planning a post cascade.

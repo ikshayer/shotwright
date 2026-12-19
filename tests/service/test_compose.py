@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -25,6 +24,7 @@ from orchestrator.adapters.blender.scene import (
     ObjectSpec,
     RenderRequest,
     SceneSpec,
+    build_scene_plan,
 )
 from orchestrator.domain.entities import (
     CameraProfile,
@@ -182,7 +182,7 @@ def test_render_composition_uses_shot_values_and_content_version(
     assert isinstance(request.scene, SceneSpec)
     assert request.scene == expected_scene
     assert request.scene.objects[0].name == "CompositionMarker"
-    assert request.engine == "eevee"
+    assert build_scene_plan(request)["engine"] == "eevee"
 
 
 def test_render_composition_is_deterministic_except_for_run_id(tmp_path: Path) -> None:

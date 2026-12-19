@@ -972,7 +972,7 @@ def _camera_world(world: World) -> CameraProfile:
         ensure_episode(world.store, episode_id)
     for episode_id, shot_id, camera in (("ep1", "hit1", "cam1"), ("ep2", "hit2", "cam1"),
                                          ("ep2", "miss", "cam2")):
-        add_shot(world.store, shot_id, episode_id, camera_id=camera)
+        add_shot(world.store, shot_id, episode_id, camera_id=camera, camera_profile=camera)
         shot = world.store.load(Shot, shot_id, episode_id=episode_id)
         for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING,
                        ShotStatus.REVIEW):

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
@@ -69,8 +70,9 @@ def compose_render_request(
     shot_id: str,
     episode_id: str,
     run_id: str,
-    mode: Literal["master", "preview"],
+    mode: Literal["master", "preview", "still"],
     require_built_scene: bool = False,
+    render_options: Mapping[str, Any] | None = None,
 ) -> RenderRequest:
     """Build the typed Blender request from the current Shot and referenced profile."""
     shot, _mutation_token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
@@ -106,7 +108,7 @@ def compose_render_request(
             f"Shot {shot.shot_id!r} uses CameraProfile {camera_profile.camera_id!r}, "
             "which has no camera_position; no default camera position is assumed. Set "
             "camera_position to [x, y, z] metres in the Location's coordinates with "
-            "create_camera_profile based on a seeded profile or revise_camera_profile "
+            "create_camera_profile or revise_camera_profile "
             "before build_scene.",
             shot_id=shot.shot_id,
         )
@@ -162,6 +164,16 @@ def compose_render_request(
         location_version=location.version,
         build_run_id=structure_run.run_id,
     )
+    allowed_render_options = {
+        "width", "height", "fps", "display_aspect_ratio", "engine", "samples",
+        "frame", "adaptive_sampling", "adaptive_threshold", "max_bounces", "denoise",
+        "denoiser", "eevee_raytracing", "eevee_denoise", "view_transform", "look",
+        "exposure", "gamma",
+    }
+    supplied_render_options = dict(render_options or {})
+    unknown_render_options = set(supplied_render_options) - allowed_render_options
+    if unknown_render_options:
+        raise ValueError(f"unsupported render option(s): {sorted(unknown_render_options)}")
     request = RenderRequest(
         shot_id=shot.shot_id,
         shot_version=shot.version,
@@ -171,6 +183,10 @@ def compose_render_request(
         motion_model_semver=shot.motion_model_semver,
         camera_motion=shot.camera_motion,
         duration_sec=shot.duration_sec,
+        master_resolution=(
+            camera_profile.storage_resolution
+            if camera_profile.render_semantics_version >= 2 else None
+        ),
         camera_profile=camera_profile,
         scene=scene,
         location_structure=structure_binding,
@@ -182,9 +198,10 @@ def compose_render_request(
         anomaly=shot.anomaly,
         anomaly_precomposed=anomaly_precomposed,
         mode=mode,
-        engine="eevee",
+        **supplied_render_options,
     )
-    validate_camera_placement(request)
+    # build_scene uses master timing to author animation, with no EXR output.
+    validate_camera_placement(request, assembly_only=not require_built_scene)
     return request
 
 
@@ -230,7 +247,12 @@ def compose_scene_for_location(
             asset_id=placement.asset_id,
             location=placement.position,
             dimensions=placement.dimensions,
-            rotation=placement.rotation,
+            rotation=(
+                tuple(math.radians(value) for value in placement.rotation_degrees)
+                if placement.rotation_degrees is not None
+                else placement.rotation
+            ),
+            anchor=placement.anchor,
             fit_mode=placement.fit_mode,
         ))
     low, high = bounds
@@ -490,7 +512,7 @@ def resolve_camera_profile_for_shot(
         ) from exc
     rebuild_fields = {
         name for name in CameraProfile.model_fields
-        if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+        if field_invalidation(frozen, name) is Invalidation.REBUILD
     }
     values = {name: getattr(frozen, name) for name in rebuild_fields}
     resolved = current.model_copy(update=values)
@@ -740,14 +762,22 @@ def _load_scene_spec(
                 binding = environment_payload.pop("binding", None)
                 if not isinstance(binding, dict) or binding.get("asset_id") != environment_payload.get("asset_id"):
                     raise ValueError("scene plan environment has a missing or conflicting asset binding")
-                if set(binding) != {"asset_id", "asset_checksum", "asset_file_path"}:
+                required_binding_keys = {"asset_id", "asset_checksum", "asset_file_path"}
+                if frozenset(binding) not in {
+                    frozenset(required_binding_keys),
+                    frozenset(required_binding_keys | {"asset_path"}),
+                }:
                     raise ValueError("scene plan environment binding has unexpected derived fields")
+                if "asset_path" in binding and (
+                    not isinstance(binding["asset_path"], str) or not binding["asset_path"].strip()
+                ):
+                    raise ValueError("scene plan environment binding has an invalid derived asset path")
                 if "asset_path" in environment_payload:
                     raise ValueError("persisted scene environment may not contain an authorized runtime path")
                 remember_binding(binding.get("asset_id"), binding.get("asset_checksum"), binding.get("asset_file_path"))
             scene_payload = {
                 key: value for key, value in scene_payload.items()
-                if key != "camera_keyframes"
+                if key not in {"camera_keyframes", "figure_framing_checks"}
             }
             scene_payload["objects"] = [
                 {
@@ -1023,39 +1053,37 @@ def validate_authored_postprofile(identity: PostProfile) -> None:
 def camera_postprofile_fields(camera: CameraProfile) -> dict[str, Any]:
     """Derive PostProfileSpec format, cadence, and schedule fields from a CameraProfile.
 
-    The domain field tags are the authority; this helper validates and converts the
-    camera's post-only format fields once for both composition and derivation.
+    Render-driving resolution/aspect/fps values also define downstream PostProfile
+    output format and cadence, so they are always carried through. Other mapped fields
+    remain gated by their post-only domain tags.
     """
     values: dict[str, Any] = {}
     tagged = {
         name for name in CameraProfile.model_fields
         if field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
     }
-    if "fps" in tagged:
-        output_rate = Fraction(str(camera.fps))
-        if output_rate <= 0 or output_rate.denominator != 1:
-            raise ProfileValidationError(
-                f"CameraProfile.fps {camera.fps} is not an integer output rate supported by PostProfile"
-            )
-        values["output_fps"] = output_rate.numerator
-    if "storage_resolution" in tagged:
-        values["storage_resolution"] = camera.storage_resolution
-    if "display_aspect_ratio" in tagged or "storage_resolution" in tagged:
-        try:
-            display = Fraction(camera.display_aspect_ratio.replace(":", "/"))
-        except (ValueError, ZeroDivisionError) as exc:
-            raise ProfileValidationError(
-                f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
-            ) from exc
-        if display <= 0:
-            raise ProfileValidationError(
-                f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
-            )
-        width, height = camera.storage_resolution
-        sample_aspect = display / Fraction(width, height)
-        values["sample_aspect_ratio"] = (
-            f"{sample_aspect.numerator}/{sample_aspect.denominator}"
+    output_rate = Fraction(str(camera.fps))
+    if output_rate <= 0 or output_rate.denominator != 1:
+        raise ProfileValidationError(
+            f"CameraProfile.fps {camera.fps} is not an integer output rate supported by PostProfile"
         )
+    values["output_fps"] = output_rate.numerator
+    values["storage_resolution"] = camera.storage_resolution
+    try:
+        display = Fraction(camera.display_aspect_ratio.replace(":", "/"))
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ProfileValidationError(
+            f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
+        ) from exc
+    if display <= 0:
+        raise ProfileValidationError(
+            f"invalid display aspect ratio: {camera.display_aspect_ratio!r}"
+        )
+    width, height = camera.storage_resolution
+    sample_aspect = display / Fraction(width, height)
+    values["sample_aspect_ratio"] = (
+        f"{sample_aspect.numerator}/{sample_aspect.denominator}"
+    )
     if "frame_drop_schedule" in tagged:
         unsupported_events = sorted({
             event.type for event in camera.frame_drop_schedule

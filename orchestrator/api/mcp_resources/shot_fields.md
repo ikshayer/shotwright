@@ -76,6 +76,32 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 - `approval_notes` (`str`, default `""`): optional notes attached to review/approval.
 - Server-managed (`status`, `approval_review_id`, `version`, `supersedes`, `schema_version`): cannot be set in `changes`.
 
+## Location `AssetPlacement` semantics
+
+`Location.placements` dress a Location with registered model Assets. Each `position` is a
+Location-space point in metres (`X`, `Y`, `Z`, with `+Z` up) for the placement's anchor.
+The default `anchor="bbox_center"` preserves existing projects: it puts the center of the
+imported model's native bounding box at `position`. Use `anchor="base_center"` for furniture
+and standing props to put the center of the bottom face at `position`, or `anchor="origin"`
+to put the GLB origin there.
+
+For new requests, use `rotation_degrees: [x, y, z]` in degrees with Euler order `XYZ`.
+The older `rotation` field remains radians in the same `XYZ` order for stored projects and
+backward compatibility. The model front is `model_geometry.front_axis` when known. A GLB
+without front metadata has no assumed semantic front; Blender's glTF convention maps glTF
+`+Z` to Location `-Y`, which is only a forward-axis convention. Generated props also carry
+`front_yaw_deg` chosen from their turntable; that facing correction rotates around `+Z` before
+the placement transform.
+
+`dimensions` is a target `[width, depth, height]` envelope in metres after front correction.
+Acquired `model_geometry.dimensions_m` are measured in native GLB axes. If a 90° or 270°
+`front_yaw_deg` correction swaps X and Y, swap the first two dimensions to preserve native
+scale with `fit_mode="exact"`. Otherwise use the acquired dimensions directly. `exact`
+scales each corrected axis independently and may distort the model; `contain` uses one
+uniform scale and may leave gaps. `build_scene` returns final world
+bounds, the signed gap to the nearest surface below in cm, and intersection measurements
+for each placement; these measurements are warnings to guide review.
+
 ## `AnomalySpec` Variants (`discriminator="kind"`)
 
 Every `AnomalySpec` forbids extra keys and non-finite floats, and accepts:

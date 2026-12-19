@@ -2125,7 +2125,12 @@ class JobRunner:
                         JobErrorKind.CANCELLED, "job cancelled before adapter start", active
                     )
                 try:
-                    if _request_moves_shot_lifecycle(request):
+                    if (
+                        _request_moves_shot_lifecycle(request)
+                        or _is_still_render_request(request)
+                    ):
+                        # A still uses this path only for its no-transition state and
+                        # current-version validation; it never enters BUILDING.
                         _begin_shot_work(store, request, active)
                     if callable(set_cancel_check):
                         # Installed here on the thread that calls the adapter, so a
@@ -3069,10 +3074,64 @@ class JobRunner:
                 output_id=uuid.uuid4().hex, episode_id=shot.episode_id, shot_id=shot.shot_id,
                 record_version=request.record_version, kind=kind,
                 relative_path=result.artifact_path, content_sha256=digest,
+                render_settings=_render_settings(kind, result.value),
                 **camera_binding, **master_binding, **provenance,
             )
             # Ledger tokens are contiguous and append-only, so row count is its head token.
             store.append_shot_output(output, expected_version=len(existing))
+            result_warnings = getattr(result.value, "warnings", ())
+            result_warning_details = getattr(result.value, "warning_details", ())
+            reported_warnings = list(dict.fromkeys([
+                *job.warnings,
+                *(item for item in result_warnings if isinstance(item, str)),
+            ]))
+            report_fields = {
+                "warnings": reported_warnings,
+                "warning_details": [
+                    item for item in result_warning_details if isinstance(item, dict)
+                ],
+                "geometry_checks": [
+                    item for item in getattr(result.value, "geometry_checks", ())
+                    if isinstance(item, dict)
+                ],
+                "placement_report": [
+                    item for item in getattr(result.value, "placement_report", ())
+                    if isinstance(item, dict)
+                ],
+                "figure_framing_checks": [
+                    item for item in getattr(result.value, "figure_framing_checks", ())
+                    if isinstance(item, dict)
+                ],
+                "animation_retime": (
+                    dict(result.value.animation_retime)
+                    if isinstance(getattr(result.value, "animation_retime", None), dict)
+                    else None
+                ),
+                "partial_occlusion": [
+                    item for item in getattr(result.value, "partial_occlusion", ())
+                    if isinstance(item, dict)
+                ],
+            }
+            if request.kind is AdapterKind.SCENE:
+                job.result = {
+                    "output_id": output.output_id,
+                    "output_kind": kind.value,
+                    "output_path": output.relative_path,
+                    **report_fields,
+                }
+            if request.kind is AdapterKind.RENDER:
+                job.result = {
+                    "output_id": output.output_id,
+                    "output_kind": kind.value,
+                    "output_path": output.relative_path,
+                    "image_path": (
+                        output.relative_path
+                        if kind in {ShotOutputKind.PREVIEW, ShotOutputKind.STILL}
+                        else None
+                    ),
+                    "render_settings": output.render_settings,
+                    **report_fields,
+                }
             if shot.version == request.record_version:
                 if kind is ShotOutputKind.SCENE and shot.status is ShotStatus.PLANNED:
                     shot, token = _transition_loaded_shot(
@@ -3758,6 +3817,7 @@ def _camera_profile_binding(
 ) -> dict[str, str | int]:
     if kind not in {
         ShotOutputKind.SCENE, ShotOutputKind.MASTER, ShotOutputKind.PREVIEW,
+        ShotOutputKind.STILL,
     }:
         return {}
     payload = _payload_body(request.payload)
@@ -3809,6 +3869,30 @@ def _begin_shot_work(store: ProjectStore, request: AdapterRequest, job: Job) -> 
             # Historical jobs retain their own outputs but cannot drive today's lifecycle.
             return
 
+        if request.kind is AdapterKind.RENDER:
+            mode = _payload_value(_payload_body(request.payload), "mode") or "master"
+            if mode == "preview":
+                if shot.status is not ShotStatus.BLOCKING:
+                    raise _job_error(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"FR-29 framing preview requires Shot status 'blocking'; "
+                        f"found {shot.status.value}",
+                        job,
+                    )
+                return
+            if mode == "still":
+                if shot.status not in {
+                    ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW,
+                    ShotStatus.APPROVED, ShotStatus.POST_STALE, ShotStatus.REJECTED,
+                    ShotStatus.FAILED,
+                }:
+                    raise _job_error(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"render_still requires a built current Shot; found status {shot.status.value}",
+                        job,
+                    )
+                return
+
         if request.kind is AdapterKind.SCENE and shot.status is ShotStatus.DRAFT:
             if not math.isfinite(shot.duration_sec) or shot.duration_sec <= 0:
                 raise _job_error(
@@ -3855,17 +3939,6 @@ def _begin_shot_work(store: ProjectStore, request: AdapterRequest, job: Job) -> 
             except TransitionError as exc:
                 raise _lifecycle_job_error(exc, job) from exc
         elif request.kind is AdapterKind.RENDER:
-            body = _payload_body(request.payload)
-            mode = _payload_value(body, "mode") or "master"
-            if mode == "preview":
-                if shot.status is not ShotStatus.BLOCKING:
-                    raise _job_error(
-                        JobErrorKind.INVALID_MANIFEST,
-                        f"FR-29 framing preview requires Shot status 'blocking'; "
-                        f"found {shot.status.value}",
-                        job,
-                    )
-                return
             if shot.status is ShotStatus.BUILDING:
                 return
             _transition_loaded_shot(
@@ -3929,7 +4002,7 @@ def _fail_shot_after_job_error(
     request: AdapterRequest,
 ) -> BaseException | None:
     """Move only the bound current version from building to failed."""
-    if request.kind in _EPISODE_KINDS:
+    if request.kind in _EPISODE_KINDS or not _request_moves_shot_lifecycle(request):
         return None
     try:
         with store.command():
@@ -3986,7 +4059,10 @@ def _output_kind(kind: AdapterKind, payload: Any) -> ShotOutputKind:
     if kind is AdapterKind.RENDER:
         request = _payload_body(payload)
         mode = _payload_value(request, "mode")
-        return ShotOutputKind.PREVIEW if mode == "preview" else ShotOutputKind.MASTER
+        return {
+            "preview": ShotOutputKind.PREVIEW,
+            "still": ShotOutputKind.STILL,
+        }.get(mode, ShotOutputKind.MASTER)
     if kind is AdapterKind.GENERATE:
         return ShotOutputKind.STILL
     return ShotOutputKind.DEGRADED
@@ -3994,7 +4070,9 @@ def _output_kind(kind: AdapterKind, payload: Any) -> ShotOutputKind:
 
 def _provenance(kind: ShotOutputKind, value: Any) -> dict[str, Any]:
     """Project only declared, kind-appropriate provenance from the adapter result."""
-    if kind in {ShotOutputKind.SCENE, ShotOutputKind.PREVIEW, ShotOutputKind.MASTER}:
+    if kind in {
+        ShotOutputKind.SCENE, ShotOutputKind.PREVIEW, ShotOutputKind.MASTER, ShotOutputKind.STILL,
+    }:
         fields = ("engine_id", "engine_build")
     elif kind is ShotOutputKind.DEGRADED:
         fields = (
@@ -4014,6 +4092,13 @@ def _provenance(kind: ShotOutputKind, value: Any) -> dict[str, Any]:
         if candidate is not sentinel:
             projected[name] = candidate
     return projected
+
+
+def _render_settings(kind: ShotOutputKind, value: Any) -> dict[str, Any] | None:
+    if kind not in {ShotOutputKind.MASTER, ShotOutputKind.PREVIEW, ShotOutputKind.STILL}:
+        return None
+    settings = _payload_value(value, "applied_settings")
+    return dict(settings) if isinstance(settings, Mapping) else None
 
 
 def postprofile_spec_from_camera(camera: CameraProfile, spec: PostProfileSpec) -> PostProfileSpec:
@@ -4490,9 +4575,20 @@ def _recovery_applies_shot_failure(request: AdapterRequest) -> bool:
     return _request_moves_shot_lifecycle(request)
 
 
+def _is_still_render_request(request: AdapterRequest) -> bool:
+    if request.kind is not AdapterKind.RENDER:
+        return False
+    mode = _payload_value(_payload_body(request.payload), "mode")
+    return (mode or "master") == "still"
+
+
 def _request_moves_shot_lifecycle(request: AdapterRequest) -> bool:
     """Whether this request starts or fails work in its bound Shot lifecycle."""
-    return request.binding == "shot" and _job_type_moves_shot_lifecycle(request.kind)
+    return (
+        request.binding == "shot"
+        and not _is_still_render_request(request)
+        and _job_type_moves_shot_lifecycle(request.kind)
+    )
 
 
 def _job_type_moves_shot_lifecycle(job_type: AdapterKind | str) -> bool:
@@ -4539,8 +4635,7 @@ def _other_jobs_protecting_shot(
             continue
         if candidate.state not in {"queued", "running"}:
             continue
-        if not _job_type_moves_shot_lifecycle(candidate.type):
-            continue
+        candidate_type_may_move_lifecycle = _job_type_moves_shot_lifecycle(candidate.type)
         owner_state = process_identity_status(candidate.owner_pid, candidate.owner_create_time)
         if owner_state == "dead":
             continue
@@ -4553,6 +4648,8 @@ def _other_jobs_protecting_shot(
                 _read_recovery_request(root, candidate.job_id),
             )
         except Exception as exc:  # noqa: BLE001 - legacy or malformed request means version is unknown.
+            if not candidate_type_may_move_lifecycle:
+                continue
             if (candidate_episode, candidate_shot) != (request.episode_id, request.record_id):
                 continue
             _LOGGER.warning(

@@ -6,6 +6,10 @@ the creator names.
 
 ## 1. Watch the way an audience will
 
+- Use **`render_preview`** to check composition and framing; it may be a quick flat-grey
+  inspection render. Use **`render_still`** to judge photographic appearance, lighting,
+  and materials. A still cannot establish motion, pacing, or how the shot plays over time.
+
 - Judge pacing and timing **at normal speed, forward**. Use frame stepping only afterwards,
   to locate a problem you already noticed. Scrubbing hides rhythm.
 - Watch at delivery size and aspect. Low-resolution previews bias the editor toward cutting

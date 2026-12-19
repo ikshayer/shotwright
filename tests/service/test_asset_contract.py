@@ -40,7 +40,6 @@ from tests.location_support import (
     structure_binding,
 )
 
-_STATIC_PLAN_SHA256 = STATIC_PLAN_SHA256
 _ASSET_ID = "asset-figure-1"
 _SOURCE_URL = "https://assets.example.invalid/models/figure.glb"
 _API_TOKEN = "asset-contract-test-token"
@@ -356,9 +355,9 @@ def test_scene_without_assets_keeps_the_pinned_worker_plan_bytes() -> None:
     )
     observed = hashlib.sha256(_canonical_plan_bytes(build_scene_plan(request))).hexdigest()
 
-    assert observed == _STATIC_PLAN_SHA256, (
+    assert observed == STATIC_PLAN_SHA256, (
         "assetless scene worker payload changed from the pinned plan; "
-        f"observed SHA-256 {observed}, expected {_STATIC_PLAN_SHA256}"
+        f"observed SHA-256 {observed}, expected {STATIC_PLAN_SHA256}"
     )
 
 

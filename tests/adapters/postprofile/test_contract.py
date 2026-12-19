@@ -411,9 +411,9 @@ def test_filter_graph_rejects_font_paths_outside_the_safe_character_set():
 
 def test_camera_profile_impact_delegates_tagged_invalidation():
     before = _camera()
-    post_only = before.model_copy(update={"fps": 10.0, "version": before.version + 1})
+    post_only = before.model_copy(update={"sharpening": 1.0, "version": before.version + 1})
     rebuild = before.model_copy(update={"exposure_ev": 1.0, "version": before.version + 1})
-    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5, camera_profile="dvr-2005")
+    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5, camera_profile="CAM03")
     assert camera_profile_impact(before, post_only, [shot]) == revision_impact(before, post_only, [shot]) == ()
     assert camera_profile_impact(before, rebuild, [shot]) == revision_impact(before, rebuild, [shot]) == (shot,)
 

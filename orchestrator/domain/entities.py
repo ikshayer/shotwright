@@ -23,6 +23,7 @@ import re
 import unicodedata
 from datetime import date, datetime
 from enum import StrEnum
+from fractions import Fraction
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -35,6 +36,7 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     ValidationError,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_serializer,
@@ -63,7 +65,52 @@ from .base import (
 CameraMode = Literal["cctv", "non_cctv"]
 CAMERA_MOTION_MODEL_SEMVER = "0.1.0"
 SUPPORTED_CAMERA_MOTIONS = ("locked", "handheld")
-CAMERA_PROFILE_SCHEMA_VERSION = 4
+CAMERA_PROFILE_SCHEMA_VERSION = 5
+# Defaults that legacy (render semantics v1) profiles were written under; new profiles differ.
+LEGACY_V1_RENDER_DEFAULTS: dict[str, Any] = {
+    "storage_resolution": (640, 480),
+    "display_aspect_ratio": "4:3",
+    "fps": 12.0,
+}
+BLENDER_RENDER_MAX_FPS = 240
+BLENDER_RENDER_FRAME_LIMIT = 144_000
+BLENDER_RENDER_DIMENSION_MIN = 4
+BLENDER_RENDER_DIMENSION_MAX = 65_536
+BLENDER_RENDER_PIXEL_LIMIT = 100_000_000
+BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT = 50_000_000
+BLENDER_PREVIEW_PIXEL_LIMIT = BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT
+BLENDER_STILL_PIXEL_LIMIT = BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT
+
+_DISPLAY_ASPECT_RATIO = re.compile(
+    r"(0|[1-9][0-9]*)(?:\.([0-9]{1,6}))?:"
+    r"(0|[1-9][0-9]*)(?:\.([0-9]{1,6}))?"
+)
+
+
+def normalize_display_aspect_ratio(value: str) -> str:
+    """Normalize a bounded positive N:D ratio, accepting up to six decimal places."""
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("display_aspect_ratio must be a positive ratio such as '16:9' or '2.39:1'")
+    match = _DISPLAY_ASPECT_RATIO.fullmatch(value.strip())
+    if match is None:
+        raise ValueError("display_aspect_ratio must be a positive ratio such as '16:9' or '2.39:1'")
+
+    numerator_text = match.group(1) + (f".{match.group(2)}" if match.group(2) else "")
+    denominator_text = match.group(3) + (f".{match.group(4)}" if match.group(4) else "")
+    try:
+        numerator = Fraction(numerator_text)
+        denominator = Fraction(denominator_text)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError("display_aspect_ratio must be a positive ratio") from exc
+    if numerator <= 0 or denominator <= 0:
+        raise ValueError("display_aspect_ratio components must be positive")
+
+    ratio = numerator / denominator
+    if ratio < Fraction(1, 10) or ratio > 10:
+        raise ValueError("display_aspect_ratio must be between 0.1:1 and 10:1")
+    if ratio.numerator > 100_000 or ratio.denominator > 100_000:
+        raise ValueError("display_aspect_ratio is too precise; normalized components may not exceed 100,000")
+    return f"{ratio.numerator}:{ratio.denominator}"
 
 
 def _safe_clock_format(value: str) -> str:
@@ -616,6 +663,7 @@ class ShotOutput(Entity):
     camera_profile_version: int | None = Field(None, ge=1, strict=True)
     engine_id: str | None = None
     engine_build: str | None = None
+    render_settings: dict[str, Any] | None = None
     profile_semver: str | None = None
     filter_graph_hash: str | None = None
     postprofile_spec_sha256: str | None = None
@@ -645,6 +693,16 @@ class ShotOutput(Entity):
             raise ValueError("hash must be 64 lowercase hexadecimal characters")
         return value
 
+    @field_validator("render_settings")
+    @classmethod
+    def _render_settings_are_json_safe(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            try:
+                json.dumps(value, sort_keys=True, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("render_settings must contain only finite JSON values") from exc
+        return value
+
     @model_validator(mode="after")
     def _provenance_matches_kind(self) -> ShotOutput:
         if not re.fullmatch(r"[0-9a-f]{64}", self.content_sha256):
@@ -661,8 +719,13 @@ class ShotOutput(Entity):
             raise ValueError(f"{self.kind.value} output may not carry degraded output timing or master binding")
         if self.kind not in {
             ShotOutputKind.SCENE, ShotOutputKind.MASTER, ShotOutputKind.PREVIEW,
+            ShotOutputKind.STILL,
         } and self.camera_profile_id is not None:
             raise ValueError(f"{self.kind.value} output may not carry CameraProfile provenance")
+        if self.kind not in {
+            ShotOutputKind.MASTER, ShotOutputKind.PREVIEW, ShotOutputKind.STILL,
+        } and self.render_settings is not None:
+            raise ValueError(f"{self.kind.value} output may not carry render settings")
         if self.external_master is not None:
             if self.kind is not ShotOutputKind.MASTER or self.engine_id != "blender-external":
                 raise ValueError("external master provenance requires a Blender external MASTER output")
@@ -694,6 +757,27 @@ class ShotOutput(Entity):
                    (self.profile_semver, self.filter_graph_hash, self.postprofile_spec_sha256,
                     self.pinned_binaries)):
                 raise ValueError("preview outputs may not carry degradation or master conversion provenance")
+        elif self.kind is ShotOutputKind.STILL:
+            if (self.engine_id is None) != (self.engine_build is None):
+                raise ValueError("still output must provide both engine_id and engine_build or neither")
+            if self.engine_id is not None and (not self.engine_id or not self.engine_build):
+                raise ValueError("still engine provenance fields must be non-empty when provided")
+            if any(value is not None for value in
+                   (self.profile_semver, self.filter_graph_hash, self.postprofile_spec_sha256,
+                    self.pinned_binaries)):
+                raise ValueError("still outputs may not carry degradation provenance")
+            if self.render_settings is not None:
+                required = {"engine", "width", "height", "output_frame", "samples"}
+                if not required.issubset(self.render_settings):
+                    raise ValueError(
+                        "rendered still settings must include engine, width, height, output_frame, and samples"
+                    )
+                if self.engine_id is None or self.render_settings.get("engine") != self.engine_id:
+                    raise ValueError("rendered still settings must match engine provenance")
+                for name in ("width", "height", "output_frame", "samples"):
+                    item = self.render_settings.get(name)
+                    if type(item) is not int or item <= 0:
+                        raise ValueError(f"rendered still setting {name!r} must be a positive integer")
         elif self.kind is ShotOutputKind.DEGRADED:
             if not self.profile_semver or not self.filter_graph_hash or not self.pinned_binaries:
                 raise ValueError("degraded output requires profile_semver, filter_graph_hash, and pinned_binaries")
@@ -769,14 +853,52 @@ class AssetPlacement(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     asset_id: str
-    position: tuple[float, float, float]
-    dimensions: tuple[float, float, float] = Field(
+    position: tuple[float, float, float] = Field(
         description=(
-            "Target [width, depth, height] in metres. For a real-world-scaled downloaded "
-            "model, use model_geometry.dimensions_m to preserve native scale with fit_mode='exact'."
+            "Anchor position [x, y, z] in metres in Location coordinates (+Z up). "
+            "anchor='bbox_center' (default, preserving legacy projects) places the "
+            "post-front-correction native bounding-box centre here; 'base_center' places "
+            "its bottom-face centre here; 'origin' places the imported model origin here. "
+            "The registered front faces Location -Y when known; otherwise use the asset's "
+            "model_geometry.front_axis/provider preview because semantic front may be unknown."
         ),
     )
-    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    dimensions: tuple[float, float, float] = Field(
+        description=(
+            "Target [width, depth, height] envelope in metres, measured after the acquired GLB's "
+            "registered front correction. model_geometry.dimensions_m is measured in native GLB "
+            "axes; if front_yaw_deg is 90 or 270, swap its first two values when using exact to "
+            "preserve native scale. 'exact' scales each corrected axis independently to fill this "
+            "envelope and can distort proportions; 'contain' scales uniformly to fit inside it and "
+            "may leave gaps."
+        ),
+    )
+    anchor: Literal["bbox_center", "base_center", "origin"] = Field(
+        "bbox_center",
+        description=(
+            "Meaning of position. bbox_center is the legacy default and keeps existing project "
+            "placement unchanged; base_center uses the native fitted bounds' bottom-face centre; "
+            "origin uses the imported model origin."
+        ),
+    )
+    rotation: tuple[float, float, float] = Field(
+        (0.0, 0.0, 0.0),
+        description=(
+            "Legacy XYZ Euler rotation in radians, applied after native front correction about "
+            "the selected anchor. Axes are Location X, Y, Z (+Z up); semantic front is -Y when "
+            "known, otherwise follows the acquired asset metadata/preview. Prefer rotation_degrees "
+            "for new requests."
+        ),
+    )
+    rotation_degrees: tuple[float, float, float] | None = Field(
+        None,
+        description=(
+            "Optional XYZ Euler rotation in degrees, applied after native front correction about "
+            "the selected anchor (X then Y then Z, Blender XYZ order). Axes are Location X, Y, Z "
+            "(+Z up); semantic front is -Y when known, otherwise follows acquired asset metadata. "
+            "When set, legacy rotation must remain at its default zero value."
+        ),
+    )
     fit_mode: Literal["exact", "contain"] = Field(
         "exact",
         description=(
@@ -793,16 +915,24 @@ class AssetPlacement(BaseModel):
             raise ValueError("asset_id must not be empty")
         return value
 
-    @field_validator("position", "dimensions", "rotation")
+    @field_validator("position", "dimensions", "rotation", "rotation_degrees")
     @classmethod
     def finite_transform(
-        cls, value: tuple[float, float, float], info: Any,
-    ) -> tuple[float, float, float]:
+        cls, value: tuple[float, float, float] | None, info: Any,
+    ) -> tuple[float, float, float] | None:
+        if value is None:
+            return None
         if any(not math.isfinite(component) for component in value):
             raise ValueError(f"{info.field_name} values must be finite")
         if info.field_name == "dimensions" and any(component <= 0 for component in value):
             raise ValueError("dimensions must be finite and strictly positive")
         return value
+
+    @model_validator(mode="after")
+    def unambiguous_rotation_units(self) -> AssetPlacement:
+        if self.rotation_degrees is not None and self.rotation != (0.0, 0.0, 0.0):
+            raise ValueError("set rotation_degrees or non-zero legacy rotation, not both")
+        return self
 
 
 class PBRTextureSet(BaseModel):
@@ -922,6 +1052,16 @@ class CameraProfile(VersionedEntity):
     schema_version: int = CAMERA_PROFILE_SCHEMA_VERSION
     camera_id: str
     profile_name: str
+    render_semantics_version: StrictInt = rebuild_triggering(
+        2,
+        ge=1,
+        le=2,
+        description=(
+            "Shotwright-managed master-render interpretation version. Version 1 preserves "
+            "the legacy 1280x960, 4:3, 60 fps master defaults and post-only format fields. "
+            "Version 2 renders at the profile's storage_resolution, display_aspect_ratio and fps."
+        ),
+    )
     camera_mode: CameraMode = rebuild_triggering(
         ...,
         description=(
@@ -943,6 +1083,9 @@ class CameraProfile(VersionedEntity):
                     "create_camera_profile ('consumer-2002', 'dvr-2005', or 'low-light-bw'); "
                     "see shotwright://references/camera-profile-fields."
                 )
+            if value.get("render_semantics_version") == 1:
+                # Legacy v1 records were written under the old CCTV-era defaults.
+                value = {**LEGACY_V1_RENDER_DEFAULTS, **value}
         return value
 
     # --- rebuild-triggering: requires a Blender re-render ---
@@ -952,6 +1095,33 @@ class CameraProfile(VersionedEntity):
     practical_light_color_k: int = rebuild_triggering(3200, gt=0)
     practical_light_intensity: float = rebuild_triggering(1.0, ge=0)
     monochrome_night: bool = rebuild_triggering(False)
+    storage_resolution: tuple[int, int] = rebuild_triggering(
+        (1920, 1080),
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        description=(
+            "Rendered storage width and height in pixels (default 1920x1080). Each dimension must be between "
+            "4 and 65,536 and the total must not exceed 100 million pixels, matching "
+            "Blender's 5.2 resolution limits. Changing either dimension requires a new render."
+        ),
+    )
+    display_aspect_ratio: str = rebuild_triggering(
+        "16:9",
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        description=(
+            "Rendered display aspect ratio (default 16:9). It determines Blender pixel aspect for the "
+            "requested storage resolution; changing it requires a new render."
+        ),
+    )
+    fps: float = rebuild_triggering(
+        24.0,
+        gt=0,
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        allow_inf_nan=False,
+        description=(
+            "Master render frame rate in frames per second (default 24, maximum 240). Changing it changes the "
+            "rendered frame timing and requires a new render."
+        ),
+    )
     camera_position: tuple[float, float, float] | None = rebuild_triggering(
         None,
         description="Camera position [x, y, z] in metres in the Location's coordinates.",
@@ -973,9 +1143,6 @@ class CameraProfile(VersionedEntity):
         None, ge=16, le=20000,
         description="Optional target bitrate in kbps (16-20000); None disables rate control.",
     )
-    storage_resolution: tuple[int, int] = post_only((640, 480))
-    display_aspect_ratio: str = post_only("4:3")
-    fps: float = post_only(12.0, gt=0)
     decimation_pattern: str | None = post_only(
         None,
         description="Optional colon-separated source-frame spans (1-16 positive terms); None uses uniform fps decimation.",
@@ -1021,6 +1188,41 @@ class CameraProfile(VersionedEntity):
                 f"CameraProfile schema_version {value!r} is not supported (expected {CAMERA_PROFILE_SCHEMA_VERSION})"
             )
         return CAMERA_PROFILE_SCHEMA_VERSION
+
+    @field_validator("storage_resolution")
+    @classmethod
+    def _valid_storage_resolution(
+        cls, value: tuple[int, int], info: ValidationInfo,
+    ) -> tuple[int, int]:
+        if info.data.get("render_semantics_version") == 1:
+            return value
+        width, height = value
+        if (
+            width < BLENDER_RENDER_DIMENSION_MIN
+            or height < BLENDER_RENDER_DIMENSION_MIN
+            or width > BLENDER_RENDER_DIMENSION_MAX
+            or height > BLENDER_RENDER_DIMENSION_MAX
+            or width * height > BLENDER_RENDER_PIXEL_LIMIT
+        ):
+            raise ValueError(
+                "storage_resolution dimensions must each be between 4 and 65,536 pixels "
+                "and total at most 100 million pixels (Blender 5.2 limits)"
+            )
+        return value
+
+    @field_validator("display_aspect_ratio")
+    @classmethod
+    def _normalize_display_aspect_ratio(cls, value: str, info: ValidationInfo) -> str:
+        if info.data.get("render_semantics_version") == 1:
+            return value
+        return normalize_display_aspect_ratio(value)
+
+    @field_validator("fps")
+    @classmethod
+    def _valid_render_fps(cls, value: float, info: ValidationInfo) -> float:
+        if info.data.get("render_semantics_version") != 1 and value > BLENDER_RENDER_MAX_FPS:
+            raise ValueError(f"render fps may not exceed {BLENDER_RENDER_MAX_FPS}")
+        return value
 
     @field_validator("decimation_pattern")
     @classmethod

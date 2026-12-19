@@ -176,7 +176,8 @@ def test_mapping_only_revision_retains_artifacts_history_and_revokes_gate_on_reo
 
     changed = revise_script(store, after, expected_version=1)
 
-    assert set(changed) == {old.shot_id, new.shot_id}
+    # A review-state Shot on an affected beat is now staled too (REVIEW -> STALE).
+    assert set(changed) == {old.shot_id, new.shot_id, pending.shot_id}
     reopened = ProjectStore(ProjectRoot(tmp_path))
     assert reopened.versions(Script, "script1", episode_id="ep1") == [1, 2]
     assert reopened.load(Script, "script1", episode_id="ep1", version=1) == before
@@ -187,7 +188,9 @@ def test_mapping_only_revision_retains_artifacts_history_and_revokes_gate_on_reo
         assert stale.approval_review_id == record.approval_review_id
         assert stale.audio_refs == record.audio_refs
     assert reopened.load(Shot, "unrelated", episode_id="ep1") == unrelated
-    assert reopened.load(Shot, "pending", episode_id="ep1") == pending
+    stale_pending = reopened.load(Shot, "pending", episode_id="ep1")
+    assert stale_pending.status is ShotStatus.STALE
+    assert stale_pending.model_copy(update={"status": pending.status}) == pending
     assert artifact_root.resolve("audio/old.wav").read_bytes() == b"retained master audio"
     episode = reopened.load(Episode, "ep1")
     assert episode.approved_cut_version is None

@@ -138,6 +138,20 @@ def _validate_url(url: str, *, metadata: bool):
 
 
 def _sketchfab_token(settings) -> str:
+    token = _read_sketchfab_token(settings)
+    if token is None:
+        from .models import ProviderConfigurationError
+        raise ProviderConfigurationError("sketchfab", "Sketchfab credential is missing or empty")
+    settings.register_runtime_secret(token)
+    return token
+
+
+def sketchfab_token_configured(settings) -> bool:
+    """Return whether the configured Sketchfab credential can authorize downloads."""
+    return _read_sketchfab_token(settings) is not None
+
+
+def _read_sketchfab_token(settings) -> str | None:
     cfg = settings.asset_providers
     if "sketchfab" in settings.credentials:
         try:
@@ -152,7 +166,5 @@ def _sketchfab_token(settings) -> str:
     else:
         token = ""
     if not token or not token.isascii() or not token.isprintable() or token != token.strip() or any(c.isspace() for c in token):
-        from .models import ProviderConfigurationError
-        raise ProviderConfigurationError("sketchfab", "Sketchfab credential is missing or empty")
-    settings.register_runtime_secret(token)
+        return None
     return token

@@ -349,7 +349,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         event.count for event in camera.frame_drop_schedule if event.type == "drop"
     )
     delivered_frames = planned_frames - dropped_frames
-    assert (shot.duration_sec, int(camera.fps), delivered_frames) == (5.0, 12, 54)
+    assert (shot.duration_sec, int(camera.fps), delivered_frames) == (5.0, 24, 114)
 
     # The fake adapter stands in for PostProfileAdapter's measured result. Compose
     # the actual typed request so the scheduled profile crosses the runner unchanged.
@@ -360,7 +360,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         run_id="run-dropped-frames",
     )
     assert isinstance(degrade_request, DegradeRequest)
-    assert degrade_request.profile.output_fps == 12
+    assert degrade_request.profile.output_fps == 24
     assert degrade_request.profile.artifact_schedule == (drop,)
 
     # The profile schedule and adapter result meet at JobRunner's receipt writer.
@@ -388,13 +388,13 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     assert env.persisted_job(job.job_id).state == "completed"
     captured_request = env.adapter.requests[-1].payload
     assert isinstance(captured_request, DegradeRequest)
-    assert captured_request.profile.output_fps == 12
+    assert captured_request.profile.output_fps == 24
     assert captured_request.profile.artifact_schedule == (drop,)
 
     receipt, = env.store.list_shot_outputs(
         shot.shot_id, episode_id=shot.episode_id, kind=ShotOutputKind.DEGRADED,
     )
-    assert (receipt.frame_count, receipt.output_fps) == (54, 12)
+    assert (receipt.frame_count, receipt.output_fps) == (114, 24)
 
     review_id = "review-s1"
     env.store.save(
@@ -429,7 +429,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     timeline = compose_timeline(env.store, episode_id="ep1")
     entry, = timeline.entries
     assert entry.ref == shot.shot_id
-    assert entry.duration_sec == pytest.approx(4.5)
+    assert entry.duration_sec == pytest.approx(4.75)
     assert entry.duration_sec != shot.duration_sec
 
     class _DeliveredMediaEncoder:
@@ -450,7 +450,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         ) -> TimelineAssemblyResult:
             del font_relative, budget_seconds
             output = shot_outputs[shot.shot_id]
-            assert output.frame_count == 54 and output.output_fps == 12
+            assert output.frame_count == 114 and output.output_fps == 24
             self.media = MediaInfo(
                 width=640,
                 height=480,
@@ -486,10 +486,10 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         env.store, encoder, episode_id="ep1", timeline=timeline,
     )
     assert encoder.media is not None
-    assert encoder.media.duration == Fraction(54, 12)
-    assert encoder.media.frame_rate == 12
+    assert encoder.media.duration == Fraction(114, 24)
+    assert encoder.media.frame_rate == 24
     assert encoder.command is not None
-    assert "trim=duration=4.5" in " ".join(encoder.command)
+    assert "trim=duration=4.75" in " ".join(encoder.command)
     assert env.root.resolve(episode_output.relative_path).is_file()
 
 

@@ -1,12 +1,14 @@
 # CameraProfile Fields, Ranges, Defaults, and Merge Rules
 
-Reference for `pipeline_create_camera_profile` (`based_on` + `overrides`) and
+Reference for `pipeline_create_camera_profile` (optional `based_on` + `overrides`) and
 `pipeline_revise_camera_profile` (`changes` + `expected_version`), plus `PostProfile`
 overlay configuration.
 
 ## Seeded Project Profiles
 
-Every project is seeded with three equal starter profiles (none is the default):
+Omit `based_on` to start at `1920x1080`, `16:9`, `24 fps` with neutral camera effects. Supply `overrides.camera_mode` (`cctv` or `non_cctv`) when creating a profile this way.
+
+To inherit an existing profile's current values, set `based_on` to its camera ID. Fields omitted from `overrides` keep the base's values. Every project includes three analog bases:
 
 - `consumer-2002`: handheld consumer camcorder (`640x480`, `4:3`, `30 fps`, `camera_mode="non_cctv"`, `camera_mount="handheld"`, no overlay).
 - `dvr-2005`: colour DVR security camera (`640x480`, `4:3`, `12 fps`, `camera_mode="cctv"`, `libx264`).
@@ -14,15 +16,15 @@ Every project is seeded with three equal starter profiles (none is the default):
 
 ## Patch Merge & Server-Managed Fields
 
-- Non-empty objects merge recursively into model-typed fields (and matching-discriminator union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching discriminator replace whole (`{}` takes model defaults — off for the four top-level effect fields `noise_model`, `grade_white_balance`, `overlay_model`, `analog_artifacts`, and on with non-neutral defaults for an `analog_artifacts` group such as `head_switching`, `tracking_noise`, `vhs`, `signal`, `noise`, or `ringing` — while `null` switches an `analog_artifacts` group or nullable field off, applied onto `based_on` head for creation or current head after CAS on `expected_version` for revision).
-- Server-managed keys refused in `overrides` and `changes`: `camera_id`, `version`, `supersedes`, `schema_version`.
+- Non-empty objects merge recursively into model-typed fields (and matching-discriminator union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching discriminator replace whole (`{}` takes model defaults — off for the four top-level effect fields `noise_model`, `grade_white_balance`, `overlay_model`, `analog_artifacts`, and on with non-neutral defaults for an `analog_artifacts` group such as `head_switching`, `tracking_noise`, `vhs`, `signal`, `noise`, or `ringing` — while `null` switches an `analog_artifacts` group or nullable field off). Creation applies these rules to the chosen base or model defaults. Revision applies them to the current head after checking `expected_version`.
+- Server-managed keys refused in `overrides` and `changes`: `camera_id`, `version`, `supersedes`, `schema_version`, `render_semantics_version`.
 - `profile_name` (`str`, min length 1, non-blank) is supplied as its own top-level field on creation (refused in `overrides`) and is allowed in `changes` for renaming (pure label: changing it invalidates no shots and revokes no cut approvals).
 
 ## Post-Only vs Rebuild-Triggering Split
 
-### Opt-in Camera Effect Fields (Post-Only)
+### Opt-in Camera Effect Fields
 
-Each of these nine camera effect fields is opt-in: neutral values keep the stored `PostProfile` behavior. Active camera fields override a `PostProfile` stage of the same family: `noise`, `fps` cadence, `colortemperature`, `colorchannelmixer`, `eq`, `gblur`, `unsharp`, and clock overlay. Post-only edits re-derive from the existing master without re-rendering and mark affected `review`/`approved` Shots `post_stale` when the derived `PostProfileSpec` hash changes.
+These camera effect fields are opt-in: neutral values keep the stored `PostProfile` behavior. Active camera fields override a `PostProfile` stage of the same family: `noise`, `fps` cadence, `colortemperature`, `colorchannelmixer`, `eq`, `gblur`, `unsharp`, and clock overlay. `fps` is rebuild-triggering because it also sets the master render cadence; it remains the target cadence for downstream `PostProfile` processing. Other post-only edits re-derive from the existing master without re-rendering and mark affected `review`/`approved` Shots `post_stale` when the derived `PostProfileSpec` hash changes.
 
 - `bitrate_kbps` (`int | null`, `16-20000`, neutral `null`): selects target-rate encoding with `-b:v` and `-maxrate` at the target, `-bufsize` twice the target, and no CRF; it is a rate target rather than a minimum, and `block_artifacts` can hold actual bitrate well below it when its quantizer floor limits a dark or static scene.
 - `decimation_pattern` (`str | null`, neutral `null`): accepts 1-16 positive colon-separated source-frame spans for an uneven cadence whose mean must equal `source fps / fps`.
@@ -49,14 +51,11 @@ Active tape effects require an explicit `sha256:<64 lowercase hex>` executable p
 Neutral values are the listed defaults:
 
 - `codec` (`str`, default `'libx264'`): selects the output encoder.
-- `storage_resolution` (`tuple[int, int]`, both `> 0`, default `[640, 480]`): sets output pixels.
-- `display_aspect_ratio` (`str`, default `'4:3'`): determines sample aspect ratio.
-- `fps` (`float > 0`, default `12.0`): output frame rate (must be a positive integer when composed with a PostProfile).
 - `frame_drop_schedule` (`list[ArtifactScheduleEntry]`, default `[]`): list of `{type: "drop" | "freeze", start_frame: int >= 0, count: int >= 1}` post-decode windows.
 
 ### Rebuild-Triggering Fields
 
-Rebuild-triggering fields affect the Blender render and mark affected `approved` (and `post_stale`) Shots `stale`:
+Rebuild-triggering fields affect the Blender render and mark dependent reviewable Shots `stale`:
 
 - `camera_mode` (`"cctv" | "non_cctv"`, required, no default): `'cctv'` is a fixed-mount camera that never moves; `'non_cctv'` is an operated camera that may move.
 - `field_of_view_mm` (`float > 0`, default `12.0`): focal length in mm.
@@ -65,6 +64,9 @@ Rebuild-triggering fields affect the Blender render and mark affected `approved`
 - `practical_light_color_k` (`int > 0`, default `3200`): practical light colour temperature in K.
 - `practical_light_intensity` (`float >= 0`, default `1.0`): practical light multiplier.
 - `monochrome_night` (`bool`, default `false`): monochrome night capture mode.
+- `storage_resolution` (`tuple[int, int]`, each `4-65,536`, total at most 100 million pixels, default `[1920, 1080]`): rendered storage width and height in pixels, within Blender 5.2 limits; changing either dimension requires a new master render. Analog/period looks (e.g. `640x480`, `4:3`, `12 fps`) are a deliberate choice, not the default.
+- `display_aspect_ratio` (`str`, default `'16:9'`): rendered display aspect ratio; with `storage_resolution`, determines the Blender pixel aspect and final displayed shape.
+- `fps` (`float > 0`, default `24.0`): master render cadence in frames per second and target cadence for downstream `PostProfile` processing; must be a positive integer when composed with a `PostProfile`.
 - `camera_position` (`tuple[float, float, float] | null`, default `null`): `[x, y, z]` in metres in the Location's coordinates (`build_scene` requires `camera_position` to be set explicitly — no default framing).
 - `camera_target` (`tuple[float, float, float] | null`, default `null`): optional `[x, y, z]` aim target in metres (cannot coincide with `camera_position`; when `null`, aims at the centre of the Location's built bounds).
 - `camera_mount` (`str | null`, default `null`): descriptive mount label.

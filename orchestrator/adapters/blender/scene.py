@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator, model_validator
 
 from orchestrator.domain.anomaly import (
     AnomalySpec,
@@ -20,10 +21,18 @@ from orchestrator.domain.anomaly import (
 )
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
+    BLENDER_RENDER_FRAME_LIMIT,
+    BLENDER_RENDER_MAX_FPS,
+    BLENDER_RENDER_DIMENSION_MAX,
+    BLENDER_RENDER_DIMENSION_MIN,
+    BLENDER_RENDER_PIXEL_LIMIT,
+    BLENDER_PREVIEW_PIXEL_LIMIT,
+    BLENDER_STILL_PIXEL_LIMIT,
     CAMERA_MOTION_MODEL_SEMVER,
     CameraProfile,
     EnvironmentBinding,
     PBRTextureSet,
+    normalize_display_aspect_ratio,
 )
 from orchestrator.domain.seeds import INT32_MAX, derive_seed, jitter
 
@@ -88,6 +97,7 @@ class ObjectSpec(_FrozenModel):
     kind: Literal["box", "cylinder", "sphere", "cone", "torus"]
     asset_id: str | None = None
     fit_mode: Literal["exact", "contain"] = "exact"
+    anchor: Literal["bbox_center", "base_center", "origin"] = "bbox_center"
     location: Vec3
     dimensions: Vec3
     material: str | None = None
@@ -312,8 +322,35 @@ class RenderRequest(_FrozenModel):
     motion_seed: int = Field(default=0, ge=0)
     motion_model_semver: str = CAMERA_MOTION_MODEL_SEMVER
     camera_motion: Literal["locked", "handheld"] | None = None
-    duration_sec: float = Field(gt=0)
-    master_resolution: tuple[StrictInt, StrictInt] = (1280, 960)
+    duration_sec: float = Field(
+        gt=0,
+        allow_inf_nan=False,
+        description=f"Shot duration in seconds. Masters may contain up to {BLENDER_RENDER_FRAME_LIMIT:,} frames.",
+    )
+    master_resolution: tuple[StrictInt, StrictInt] | None = Field(
+        default=None,
+        description=(
+            "Optional master width and height in pixels; each must be 4..65,536 and "
+            "the total must not exceed 100 million pixels."
+        ),
+    )
+    width: StrictInt | None = Field(
+        default=None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Render width in pixels (Blender 5.2 range 4..65,536).",
+    )
+    height: StrictInt | None = Field(
+        default=None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Render height in pixels (Blender 5.2 range 4..65,536).",
+    )
+    fps: StrictInt | StrictFloat | None = Field(
+        default=None, gt=0, le=BLENDER_RENDER_MAX_FPS, allow_inf_nan=False,
+    )
+    display_aspect_ratio: str | None = None
+    frame: StrictInt = Field(default=1, ge=1)
+    view_transform: Literal["AgX", "Filmic", "Standard"] | None = None
+    look: str | None = Field(default=None, min_length=1)
+    exposure: float | None = Field(default=None, ge=-10, le=10)
+    gamma: float | None = Field(default=None, gt=0, le=5)
     camera_profile: CameraProfile
     scene: SceneSpec
     location_structure: LocationStructureBinding | None = None
@@ -324,9 +361,16 @@ class RenderRequest(_FrozenModel):
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None
     anomaly_precomposed: bool = False
-    mode: Literal["master", "preview"] = "master"
-    engine: Literal["eevee", "cycles"] = "eevee"
-    samples: int = Field(default=32, ge=1)
+    mode: Literal["master", "preview", "still"] = "master"
+    engine: Literal["workbench", "eevee", "cycles"] | None = None
+    samples: int | None = Field(default=None, ge=1)
+    adaptive_sampling: bool = True
+    adaptive_threshold: float = Field(default=0.01, gt=0, le=1)
+    max_bounces: int = Field(default=12, ge=0, le=1024)
+    denoise: bool = True
+    denoiser: Literal["OPENIMAGEDENOISE", "OPTIX", "AUTO"] = "OPENIMAGEDENOISE"
+    eevee_raytracing: bool = True
+    eevee_denoise: bool = True
     gpu_device: str = "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
 
     @field_validator("shot_id", "run_id")
@@ -360,22 +404,68 @@ class RenderRequest(_FrozenModel):
 
     @field_validator("master_resolution")
     @classmethod
-    def valid_master_resolution(cls, value: tuple[int, int]) -> tuple[int, int]:
+    def valid_master_resolution(cls, value: tuple[int, int] | None) -> tuple[int, int] | None:
+        if value is None:
+            return None
         width, height = value
         if (
             not isinstance(width, int)
             or isinstance(width, bool)
             or not isinstance(height, int)
             or isinstance(height, bool)
-            or width < 1280
-            or height < 960
-            or width * 3 != height * 4
+            or width < BLENDER_RENDER_DIMENSION_MIN
+            or height < BLENDER_RENDER_DIMENSION_MIN
+            or width > BLENDER_RENDER_DIMENSION_MAX
+            or height > BLENDER_RENDER_DIMENSION_MAX
+            or width * height > BLENDER_RENDER_PIXEL_LIMIT
         ):
-            raise ValueError("master_resolution must be positive 4:3 and at least 1280x960")
+            raise ValueError(
+                "master_resolution dimensions must each be between 4 and 65,536 pixels "
+                "and total at most 100 million pixels (Blender 5.2 limits)"
+            )
         return value
+
+    @field_validator("display_aspect_ratio")
+    @classmethod
+    def valid_display_aspect_ratio(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_display_aspect_ratio(value)
 
     @model_validator(mode="after")
     def event_matches_anomaly(self) -> RenderRequest:
+        if (self.width is None) != (self.height is None):
+            raise ValueError("width and height must be supplied together")
+        if self.width is not None and (
+            self.width < BLENDER_RENDER_DIMENSION_MIN
+            or self.height < BLENDER_RENDER_DIMENSION_MIN
+            or self.width > BLENDER_RENDER_DIMENSION_MAX
+            or self.height > BLENDER_RENDER_DIMENSION_MAX
+        ):
+            raise ValueError(
+                "render width and height must each be between 4 and 65,536 pixels "
+                "(Blender 5.2 limits)"
+            )
+        if self.width is not None and self.width * self.height > BLENDER_RENDER_PIXEL_LIMIT:
+            raise ValueError("render resolution must not exceed 100 million pixels total")
+        if (
+            self.mode == "preview" and self.width is not None
+            and self.width * self.height > BLENDER_PREVIEW_PIXEL_LIMIT
+        ):
+            raise ValueError("preview resolution must not exceed 50 million pixels total for inspection")
+        if (
+            self.mode == "still" and self.width is not None
+            and self.width * self.height > BLENDER_STILL_PIXEL_LIMIT
+        ):
+            raise ValueError("still resolution must not exceed 50 million pixels total")
+        if self.mode == "still" and self.frame < 1:
+            raise ValueError("still frame must be one-based and positive")
+        if self.mode != "still" and self.frame != 1:
+            raise ValueError("frame selection is supported only for still renders")
+        if self.mode == "still" and self.engine == "workbench":
+            raise ValueError("render_still supports Cycles or EEVEE, not Workbench")
+        if self.mode == "master" and self.engine == "workbench":
+            raise ValueError("render_master supports Cycles or EEVEE, not Workbench")
         if self.event_sec is not None and (
             not math.isfinite(self.event_sec) or self.event_sec > self.duration_sec
         ):
@@ -397,8 +487,8 @@ _HANDHELD_MAX_PITCH_DEGREES = 0.25
 _HANDHELD_KEYFRAME_INTERVAL_SECONDS = (2.0, 4.0)
 
 
-def build_scene_plan(request: RenderRequest) -> dict[str, object]:
-    """Build one deterministic worker payload; animation is expressed as keyframes."""
+def build_scene_plan(request: RenderRequest, *, assembly_only: bool = False) -> dict[str, object]:
+    """Plan a render or assemble the full timeline without producing frame files."""
     profile = request.camera_profile
     if profile.camera_mode not in ("cctv", "non_cctv"):
         raise ValueError(f"unsupported camera_mode: {profile.camera_mode!r}")
@@ -419,7 +509,16 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError("scene_blend_path and scene_blend_sha256 must be supplied together")
     if request.scene_blend_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", request.scene_blend_sha256):
         raise ValueError("scene_blend_sha256 must be a lowercase SHA-256 digest")
-    width, height = (640, 480) if request.mode == "preview" else request.master_resolution
+    width, height = _render_dimensions(request)
+    fps = _render_fps(request)
+    fps_value = float(fps)
+    fps_integer = max(1, min(32767, round(fps_value)))
+    fps_base = float(Fraction(fps_integer, 1) / fps)
+    if not 0.00001 <= fps_base <= 1_000_000:
+        raise ValueError("frame rate is outside Blender's supported fps/fps_base range")
+    frame_end = _scene_frame_end(request, fps, assembly_only=assembly_only)
+    render_frame_start = request.frame if request.mode == "still" else 1
+    render_frame_count = frame_end if request.mode == "master" else 1
     camera = _rebuild_camera_fields(profile)
     resolved_position = _resolved_camera_position(request, camera)
     resolved_target = _resolved_camera_target(request)
@@ -430,8 +529,17 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         raise ValueError("camera_position override must not coincide with scene camera target")
     if math.dist(resolved_position, resolved_target) <= 1e-9:
         raise ValueError("camera position and camera target must not coincide")
-    validate_camera_placement(request)
-    frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
+    validate_camera_placement(request, assembly_only=assembly_only)
+    selected_engine = request.engine or {
+        "master": "eevee", "preview": "workbench", "still": "cycles",
+    }[request.mode]
+    if selected_engine == "workbench" and request.samples is not None:
+        raise ValueError("Workbench previews do not have a path-sample setting; choose EEVEE or Cycles")
+    sample_count = request.samples if request.samples is not None else (
+        1 if selected_engine == "workbench"
+        else 384 if request.mode == "still"
+        else 32
+    )
     scene_data = _scene_payload(request, camera)
     if profile.camera_mode == "non_cctv" and request.camera_motion != "locked":
         scene_data["camera_keyframes"] = [
@@ -444,19 +552,45 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         "shot_version": request.shot_version,
         "run_id": request.run_id,
         "seed": derive_seed(request.shot_id, request.degrade_seed, "blender", INT32_MAX),
-        "engine": "workbench" if request.mode == "preview" else request.engine,
+        "engine": selected_engine,
         "mode": request.mode,
+        "render_semantics_version": request.camera_profile.render_semantics_version,
         "width": width,
         "height": height,
-        "fps": 60,
+        "pixel_aspect": _pixel_aspect(request, width, height),
+        "display_aspect_ratio": _display_aspect_ratio(request, width, height),
+        "fps": fps_value,
+        "fps_integer": fps_integer,
+        "fps_base": fps_base,
+        "fps_rational": f"{fps.numerator}/{fps.denominator}",
         "frame_start": 1,
         "frame_end": frame_end,
-        "samples": 1 if request.mode == "preview" else request.samples,
+        "render_frame_start": render_frame_start,
+        "render_frame_end": render_frame_start + render_frame_count - 1,
+        "frame_count": render_frame_count,
+        "samples": sample_count,
+        "render_settings": {
+            "adaptive_sampling": request.adaptive_sampling,
+            "adaptive_threshold": request.adaptive_threshold,
+            "max_bounces": request.max_bounces,
+            "denoise": request.denoise,
+            "denoiser": request.denoiser,
+            "eevee_raytracing": request.eevee_raytracing,
+            "eevee_denoise": request.eevee_denoise,
+            "view_transform": request.view_transform,
+            "look": request.look,
+            "exposure": request.exposure,
+            "gamma": request.gamma,
+        },
         "gpu_device": request.gpu_device,
         "scene": scene_data,
         "camera": camera,
         "location_structure": request.location_structure.model_dump(mode="json"),
     }
+    # A one-frame compatibility field remains compact for preview/still callers;
+    # master frame sequences stay represented only by their start/count interval.
+    if request.mode != "master":
+        plan["render_frames"] = [render_frame_start]
     # Keep legacy plans byte-identical when camera_motion is unset. Explicit choices
     # are plan inputs even when 'locked' produces the same static camera as a CCTV profile.
     if request.camera_motion is not None:
@@ -492,8 +626,8 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
                 scene_data,
                 request=request,
                 camera=camera,
-                width=request.master_resolution[0],
-                height=request.master_resolution[1],
+                width=width,
+                height=height,
                 frame_end=frame_end,
             )
         plan["event_sec"] = request.event_sec
@@ -568,6 +702,94 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
     return plan
 
 
+def _master_display_aspect(request: RenderRequest) -> str:
+    if request.camera_profile.render_semantics_version == 1:
+        return "4:3"
+    return request.camera_profile.display_aspect_ratio
+
+
+def _render_dimensions(request: RenderRequest) -> tuple[int, int]:
+    if request.width is not None and request.height is not None:
+        return request.width, request.height
+    if request.mode in ("preview", "still"):
+        long_edge = 640 if request.mode == "preview" else 1024
+        # Both request and v2 profile ratios are normalized to positive integers.
+        aspect_text = request.display_aspect_ratio or _master_display_aspect(request)
+        aspect = Fraction(*(int(part) for part in aspect_text.split(":")))
+        if aspect >= 1:
+            return long_edge, round(long_edge / aspect)
+        return round(long_edge * aspect), long_edge
+    if request.master_resolution is not None:
+        return request.master_resolution
+    if request.camera_profile.render_semantics_version == 1:
+        return 1280, 960
+    return request.camera_profile.storage_resolution
+
+
+def _render_fps(request: RenderRequest) -> Fraction:
+    value = request.fps
+    if value is None:
+        # Legacy profile fps describes only the degraded output, in every mode.
+        value = 60 if request.camera_profile.render_semantics_version == 1 else request.camera_profile.fps
+    try:
+        rate = Fraction(str(value)).limit_denominator(100_000)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"frame rate {value!r} is not a valid positive rate") from exc
+    if rate <= 0 or not math.isfinite(float(rate)):
+        raise ValueError("frame rate must be finite and positive")
+    if rate > BLENDER_RENDER_MAX_FPS:
+        raise ValueError(f"frame rate may not exceed {BLENDER_RENDER_MAX_FPS} fps")
+    return rate
+
+
+def _scene_frame_end(request: RenderRequest, fps: Fraction, *, assembly_only: bool) -> int:
+    """Bound master receipts before generating animation, independent of shot duration."""
+    if request.mode == "preview":
+        return 1
+    span = request.duration_sec * float(fps)
+    if not math.isfinite(span):
+        raise ValueError("shot duration and frame rate exceed the supported frame range")
+    frame_end = max(1, math.ceil(span))
+    if not assembly_only and request.mode == "master" and frame_end > BLENDER_RENDER_FRAME_LIMIT:
+        raise ValueError(
+            f"render frame count {frame_end} exceeds the limit of {BLENDER_RENDER_FRAME_LIMIT}"
+        )
+    if request.mode == "still" and request.frame > frame_end:
+        raise ValueError(
+            f"requested still frame {request.frame} exceeds the shot's final frame {frame_end}"
+        )
+    return frame_end
+
+
+def _pixel_aspect(request: RenderRequest, width: int, height: int) -> list[float]:
+    aspect_text = _display_aspect_ratio(request, width, height)
+    numerator, denominator = (int(value) for value in aspect_text.split(":"))
+    display_aspect = Fraction(numerator, denominator)
+    storage_aspect = Fraction(width, height)
+    pixel_y_over_x = storage_aspect / display_aspect
+    if pixel_y_over_x >= 1:
+        pixel_aspect_x, pixel_aspect_y = Fraction(1), pixel_y_over_x
+    else:
+        pixel_aspect_x, pixel_aspect_y = 1 / pixel_y_over_x, Fraction(1)
+    # Blender 5.2's pixel-aspect RNA properties are bounded to [1, 200].
+    # Keep both components legal while preserving the requested display ratio.
+    if pixel_aspect_x > 200 or pixel_aspect_y > 200:
+        raise ValueError(
+            f"display aspect ratio {aspect_text} cannot be represented by Blender's "
+            "pixel aspect bounds [1, 200] for this storage resolution"
+        )
+    return [float(pixel_aspect_x), float(pixel_aspect_y)]
+
+
+def _display_aspect_ratio(request: RenderRequest, width: int, height: int) -> str:
+    if request.display_aspect_ratio is not None:
+        return request.display_aspect_ratio
+    if request.mode == "master" or request.width is None:
+        return _master_display_aspect(request)
+    aspect = Fraction(width, height)
+    return f"{aspect.numerator}:{aspect.denominator}"
+
+
 def _resolved_camera_position(
     request: RenderRequest,
     camera: dict[str, object],
@@ -594,12 +816,8 @@ def _resolved_camera_target(request: RenderRequest) -> Vec3:
     return request.scene.camera_target
 
 
-def validate_camera_placement(request: RenderRequest) -> None:
-    """Check analytic envelopes for placed assets at every camera pose.
-
-    Script-built structure clearance and visibility are checked against evaluated
-    Blender geometry. ObjectSpec bounds cannot stand in for arbitrary structure meshes.
-    """
+def validate_camera_placement(request: RenderRequest, *, assembly_only: bool = False) -> None:
+    """Refuse only a camera pose with no view vector; geometry issues are reported later."""
     camera = _rebuild_camera_fields(request.camera_profile)
     position = _resolved_camera_position(request, camera)
     target = _resolved_camera_target(request)
@@ -608,21 +826,14 @@ def validate_camera_placement(request: RenderRequest) -> None:
         request.camera_profile.camera_mode == "non_cctv"
         and request.camera_motion != "locked"
     ):
-        frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
+        frame_end = _scene_frame_end(request, _render_fps(request), assembly_only=assembly_only)
         poses.extend(
             (keyframe.location, keyframe.target)
             for keyframe in _handheld_camera_keyframes(request, camera, frame_end)
         )
-    width, height = (640, 480) if request.mode == "preview" else request.master_resolution
     for camera_position, target in poses:
-        _validate_camera_pose(
-            request.scene,
-            camera_position=camera_position,
-            camera_target=target,
-            lens_mm=float(camera["field_of_view_mm"]),
-            image_width=width,
-            image_height=height,
-        )
+        if math.dist(camera_position, target) <= 1e-9:
+            raise ValueError("camera placement has a degenerate view vector")
 
 
 _PLACEMENT_EPSILON_M = 1e-6
@@ -637,47 +848,8 @@ def _validate_camera_pose(
     image_width: int,
     image_height: int,
 ) -> None:
-    if math.dist(camera_position, camera_target) <= _PLACEMENT_EPSILON_M:
+    if math.dist(camera_position, camera_target) <= 1e-9:
         raise ValueError("camera placement has a degenerate view vector")
-    basis = _camera_basis(camera_position, camera_target)
-    forward = basis[0]
-    nearest_name: str | None = None
-    nearest_distance: float | None = None
-
-    for obj in scene.objects:
-        if obj.asset_id is None:
-            continue
-        local_position = _world_to_object_local(camera_position, obj)
-        if _point_inside_object(local_position, obj):
-            interval = _ray_object_interval(
-                local_position,
-                _world_direction_to_object_local(forward, obj),
-                obj,
-            )
-            surface_distance = (
-                interval[1] if interval is not None and interval[1] > 0 else 0.0
-            )
-            raise ValueError(
-                f"camera is inside object {obj.name!r}; nearest surface along the view "
-                f"vector is {surface_distance:.3f} m away"
-            )
-
-        local_direction = _world_direction_to_object_local(forward, obj)
-        interval = _ray_object_interval(local_position, local_direction, obj)
-        if interval is not None:
-            entry, exit_distance = interval
-            surface_distance = entry if entry > _PLACEMENT_EPSILON_M else exit_distance
-            if surface_distance >= 0 and (
-                nearest_distance is None or surface_distance < nearest_distance
-            ):
-                nearest_name = obj.name
-                nearest_distance = surface_distance
-
-    if nearest_distance is not None and nearest_distance <= _PLACEMENT_EPSILON_M:
-        raise ValueError(
-            f"camera is touching object {nearest_name!r}; nearest surface along the "
-            f"view vector is {nearest_distance:.6f} m away"
-        )
 
 
 def _world_to_object_local(point: Vec3, obj: ObjectSpec) -> Vec3:
@@ -1055,10 +1227,14 @@ def _handheld_camera_keyframes(
         target = tuple(
             location[axis] + target_distance * direction[axis] for axis in range(3)
         )
+        # A still needs only the two linear keys bracketing its selected frame.
+        # Keep the same seeded intervals without building the whole animation.
+        if request.mode == "still" and frame < request.frame:
+            keyframes.clear()
         keyframes.append(
             CameraKeyframeSpec(frame=frame, location=location, target=target)
         )
-        if frame >= frame_end:
+        if frame >= frame_end or (request.mode == "still" and frame >= request.frame):
             return tuple(keyframes)
 
         interval = seeded(
@@ -1066,7 +1242,7 @@ def _handheld_camera_keyframes(
             interval_high,
             f"{keyframe_index}:interval_seconds",
         )
-        next_frame = frame + max(1, round(interval * 60))
+        next_frame = frame + max(1, round(interval * float(_render_fps(request))))
         if next_frame > frame_end:
             last_keyframe = keyframes[-1]
             keyframes.append(
@@ -1151,8 +1327,9 @@ def _apply_anomaly(
 ) -> None:
     anomaly = request.anomaly
     assert anomaly is not None and request.event_sec is not None
-    event_frame = _frame_at(request.event_sec, frame_end)
-    end_frame = _frame_at(request.event_sec + anomaly.timing.duration_sec, frame_end)
+    fps = float(_render_fps(request))
+    event_frame = _frame_at(request.event_sec, frame_end, fps)
+    end_frame = _frame_at(request.event_sec + anomaly.timing.duration_sec, frame_end, fps)
 
     if isinstance(anomaly, (StaticSilhouette, LinearWalkPath, AppearDisappear, PartialOcclusion)):
         if isinstance(anomaly, LinearWalkPath):
@@ -1164,10 +1341,14 @@ def _apply_anomaly(
                     z_offset=anomaly.height_m / 2,
                     label="linear_walk_path",
                 )
+                # Framing checks for a still sample only its position on the path.
+                first, last = event_frame, end_frame
+                if request.mode == "still":
+                    first = last = min(end_frame, max(event_frame, request.frame))
                 positions = _sample_keyframe_positions(
                     figure_keys,
-                    event_frame,
-                    end_frame,
+                    first,
+                    last,
                     z_offset=anomaly.height_m / 2,
                 )
             else:
@@ -1176,7 +1357,7 @@ def _apply_anomaly(
         else:
             positions = (anomaly.position,)
             figure_keys = []
-        _validate_figure_geometry(
+        figure_framing_checks = _validate_figure_geometry(
             request,
             positions=positions,
             height_m=anomaly.height_m,
@@ -1188,6 +1369,7 @@ def _apply_anomaly(
             width=width,
             height=height,
         )
+        scene_data.setdefault("figure_framing_checks", []).extend(figure_framing_checks)
         if isinstance(anomaly, LinearWalkPath):
             visibility = _visibility_window(event_frame, frame_end, hide_at_end=False)
         else:
@@ -1333,13 +1515,13 @@ def _validate_figure_geometry(
     camera: dict[str, object],
     width: int,
     height: int,
-) -> None:
+) -> list[dict[str, object]]:
     lens_mm = float(camera["field_of_view_mm"])
     camera_position = _resolved_camera_position(request, camera)
     camera_target = _resolved_camera_target(request)
     basis = _camera_basis(camera_position, camera_target)
+    checks = []
     for index, base in enumerate(positions):
-        label = f"subject position {index}"
         distance_m = _distance_to_box(
             camera_position,
             base,
@@ -1347,12 +1529,18 @@ def _validate_figure_geometry(
             depth_m=depth_m,
             height_m=height_m,
         )
-        if distance_m + 1e-9 < minimum_distance_m:
-            raise ValueError(
-                f"minimum_distance_m violation at {label}: measured {distance_m:.3f} m, "
-                f"required at least {minimum_distance_m:.3f} m"
-            )
-        subject_height_px = _projected_box_height_px(
+        corners = [
+            (base[0] + x, base[1] + y, base[2] + z)
+            for x in (-width_m / 2, width_m / 2)
+            for y in (-depth_m / 2, depth_m / 2)
+            for z in (0.0, height_m)
+        ]
+        depths = [
+            _dot(tuple(point[axis] - camera_position[axis] for axis in range(3)), basis[0])
+            for point in corners
+        ]
+        behind_camera = min(depths) <= 1e-9
+        projected_height_px = None if behind_camera else _projected_box_height_px(
             base,
             width_m=width_m,
             depth_m=depth_m,
@@ -1363,11 +1551,23 @@ def _validate_figure_geometry(
             image_width=width,
             image_height=height,
         )
-        if subject_height_px > maximum_on_frame_height_px + 1e-9:
-            raise ValueError(
-                f"maximum_on_frame_height_px violation at {label}: projected height "
-                f"{subject_height_px:.2f} px exceeds {maximum_on_frame_height_px} px"
-            )
+        checks.append({
+            "subject_index": index,
+            "base_position_m": list(base),
+            "camera_distance_to_box_m": distance_m,
+            "minimum_distance_m": minimum_distance_m,
+            "minimum_distance_exceeded": distance_m + 1e-9 < minimum_distance_m,
+            "minimum_camera_depth_m": min(depths),
+            "maximum_camera_depth_m": max(depths),
+            "behind_camera": behind_camera,
+            "projected_height_px": projected_height_px,
+            "maximum_on_frame_height_px": maximum_on_frame_height_px,
+            "projected_height_exceeded": (
+                projected_height_px is not None
+                and projected_height_px > maximum_on_frame_height_px + 1e-9
+            ),
+        })
+    return checks
 
 
 def _camera_basis(
@@ -1570,8 +1770,8 @@ def _find_named_item(
     return None
 
 
-def _frame_at(seconds: float, frame_end: int) -> int:
-    return min(frame_end, max(1, math.ceil(seconds * 60 - 1e-9) + 1))
+def _frame_at(seconds: float, frame_end: int, fps: float = 60) -> int:
+    return min(frame_end, max(1, math.ceil(seconds * fps - 1e-9) + 1))
 
 
 def _dot(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
@@ -1600,9 +1800,14 @@ def _unit(vector: tuple[float, float, float]) -> Vec3:
 def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     result: dict[str, object] = {}
     for name, field in CameraProfile.model_fields.items():
-        # camera_mode changes the motion model and camera_target flows via scene.camera_target;
-        # keep both out of plan["camera"] so unchanged locked-off plan hashes stay stable.
-        if name in {"camera_mode", "camera_target"}:
+        # These fields are handled outside the physical camera settings: the semantics
+        # version is plan provenance, camera_mode selects motion, camera_target flows via
+        # scene.camera_target, and output format fields feed dedicated planners below.
+        # Keep them out of plan["camera"] so it remains physical-camera-only.
+        if name in {
+            "render_semantics_version", "camera_mode", "camera_target", "storage_resolution",
+            "display_aspect_ratio", "fps",
+        }:
             continue
         if (
             field.json_schema_extra

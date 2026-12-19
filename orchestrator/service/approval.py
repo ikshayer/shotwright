@@ -353,7 +353,7 @@ def approve_framing(
             ) from exc
         rebuild_fields = {
             name for name in CameraProfile.model_fields
-            if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+            if field_invalidation(preview_camera, name) is Invalidation.REBUILD
         }
         changed = sorted(
             name for name in rebuild_fields
@@ -369,11 +369,7 @@ def approve_framing(
 
         authored = set(shot.creator_authored)
         authored.update({"camera_profile", "camera_profile_version"})
-        authored.update(
-            f"camera_profile.{name}"
-            for name in CameraProfile.model_fields
-            if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
-        )
+        authored.update(f"camera_profile.{name}" for name in rebuild_fields)
         updated = shot.model_copy(update={
             "status": ShotStatus.BUILDING,
             "framing_status": FramingStatus.APPROVED,

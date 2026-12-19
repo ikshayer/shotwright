@@ -12,7 +12,7 @@ import subprocess
 import uuid
 
 from orchestrator.adapters.assets import gltf, providers
-from orchestrator.adapters.assets.http import AssetHTTP
+from orchestrator.adapters.assets.http import AssetHTTP, sketchfab_token_configured
 from orchestrator.adapters.assets.models import (
     AssetAcquireRequest,
     AssetCategoryRequest,
@@ -46,7 +46,20 @@ def search_assets(
     client = http or AssetHTTP(settings)
     if request.provider == "polyhaven":
         return providers.search_polyhaven(client, request.q, request.asset_type, request.limit, request.page, request.categories)
-    return providers.search_sketchfab(client, request.q, request.asset_type, request.limit, request.page, settings, request.categories)
+    result = providers.search_sketchfab(
+        client, request.q, request.asset_type, request.limit, request.page, settings, request.categories,
+    )
+    if not sketchfab_token_configured(settings):
+        note = (
+            "download needs a Sketchfab token (how to set it): configure [credentials].sketchfab with the name "
+            "of an environment variable that holds the token (for example SKETCHFAB_TOKEN), "
+            "or set asset_providers.sketchfab_token_file to a private text file containing it. "
+            "Do not put the token itself in settings.toml."
+        )
+        result = result.model_copy(update={
+            "results": [item.model_copy(update={"download_note": note}) for item in result.results],
+        })
+    return result
 
 
 def list_asset_categories(

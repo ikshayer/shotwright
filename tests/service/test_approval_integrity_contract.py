@@ -131,7 +131,8 @@ def token(store: ProjectStore, shot_id: str, episode_id: str = "ep1") -> int:
 
 def shot_in_review(store: ProjectStore, shot_id: str = "s1", episode_id: str = "ep1",
                    **fields) -> Shot:
-    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields, camera_profile="dvr-2005")
+    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4,
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         update: dict[str, object] = {"status": status}
@@ -151,8 +152,9 @@ def approve(store: ProjectStore, review_id: str = "r1", shot_id: str = "s1",
 def approved_shot(store: ProjectStore, shot_id: str, *, episode_id: str = "ep1",
                   dependencies: tuple[str, ...] = (), camera_id: str = "cam1") -> None:
     """An approved shot fixture backed by a scoped Review."""
+    # Camera invalidation selects by Shot.camera_profile (the profile rendered).
     shot_in_review(store, shot_id, episode_id, dependencies=list(dependencies),
-                   camera_id=camera_id)
+                   camera_id=camera_id, camera_profile=camera_id)
     review_id = f"review-{episode_id}-{shot_id}"
     store.save(scoped(review_id, target=shot_id, episode=episode_id), expected_version=0)
     shot = store.load(Shot, shot_id, episode_id=episode_id)

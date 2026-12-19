@@ -94,7 +94,8 @@ def add_cut_output(store, episode_id="ep1", *, timeline_version=3, shot_ids=(), 
 
 
 def reviewable(store, name="s1", episode_id="ep1", **fields):
-    shot = Shot(shot_id=name, episode_id=episode_id, duration_sec=5, **fields, camera_profile="dvr-2005")
+    shot = Shot(shot_id=name, episode_id=episode_id, duration_sec=5,
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     for state in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         shot = shot.model_copy(update={"status": state, "framing_status": FramingStatus.APPROVED})
@@ -256,7 +257,7 @@ def test_domain_impact_script_mapping_profile_split_and_shot_revision():
     assert revision_impact(before, after, [old, foreign, new, old]) == (old, new)
     assert revision_impact(before, before.model_copy(update=before.next_version()), [old]) == ()
     camera = CameraProfile(camera_id="cam", profile_name="CCTV", camera_mode="cctv")
-    linked = old.model_copy(update={"camera_id": "cam"})
+    linked = old.model_copy(update={"camera_id": "cam", "camera_profile": "cam"})
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "bitrate_kbps": 900}), [linked]) == ()
     assert revision_impact(camera, camera.model_copy(update={**camera.next_version(), "exposure_ev": 2}), [linked]) == (linked,)
     assert revision_impact(old, old.model_copy(update=old.next_version()), [new, old, foreign, old]) == (old,)
@@ -401,15 +402,17 @@ def test_completed_plan_fences_review_and_draft_until_successor_rebuild(project)
     draft = Shot(shot_id="draft", episode_id="ep1", duration_sec=5, location_id="hall", camera_profile="dvr-2005")
     store.create(draft)
     store.create(make_location(location_id="hall"))
-    assert revise_hall(store) == ()
+    assert revise_hall(store) == ("s1",)
     reopened = ProjectStore(root)
     plan, = reopened.cascades()
     assert {(s["shot_id"], s["version"]) for s in plan["affected"]} == {("s1", 1), ("draft", 1)}
     assert reopened.cascades(pending_only=True) == ()
+    assert reopened.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
+    assert reopened.load(Shot, "draft", episode_id="ep1").status is ShotStatus.DRAFT
     with pytest.raises(JobError) as caught:
         approve(reopened)
     assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
-    assert reopened.load(Shot, "s1", episode_id="ep1").status is ShotStatus.REVIEW
+    assert reopened.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
     for state in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         draft = draft.model_copy(update={"status": state, "framing_status": FramingStatus.APPROVED})
         reopened.update(draft, expected_version=token(reopened, Shot, "draft", "ep1"))
@@ -527,9 +530,11 @@ def test_script_mapping_plan_fences_review_and_draft_and_revokes_gate(project):
     script = Script(script_id="sc", episode_id="ep1", logline="night", beat_to_shot={"b": "old"})
     store.create(script)
     after = script.model_copy(update={**script.next_version(), "beat_to_shot": {"b": "new"}})
-    assert revise_script(store, after, expected_version=1) == ()
+    assert revise_script(store, after, expected_version=1) == ("old",)
     plan, = store.cascades()
     assert {s["shot_id"] for s in plan["affected"]} == {"old", "new"}
+    assert store.load(Shot, "old", episode_id="ep1").status is ShotStatus.STALE
+    assert store.load(Shot, "new", episode_id="ep1").status is ShotStatus.DRAFT
     assert store.load(Episode, "ep1").approval_review_id is None
     with pytest.raises(JobError):
         approve(store, "old")
@@ -648,9 +653,9 @@ def test_nested_approval_at_upstream_commit_is_rejected(project, monkeypatch):
         rejected.append(True)
         return original(entity, expected_version=expected_version)
     monkeypatch.setattr(store, "revise", interleave)
-    assert revise_hall(store) == ()
+    assert revise_hall(store) == ("s1",)
     assert rejected == [True]
-    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.REVIEW
+    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
     with pytest.raises(JobError):
         approve(store)
 
@@ -750,12 +755,12 @@ def test_two_root_alias_stores_serialize_revision_before_approval(project, monke
             assert not finished.wait(0.1), "approval crossed active revision command boundary"
         finally:
             release.set()
-        assert revision.result(timeout=5) == ()
-        with pytest.raises(JobError):
+        assert revision.result(timeout=5) == ("s1",)
+        with pytest.raises(VersionConflict):
             approval.result(timeout=5)
     reopened = ProjectStore(root)
     assert reopened.load(Location, "hall").version == 2
-    assert reopened.load(Shot, "s1", episode_id="ep1").status is ShotStatus.REVIEW
+    assert reopened.load(Shot, "s1", episode_id="ep1").status is ShotStatus.STALE
 
 
 def test_two_same_token_approvals_have_one_winner(project):

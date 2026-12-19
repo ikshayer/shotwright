@@ -1603,14 +1603,18 @@ def test_camera_profile_tool_descriptions_list_all_settable_fields(server: mcp.M
     assert response is not None
     tools = {tool["name"]: tool for tool in response["result"]["tools"]}
 
-    server_managed = {"camera_id", "version", "supersedes", "schema_version"}
+    server_managed = {
+        "camera_id", "version", "supersedes", "schema_version", "render_semantics_version",
+    }
     expected_rebuild = {
         name for name in CameraProfile.model_fields
-        if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+        if name not in server_managed
+        and field_invalidation(CameraProfile, name) is Invalidation.REBUILD
     }
     expected_post_only = {
         name for name in CameraProfile.model_fields
-        if field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
+        if name not in server_managed
+        and field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
     }
     assert expected_rebuild | expected_post_only == (
         set(CameraProfile.model_fields) - server_managed - {"profile_name"}
@@ -1645,8 +1649,7 @@ def test_camera_profile_tool_descriptions_list_all_settable_fields(server: mcp.M
             assert "profile_name" not in listed_all
 
     create_schema = tools["pipeline_create_camera_profile"]["inputSchema"]["$defs"]["CameraProfileCreation"]
-    assert "based_on" in create_schema.get("required", [])
-    assert "default" not in create_schema["properties"]["based_on"]
+    assert "based_on" not in create_schema.get("required", [])
 
 
 def test_script_and_shot_tools_are_slim_and_omit_domain_defs(server: mcp.McpServer) -> None:

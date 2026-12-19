@@ -11,7 +11,6 @@ import pytest
 from pydantic import ValidationError
 
 from orchestrator.adapters.blender.scene import (
-    CameraKeyframeSpec,
     RenderRequest,
     SceneSpec,
     build_scene_plan,
@@ -25,8 +24,6 @@ from orchestrator.service.dependencies import create_project
 from orchestrator.store.json_store import ProjectStore
 from tests.location_support import STATIC_PLAN_SHA256, create_built_location, primitive_scene, structure_binding
 
-# Pinned by test_anomaly_plan_contract.py for the unchanged static fixture.
-_STATIC_PLAN_SHA256 = STATIC_PLAN_SHA256
 _CCTV = "cctv"
 _HANDHELD = "non_cctv"
 
@@ -141,9 +138,9 @@ def test_unchanged_static_scene_plan_keeps_todays_worker_bytes() -> None:
     request = _legacy_static_request()
     observed = hashlib.sha256(_canonical_plan_bytes(build_scene_plan(request))).hexdigest()
 
-    assert observed == _STATIC_PLAN_SHA256, (
+    assert observed == STATIC_PLAN_SHA256, (
         "unchanged static scene worker payload changed: observed canonical SHA-256 "
-        f"{observed}, expected {_STATIC_PLAN_SHA256}"
+        f"{observed}, expected {STATIC_PLAN_SHA256}"
     )
 
 

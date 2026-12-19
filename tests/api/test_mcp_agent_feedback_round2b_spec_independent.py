@@ -439,7 +439,7 @@ class _PausedRenderProcess(_SlowRenderProcess):
             self.idle += 1
             return None
         result = super().poll()
-        self.written = min(self.poll_count, len(self.frames))
+        self.written = min(self.poll_count, self.frame_count)
         return result
 
 
@@ -463,7 +463,10 @@ def test_master_progress_reflects_only_completed_frames(tmp_path: Path) -> None:
     result = adapter.render(render_request(duration_sec=1.01), job, queue=queue)
 
     assert result.generation_run.status == "completed"
-    assert fake.plan is not None and fake.plan["frame_end"] == 61
+    assert fake.plan is not None
+    # 1.01 s at the default 24 fps profile rate: frames 1..25.
+    frame_count = fake.plan["frame_count"]
+    assert fake.plan["frame_end"] == frame_count == 25
     assert isinstance(fake.child, _PausedRenderProcess)
     pairs = fake.child.pairs
     idle_phase = pairs[: _PausedRenderProcess.idle_polls]
@@ -471,7 +474,10 @@ def test_master_progress_reflects_only_completed_frames(tmp_path: Path) -> None:
         f"progress moved with no frame completed (elapsed-time ramp): {idle_phase!r}"
     )
     for progress, written in pairs:
-        assert progress <= written / 61 + 1e-9, (progress, written)
+        assert progress <= written / frame_count + 1e-9, (progress, written)
+    assert any(progress > 0.0 for progress, _written in pairs), (
+        f"progress never advanced although frames were written: {pairs!r}"
+    )
 
 
 # --- 1. Shotwright's own Job Object allows breakaway ------------------------------------

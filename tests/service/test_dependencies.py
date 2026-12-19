@@ -36,7 +36,7 @@ def add_episode(store, episode_id="ep1"):
 def approved_shot(store, shot_id, *, episode_id="ep1", camera_id="cam1", dependencies=()):
     shot = Shot(
         shot_id=shot_id, episode_id=episode_id, duration_sec=5, camera_id=camera_id,
-        dependencies=list(dependencies), camera_profile="dvr-2005",
+        dependencies=list(dependencies), camera_profile=camera_id,
     )
     store.create(shot)
     for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):

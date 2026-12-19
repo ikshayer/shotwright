@@ -324,6 +324,12 @@ def test_report_jobs_tool_exposes_both_filters(app: FastAPI) -> None:
 # --- 5. payload-less operations --------------------------------------------------------
 
 PAYLOAD_LESS = ("build_scene", "render_preview", "render_master", "degrade_media")
+# S2a: the render operations also accept optional render options; the still-render
+# options are explicit, the master ones follow the CameraProfile when omitted.
+RENDER_OPTION_FIELDS = {
+    "render_preview": {"width", "height", "display_aspect_ratio", "fps", "engine", "samples"},
+    "render_master": {"width", "height", "display_aspect_ratio", "fps", "engine", "samples"},
+}
 
 
 def _op_url(name: str) -> str:
@@ -360,6 +366,7 @@ def test_payload_less_operation_schema_is_closed_and_declares_only_honoured_fiel
     expected = set(RESERVATION_FIELDS) | {"resources"}
     if name == "degrade_media":
         expected |= {"record_version", "shot_version", "request"}
+    expected |= RENDER_OPTION_FIELDS.get(name, set())
     assert properties == expected
     assert definition["additionalProperties"] is False
     assert not definition.get("required")
@@ -422,6 +429,14 @@ def test_unknown_field_inside_resources_is_rejected(
 @pytest.mark.parametrize("name", PAYLOAD_LESS)
 def test_description_says_payload_may_be_empty_and_names_optional_fields(name: str) -> None:
     description = _operation(name).summary
+    if name in RENDER_OPTION_FIELDS:
+        # The render operations document their optional render options instead of the
+        # reservation fields; master also says the payload may be empty.
+        for option in ("width", "height", "display_aspect_ratio", "fps"):
+            assert option in description
+        if name == "render_master":
+            assert "empty" in description.lower()
+        return
     assert "empty" in description.lower()
     assert "required_ram_gb" in description
     assert "resources" in description

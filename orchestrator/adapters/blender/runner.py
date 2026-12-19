@@ -11,14 +11,19 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
 
-from orchestrator.domain.entities import GenerationRun, Job, Location
+from orchestrator.domain.entities import (
+    BLENDER_RENDER_FRAME_LIMIT,
+    GenerationRun,
+    Job,
+    Location,
+)
 from orchestrator.jobs.lease import WorkerControl
 from orchestrator.jobs.process_lifetime import process_tree_exited
 from orchestrator.jobs.queue import JobQueue
@@ -51,8 +56,16 @@ class RenderResult:
     engine_id: str
     engine_build: str
     generation_run: GenerationRun
+    applied_settings: dict[str, object] = field(default_factory=dict)
     master_path: str | None = None
     assembly_log_path: str | None = None
+    warnings: tuple[str, ...] = ()
+    warning_details: tuple[dict[str, object], ...] = ()
+    geometry_checks: tuple[dict[str, object], ...] = ()
+    placement_report: tuple[dict[str, object], ...] = ()
+    figure_framing_checks: tuple[dict[str, object], ...] = ()
+    partial_occlusion: tuple[dict[str, object], ...] = ()
+    animation_retime: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +75,38 @@ class SceneAssemblyResult:
     blend_sha256: str
     metadata_path: str
     log_path: str
+    warnings: tuple[str, ...] = ()
+    warning_details: tuple[dict[str, object], ...] = ()
+    geometry_checks: tuple[dict[str, object], ...] = ()
+    placement_report: tuple[dict[str, object], ...] = ()
+    figure_framing_checks: tuple[dict[str, object], ...] = ()
+    partial_occlusion: tuple[dict[str, object], ...] = ()
+
+
+def _iter_frame_relative_paths(
+    attempt_rel: str,
+    frame_count: int,
+    extension: str,
+    *,
+    cancellation_check: Callable[[], None] | None = None,
+    check_interval: int = 256,
+) -> Iterator[str]:
+    """Yield authorized output frame paths without retaining a list in the server."""
+    if check_interval <= 0:
+        raise ValueError("frame path cancellation check interval must be positive")
+    for ordinal in range(1, frame_count + 1):
+        if cancellation_check is not None and (ordinal - 1) % check_interval == 0:
+            cancellation_check()
+        yield f"{attempt_rel}/frames/frame_{ordinal:06d}.{extension}"
+    if cancellation_check is not None:
+        cancellation_check()
+
+
+def _metadata_list(metadata: dict[str, object], key: str, item_type: type) -> list:
+    value = metadata.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, item_type) for item in value):
+        raise ValueError(f"Blender metadata field {key!r} is not a valid list")
+    return value
 
 
 def build_command(blender_exe: Path, script_path: Path, plan_path: Path, *,
@@ -78,12 +123,14 @@ def build_master_command(
     *,
     frames_directory: Path,
     output: Path,
-    frame_rate: int,
+    frame_rate: str | int,
     frame_count: int,
+    display_aspect_ratio: str | None = None,
 ) -> list[str]:
     """Build the explicit, lossless linear-EXR to BT.709 integer master encode."""
-    if type(frame_rate) is not int or frame_rate <= 0:
-        raise ValueError("master frame rate must be a positive integer from the render plan")
+    frame_rate_text = str(frame_rate)
+    if not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", frame_rate_text):
+        raise ValueError("master frame rate must be a positive rational from the render plan")
     if type(frame_count) is not int or frame_count <= 0:
         raise ValueError("master frame count must be a positive integer from the render plan")
     sequence = frames_directory / "frame_%06d.exr"
@@ -91,9 +138,9 @@ def build_master_command(
         "zscale=primariesin=bt709:primaries=bt709:transferin=linear:transfer=bt709:"
         "matrixin=gbr:matrix=gbr:rangein=full:range=full:dither=error_diffusion"
     )
-    return [
+    command = [
         str(ffmpeg_exe), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-        "-fflags", "+bitexact", "-framerate", str(frame_rate), "-start_number", "1",
+        "-fflags", "+bitexact", "-framerate", frame_rate_text, "-start_number", "1",
         "-f", "image2", "-i", str(sequence), "-map", "0:v:0", "-frames:v", str(frame_count),
         "-fps_mode", "passthrough", "-vf", transfer, "-an", "-sn", "-dn",
         "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1",
@@ -102,6 +149,9 @@ def build_master_command(
         "-map_metadata", "-1", "-map_chapters", "-1",
         "-flags", "+bitexact", "-fflags", "+bitexact", str(output),
     ]
+    if display_aspect_ratio is not None:
+        command[-1:-1] = ["-aspect", display_aspect_ratio]
+    return command
 
 
 class _Supervisor(WorkerControl):
@@ -357,7 +407,7 @@ class BlenderAdapter:
             for relative in (blend_rel, metadata_rel, log_rel):
                 self.root.write_with(relative, lambda _path: None)
 
-            plan_base = build_scene_plan(request)
+            plan_base = build_scene_plan(request, assembly_only=True)
             plan_base["operation"] = "build_scene"
             self._verify_plan_assets(plan_base, job=job, bind_paths=True)
             worker_source = Path(__file__).with_name("worker.py").read_bytes()
@@ -496,6 +546,12 @@ class BlenderAdapter:
             return SceneAssemblyResult(
                 scene_path=scene_rel, blend_path=blend_rel, blend_sha256=blend_sha,
                 metadata_path=metadata_rel, log_path=log_rel,
+                warnings=tuple(_metadata_list(metadata, "warnings", str)),
+                warning_details=tuple(_metadata_list(metadata, "warning_details", dict)),
+                geometry_checks=tuple(_metadata_list(metadata, "geometry_checks", dict)),
+                placement_report=tuple(_metadata_list(metadata, "placement_report", dict)),
+                figure_framing_checks=tuple(_metadata_list(metadata, "figure_framing_checks", dict)),
+                partial_occlusion=tuple(_metadata_list(metadata, "partial_occlusion", dict)),
             )
         except JobError:
             raise
@@ -1008,13 +1064,14 @@ class BlenderAdapter:
                 "Shot has no saved scene for this Location build; run build_scene first",
                 job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
             )
-        scene_path = _verify_scene_receipt(
+        scene_path, build_report = _verify_scene_receipt(
             self.root,
             request.scene_blend_path,
             request.scene_blend_sha256,
             request.location_structure,
             job=job,
         )
+        plan_base["build_report"] = build_report
         plan_base["scene_blend"] = {
             "path": _forward(scene_path),
             "sha256": request.scene_blend_sha256,
@@ -1027,8 +1084,26 @@ class BlenderAdapter:
                 "cannot determine render progress: plan field 'frame_end' is missing or invalid",
                 job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
             )
-        frame_rate = plan_base.get("fps")
-        if isinstance(frame_rate, bool) or not isinstance(frame_rate, int) or frame_rate <= 0:
+        frame_count = plan_base.get("frame_count")
+        render_frame_start = plan_base.get("render_frame_start")
+        render_frame_end = plan_base.get("render_frame_end")
+        if (
+            isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count <= 0
+            or frame_count > BLENDER_RENDER_FRAME_LIMIT
+            or isinstance(render_frame_start, bool) or not isinstance(render_frame_start, int)
+            or render_frame_start < 1
+            or isinstance(render_frame_end, bool) or not isinstance(render_frame_end, int)
+            or render_frame_end < render_frame_start
+            or render_frame_end - render_frame_start + 1 != frame_count
+            or render_frame_end > frame_end
+        ):
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "cannot determine render progress: plan render frame range/count are missing or invalid",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        frame_rate = plan_base.get("fps_rational")
+        if not isinstance(frame_rate, str) or not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", frame_rate):
             raise JobError(
                 JobErrorKind.CORRUPT_ARTIFACT,
                 "cannot assemble master: plan field 'fps' is missing or invalid",
@@ -1079,9 +1154,8 @@ class BlenderAdapter:
                 self.root.write_bytes(script_rel, source)
                 self.root.write_bytes(f"{attempt_rel}/location_safety.py", safety_source)
                 script_sha = hashlib.sha256(source).hexdigest()
-                count = plan_base["frame_end"]
-                ext = "png" if request.mode == "preview" else "exr"
-                frame_rels = tuple(f"{attempt_rel}/frames/frame_{i:06d}.{ext}" for i in range(1, int(count) + 1))
+                count = plan_base["frame_count"]
+                ext = "png" if request.mode in {"preview", "still"} else "exr"
                 frames_rel = f"{attempt_rel}/frames"
                 try:
                     frames_directory = self.root.resolve(frames_rel)
@@ -1114,13 +1188,19 @@ class BlenderAdapter:
                                   f"{config_rel}/scripts", f"{config_rel}/datafiles", f"{config_rel}/extensions"):
                     self.root.make_dir(directory)
                 # Output authorization goes through write_with; the callbacks only reserve destinations.
-                for rel in (*frame_rels, blend_rel, metadata_rel, log_rel):
+                for rel in _iter_frame_relative_paths(
+                    attempt_rel, int(count), ext,
+                    cancellation_check=raise_if_stopped,
+                ):
+                    self.root.write_with(rel, lambda path: None)
+                for rel in (blend_rel, metadata_rel, log_rel):
                     self.root.write_with(rel, lambda path: None)
                 plan = deepcopy(plan_base)
                 self._verify_plan_assets(plan, job=job, bind_paths=True)
                 plan["outputs"] = {
                     "blend": _forward(self.root.resolve(blend_rel)),
-                    "frames": [_forward(self.root.resolve(rel)) for rel in frame_rels],
+                    "frames_dir": _forward(frames_directory),
+                    "frame_extension": ext,
                     "metadata": _forward(self.root.resolve(metadata_rel)),
                 }
                 plan["runtime"] = {"attempt_dir": _forward(self.root.resolve(attempt_rel)),
@@ -1168,12 +1248,18 @@ class BlenderAdapter:
                     while process.poll() is None:
                         raise_if_stopped()
                         produced = _completed_frame_count(
-                            frames_directory, ext, frame_end,
+                            frames_directory, ext, count,
                             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                         )
                         if produced > 0:
-                            observed_progress = min(1.0, produced / frame_end)
+                            observed_progress = min(1.0, produced / count)
                             job.progress = max(job.progress, observed_progress)
+                        if request.mode == "still":
+                            sample_progress = _render_sample_progress(
+                                self.root.resolve(log_rel), int(plan_base["samples"]),
+                            )
+                            if sample_progress is not None:
+                                job.progress = max(job.progress, min(0.99, sample_progress))
                         memory = queue.nvml.device_memory()
                         peak = max(peak or memory.used_mb, memory.used_mb)
                         time.sleep(0.05)
@@ -1190,7 +1276,17 @@ class BlenderAdapter:
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"worker metadata missing or malformed: {exc}",
                                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id) from exc
                 engine_id, engine_build = _verify_outputs(
-                    self.root, metadata, request, frame_rels, blend_rel, metadata_rel, child_pid
+                    self.root,
+                    metadata,
+                    request,
+                    plan,
+                    _iter_frame_relative_paths(
+                        attempt_rel, int(count), ext,
+                        cancellation_check=raise_if_stopped,
+                    ),
+                    blend_rel,
+                    metadata_rel,
+                    child_pid,
                 )
                 raise_if_stopped()
                 render_elapsed = time.monotonic() - start_time
@@ -1199,7 +1295,7 @@ class BlenderAdapter:
                                  "elapsed_seconds": render_elapsed, "child_pid": child_pid,
                                  "vram_baseline_mb": baseline, "vram_peak_mb": peak,
                                  "cache_identity": cache_identity,
-                                 "status": "assembling_master" if request.mode == "master" else "completed"})
+                    "status": "assembling_master" if request.mode == "master" else "completed"})
                 self.root.write_text(metadata_rel, json.dumps(metadata, sort_keys=True, indent=2))
                 version = metadata.get("tool_version", "unknown")
                 build_hash = metadata.get("build_hash", "unknown")
@@ -1235,6 +1331,7 @@ class BlenderAdapter:
                         attempt_rel=attempt_rel,
                         frame_rate=frame_rate,
                         frame_count=frame_end,
+                        display_aspect_ratio=plan_base.get("display_aspect_ratio"),
                         job=job,
                         cancel=cancel,
                     )
@@ -1297,6 +1394,12 @@ class BlenderAdapter:
                 run_settings["elapsed_seconds"] = elapsed
                 run_metrics["elapsed_seconds"] = elapsed
                 job.progress = 1.0
+                # The durable run and result record every retained frame artifact, but
+                # keep these paths out of the plan and worker setup until rendering ends.
+                frame_rels = tuple(_iter_frame_relative_paths(
+                    attempt_rel, int(count), ext,
+                    cancellation_check=raise_if_stopped,
+                ))
                 generation = GenerationRun(
                     run_id=request.run_id, tool="blender", tool_version=f"{version}+{build_hash}",
                     invocation=json.dumps(generation_invocation), seed=plan["seed"],
@@ -1309,8 +1412,20 @@ class BlenderAdapter:
                 result_box.append(RenderResult(
                     blend_path=blend_rel, frame_paths=frame_rels, metadata_path=metadata_rel,
                     log_path=log_rel, engine_id=engine_id, engine_build=engine_build,
-                    generation_run=generation, master_path=master_path,
+                    generation_run=generation,
+                    applied_settings=dict(metadata["applied_settings"]),
+                    master_path=master_path,
                     assembly_log_path=assembly_log_path,
+                    warnings=tuple(_metadata_list(metadata, "warnings", str)),
+                    warning_details=tuple(_metadata_list(metadata, "warning_details", dict)),
+                    geometry_checks=tuple(_metadata_list(metadata, "geometry_checks", dict)),
+                    placement_report=tuple(_metadata_list(metadata, "placement_report", dict)),
+                    figure_framing_checks=tuple(_metadata_list(metadata, "figure_framing_checks", dict)),
+                    partial_occlusion=tuple(_metadata_list(metadata, "partial_occlusion", dict)),
+                    animation_retime=(
+                        dict(metadata["animation_retime"])
+                        if isinstance(metadata.get("animation_retime"), dict) else None
+                    ),
                 ))
             except Exception as exc:  # noqa: BLE001 - preserve the cause across the supervisor-thread boundary.
                 error_box.append(exc)
@@ -1688,8 +1803,9 @@ class BlenderAdapter:
         self,
         *,
         attempt_rel: str,
-        frame_rate: int,
+        frame_rate: str,
         frame_count: int,
+        display_aspect_ratio: str | None,
         job: Job,
         cancel: Callable[[], bool] | None,
     ) -> tuple[str, str, list[str]]:
@@ -1705,6 +1821,7 @@ class BlenderAdapter:
                 output=output_path,
                 frame_rate=frame_rate,
                 frame_count=frame_count,
+                display_aspect_ratio=display_aspect_ratio,
             )
             command_box.append(command)
 
@@ -1799,17 +1916,23 @@ class BlenderAdapter:
         return master_rel, log_rel, command_box[0]
 
 
-def _completed_frame_count(frames_directory: Path, extension: str, frame_end: int, *,
+def _completed_frame_count(frames_directory: Path, extension: str, frame_count: int, *,
                            job_id: str, shot_id: str, run_id: str) -> int:
     """Count expected regular frame files from the already-contained directory."""
-    expected_names = {f"frame_{index:06d}.{extension}" for index in range(1, frame_end + 1)}
     try:
         directory_stat = frames_directory.stat()
         if not stat.S_ISDIR(directory_stat.st_mode):
             raise NotADirectoryError(f"{frames_directory} is not a directory")
         completed = 0
         for entry in frames_directory.iterdir():
-            if entry.name not in expected_names:
+            suffix = f".{extension}"
+            if not entry.name.startswith("frame_") or not entry.name.endswith(suffix):
+                continue
+            ordinal_text = entry.name[len("frame_"):-len(suffix)]
+            if len(ordinal_text) != 6 or not ordinal_text.isascii() or not ordinal_text.isdigit():
+                continue
+            ordinal = int(ordinal_text)
+            if not 1 <= ordinal <= frame_count:
                 continue
             try:
                 entry_stat = entry.stat()
@@ -1818,7 +1941,7 @@ def _completed_frame_count(frames_directory: Path, extension: str, frame_end: in
                 continue
             if stat.S_ISREG(entry_stat.st_mode):
                 completed += 1
-        return min(frame_end, completed)
+        return min(frame_count, completed)
     except OSError as exc:
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
@@ -1826,6 +1949,43 @@ def _completed_frame_count(frames_directory: Path, extension: str, frame_end: in
             f"{frames_directory}: {exc}",
             job_id=job_id, shot_id=shot_id, run_id=run_id, cause=exc,
         ) from exc
+
+
+_SAMPLE_PROGRESS = re.compile(
+    r"(?:Rendering\s+(\d+)\s*/\s*(\d+)\s*samples|"
+    r"(?:Path\s+Tracing\s+)?Sample\s+(\d+)\s*/\s*(\d+))",
+    re.IGNORECASE,
+)
+_TILE_PROGRESS = re.compile(r"Rendered\s+(\d+)\s*/\s*(\d+)\s+Tiles", re.IGNORECASE)
+
+
+def _render_sample_progress(log_path: Path, expected_samples: int) -> float | None:
+    """Read Blender's latest sample/tile progress line from the contained worker log."""
+    try:
+        with log_path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 65_536), os.SEEK_SET)
+            sample = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    matches: list[tuple[int, float]] = []
+    for match in _SAMPLE_PROGRESS.finditer(sample):
+        completed, total = (
+            (int(match.group(1)), int(match.group(2)))
+            if match.group(1) is not None
+            else (int(match.group(3)), int(match.group(4)))
+        )
+        if total > 0:
+            matches.append((match.start(), min(1.0, completed / total)))
+    for match in _TILE_PROGRESS.finditer(sample):
+        completed, total = int(match.group(1)), int(match.group(2))
+        if total > 0:
+            matches.append((match.start(), min(1.0, completed / total)))
+    if not matches:
+        return None
+    _position, progress = max(matches)
+    return max(0.0, progress)
 
 
 def _forward(path: Path) -> str:
@@ -1888,7 +2048,7 @@ def _verify_scene_receipt(
     structure: LocationStructureBinding | None,
     *,
     job: Job,
-) -> Path:
+) -> tuple[Path, dict[str, object]]:
     """Verify the saved scene sidecar, Location binding and bytes before rendering."""
     if structure is None or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise JobError(
@@ -1930,7 +2090,37 @@ def _verify_scene_receipt(
             or structure_identity(plan_structure) != structure_identity(bound_structure)
         ):
             raise ValueError("scene receipt identity, currentness, or output binding mismatch")
-        return blend_path
+        metadata_relative = artifact.get("build_metadata_path")
+        metadata_sha256 = artifact.get("build_metadata_sha256")
+        if (
+            not isinstance(metadata_relative, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", metadata_sha256 or "")
+        ):
+            raise ValueError("scene receipt has no valid build metadata identity")
+        metadata_path = root.resolve(metadata_relative)
+        if not metadata_path.is_file() or _file_sha256(metadata_path) != metadata_sha256:
+            raise ValueError("scene build metadata is missing or its SHA-256 does not match")
+        build_metadata = json.loads(root.read_text(metadata_relative, encoding="utf-8"))
+        if (
+            not isinstance(build_metadata, dict)
+            or build_metadata.get("status") != "completed"
+            or build_metadata.get("shot_id") != plan.get("shot_id")
+            or build_metadata.get("shot_version") != plan.get("shot_version")
+            or build_metadata.get("run_id") != plan.get("run_id")
+        ):
+            raise ValueError("scene build metadata identity or status does not match its receipt")
+        build_report = {
+            key: _metadata_list(build_metadata, key, item_type)
+            for key, item_type in (
+                ("warnings", str),
+                ("warning_details", dict),
+                ("geometry_checks", dict),
+                ("placement_report", dict),
+                ("figure_framing_checks", dict),
+                ("partial_occlusion", dict),
+            )
+        }
+        return blend_path, build_report
     except JobError:
         raise
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -1942,7 +2132,8 @@ def _verify_scene_receipt(
 
 
 def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: RenderRequest,
-                    frames: tuple[str, ...], blend: str, metadata_rel: str,
+                    plan: dict[str, object],
+                    frames: Iterable[str], blend: str, metadata_rel: str,
                     child_pid: int) -> tuple[str, str]:
     if not isinstance(metadata, dict):
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata is not a JSON object")
@@ -1952,18 +2143,77 @@ def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: Ren
             or metadata.get("child_pid") != child_pid:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata identity/status mismatch")
     applied = metadata.get("applied_settings")
-    required = {"width": 640 if request.mode == "preview" else request.master_resolution[0],
-                "height": 480 if request.mode == "preview" else request.master_resolution[1],
-                "fps": 60, "samples": 1 if request.mode == "preview" else request.samples}
-    if request.mode == "preview":
+    required = {
+        "render_semantics_version": plan.get("render_semantics_version"),
+        "width": plan.get("width"),
+        "height": plan.get("height"),
+        "pixel_aspect": plan.get("pixel_aspect"),
+        "display_aspect_ratio": plan.get("display_aspect_ratio"),
+        "fps": plan.get("fps"),
+        "fps_integer": plan.get("fps_integer"),
+        "fps_base": plan.get("fps_base"),
+        "samples": plan.get("samples"),
+    }
+    engine = plan.get("engine")
+    if engine == "workbench":
         engine_expected = {"BLENDER_WORKBENCH"}
-    elif request.engine == "eevee":
+    elif engine == "eevee":
         engine_expected = {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}
     else:
         engine_expected = {"CYCLES"}
-    if not isinstance(applied, dict) or any(applied.get(key) != value for key, value in required.items()) \
-            or applied.get("engine") not in engine_expected:
+    if not isinstance(applied, dict) or applied.get("engine") not in engine_expected:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker applied settings do not match the request")
+    clamp_details = metadata.get("warning_details", [])
+    if not isinstance(clamp_details, list):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker warning details are malformed")
+    property_for_key = {
+        "width": "render.resolution_x_y",
+        "height": "render.resolution_x_y",
+        "pixel_aspect": "render.pixel_aspect_x_y",
+        "fps": None,
+        "fps_integer": "render.fps",
+        "fps_base": "render.fps_base",
+        "samples": "eevee.taa_render_samples" if engine == "eevee" else "cycles.samples",
+    }
+    requested_for_key = {
+        **required,
+        "width": [required["width"], required["height"]],
+        "height": [required["width"], required["height"]],
+        "pixel_aspect": [float(value) for value in required["pixel_aspect"]],
+    }
+    for key, requested_value in required.items():
+        actual_value = applied.get(key)
+        if actual_value == requested_value:
+            continue
+        if key == "render_semantics_version":
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "worker render semantics version does not match the persisted CameraProfile",
+            )
+        property_name = property_for_key.get(key)
+        reported = any(
+            isinstance(item, dict)
+            and item.get("code") == "blender_property_clamped"
+            and item.get("property") == property_name
+            and item.get("requested") == requested_for_key[key]
+            and item.get("actual") == (
+                [applied.get("width"), applied.get("height")]
+                if key in {"width", "height"} else actual_value
+            )
+            for item in clamp_details
+        )
+        if key == "fps":
+            reported = any(
+                isinstance(item, dict)
+                and item.get("code") == "blender_property_clamped"
+                and item.get("property") in {"render.fps", "render.fps_base"}
+                for item in clamp_details
+            )
+        if not reported:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"worker applied setting {key!r} differs from the request without a clamp warning",
+            )
     if (not isinstance(metadata.get("tool_version"), str) or not metadata["tool_version"].strip()
             or not isinstance(metadata.get("build_hash"), str) or not metadata["build_hash"].strip()
             or not isinstance(metadata.get("actual_device"), str) or not metadata["actual_device"].strip()):
@@ -1991,13 +2241,20 @@ def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: Ren
         try:
             frame_path = root.resolve(frame)
             with frame_path.open("rb") as stream:
-                data = stream.read(8)
+                data = stream.read(25 if request.mode in {"preview", "still"} else 8)
             frame_size = frame_path.stat().st_size
         except OSError as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"frame output is missing: {frame}") from exc
-        magic = b"\x89PNG\r\n\x1a\n" if request.mode == "preview" else b"v/1\x01"
+        magic = b"\x89PNG\r\n\x1a\n" if request.mode in {"preview", "still"} else b"v/1\x01"
         if frame_size <= 8 or len(data) < 8 or not data.startswith(magic):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"frame output is empty or malformed: {frame}")
+        if request.mode in {"preview", "still"}:
+            expected_bit_depth = 16 if request.mode == "still" else 8
+            if len(data) < 25 or data[24] != expected_bit_depth:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"PNG output has the wrong bit depth for {request.mode}: {frame}",
+                )
     try:
         if not root.resolve(metadata_rel).stat().st_size:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata is empty")

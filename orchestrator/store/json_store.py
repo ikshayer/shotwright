@@ -57,6 +57,7 @@ from orchestrator.domain.entities import (
     AudioPostProfile,
     CameraProfile,
     CAMERA_PROFILE_SCHEMA_VERSION,
+    LEGACY_V1_RENDER_DEFAULTS,
     Episode,
     EpisodeOutput,
     Export,
@@ -106,6 +107,19 @@ _LIFECYCLE_FIELDS = frozenset({
     # markers change atomically with accepted framing.
     "framing_panel_ref", "creator_authored", "camera_profile_version",
 })
+
+
+def migrate_camera_profile_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Copy a CameraProfile payload and annotate v4 records with legacy render semantics."""
+    migrated = dict(data)
+    if migrated.get("schema_version") == 4:
+        migrated["schema_version"] = CAMERA_PROFILE_SCHEMA_VERSION
+        migrated["render_semantics_version"] = 1
+        for key, default in LEGACY_V1_RENDER_DEFAULTS.items():
+            migrated.setdefault(key, list(default) if isinstance(default, tuple) else default)
+    return migrated
+
+
 # Only declared filesystem references are paths; prose and identifiers are not.
 _PATH_FIELDS: dict[type[Entity], tuple[str, ...]] = {
     Asset: ("file_path",),
@@ -606,12 +620,14 @@ class ProjectStore:
 
     def list_shot_outputs(
         self, shot_id: str, *, episode_id: str, record_version: int | None = None,
-        kind: ShotOutputKind | None = None,
+        kind: ShotOutputKind | None = None, latest: bool = False,
     ) -> tuple[ShotOutput, ...]:
-        """Return verified output receipts in append order."""
+        """Return verified output receipts in append order, optionally only the newest match."""
         with self._store_lock():
             if record_version is not None and (type(record_version) is not int or record_version < 1):
                 raise _invalid("record_version must be a positive Shot content version")
+            if type(latest) is not bool:
+                raise _invalid("latest must be a boolean")
             try:
                 if kind is not None:
                     kind = ShotOutputKind(kind)
@@ -633,7 +649,7 @@ class ProjectStore:
                 if kind is not None and output.kind is not kind:
                     continue
                 outputs.append(output)
-            return tuple(outputs)
+            return tuple(outputs[-1:] if latest else outputs)
 
     def append_episode_output(self, output: EpisodeOutput, *, expected_version: int) -> int:
         """Append an immutable episode-cut receipt with its own ledger token."""
@@ -987,8 +1003,7 @@ class ProjectStore:
             raise VersionConflict(directory, expected, token, head)
         return head, token
 
-    @staticmethod
-    def _check_in_place_change(head: VersionedEntity, new: VersionedEntity) -> None:
+    def _check_in_place_change(self, head: VersionedEntity, new: VersionedEntity) -> None:
         before, after = head.model_dump(mode="json"), new.model_dump(mode="json")
         changed = {name for name in before if before[name] != after[name]}
         if isinstance(head, Shot):
@@ -1012,6 +1027,20 @@ class ProjectStore:
                         if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
                     ),
                 }
+                if new.camera_profile_version is not None and not required_authored.issubset(new.creator_authored):
+                    # A v4 framing approval predates the semantics marker and froze
+                    # only physical settings. Check the actual pin before accepting
+                    # that historical field set, including during lifecycle replay.
+                    try:
+                        pinned = self.load(CameraProfile, new.camera_profile, version=new.camera_profile_version)
+                    except RecordNotFound as exc:
+                        raise _invalid("FR-29 framing approval references a missing CameraProfile", cause=exc) from exc
+                    if pinned.render_semantics_version == 1:
+                        required_authored.discard("camera_profile.render_semantics_version")
+                        required_authored.difference_update(
+                            f"camera_profile.{name}" for name in CameraProfile.model_fields
+                            if field_invalidation(pinned, name) is Invalidation.POST_ONLY
+                        )
                 if not (
                     head.status is ShotStatus.BLOCKING
                     and new.status is ShotStatus.BUILDING
@@ -1584,6 +1613,8 @@ class ProjectStore:
                     "structure_asset_ids. Create a new Location ID and relink its Script "
                     "and Shots; legacy Location records are not migrated."
                 )
+        if cls is CameraProfile and isinstance(data, dict):
+            data = migrate_camera_profile_payload(data)
         self._require_readable_schema(relative, data, entity_type=cls)
         # Also on load: a project folder can be hand-edited or arrive from an
         # export, so a stored path is untrusted input until containment says so.

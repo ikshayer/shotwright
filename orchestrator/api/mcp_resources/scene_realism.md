@@ -46,10 +46,29 @@ measured native dimensions and bounds in metres; the Location up axis is `+Z`
 preview/source or rotate it in `build_scene` and inspect `render_preview` before choosing
 facing. (Turntables are for generated TRELLIS runs.) If `model_geometry` is absent, call
 `measure_asset` for local GLB bounds.
-For `AssetPlacement`, `exact` fits each dimension independently and may distort the
-model; `contain` uses uniform scale and may leave gaps. Preserve the native scale of a
-real-world-scaled download by setting `dimensions` to its reported `dimensions_m` and
-using `exact`.
+For `AssetPlacement`, `exact` fits each corrected Location axis independently and may
+distort the model; `contain` uses uniform scale and may leave gaps. Acquired
+`model_geometry.dimensions_m` are measured in native GLB axes. If a registered 90° or 270°
+`front_yaw_deg` correction swaps X and Y, swap the first two target dimensions when using
+`exact` to preserve the download's native scale. Otherwise, use the measured dimensions as
+the target.
+
+`position` is the Location-space point in metres for the selected anchor (`X`, `Y`, `Z`,
+with `+Z` up). The default `anchor="bbox_center"` preserves old placements: it puts the
+center of the imported model's native bounding box at `position`. Choose
+`anchor="base_center"` for furniture and standing props to put the center of the bottom
+face there, or `anchor="origin"` to put the GLB origin there. For new requests use
+`rotation_degrees: [x, y, z]` in Euler `XYZ` order. The legacy `rotation` field remains
+radians in the same order so existing Location records keep their meaning. The semantic
+front is `model_geometry.front_axis` when known. Otherwise, the glTF import convention maps
+glTF `+Z` to Location `-Y`, but this is only a forward-axis convention; it does not identify
+the asset's semantic front. Generated-prop `front_yaw_deg` from the turntable is applied
+around `+Z` before placement.
+
+`build_scene` returns a placement report with each model's final world bounding box, signed
+gap to the nearest surface below in cm, and measured intersections with structure or other
+placed models. These measurements are warnings to guide placement review, not build
+refusals.
 
 **Jobs run until complete or cancelled.** Monitor `elapsed_sec`, `progress`, and
 `current_phase` with `wait_for_job` (up to 300 s per call; call again while work continues)
@@ -75,6 +94,10 @@ instead of reconstructing the fabric as a mesh.
   a frame with an *empty* opening.
 
 ## 2. Review the reference before you build on it
+
+- Use **`render_preview`** to check composition and framing. It is a quick inspection
+  render and may be flat grey; use **`render_still`** to judge the photographic look,
+  lighting, and materials at a selected frame.
 
 - Inspect each generated reference before meshing. If the form, proportion or composition is
   wrong, stop before the more expensive TRELLIS step; generation jobs are not automatically
@@ -126,31 +149,43 @@ instead of reconstructing the fabric as a mesh.
 
 ## 5. Lighting carries the mood
 
-- Location previews use Blender `BLENDER_EEVEE`, 640×360 PNG at 100%, and the `Standard`
-  view transform. The inspector does not override saved-scene samples or exposure; when
-  a script leaves samples untouched, Blender uses its default. Previews show the built
-  structure and lights, not placed props; build the Shot scene to see the dressed set.
-- EEVEE world/HDRI contribution is indirect through a Light Probe. An interior with no
-  sun or practical source can stay black even with a bright world; place a probe and add
-  a plausible window or lamp source. For a sky/HDRI seen through a window, start World
-  `Strength` at **1.0** (a unitless multiplier, not physical irradiance), capture it in a
-  probe for room contribution, then judge the window and interior together.
-- A sun through a window can start at **1000 W/m²** in clear weather, **500 W/m²** cloudy,
-  or **200 W/m²** overcast. At night, moonlight is about **0.001 W/m²**. For Blender lights in
-  physical units, start near **2.1 W** for an 800 lm bulb, **2.9 W** for 1000 lm, and
-  **4 W** for a 1500 lm PAR38. Keep source size and distance plausible.
-- Start exposure at **0 EV**; **+1 EV doubles** exposure and **-1 EV halves** it. Adjust
-  exposure after checking the whole view, since a bright window can coexist with a dark
-  interior.
-- Practical, dim, warm light: **3000 K through a slight yellow filter**. 2000 K reads
-  orange, not old. Transmission glass can block EEVEE shadow rays; for a window pane set
-  `visible_shadow=False` so daylight reaches the room. Keep a bulb below an opaque shade's
-  disc, or it shadows the entire room.
-- Trim per room. After a global change, some rooms (such as kitchen and bathroom) read too
-  bright and need their own factor.
-- Translate the director's words into numbers and iterate: "too bright / needs dread" →
-  much dimmer; "too dark" → ×1.7; "kitchen and bathroom a little less" → ×0.7 there.
-
+- Location previews use Blender `BLENDER_EEVEE`, 640x360 PNG at 100%, and the `Standard`
+  view transform. The inspector does not override saved-scene samples or exposure. Previews
+  show the built structure and lights, not placed props; build the Shot scene to see the
+  dressed set.
+- Start with AgX, exposure **0 EV**, and gamma **1.0**. The values below are renderer-scale
+  starting points for a small, roughly 4 m room; they are not household electrical watts.
+  Light distance, colour, surface reflectance, window size, and HDRI pixel values all change
+  the result, so check the render before tuning individual sources.
+- For a Sun light, try **15-30 W/m^2** for a clear afternoon, **5-15 W/m^2** for low winter
+  sun, and **1-5 W/m^2** for overcast daylight. Use a broad, low-strength environment for
+  cloudy fill rather than raising a hard sun. At night, **1-2 W/m^2** gives a dim visible
+  moonlight look at 0 EV; this is a film-lighting
+  approximation, roughly 1000x literal moon irradiance near **0.001 W/m^2**, which renders
+  almost black at that exposure.
+- World `Strength` is a unitless multiplier, not irradiance. Start a neutral sky/HDRI at
+  **0.1-0.3**; a dimmer HDRI may need more and a bright one less. EEVEE receives world
+  illumination indirectly; place and update a Light Probe for the room. A bright window can
+  coexist with dark room surfaces, so judge the window and interior together.
+- A rectangular **2.4 x 1.1 m** area light beside a window can start near **20 W** when
+  illuminating a grey room about **2 m** away. Scale with the opening and distance. In
+  Cycles, use area-light portals at windows and door openings to guide environment-light
+  sampling; portals reduce noise and do not replace the environment or a real light source.
+  For clean EEVEE interiors, enable ray tracing and its denoising options.
+- For a point practical about **2.2 m** from the lit surface, start around **10 W** for a
+  40 W incandescent equivalent, **25 W** for 60 W, and **50 W** for 100 W. These Blender
+  radiometric values are scene-scale approximations, not a conversion from bulb wall power.
+  Use a warm colour near **2700-3000 K**. Transmission glass can block EEVEE shadow rays;
+  for a window pane set `visible_shadow=False` so daylight reaches the room. Keep a bulb
+  below an opaque shade's disc, or it shadows the entire room.
+- In a Blender 5.2 CPU Cycles probe with a 96 x 96 render, an 18% rough grey card, AgX,
+  0 EV, and a black world, a **15-20 W/m^2** sun rendered the card at about **0.41-0.45
+  sRGB**. A **1000 W/m^2** sun rendered it at about **0.92 sRGB**. A **20 W** window area
+  light at the dimensions and distance above gave about **0.46 sRGB**. A white world at
+  strength **0.2** gave about **0.38 sRGB**. These measurements set the starting ranges;
+  scene geometry and materials still matter.
+- Exposure remains an intentional camera choice: **+1 EV doubles** the image exposure
+  and **-1 EV halves** it. The lighting defaults above assume no exposure compensation.
 ## 6. Tell a story with the objects
 
 Props that say *who lived here* do more for realism than more props.

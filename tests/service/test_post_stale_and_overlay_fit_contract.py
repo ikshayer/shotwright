@@ -354,7 +354,7 @@ def test_a1_post_stale_is_a_status_with_the_contract_value() -> None:
 
 def test_a1_new_edges_exist_and_no_others() -> None:
     assert allowed_targets(S.APPROVED) == frozenset({S.STALE, S.POST_STALE})
-    assert allowed_targets(S.REVIEW) == frozenset({S.APPROVED, S.REJECTED, S.POST_STALE})
+    assert allowed_targets(S.REVIEW) == frozenset({S.APPROVED, S.REJECTED, S.POST_STALE, S.STALE})
     assert allowed_targets(S.POST_STALE) == frozenset({S.BUILDING, S.STALE})
     # Fix round 3: a DEGRADE that completes against an obsolete spec goes straight from
     # building to post_stale in one persisted transition.
@@ -491,9 +491,9 @@ def test_a2_mixed_post_only_and_rebuild_diff_keeps_rebuild_behaviour(
     _add_shot(root, store, "s-approved", S.APPROVED)
     _add_shot(root, store, "s-review", S.REVIEW)
     marked = _revise(store, bitrate_kbps=900, field_of_view_mm=20.0)
-    assert marked == ("s-approved",)
+    assert marked == ("s-approved", "s-review")
     assert _status(store, "s-approved") is S.STALE
-    assert _status(store, "s-review") is S.REVIEW
+    assert _status(store, "s-review") is S.STALE
 
 
 def test_a2_cascade_plan_rows_carry_scope_post(lab: tuple[ProjectRoot, ProjectStore]) -> None:

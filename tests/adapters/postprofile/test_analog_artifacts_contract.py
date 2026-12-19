@@ -996,7 +996,7 @@ def test_ntsc_geometry_validation_rejects_one_row_interleaved_fields() -> None:
 @needs_ffmpeg
 def test_degrade_rejects_unsafe_ntsc_geometry_before_reserving_a_run(lab: _Lab) -> None:
     camera = _camera(
-        resolution=(4, 2), display_aspect_ratio="2:1",
+        resolution=(4, 2), display_aspect_ratio="2:1", render_semantics_version=1,
         analog_artifacts={"signal": {"vertical_chroma_blend": True}},
     )
     executable = Path(sys.executable).resolve()

@@ -3383,6 +3383,7 @@ def get_setup_status(
     effective_repo_root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
     ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
     stages = [spec.status_fn(settings, ctx).as_dict() for spec in STAGE_REGISTRY]
+    stages.append(_sketchfab_status(settings).as_dict())
     has_misconfigured = any(row["status"] == "misconfigured" for row in stages)
     required_ready = all(
         row["status"] in {"ready", "unverified"}
@@ -3416,6 +3417,34 @@ def get_setup_status(
         "warnings": warnings,
         **job_session_lifetime_status(),
     }
+
+
+def _sketchfab_status(settings: Settings) -> StageStatus:
+    """Report Sketchfab's optional download credential without making it a setup gate."""
+    from orchestrator.adapters.assets.http import sketchfab_token_configured
+
+    configured = sketchfab_token_configured(settings)
+    return StageStatus(
+        stage="sketchfab",
+        label="Sketchfab downloads (optional)",
+        optional=True,
+        installable=False,
+        status="ready" if configured else "missing",
+        reason=(
+            "Sketchfab download token is configured; search and preview work without it."
+            if configured else
+            "Sketchfab search and preview are available; acquiring models needs an API token."
+        ),
+        settings_path="credentials.sketchfab",
+        settings_paths=("credentials.sketchfab", "asset_providers.sketchfab_token_file"),
+        next_step=(
+            "None." if configured else
+            "Set [credentials].sketchfab to the name of an environment variable that holds the token "
+            "(for example SKETCHFAB_TOKEN), or set asset_providers.sketchfab_token_file to a private "
+            "text file containing it. Do not put the token itself in settings.toml."
+        ),
+        source=("https://sketchfab.com/developers/download-api",),
+    )
 
 
 def get_setup_status_for_stages(

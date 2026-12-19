@@ -107,10 +107,11 @@ def test_unchanged_script_mapping_stales_approved_and_fences_review_in_actual_st
     before = mapped_script()
     store.create(before)
     review_before = store.load_with_version(Shot, "review", episode_id="ep1")
-    assert revise_script(store, changed_beats(before), expected_version=1) == ("mapped",)
+    assert revise_script(store, changed_beats(before), expected_version=1) == ("mapped", "review")
     reopened = ProjectStore(root)
     assert reopened.load(Shot, "mapped", episode_id="ep1").status is ShotStatus.STALE
-    assert reopened.load_with_version(Shot, "review", episode_id="ep1") == review_before
+    assert reopened.load(Shot, "review", episode_id="ep1").status is ShotStatus.STALE
+    assert reopened.load(Shot, "review", episode_id="ep1").version == review_before[0].version
     assert reopened.load_with_version(Shot, "mapped", episode_id="ep2") == foreign_shot
     assert reopened.load_with_version(Episode, "ep2") == foreign_gate
     assert reopened.load(Episode, "ep1").approved_cut_version is None
@@ -509,7 +510,7 @@ def test_nonimpacting_revisions_preserve_gate_and_allow_review_content_approval(
 def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kind):
     _, store = project
     add_episode(store)
-    fields = {"location_id": "hall", "camera_id": "cam", "beat_id": "b"}
+    fields = {"location_id": "hall", "camera_id": "cam", "camera_profile": "cam", "beat_id": "b"}
     for name in ("approved", "review", "stale"):
         reviewable(store, name, **fields)
         if name != "review":
@@ -517,9 +518,9 @@ def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kin
             if name == "stale":
                 store.update(approved.model_copy(update={"status": ShotStatus.STALE}),
                              expected_version=token(store, Shot, name, "ep1"))
-    store.create(Shot(shot_id="draft", episode_id="ep1", duration_sec=5, **fields, camera_profile="dvr-2005"))
+    store.create(Shot(shot_id="draft", episode_id="ep1", duration_sec=5, **fields))
     unchanged = {name: store.load_with_version(Shot, name, episode_id="ep1")
-                 for name in ("review", "stale", "draft")}
+                 for name in ("stale", "draft")}
     if kind == "Location":
         before = make_location(location_id="hall")
         store.create(before)
@@ -535,8 +536,11 @@ def test_changed_ids_name_only_actual_approved_to_stale_transitions(project, kin
                         beats=[Beat(beat_id="b", target_sec=5, subtlety=2)])
         store.create(before)
         changed = revise_script(store, changed_beats(before), expected_version=1)
-    assert changed == ("approved",)
+    # Upstream revisions now stale every rendered (review or approved) dependent; shots
+    # already stale and unrendered drafts are retained and only fenced by the journal.
+    assert changed == ("approved", "review")
     assert store.load(Shot, "approved", episode_id="ep1").status is ShotStatus.STALE
+    assert store.load(Shot, "review", episode_id="ep1").status is ShotStatus.STALE
     for name, snapshot in unchanged.items():
         assert store.load_with_version(Shot, name, episode_id="ep1") == snapshot
     plan, = store.cascades()

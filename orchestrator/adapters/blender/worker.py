@@ -47,6 +47,63 @@ def asset_fit_factors(source_min, source_max, desired, *, fit_mode="exact") -> t
     return tuple(factors)
 
 
+_PLACEMENT_INTERSECTION_TOLERANCE_M = 0.01
+_PLACEMENT_INTERSECTION_SEARCH_LIMIT = 200
+_PLACEMENT_INTERSECTION_SEARCH_RESOLUTION_M = 0.001
+_PLACEMENT_TIME_BUDGET_S = 20.0
+_PLACEMENT_STRUCTURE_WARNING_CAP = 3
+_PLACEMENT_MIN_STRADDLE_AREA_M2 = 0.04
+_PLANE_CLUSTER_MAX_ANGLE_DEG = 5.0
+_PLANE_CLUSTER_OFFSET_M = 0.005
+_PLANE_AXIS_LABELS = (("+X", "-X"), ("+Y", "-Y"), ("+Z", "-Z"))
+
+
+class _PlacementBudgetExhausted(Exception):
+    """Raised inside a placement depth search when the per-build time budget runs out."""
+
+
+def _emit_warning(metadata, code, message, **measured):
+    """Record a user-visible warning while keeping measured facts machine-readable."""
+    if metadata is None:
+        return
+    details = metadata.setdefault("warning_details", [])
+    warning = {"code": code, "message": message, **measured}
+    details.append(warning)
+    warnings = metadata.setdefault("warnings", [])
+    if message not in warnings:
+        warnings.append(message)
+
+
+def _record_figure_framing_checks(metadata, scene_data):
+    checks = scene_data.get("figure_framing_checks", [])
+    if not isinstance(checks, list):
+        return
+    target = metadata.setdefault("figure_framing_checks", [])
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        target.append(check)
+        index = check.get("subject_index")
+        if check.get("minimum_distance_exceeded"):
+            _emit_warning(
+                metadata, "figure_minimum_distance",
+                f"Figure subject {index} is closer than its requested minimum distance",
+                **check,
+            )
+        if check.get("behind_camera"):
+            _emit_warning(
+                metadata, "figure_behind_camera",
+                f"Figure subject {index} is behind or crosses the camera plane",
+                **check,
+            )
+        if check.get("projected_height_exceeded"):
+            _emit_warning(
+                metadata, "figure_projected_height",
+                f"Figure subject {index} exceeds its requested on-frame height",
+                **check,
+            )
+
+
 # Adapted from Blender Codex MCP multi-map material and ARM channel setup (MIT;
 # see THIRD_PARTY_NOTICES.md for the complete notice).
 def _configure_environment(bpy, scene, spec: dict) -> None:
@@ -351,6 +408,7 @@ def _record_asset_bounds(metadata, obj, imported_objects, spec, Vector):
     metadata["asset_bounds"].append({
         "object_name": spec["name"], "asset_id": spec["asset_id"],
         "fit_mode": spec.get("fit_mode", "exact"),
+        "anchor": spec.get("anchor", "bbox_center"),
         "source_min": list(obj.get("cctv_source_min", ())),
         "source_max": list(obj.get("cctv_source_max", ())),
         "source_dimensions": list(obj.get("cctv_source_dimensions", ())),
@@ -378,7 +436,7 @@ def _light_energy_scale(camera_settings):
     return scale * 0.35 if camera_settings["monochrome_night"] else scale
 
 
-def _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale):
+def _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale, metadata=None):
     light_kind = spec.get("kind", "area").upper()
     light = bpy.data.lights.new(spec["name"], type=light_kind)
     expected_energy = spec["energy"] * energy_scale
@@ -395,11 +453,17 @@ def _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale)
         expected_color = (value, value, value)
         light.energy = expected_energy
     light.color = expected_color
+    actual_color = tuple(float(value) for value in light.color)
     if any(
-        not math.isclose(float(actual), expected, rel_tol=1e-6, abs_tol=1e-6)
-        for actual, expected in zip(light.color, expected_color)
+        not math.isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-6)
+        for actual, expected in zip(actual_color, expected_color)
     ):
-        raise RuntimeError(f"light {spec['name']!r} color failed readback")
+        _emit_warning(
+            metadata, "blender_property_clamped",
+            f"Blender adjusted light {spec['name']!r} color",
+            property=f"light.{spec['name']}.color",
+            requested=list(expected_color), actual=list(actual_color),
+        )
     if light_kind == "AREA":
         light.shape = "RECTANGLE"
         light.size = spec["size"]
@@ -407,10 +471,20 @@ def _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale)
     else:
         light.shadow_soft_size = spec["size"]
     actual_size = light.size if light_kind == "AREA" else light.shadow_soft_size
-    if not math.isclose(
-        light.energy, expected_energy, rel_tol=1e-6, abs_tol=1e-6
-    ) or not math.isclose(actual_size, float(spec["size"]), rel_tol=1e-6, abs_tol=1e-6):
-        raise RuntimeError(f"light {spec['name']!r} energy or size was clamped")
+    if not math.isclose(light.energy, expected_energy, rel_tol=1e-6, abs_tol=1e-6):
+        _emit_warning(
+            metadata, "blender_property_clamped",
+            f"Blender adjusted light {spec['name']!r} energy",
+            property=f"light.{spec['name']}.energy",
+            requested=expected_energy, actual=float(light.energy),
+        )
+    if not math.isclose(actual_size, float(spec["size"]), rel_tol=1e-6, abs_tol=1e-6):
+        _emit_warning(
+            metadata, "blender_property_clamped",
+            f"Blender adjusted light {spec['name']!r} size",
+            property=f"light.{spec['name']}.size",
+            requested=float(spec["size"]), actual=float(actual_size),
+        )
     obj = bpy.data.objects.new(spec["name"], light)
     obj.location = spec["location"]
     if spec.get("target") is not None:
@@ -434,7 +508,7 @@ def _animate_light(light, spec, energy_scale):
     _linearize_action(light)
 
 
-def _create_camera(bpy, Vector, scene, scene_data, camera_settings):
+def _create_camera(bpy, Vector, scene, scene_data, camera_settings, metadata=None):
     camera_data = bpy.data.cameras.new("Shotwright Camera")
     camera = bpy.data.objects.new("Shotwright Camera", camera_data)
     raw_position = (
@@ -460,7 +534,11 @@ def _create_camera(bpy, Vector, scene, scene_data, camera_settings):
     if not math.isclose(
         camera_data.lens, float(camera_settings["field_of_view_mm"]), rel_tol=1e-6, abs_tol=1e-6
     ):
-        raise RuntimeError("camera lens was clamped by Blender")
+        _emit_warning(
+            metadata, "blender_property_clamped", "Blender adjusted the camera lens",
+            property="camera.lens_mm", requested=float(camera_settings["field_of_view_mm"]),
+            actual=float(camera_data.lens),
+        )
     scene.collection.objects.link(camera)
     scene.camera = camera
     if camera_settings["depth_of_field"] is not None:
@@ -473,7 +551,14 @@ def _create_camera(bpy, Vector, scene, scene_data, camera_settings):
             rel_tol=1e-6,
             abs_tol=1e-6,
         ):
-            raise RuntimeError("camera depth-of-field focus distance was clamped")
+            _emit_warning(
+                metadata, "blender_property_clamped",
+                "Blender adjusted the camera depth-of-field settings",
+                property="camera.depth_of_field_m",
+                requested=float(camera_settings["depth_of_field"]),
+                actual=float(camera_data.dof.focus_distance),
+                enabled=bool(camera_data.dof.use_dof),
+            )
 
 
 def _animate_camera(Vector, camera, scene_data):
@@ -502,11 +587,22 @@ def _configure_scene_view(bpy, scene, scene_data, camera_settings, mode, metadat
         camera_settings["barrel_distortion"],
         camera_settings["exposure_ev"],
         monochrome=monochrome_master,
+        metadata=metadata,
     )
-    scene.view_settings.view_transform = "Standard"
-    # Blender's view exposure is display-referred; apply through compositor so
-    # scene-linear EXR masters carry the rebuild-triggering exposure change.
-    scene.view_settings.exposure = 0.0
+    if mode == "still":
+        # A photographic still starts from the saved scene's display settings;
+        # explicit still request overrides are applied after this call.
+        if not isinstance(scene.view_settings.view_transform, str) or not scene.view_settings.view_transform:
+            scene.view_settings.view_transform = "AgX"
+    elif metadata.get("operation") == "build_scene":
+        # Preserve view settings authored by the Location script. Blender's
+        # untouched scene default is AgX; any authored look/exposure/gamma wins.
+        pass
+    else:
+        scene.view_settings.view_transform = "Standard"
+        # Blender's view exposure is display-referred; apply through compositor so
+        # scene-linear EXR masters carry the rebuild-triggering exposure change.
+        scene.view_settings.exposure = 0.0
     if mode == "preview":
         world = bpy.data.worlds.new("Preview Neutral World")
         world.use_nodes = True
@@ -741,7 +837,9 @@ def _build_shared_base(
             "monochrome_night": False,
         }
         for spec in static_scene_data["lights"]:
-            obj = _create_light(bpy, Vector, scene, spec, neutral_camera, "master", 1.0)
+            obj = _create_light(
+                bpy, Vector, scene, spec, neutral_camera, "master", 1.0, metadata,
+            )
             light_names[spec["name"]] = obj.name
         if static_scene_data.get("environment") is not None:
             _configure_environment(bpy, scene, static_scene_data["environment"])
@@ -810,10 +908,12 @@ def _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata):
         if spec["name"] in static_lights:
             obj = scene.objects[static_lights[spec["name"]]]
         else:
-            obj = _create_light(bpy, Vector, scene, spec, camera_settings, mode, energy_scale)
+            obj = _create_light(
+                bpy, Vector, scene, spec, camera_settings, mode, energy_scale, metadata,
+            )
         _animate_light(obj.data, spec, energy_scale)
     if shared is None or plan.get("operation") == "build_scene":
-        _create_camera(bpy, Vector, scene, scene_data, camera_settings)
+        _create_camera(bpy, Vector, scene, scene_data, camera_settings, metadata)
         shot_view = dict(scene_data)
         shot_view.pop("environment", None)
         _configure_scene_view(bpy, scene, shot_view, camera_settings, mode, metadata)
@@ -837,32 +937,89 @@ def _force_output_path(path, attempt_dir):
     return os.path.realpath(path)
 
 
+def _render_frame_output_path(output, attempt_dir, ordinal):
+    """Derive one authorized frame path from the contained frame directory."""
+    frames_dir = output.get("frames_dir")
+    extension = output.get("frame_extension")
+    if (
+        not isinstance(frames_dir, str) or not os.path.isabs(frames_dir)
+        or not isinstance(extension, str) or extension not in {"png", "exr"}
+        or type(ordinal) is not int or ordinal < 1
+    ):
+        raise RuntimeError("render plan has invalid frame output directory, extension, or ordinal")
+    return _force_output_path(
+        os.path.join(frames_dir, f"frame_{ordinal:06d}.{extension}"), attempt_dir,
+    )
+
+
+def _matrix_has_negative_world_determinant(mat_world):
+    basis = getattr(mat_world, "to_3x3", None)
+    if callable(basis):
+        determinant = getattr(basis(), "determinant", None)
+        if callable(determinant):
+            return float(determinant()) < 0.0
+    rows = getattr(mat_world, "rows", None)
+    if rows is None:
+        try:
+            rows = [mat_world[index] for index in range(3)]
+        except (IndexError, KeyError, TypeError):
+            # Blender matrices always expose to_3x3(). This fallback keeps
+            # lightweight test doubles without matrix indexing usable.
+            return False
+    try:
+        a, b, c = ([float(rows[row][col]) for col in range(3)] for row in range(3))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return False
+    determinant = (
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    )
+    return determinant < 0.0
+
+
 def _mesh_entry_from_cached_spec(BVHTree, obj, mat_world, spec):
     local_vectors = spec["local_vectors"]
     vertices = [mat_world @ coord for coord in local_vectors]
-    triangles = spec["triangles"]
+    reverse_winding = _matrix_has_negative_world_determinant(mat_world)
+
+    def world_triangles(triangles):
+        if reverse_winding:
+            return [tuple(reversed(triangle)) for triangle in triangles]
+        return [tuple(triangle) for triangle in triangles]
+
+    triangles = world_triangles(spec["triangles"])
     bvh = BVHTree.FromPolygons(vertices, triangles, all_triangles=True, epsilon=0.0)
-    components = [
-        {
+    components = []
+    for original_indices, local_triangles in spec["component_specs"]:
+        component_vertices = [vertices[index] for index in original_indices]
+        component_triangles = world_triangles(local_triangles)
+        components.append({
             "bvh": BVHTree.FromPolygons(
-                [vertices[index] for index in original_indices],
-                local_triangles,
+                component_vertices,
+                component_triangles,
                 all_triangles=True,
                 epsilon=0.0,
             ),
-        }
-        for original_indices, local_triangles in spec["component_specs"]
-    ]
+            "vertices": component_vertices,
+            "triangles": component_triangles,
+        })
     sample_points = [vertices[index] for index in spec["sample_indices"]]
+    world_min = [min(float(vertex[axis]) for vertex in vertices) for axis in range(3)]
+    world_max = [max(float(vertex[axis]) for vertex in vertices) for axis in range(3)]
     return {
         "object": obj,
         "bvh": bvh,
         "components": components,
         "transparent_face_indices": spec["transparent_faces"],
+        "world_min": world_min,
+        "world_max": world_max,
         "figure": spec["figure"],
         "structure": spec["structure"],
         "owner_name": spec["owner_name"],
         "sample_points": sample_points,
+        "vertices": vertices,
+        "triangles": triangles,
     }
 
 
@@ -875,18 +1032,68 @@ def _material_transparency_signature(materials, safety_policy, *, ignore_transpa
     )
 
 
+def _material_is_volume_only(material):
+    """Exclude geometry only when every applicable Material Output is volume-only.
+
+    Blender can have multiple active outputs for different render engines.  A
+    volume-only EEVEE output must not hide a surface output that Cycles renders
+    (or vice versa), so this predicate is deliberately conservative.
+    """
+    if material is None or not bool(getattr(material, "use_nodes", False)):
+        return False
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return False
+    outputs = [
+        node for node in getattr(tree, "nodes", ())
+        if getattr(node, "type", None) == "OUTPUT_MATERIAL"
+    ]
+    # Without resolving the active target against the scene renderer, an
+    # output inactive for one engine can still be the active surface for the
+    # other. Treat every output as relevant rather than hiding that geometry.
+    relevant = outputs
+    if not relevant:
+        return False
+    for node in relevant:
+        inputs = getattr(node, "inputs", ())
+        surface = inputs.get("Surface") if hasattr(inputs, "get") else None
+        volume = inputs.get("Volume") if hasattr(inputs, "get") else None
+        if not (
+            surface is not None and volume is not None
+            and volume.is_linked and not surface.is_linked
+        ):
+            return False
+    return True
+
+
+def _material_volume_only_signature(materials):
+    return tuple(_material_is_volume_only(getattr(slot, "material", slot)) for slot in materials)
+
+
 def _mesh_local_signature(mesh, safety_policy, *, ignore_transparency):
     vertex_count = len(mesh.vertices)
     buf = array.array("f", [0.0]) * (vertex_count * 3)
     mesh.vertices.foreach_get("co", buf)
+    materials = tuple(getattr(mesh, "materials", ()))
+    volume_only_materials = _material_volume_only_signature(materials)
     polygon_signature = tuple(
         (tuple(int(index) for index in polygon.vertices), int(polygon.material_index))
         for polygon in mesh.polygons
+        if not (
+            0 <= int(polygon.material_index) < len(volume_only_materials)
+            and volume_only_materials[int(polygon.material_index)]
+        )
     )
     mesh.calc_loop_triangles()
-    triangles = tuple(tuple(int(index) for index in triangle.vertices) for triangle in mesh.loop_triangles)
-    triangle_material_indices = tuple(int(triangle.material_index) for triangle in mesh.loop_triangles)
-    materials = tuple(getattr(mesh, "materials", ()))
+    active_triangles = [
+        triangle for triangle in mesh.loop_triangles
+        if not (
+            0 <= int(triangle.material_index) < len(volume_only_materials)
+            and volume_only_materials[int(triangle.material_index)]
+        )
+    ]
+    triangles = tuple(tuple(int(index) for index in triangle.vertices) for triangle in active_triangles)
+    triangle_material_indices = tuple(int(triangle.material_index) for triangle in active_triangles)
     material_transparency_signature = _material_transparency_signature(
         materials,
         safety_policy,
@@ -905,6 +1112,7 @@ def _mesh_local_signature(mesh, safety_policy, *, ignore_transparency):
         triangles,
         triangle_material_indices,
         material_transparency_signature,
+        volume_only_materials,
         transparent_faces,
     )
 
@@ -935,6 +1143,11 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
             safety_policy,
             ignore_transparency=ignore_transparency,
         )
+        material_volume_only_signature = _material_volume_only_signature(
+            getattr(evaluated, "material_slots", ()),
+        )
+        if material_volume_only_signature and all(material_volume_only_signature):
+            continue
         has_deform = (
             bool(getattr(obj, "modifiers", ()))
             or bool(getattr(obj.data, "shape_keys", None))
@@ -953,6 +1166,7 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
             and cached["structure"] == is_structure
             and cached["owner_name"] == owner.name
             and cached["material_transparency_signature"] == material_transparency_signature
+            and cached["material_volume_only_signature"] == material_volume_only_signature
         ):
             if cached["mat_key"] == mat_key:
                 result.append(cached["entry"])
@@ -973,6 +1187,7 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
                 triangles,
                 triangle_material_indices,
                 mesh_material_transparency_signature,
+                volume_only_materials,
                 transparent_faces,
             ) = _mesh_local_signature(
                 mesh,
@@ -986,6 +1201,7 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
                 and cached["triangle_signature"] == triangles
                 and cached["triangle_material_indices"] == triangle_material_indices
                 and cached["material_transparency_signature"] == mesh_material_transparency_signature
+                and cached["material_volume_only_signature"] == volume_only_materials
                 and cached["transparent_faces"] == transparent_faces
                 and cached["figure"] == is_figure
                 and cached["structure"] == is_structure
@@ -1021,6 +1237,9 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
                     parents[right_root] = left_root
 
             for polygon in mesh.polygons:
+                material_index = int(polygon.material_index)
+                if 0 <= material_index < len(volume_only_materials) and volume_only_materials[material_index]:
+                    continue
                 polygon_vertices = tuple(polygon.vertices)
                 for vertex_index in polygon_vertices[1:]:
                     union(polygon_vertices[0], vertex_index)
@@ -1035,10 +1254,9 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
                 local_triangles = [tuple(remap[index] for index in triangle) for triangle in component]
                 component_specs.append((original_indices, local_triangles))
 
-            sample_indices = (
-                list(range(0, len(local_vectors), max(1, len(local_vectors) // 32)))[:32]
-                if is_figure else []
-            )
+            active_vertex_indices = sorted({index for triangle in triangles for index in triangle})
+            stride = max(1, len(active_vertex_indices) // 32)
+            sample_indices = active_vertex_indices[::stride][:32]
             spec = {
                 "has_deform": has_deform,
                 "coord_bytes": coord_bytes,
@@ -1046,6 +1264,7 @@ def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
                 "triangle_signature": triangles,
                 "triangle_material_indices": triangle_material_indices,
                 "material_transparency_signature": mesh_material_transparency_signature,
+                "material_volume_only_signature": volume_only_materials,
                 "mat_key": mat_key,
                 "local_vectors": local_vectors,
                 "triangles": list(triangles),
@@ -1146,13 +1365,11 @@ def _camera_pose_geometry(bpy, Vector, mesh_entries, frame, metadata, *, max_dis
     up = (scale @ Vector((0.0, 1.0, 0.0))).normalized()
 
     nearest = None
+    camera_inside_solids = []
+    camera_intersections = []
     for entry in mesh_entries:
         obj, bvh = entry["object"], entry["bvh"]
-        if _inside_material(entry, position, max_distance, Vector):
-            raise RuntimeError(
-                f"camera is inside solid material in {obj.name!r} at frame {frame}; "
-                "cameras must not be embedded in structure or placed geometry"
-            )
+        inside = _inside_material(entry, position, max_distance, Vector)
         closest = bvh.find_nearest(position)
         if closest[0] is not None:
             distance = float(closest[3])
@@ -1162,11 +1379,18 @@ def _camera_pose_geometry(bpy, Vector, mesh_entries, frame, metadata, *, max_dis
                     "distance": distance,
                     "connected_surface_components": len(entry["components"]),
                 }
+            if inside:
+                camera_inside_solids.append({
+                    "object_name": obj.name,
+                    "owner_name": entry["owner_name"],
+                    "nearest_surface_distance_m": distance,
+                })
             if distance <= 1e-4:
-                raise RuntimeError(
-                    f"camera intersects structure or a placed mesh at frame {frame} near {obj.name!r} "
-                    f"({distance:.6f} m from its evaluated surface)"
-                )
+                camera_intersections.append({
+                    "object_name": obj.name,
+                    "owner_name": entry["owner_name"],
+                    "surface_distance_m": distance,
+                })
 
     lens = max(float(camera.data.lens), 1e-6)
     width, height = scene.render.resolution_x, scene.render.resolution_y
@@ -1237,20 +1461,41 @@ def _camera_pose_geometry(bpy, Vector, mesh_entries, frame, metadata, *, max_dis
                         for hit_distance, hit_name, transparent_entry in transparent_hits
                     ],
                 })
-    if not visible_structure_names:
-        raise RuntimeError(f"camera sees no Location structure surface at frame {frame}")
-    metadata.setdefault("geometry_checks", []).append({
+    check = {
         "frame": int(frame),
         "camera_position": [float(value) for value in position],
-        "camera_collision": False,
+        "camera_inside_solids": camera_inside_solids,
+        "camera_surface_intersections": camera_intersections,
+        "camera_collision": bool(camera_inside_solids or camera_intersections),
         "visible_mesh_names": sorted(visible_names),
         "visible_structure_mesh_names": sorted(visible_structure_names),
+        "camera_sees_structure": bool(visible_structure_names),
         "visible_placed_mesh_names": sorted(visible_placed_names),
         "visible_figure_mesh_names": sorted(visible_figure_names),
         "nearest_frustum_ray_hits": ray_hits,
         "nearest_camera_surface": nearest,
         "frustum_rays": ray_count,
-    })
+    }
+    metadata.setdefault("geometry_checks", []).append(check)
+    if camera_inside_solids:
+        _emit_warning(
+            metadata, "camera_inside_solid",
+            f"Camera is inside solid geometry at frame {frame}",
+            frame=int(frame), solids=camera_inside_solids,
+        )
+    if camera_intersections:
+        _emit_warning(
+            metadata, "camera_surface_intersection",
+            f"Camera intersects solid geometry at frame {frame}",
+            frame=int(frame), intersections=camera_intersections,
+        )
+    if not visible_structure_names:
+        _emit_warning(
+            metadata, "camera_sees_no_structure",
+            f"Camera sees no Location structure surface at frame {frame}",
+            frame=int(frame), frustum_ray_count=ray_count,
+            ray_hits=ray_hits, visible_mesh_names=sorted(visible_names),
+        )
     return position, forward
 
 
@@ -1259,61 +1504,91 @@ def _check_figure_intersections(mesh_entries, frame, metadata, Vector, *, max_di
     if not figures:
         return
     structures = [entry for entry in mesh_entries if not entry["figure"]]
+    intersections = []
     for figure in figures:
         for structure in structures:
-            if figure["bvh"].overlap(structure["bvh"]):
-                raise RuntimeError(
-                    f"anomaly figure mesh {figure['object'].name!r} intersects structure or placed mesh "
-                    f"{structure['object'].name!r} at frame {frame}"
-                )
+            pair_count = len(figure["bvh"].overlap(structure["bvh"]))
+            contained_samples = []
             for point in figure["sample_points"]:
                 if _inside_material(structure, point, max_distance, Vector):
-                    raise RuntimeError(
-                        f"anomaly figure mesh {figure['object'].name!r} is contained inside placed solid "
-                        f"{structure['object'].name!r} at frame {frame}"
-                    )
+                    closest = structure["bvh"].find_nearest(point)
+                    depth = float(closest[3]) if closest[0] is not None else None
+                    contained_samples.append({"depth_m": depth})
+            if pair_count or any(
+                item["depth_m"] is not None
+                and item["depth_m"] > _PLACEMENT_INTERSECTION_TOLERANCE_M
+                for item in contained_samples
+            ):
+                intersections.append({
+                    "figure_mesh": figure["object"].name,
+                    "other_mesh": structure["object"].name,
+                    "other_owner": structure["owner_name"],
+                    "surface_intersection_triangle_pairs": pair_count,
+                    "contained_figure_sample_count": len(contained_samples),
+                    "contained_figure_sample_depths_m": [item["depth_m"] for item in contained_samples],
+                    "containment_tolerance_m": _PLACEMENT_INTERSECTION_TOLERANCE_M,
+                })
     metadata.setdefault("geometry_checks", []).append({
         "frame": int(frame),
-        "figure_intersection": False,
+        "figure_intersection": bool(intersections),
         "figure_mesh_names": sorted(entry["object"].name for entry in figures),
+        "figure_intersections": intersections,
     })
+    for intersection in intersections:
+        _emit_warning(
+            metadata, "figure_intersection",
+            f"Anomaly figure intersects solid geometry at frame {frame}",
+            frame=int(frame), **intersection,
+        )
 
 
 def _anomaly_check_frames(plan):
-    scene_data = plan["scene"]
-    frame_end = int(plan.get("frame_end", 1))
-    # Camera transforms are interpolated between authored keyframes. Validate each
-    # rendered integer-frame pose so a clear endpoint cannot hide a path through a wall.
-    frames = set(range(int(plan.get("frame_start", 1)), frame_end + 1))
-    for key in scene_data.get("camera_keyframes", []):
-        frames.add(int(key["frame"]))
-    for obj in scene_data.get("objects", []):
-        for key in (*obj.get("keyframes", []), *obj.get("visibility_keyframes", [])):
-            frames.add(int(key["frame"]))
-    for light in scene_data.get("lights", []):
-        for key in light.get("energy_keyframes", []):
-            frames.add(int(key["frame"]))
-    if plan.get("event_sec") is not None:
-        frames.add(max(1, round(float(plan["event_sec"]) * float(plan.get("fps", 60))) + 1))
-    return sorted(frame for frame in frames if frame <= frame_end)
+    # Assembly checks every integer pose, including all in-range keys and events.
+    # Keep that full coverage without materializing the timeline in memory.
+    return range(int(plan.get("frame_start", 1)), int(plan.get("frame_end", 1)) + 1)
 
 
 def _check_partial_occlusion(bpy, Vector, mesh_entries, plan, camera_position, max_distance, metadata):
     anomaly = plan.get("anomaly")
     if not isinstance(anomaly, dict) or anomaly.get("kind") != "partial_occlusion":
         return
-    event_frame = max(1, round(float(plan.get("event_sec", 0.0)) * float(plan.get("fps", 60))) + 1)
+    event_frame = max(1, math.ceil(float(plan.get("event_sec", 0.0)) * float(plan.get("fps", 60)) - 1e-9) + 1)
     if int(bpy.context.scene.frame_current) != event_frame:
         return
     position = anomaly.get("position")
     height = float(anomaly.get("height_m", 0.0))
     if not isinstance(position, (list, tuple)) or len(position) != 3:
-        raise RuntimeError("PartialOcclusion report has no valid figure target position")
+        invalid_report = {
+            "occluder": str(anomaly.get("occluder", "")),
+            "occluder_exists": False,
+            "occluder_intersects_camera_to_figure_ray": False,
+            "declared_position": position,
+            "valid": False,
+        }
+        metadata.setdefault("partial_occlusion", []).append(invalid_report)
+        _emit_warning(
+            metadata, "partial_occlusion_invalid",
+            "PartialOcclusion has no valid figure target position",
+            frame=int(bpy.context.scene.frame_current), **invalid_report,
+        )
+        return
     target = Vector((float(position[0]), float(position[1]), float(position[2]) + height / 2.0))
     offset = target - Vector(camera_position)
     distance = offset.length
     if distance <= 1e-8:
-        raise RuntimeError("PartialOcclusion camera coincides with the declared figure target")
+        metadata.setdefault("partial_occlusion", []).append({
+            "occluder": str(anomaly.get("occluder", "")),
+            "occluder_exists": False,
+            "occluder_intersects_camera_to_figure_ray": False,
+            "camera_to_figure_distance_m": float(distance),
+            "valid": False,
+        })
+        _emit_warning(
+            metadata, "partial_occlusion_invalid",
+            "PartialOcclusion camera coincides with the declared figure target",
+            frame=int(bpy.context.scene.frame_current), camera_to_figure_distance_m=float(distance),
+        )
+        return
     direction = offset.normalized()
     named = str(anomaly.get("occluder", ""))
     nearest_hit = None
@@ -1332,16 +1607,1186 @@ def _check_partial_occlusion(bpy, Vector, mesh_entries, plan, camera_position, m
         ray_hits.append({"object_name": hit_name, "distance_m": hit_distance})
         intersects = named in {hit_name, hit_entry["owner_name"]}
     occluder_exists = any(named in {entry["object"].name, entry["owner_name"]} for entry in mesh_entries)
-    metadata.setdefault("partial_occlusion", []).append({
+    valid = occluder_exists and intersects
+    report = {
         "occluder": named,
         "occluder_exists": occluder_exists,
         "occluder_intersects_camera_to_figure_ray": intersects,
+        "camera_to_figure_distance_m": float(distance),
         "ray_hits": ray_hits,
-    })
+        "valid": valid,
+    }
+    metadata.setdefault("partial_occlusion", []).append(report)
     if not occluder_exists:
-        raise RuntimeError(f"PartialOcclusion names no structure or placed mesh {named!r}")
-    if not intersects:
-        raise RuntimeError(f"PartialOcclusion occluder {named!r} does not intersect the camera-to-figure ray")
+        _emit_warning(
+            metadata, "partial_occlusion_occluder_missing",
+            f"PartialOcclusion names no structure or placed mesh {named!r}",
+            frame=int(bpy.context.scene.frame_current), **report,
+        )
+    elif not intersects:
+        _emit_warning(
+            metadata, "partial_occlusion_not_blocking_ray",
+            f"PartialOcclusion occluder {named!r} does not intersect the camera-to-figure ray",
+            frame=int(bpy.context.scene.frame_current), **report,
+        )
+
+
+def _placement_report(mesh_entries, frame, metadata, Vector, *, max_distance, BVHTree=None):
+    """Measure final world bounds, support gaps and intersections; it only ever warns."""
+    try:
+        _measure_placements(
+            mesh_entries, frame, metadata, Vector,
+            max_distance=max_distance, BVHTree=BVHTree,
+        )
+    except Exception as exc:  # noqa: BLE001 - the placement report must never fail a build
+        _emit_warning(
+            metadata, "placement_report_failed",
+            f"Placement report failed: {type(exc).__name__}: {exc}",
+            frame=int(frame), error_type=type(exc).__name__, error=str(exc),
+            traceback=traceback.format_exc(),
+        )
+
+
+def _measure_placements(mesh_entries, frame, metadata, Vector, *, max_distance, BVHTree=None):
+    asset_bounds = metadata.get("asset_bounds", [])
+    if not isinstance(asset_bounds, list):
+        return
+    placement_names = {
+        item.get("object_name") for item in asset_bounds
+        if isinstance(item, dict) and isinstance(item.get("object_name"), str)
+    }
+    owned = {
+        name: [entry for entry in mesh_entries if entry["owner_name"] == name]
+        for name in placement_names
+    }
+    report_rows = []
+    search_budget = {
+        "limit": _PLACEMENT_INTERSECTION_SEARCH_LIMIT,
+        "searched": 0,
+        "skipped": 0,
+        "time_limited": 0,
+        "deadline": time.perf_counter() + _PLACEMENT_TIME_BUDGET_S,
+        "pair_records": {},
+    }
+    # Structure contacts are cheap and decide most warnings, so they are measured
+    # for every asset before the optional prop-prop searches spend the budget.
+    structure_rows = {
+        name: _measure_asset_intersections(
+            name, owned[name], placement_names, mesh_entries, Vector,
+            max_distance=max_distance, BVHTree=BVHTree, search_budget=search_budget,
+            kind="structure",
+        )
+        for name in owned
+    }
+    for item in asset_bounds:
+        if not isinstance(item, dict) or not isinstance(item.get("object_name"), str):
+            continue
+        name = item["object_name"]
+        entries = owned.get(name, [])
+        if entries:
+            world_min = [min(entry["world_min"][axis] for entry in entries) for axis in range(3)]
+            world_max = [max(entry["world_max"][axis] for entry in entries) for axis in range(3)]
+            item["placed_world_min"] = world_min
+            item["placed_world_max"] = world_max
+            item["placed_dimensions"] = [world_max[axis] - world_min[axis] for axis in range(3)]
+        else:
+            world_min = [float(value) for value in item.get("placed_world_min", (0.0, 0.0, 0.0))]
+            world_max = [float(value) for value in item.get("placed_world_max", (0.0, 0.0, 0.0))]
+
+        bottom_z, top_z = world_min[2], world_max[2]
+        sample_xy = (
+            ((world_min[0] + world_max[0]) / 2, (world_min[1] + world_max[1]) / 2),
+            (world_min[0], world_min[1]),
+            (world_min[0], world_max[1]),
+            (world_max[0], world_min[1]),
+            (world_max[0], world_max[1]),
+        )
+        supports = []
+        ray_origin_z = top_z + max(0.1, (top_z - bottom_z) * 0.1)
+        for sample_index, (x, y) in enumerate(sample_xy):
+            for entry in mesh_entries:
+                other_name = entry["owner_name"]
+                if (
+                    other_name == name or entry["figure"]
+                    or not (entry["structure"] or other_name in placement_names)
+                ):
+                    continue
+                hits = _ray_hits(
+                    entry["bvh"], (x, y, ray_origin_z), (0.0, 0.0, -1.0),
+                    max_distance, Vector,
+                )
+                for location, _normal, _face, _distance in hits:
+                    support_z = float(location[2])
+                    if support_z <= top_z + _PLACEMENT_INTERSECTION_TOLERANCE_M:
+                        supports.append({
+                            "surface_object": entry["object"].name,
+                            "surface_owner": other_name,
+                            "sample_index": sample_index,
+                            "surface_z_m": support_z,
+                            "gap_signed_cm": (bottom_z - support_z) * 100.0,
+                        })
+                        break
+        nearest_support = min(supports, key=lambda value: abs(value["gap_signed_cm"])) if supports else None
+
+        intersections = sorted(
+            structure_rows.get(name, []) + _measure_asset_intersections(
+                name, entries, placement_names, mesh_entries, Vector,
+                max_distance=max_distance, BVHTree=BVHTree, search_budget=search_budget,
+                kind="placed_asset",
+            ),
+            key=lambda value: (value["other_kind"], value["other_owner"]),
+        )
+        warnings = []
+        if nearest_support is None:
+            warnings.append("no supporting surface found below the placed asset")
+            _emit_warning(
+                metadata, "placement_support_missing",
+                f"No supporting surface was found below placement {name!r}",
+                frame=int(frame), object_name=name, world_min_m=world_min, world_max_m=world_max,
+            )
+        else:
+            gap = float(nearest_support["gap_signed_cm"])
+            if gap > _PLACEMENT_INTERSECTION_TOLERANCE_M * 100:
+                warnings.append("floating above nearest support")
+                _emit_warning(
+                    metadata, "placement_floating",
+                    f"Placement {name!r} floats above its nearest support",
+                    frame=int(frame), object_name=name, gap_signed_cm=gap,
+                    support=nearest_support,
+                )
+            elif gap < -_PLACEMENT_INTERSECTION_TOLERANCE_M * 100:
+                warnings.append("sunk into nearest support")
+                _emit_warning(
+                    metadata, "placement_sunk",
+                    f"Placement {name!r} is sunk into its nearest support",
+                    frame=int(frame), object_name=name, gap_signed_cm=gap,
+                    support=nearest_support,
+                )
+        structure_surfaces = []
+        for intersection in intersections:
+            if not intersection["intersects"]:
+                continue
+            # The aggregate warnings cover pairs skipped by the search limit or
+            # the time budget. A completed search with no clear move has its own
+            # intersection warning below; only measured depths use the
+            # directional message.
+            if intersection.get("penetration_depth_m") is None:
+                if intersection.get("depth_search_failed"):
+                    message = (
+                        f"deeply intersecting {intersection['other_owner']}; "
+                        "no clear move found"
+                    )
+                elif intersection.get("depth_not_measured"):
+                    message = f"intersects {intersection['other_owner']}; depth not measured"
+                else:
+                    reason = (
+                        "time budget" if intersection.get("depth_search_time_limited")
+                        else "search limit"
+                    )
+                    warnings.append(
+                        f"intersecting {intersection['other_owner']}; "
+                        f"depth not measured ({reason})"
+                    )
+                    continue
+                warnings.append(message)
+                _emit_warning(
+                    metadata, "placement_intersection", message,
+                    frame=int(frame), object_name=name, **intersection,
+                )
+                continue
+            if intersection.get("surfaces") is not None:
+                structure_surfaces.extend(
+                    (surface, intersection) for surface in intersection["surfaces"]
+                    if surface["intersects"]
+                )
+                continue
+            if intersection["move_direction"] in {"+X", "-X", "+Y", "-Y", "+Z", "-Z"}:
+                distance_cm = intersection["move_distance_m"] * 100.0
+                message = (
+                    f"intersects {intersection['other_owner']!r} "
+                    f"(measured minimum translation {intersection['penetration_depth_m']:.6g} m; "
+                    f"move {intersection['move_direction']} by >= {distance_cm:.1f} cm)"
+                )
+            else:
+                message = (
+                    f"intersects {intersection['other_owner']!r} "
+                    f"(measured minimum translation {intersection['penetration_depth_m']:.6g} m; "
+                    f"move along {intersection['move_direction']} by >= "
+                    f"{intersection['move_distance_m'] * 100.0:.1f} cm)"
+                )
+            warnings.append(message)
+            _emit_warning(
+                metadata, "placement_intersection",
+                f"Placement {name!r} {message}",
+                frame=int(frame), object_name=name, **intersection,
+            )
+        structure_surfaces.sort(key=lambda pair: -pair[0]["penetration_m"])
+        for surface, intersection in structure_surfaces[:_PLACEMENT_STRUCTURE_WARNING_CAP]:
+            distance_cm = surface["penetration_m"] * 100.0
+            if surface["from_behind"]:
+                message = (
+                    f"penetrates {intersection['other_owner']!r} "
+                    f"({surface['description']}) by {distance_cm:.1f} cm; most of the "
+                    f"asset is behind it, move {surface['facing']} by >= "
+                    f"{distance_cm:.1f} cm to bring it back"
+                )
+            else:
+                message = (
+                    f"penetrates {intersection['other_owner']!r} "
+                    f"({surface['description']}) by {distance_cm:.1f} cm; "
+                    f"move {surface['facing']} by >= {distance_cm:.1f} cm"
+                )
+            warnings.append(message)
+            _emit_warning(
+                metadata, "placement_intersection",
+                f"Placement {name!r} {message}",
+                frame=int(frame), object_name=name,
+                other_owner=intersection["other_owner"],
+                other_kind=intersection["other_kind"],
+                penetration_depth_m=surface["penetration_m"],
+                move_direction=surface["facing"],
+                move_direction_vector=surface["normal"],
+                move_distance_m=surface["penetration_m"],
+                from_behind=surface["from_behind"],
+            )
+        hidden = len(structure_surfaces) - _PLACEMENT_STRUCTURE_WARNING_CAP
+        if hidden > 0:
+            message = f"and {hidden} more structure surfaces penetrated (all listed in the report)"
+            warnings.append(message)
+            _emit_warning(
+                metadata, "placement_intersection", f"Placement {name!r}: {message}",
+                frame=int(frame), object_name=name, additional_surfaces=hidden,
+            )
+        report_rows.append({
+            "object_name": name,
+            "asset_id": item.get("asset_id"),
+            "frame": int(frame),
+            "anchor": item.get("anchor", "bbox_center"),
+            "fit_mode": item.get("fit_mode", "exact"),
+            "world_bounds_m": {"min": world_min, "max": world_max},
+            "nearest_support": nearest_support,
+            "gap_signed_cm": None if nearest_support is None else nearest_support["gap_signed_cm"],
+            "intersections": intersections,
+            "containment_tolerance_m": _PLACEMENT_INTERSECTION_TOLERANCE_M,
+            "warnings": warnings,
+        })
+    metadata["placement_report"] = report_rows
+    if search_budget["time_limited"]:
+        _emit_warning(
+            metadata, "placement_depth_time_limited",
+            f"placement depth not measured for {search_budget['time_limited']} pairs "
+            "(time budget)",
+            frame=int(frame), unmeasured_pairs=search_budget["time_limited"],
+            time_budget_s=_PLACEMENT_TIME_BUDGET_S,
+        )
+    if search_budget["skipped"]:
+        _emit_warning(
+            metadata, "placement_intersection_search_limited",
+            f"Placement intersection depth searches were skipped for "
+            f"{search_budget['skipped']} owner pairs after the per-build limit of "
+            f"{search_budget['limit']}",
+            frame=int(frame), skipped_owner_pairs=search_budget["skipped"],
+            searched_owner_pairs=search_budget["searched"],
+            search_limit=search_budget["limit"],
+        )
+
+
+def _entry_has_world_geometry(entry):
+    return entry.get("vertices") is not None and entry.get("triangles") is not None
+
+
+def _entry_aabb_overlap(first, second, *, inclusive=False):
+    for axis in range(3):
+        if inclusive:
+            if first["world_max"][axis] < second["world_min"][axis]:
+                return False
+            if second["world_max"][axis] < first["world_min"][axis]:
+                return False
+        elif first["world_max"][axis] <= second["world_min"][axis]:
+            return False
+        elif second["world_max"][axis] <= first["world_min"][axis]:
+            return False
+    return True
+
+
+def _point_inside_entry(entry, point, max_distance, Vector):
+    if _entry_has_world_geometry(entry):
+        return _inside_material(entry, point, max_distance, Vector)
+    return all(
+        entry["world_min"][axis] < float(point[axis]) < entry["world_max"][axis]
+        for axis in range(3)
+    )
+
+
+def _entry_containment(container, samples, max_distance, Vector):
+    count = 0
+    max_depth = 0.0
+    for point in samples.get("sample_points", ()):
+        if not _point_inside_entry(container, point, max_distance, Vector):
+            continue
+        count += 1
+        closest = container["bvh"].find_nearest(point)
+        if closest[0] is not None and closest[3] is not None:
+            max_depth = max(max_depth, float(closest[3]))
+    return count, max_depth
+
+
+def _translated_entry(entry, direction, distance, BVHTree, Vector):
+    offset = tuple(float(component) * float(distance) for component in direction)
+    shifted = dict(entry)
+    shifted["world_min"] = [float(entry["world_min"][i]) + offset[i] for i in range(3)]
+    shifted["world_max"] = [float(entry["world_max"][i]) + offset[i] for i in range(3)]
+    shifted["sample_points"] = [
+        Vector(tuple(float(point[i]) + offset[i] for i in range(3)))
+        for point in entry.get("sample_points", ())
+    ]
+    if not _entry_has_world_geometry(entry):
+        # The isolated worker seam has AABB-only fixtures. Production Blender
+        # entries always take the real geometry path below.
+        return shifted
+
+    vertices = [
+        tuple(float(point[i]) + offset[i] for i in range(3))
+        for point in entry["vertices"]
+    ]
+    triangles = entry["triangles"]
+    shifted["vertices"] = vertices
+    shifted["bvh"] = BVHTree.FromPolygons(
+        vertices, triangles, all_triangles=True, epsilon=0.0,
+    )
+    shifted_components = []
+    for component in entry.get("components", ()):
+        translated_component = dict(component)
+        component_vertices = component.get("vertices")
+        component_triangles = component.get("triangles")
+        if component_vertices is not None and component_triangles is not None:
+            translated_component["vertices"] = [
+                tuple(float(point[i]) + offset[i] for i in range(3))
+                for point in component_vertices
+            ]
+            translated_component["bvh"] = BVHTree.FromPolygons(
+                translated_component["vertices"], component_triangles,
+                all_triangles=True, epsilon=0.0,
+            )
+        else:
+            translated_component["bvh"] = shifted["bvh"]
+        shifted_components.append(translated_component)
+    shifted["components"] = shifted_components
+    return shifted
+
+
+def _translated_pair_intersects(
+    translated_entries, fixed_entries, direction, distance, direction_sign,
+    BVHTree, Vector, max_distance, deadline=None,
+):
+    if deadline is not None and time.perf_counter() >= deadline:
+        raise _PlacementBudgetExhausted
+    translated = [
+        _translated_entry(
+            entry, tuple(direction_sign * float(value) for value in direction),
+            distance, BVHTree, Vector,
+        )
+        for entry in translated_entries
+    ]
+    return _owner_pair_intersects(translated, fixed_entries, max_distance, Vector)
+
+
+def _owner_pair_intersects(moving_entries, stationary_entries, max_distance, Vector):
+    for moving in moving_entries:
+        for stationary in stationary_entries:
+            if not _entry_aabb_overlap(moving, stationary, inclusive=True):
+                continue
+            if _entry_has_world_geometry(moving) and _entry_has_world_geometry(stationary):
+                if moving["bvh"].overlap(stationary["bvh"]):
+                    return True
+            elif _entry_aabb_overlap(moving, stationary):
+                return True
+            moving_inside, _depth = _entry_containment(
+                stationary, moving, max_distance, Vector,
+            )
+            stationary_inside, _depth = _entry_containment(
+                moving, stationary, max_distance, Vector,
+            )
+            if moving_inside or stationary_inside:
+                return True
+    return False
+
+
+def _owner_bounds(entries):
+    return (
+        [min(float(entry["world_min"][axis]) for entry in entries) for axis in range(3)],
+        [max(float(entry["world_max"][axis]) for entry in entries) for axis in range(3)],
+    )
+
+
+def _bounds_diagonal(bounds):
+    return math.sqrt(sum((bounds[1][axis] - bounds[0][axis]) ** 2 for axis in range(3)))
+
+
+def _other_overlap_normal(overlap_records):
+    normal_sum = [0.0, 0.0, 0.0]
+    area_sum = 0.0
+    seen_faces = set()
+    for other, pairs in overlap_records:
+        triangles = other.get("triangles")
+        vertices = other.get("vertices")
+        if triangles is None or vertices is None:
+            continue
+        for _own_index, other_index in pairs:
+            face_key = (id(other), other_index)
+            if face_key in seen_faces or not 0 <= other_index < len(triangles):
+                continue
+            seen_faces.add(face_key)
+            triangle = triangles[other_index]
+            if len(triangle) < 3:
+                continue
+            a, b, c = (vertices[index] for index in triangle[:3])
+            u = [float(b[i]) - float(a[i]) for i in range(3)]
+            v = [float(c[i]) - float(a[i]) for i in range(3)]
+            area_normal = (
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            )
+            area = math.sqrt(sum(value * value for value in area_normal))
+            if area <= 1e-12:
+                continue
+            area_sum += area
+            for axis in range(3):
+                normal_sum[axis] += area_normal[axis]
+    magnitude = math.sqrt(sum(value * value for value in normal_sum))
+    if area_sum <= 0.0 or magnitude <= 1e-12:
+        return None
+    return tuple(value / magnitude for value in normal_sum)
+
+
+def _placement_directions(overlap_records):
+    directions = [
+        ("+X", (1.0, 0.0, 0.0)), ("-X", (-1.0, 0.0, 0.0)),
+        ("+Y", (0.0, 1.0, 0.0)), ("-Y", (0.0, -1.0, 0.0)),
+        ("+Z", (0.0, 0.0, 1.0)), ("-Z", (0.0, 0.0, -1.0)),
+    ]
+    normal = _other_overlap_normal(overlap_records)
+    if normal is not None:
+        directions.extend((
+            (None, normal),
+            (None, tuple(-value for value in normal)),
+        ))
+    deduplicated = []
+    for label, direction in directions:
+        if any(
+            math.sqrt(sum((direction[i] - previous[1][i]) ** 2 for i in range(3))) <= 1e-6
+            for previous in deduplicated
+        ):
+            continue
+        if label is None:
+            label = "(" + ", ".join(f"{value:.2f}" for value in direction) + ")"
+        deduplicated.append((label, direction))
+    return deduplicated
+
+
+def _clearance_along_direction(
+    moving_entries, stationary_entries, direction, distance_limit, BVHTree,
+    Vector, max_distance, *, direction_sign=1.0, deadline=None,
+):
+    limit = float(distance_limit)
+    if limit <= 0.0:
+        return None
+    tolerance = _PLACEMENT_INTERSECTION_TOLERANCE_M
+    tested = {tolerance: True}  # Pair-level pre-check already found overlap here.
+
+    def intersects_at(distance):
+        distance = float(distance)
+        if distance not in tested:
+            tested[distance] = _translated_pair_intersects(
+                moving_entries, stationary_entries, direction, distance,
+                direction_sign, BVHTree, Vector, max_distance, deadline,
+            )
+        return tested[distance]
+
+    step = max(tolerance, limit / 64.0)
+    low = 0.0
+    high = None
+    while low < limit:
+        sample = min(low + step, limit)
+        if not intersects_at(sample):
+            high = sample
+            break
+        low = sample
+    if high is None:
+        return None
+    while high - low > _PLACEMENT_INTERSECTION_SEARCH_RESOLUTION_M:
+        middle = (low + high) / 2.0
+        if intersects_at(middle):
+            low = middle
+        else:
+            high = middle
+    return high
+
+
+def _direction_label(direction):
+    for axis in range(3):
+        others = (index for index in range(3) if index != axis)
+        if abs(abs(direction[axis]) - 1.0) <= 1e-6 and all(abs(direction[o]) <= 1e-6 for o in others):
+            return _PLANE_AXIS_LABELS[axis][0 if direction[axis] > 0 else 1]
+    return "(" + ", ".join(f"{float(value):.2f}" for value in direction) + ")"
+
+
+def _dot3(first, second):
+    return sum(float(first[i]) * float(second[i]) for i in range(3))
+
+
+def _entry_surface_points(entry):
+    vertices = entry.get("vertices")
+    return vertices if vertices is not None else entry.get("sample_points", ())
+
+
+def _box_face_triangles(world_min, world_max):
+    """Outward-wound triangles for the six faces of an AABB-only structure entry."""
+    triangles = []
+    for axis in range(3):
+        b, c = (axis + 1) % 3, (axis + 2) % 3
+        for side, plane in ((1, world_max[axis]), (0, world_min[axis])):
+            corners = []
+            for b_value, c_value in (
+                (world_min[b], world_min[c]), (world_max[b], world_min[c]),
+                (world_max[b], world_max[c]), (world_min[b], world_max[c]),
+            ):
+                corner = [0.0, 0.0, 0.0]
+                corner[axis], corner[b], corner[c] = float(plane), float(b_value), float(c_value)
+                corners.append(tuple(corner))
+            if side == 0:
+                corners.reverse()
+            triangles.append((corners[0], corners[1], corners[2]))
+            triangles.append((corners[0], corners[2], corners[3]))
+    return triangles
+
+
+def _raise_if_past(deadline):
+    if deadline is not None and time.perf_counter() >= deadline:
+        raise _PlacementBudgetExhausted
+
+
+def _entry_triangle_grid(entry, deadline=None):
+    """Spatial hash of an entry's triangle bounds, built once and kept on the entry."""
+    grid = entry.get("_triangle_grid")
+    if grid is not None:
+        return grid
+    vertices = entry["vertices"]
+    low = [float(value) for value in entry["world_min"]]
+    high = [float(value) for value in entry["world_max"]]
+    cells = 32
+    size = [max((high[axis] - low[axis]) / cells, 1e-6) for axis in range(3)]
+
+    def cell_range(axis, lo_value, hi_value):
+        return range(
+            min(cells, max(0, int((lo_value - low[axis]) / size[axis]))),
+            min(cells, max(0, int((hi_value - low[axis]) / size[axis]))) + 1,
+        )
+
+    buckets = {}
+    bounds = []
+    for index, triangle in enumerate(entry["triangles"]):
+        if index % 2048 == 0:
+            _raise_if_past(deadline)
+        corners = [vertices[i] for i in triangle[:3]]
+        lo = tuple(min(float(corner[axis]) for corner in corners) for axis in range(3))
+        hi = tuple(max(float(corner[axis]) for corner in corners) for axis in range(3))
+        bounds.append((lo, hi))
+        for ix in cell_range(0, lo[0], hi[0]):
+            for iy in cell_range(1, lo[1], hi[1]):
+                for iz in cell_range(2, lo[2], hi[2]):
+                    buckets.setdefault((ix, iy, iz), []).append(index)
+    grid = (low, size, cells, buckets, bounds)
+    entry["_triangle_grid"] = grid
+    return grid
+
+
+def _structure_triangles_near(entry, bounds_min, bounds_max, deadline=None):
+    """Structure triangles whose bounds touch the asset's bounds, as world-space tuples."""
+    if not _entry_has_world_geometry(entry):
+        return _box_face_triangles(entry["world_min"], entry["world_max"])
+    low, size, cells, buckets, bounds = _entry_triangle_grid(entry, deadline)
+    ranges = [
+        range(
+            min(cells, max(0, int((bounds_min[axis] - low[axis]) / size[axis]))),
+            min(cells, max(0, int((bounds_max[axis] - low[axis]) / size[axis]))) + 1,
+        )
+        for axis in range(3)
+    ]
+    candidates = set()
+    for ix in ranges[0]:
+        for iy in ranges[1]:
+            for iz in ranges[2]:
+                candidates.update(buckets.get((ix, iy, iz), ()))
+    vertices = entry["vertices"]
+    triangles = entry["triangles"]
+    nearby = []
+    for index in sorted(candidates):
+        lo, hi = bounds[index]
+        if any(hi[axis] < bounds_min[axis] or lo[axis] > bounds_max[axis] for axis in range(3)):
+            continue
+        nearby.append(tuple(
+            tuple(float(vertices[corner][axis]) for axis in range(3))
+            for corner in triangles[index][:3]
+        ))
+    return nearby
+
+
+def _triangle_normal(triangle):
+    a, b, c = triangle
+    u = [b[i] - a[i] for i in range(3)]
+    v = [c[i] - a[i] for i in range(3)]
+    normal = (
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    )
+    length = math.sqrt(sum(value * value for value in normal))
+    if length <= 1e-12:
+        return None
+    return tuple(value / length for value in normal)
+
+
+def _cluster_planes(triangles, deadline=None):
+    """Group triangles lying in one plane: normals within 5 degrees, offsets within 5 mm."""
+    minimum_cosine = math.cos(math.radians(_PLANE_CLUSTER_MAX_ANGLE_DEG))
+    clusters = []
+    for count, triangle in enumerate(triangles):
+        if count % 256 == 0:
+            _raise_if_past(deadline)
+        normal = _triangle_normal(triangle)
+        if normal is None:
+            continue
+        centroid = tuple(sum(corner[i] for corner in triangle) / 3.0 for i in range(3))
+        for cluster in clusters:
+            if (
+                _dot3(cluster["normal"], normal) >= minimum_cosine
+                and abs(_dot3(cluster["normal"], centroid) - cluster["offset"])
+                <= _PLANE_CLUSTER_OFFSET_M
+            ):
+                cluster["triangles"].append(triangle)
+                break
+        else:
+            clusters.append({
+                "normal": normal,
+                "offset": _dot3(normal, centroid),
+                "origin": centroid,
+                "triangles": [triangle],
+            })
+    for cluster in clusters:
+        corners = [corner for triangle in cluster["triangles"] for corner in triangle]
+        cluster["bounds"] = (
+            tuple(min(corner[axis] for corner in corners) for axis in range(3)),
+            tuple(max(corner[axis] for corner in corners) for axis in range(3)),
+        )
+        cluster["area"] = sum(_triangle_area(triangle) for triangle in cluster["triangles"])
+    return clusters
+
+
+def _triangle_area(triangle):
+    a, b, c = triangle
+    u = [b[i] - a[i] for i in range(3)]
+    v = [c[i] - a[i] for i in range(3)]
+    return 0.5 * math.sqrt(
+        (u[1] * v[2] - u[2] * v[1]) ** 2
+        + (u[2] * v[0] - u[0] * v[2]) ** 2
+        + (u[0] * v[1] - u[1] * v[0]) ** 2
+    )
+
+
+def _plane_basis(normal):
+    helper = (1.0, 0.0, 0.0) if abs(normal[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u = (
+        normal[1] * helper[2] - normal[2] * helper[1],
+        normal[2] * helper[0] - normal[0] * helper[2],
+        normal[0] * helper[1] - normal[1] * helper[0],
+    )
+    length = math.sqrt(sum(value * value for value in u))
+    u = tuple(value / length for value in u)
+    v = (
+        normal[1] * u[2] - normal[2] * u[1],
+        normal[2] * u[0] - normal[0] * u[2],
+        normal[0] * u[1] - normal[1] * u[0],
+    )
+    return u, v
+
+
+def _cluster_point_test(cluster):
+    """Return a function telling whether a world point projects inside the cluster."""
+    u, v = _plane_basis(cluster["normal"])
+    projected = []
+    for triangle in cluster["triangles"]:
+        a, b, c = ((_dot3(u, corner), _dot3(v, corner)) for corner in triangle)
+        edge_u = (b[0] - a[0], b[1] - a[1])
+        edge_v = (c[0] - a[0], c[1] - a[1])
+        determinant = edge_u[0] * edge_v[1] - edge_u[1] * edge_v[0]
+        if abs(determinant) <= 1e-14:
+            continue
+        projected.append((a, edge_u, edge_v, determinant))
+    if not projected:
+        def nowhere(_point):
+            return False
+
+        nowhere.strict = nowhere
+        return nowhere
+    xs = [corner[0] for a, eu, ev, _d in projected for corner in (a, (a[0] + eu[0], a[1] + eu[1]), (a[0] + ev[0], a[1] + ev[1]))]
+    ys = [corner[1] for a, eu, ev, _d in projected for corner in (a, (a[0] + eu[0], a[1] + eu[1]), (a[0] + ev[0], a[1] + ev[1]))]
+    min_x, min_y = min(xs), min(ys)
+    cells = max(1, min(32, int(math.sqrt(len(projected))) + 1))
+    cell_x = max((max(xs) - min_x) / cells, 1e-9)
+    cell_y = max((max(ys) - min_y) / cells, 1e-9)
+    buckets = {}
+    for index, (a, eu, ev, _determinant) in enumerate(projected):
+        tri_x = (a[0], a[0] + eu[0], a[0] + ev[0])
+        tri_y = (a[1], a[1] + eu[1], a[1] + ev[1])
+        for i in range(int((min(tri_x) - min_x) / cell_x), int((max(tri_x) - min_x) / cell_x) + 1):
+            for j in range(int((min(tri_y) - min_y) / cell_y), int((max(tri_y) - min_y) / cell_y) + 1):
+                buckets.setdefault((i, j), []).append(index)
+    epsilon = 1e-6
+
+    def contains(x, y):
+        for index in buckets.get((int((x - min_x) / cell_x), int((y - min_y) / cell_y)), ()):
+            a, eu, ev, determinant = projected[index]
+            dx, dy = x - a[0], y - a[1]
+            s = (dx * ev[1] - dy * ev[0]) / determinant
+            t = (eu[0] * dy - eu[1] * dx) / determinant
+            if s >= -epsilon and t >= -epsilon and s + t <= 1.0 + epsilon:
+                return True
+        return False
+
+    def inside(point):
+        return contains(_dot3(u, point), _dot3(v, point))
+
+    def strictly_inside(point):
+        """Inside with a 1 mm margin: points on the cluster's outer edge are excluded."""
+        x, y = _dot3(u, point), _dot3(v, point)
+        margin = 1e-3
+        return all(
+            contains(x + dx, y + dy)
+            for dx, dy in ((0.0, 0.0), (margin, 0.0), (-margin, 0.0), (0.0, margin), (0.0, -margin))
+        )
+
+    inside.strict = strictly_inside
+    return inside
+
+
+def _describe_surface(normal):
+    minimum_cosine = math.cos(math.radians(_PLANE_CLUSTER_MAX_ANGLE_DEG))
+    for axis in range(3):
+        if abs(normal[axis]) >= minimum_cosine:
+            return _PLANE_AXIS_LABELS[axis][0 if normal[axis] > 0 else 1]
+    return "(" + ", ".join(f"{value:.2f}" for value in normal) + ")"
+
+
+class _PointGrid:
+    """Spatial hash of an asset's vertices, queried by cluster bounds."""
+
+    def __init__(self, points):
+        self.points = points
+        self.low = [min(point[axis] for point in points) for axis in range(3)]
+        high = [max(point[axis] for point in points) for axis in range(3)]
+        self.reach = math.sqrt(sum((high[i] - self.low[i]) ** 2 for i in range(3)))
+        self.cell = max(self.reach / 12.0, 1e-3)
+        self.buckets = {}
+        for index, point in enumerate(points):
+            self.buckets.setdefault(self._key(point), []).append(index)
+
+    def _key(self, point):
+        return tuple(int((point[axis] - self.low[axis]) / self.cell) for axis in range(3))
+
+    def over_cluster(self, cluster):
+        """(index, depth) of the points whose projection onto the plane lands in its bounds."""
+        normal, offset = cluster["normal"], cluster["offset"]
+        lo, hi = cluster["bounds"]
+        spans = []
+        for axis in range(3):
+            pad = self.reach * abs(normal[axis]) + 1e-6
+            spans.append(range(
+                max(0, int((lo[axis] - pad - self.low[axis]) / self.cell)),
+                max(-1, int((hi[axis] + pad - self.low[axis]) / self.cell)) + 1,
+            ))
+        found = []
+        for ix in spans[0]:
+            for iy in spans[1]:
+                for iz in spans[2]:
+                    for index in self.buckets.get((ix, iy, iz), ()):
+                        x, y, z = self.points[index]
+                        depth = offset - (normal[0] * x + normal[1] * y + normal[2] * z)
+                        if (
+                            lo[0] - 1e-6 <= x + depth * normal[0] <= hi[0] + 1e-6
+                            and lo[1] - 1e-6 <= y + depth * normal[1] <= hi[1] + 1e-6
+                            and lo[2] - 1e-6 <= z + depth * normal[2] <= hi[2] + 1e-6
+                        ):
+                            found.append((index, depth))
+        return found
+
+
+def _measure_structure_intersection(
+    owner_name, own_entries, structure_entries, max_distance, Vector, deadline=None,
+):
+    """Measure how far an asset penetrates each surface plane of one structure owner."""
+    own_min, own_max = _owner_bounds(own_entries)
+    triangles = []
+    surface_pair_count = 0
+    contained_sample_count = 0
+    max_containment_depth = 0.0
+    for own in own_entries:
+        for other in structure_entries:
+            _raise_if_past(deadline)
+            if not _entry_aabb_overlap(own, other, inclusive=True):
+                continue
+            pairs = own["bvh"].overlap(other["bvh"])
+            surface_pair_count += len(pairs)
+            own_contained, own_depth = _entry_containment(other, own, max_distance, Vector)
+            other_contained, other_depth = _entry_containment(own, other, max_distance, Vector)
+            contained_sample_count += own_contained + other_contained
+            max_containment_depth = max(max_containment_depth, own_depth, other_depth)
+            if pairs or own_contained:
+                triangles.extend(_structure_triangles_near(other, own_min, own_max, deadline))
+    if not surface_pair_count and not contained_sample_count:
+        return None
+
+    centre = [(own_min[i] + own_max[i]) / 2.0 for i in range(3)]
+    points = [
+        (float(point[0]), float(point[1]), float(point[2]))
+        for entry in own_entries for point in _entry_surface_points(entry)
+    ]
+    tolerance = _PLACEMENT_INTERSECTION_TOLERANCE_M
+    if not points:
+        return None
+    clusters = _cluster_planes(triangles, deadline)
+    grid = _PointGrid(points)
+    # Each vertex belongs to the room-facing plane it is least deep behind, so a
+    # vertex on a sill, shelf edge or reflex corner is judged by the face it rests on.
+    least_deep = {}
+    straddling = []
+    room_facing = []
+    explained = False
+    away_clusters = []
+    for cluster_index, cluster in enumerate(clusters):
+        _raise_if_past(deadline)
+        away = _dot3(
+            [centre[i] - cluster["origin"][i] for i in range(3)], cluster["normal"],
+        ) < -tolerance
+        if away:
+            if cluster["area"] >= _PLACEMENT_MIN_STRADDLE_AREA_M2:
+                away_clusters.append(cluster_index)  # not a small facet
+            continue
+        room_facing.append(cluster_index)
+        candidates = grid.over_cluster(cluster)
+        if not candidates:
+            continue
+        inside = _cluster_point_test(cluster)
+        for index, depth in candidates:
+            if depth >= -1e-6 and inside(points[index]):
+                explained = True
+                current = least_deep.get(index)
+                if current is None or depth < current[0]:
+                    least_deep[index] = (max(depth, 0.0), cluster_index)
+    # The asset's volume is mostly on the far side of an away-facing plane. It
+    # still matters when part of the asset sticks out in front of it, but only
+    # vertices strictly inside the plane's extent count, and a vertex a
+    # room-facing face already holds at the same or a smaller depth is just
+    # resting on that face (a board on a counter edge, a fridge against its end).
+    for cluster_index in away_clusters:
+        _raise_if_past(deadline)
+        cluster = clusters[cluster_index]
+        candidates = grid.over_cluster(cluster)
+        if not candidates:
+            continue
+        strictly_inside = _cluster_point_test(cluster).strict
+        deepest, has_front = 0.0, False
+        for index, depth in candidates:
+            if not strictly_inside(points[index]):
+                continue
+            if depth < -1e-6:
+                has_front = True
+                continue
+            held = least_deep.get(index)
+            if depth > 1e-6 and (held is None or held[0] > depth):
+                explained = True
+                deepest = max(deepest, depth)
+        if deepest > 1e-6 and has_front:
+            straddling.append((cluster_index, deepest))
+
+    depth_by_cluster = {}
+    for depth, cluster_index in least_deep.values():
+        depth_by_cluster[cluster_index] = max(depth_by_cluster.get(cluster_index, 0.0), depth)
+
+    def surface(cluster_index, penetration, *, from_behind):
+        normal = [float(value) for value in clusters[cluster_index]["normal"]]
+        facing = _describe_surface(normal)
+        return {
+            "kind": "surface",
+            "facing": facing,
+            "description": f"surface facing {facing}",
+            "normal": normal,
+            "penetration_m": penetration,
+            "from_behind": from_behind,
+            "intersects": penetration > tolerance,
+        }
+
+    surfaces = [
+        surface(cluster_index, penetration, from_behind=False)
+        for cluster_index, penetration in depth_by_cluster.items() if penetration > 1e-6
+    ]
+    for cluster_index, penetration in straddling:
+        normal = clusters[cluster_index]["normal"]
+        if any(
+            kept["intersects"] and _dot3(kept["normal"], normal) <= -0.9 for kept in surfaces
+        ):
+            continue  # the opposite face of a slab the asset already crosses
+        surfaces.append(surface(cluster_index, penetration, from_behind=True))
+
+    record = {
+        "other_owner": owner_name,
+        "other_kind": "structure",
+        "surface_intersection_triangle_pairs": surface_pair_count,
+        "contained_sample_count": contained_sample_count,
+        "max_measured_containment_depth_m": max_containment_depth,
+        "containment_tolerance_m": tolerance,
+        "surface_intersection_tolerance_m": tolerance,
+    }
+    unmeasured = {
+        "penetration_depth_m": None,
+        "move_direction": None,
+        "move_distance_m": None,
+        "intersects": True,
+    }
+    if not surfaces:
+        if not room_facing:
+            record.update(unmeasured, depth_search_failed=True, deeply_intersecting=True)
+            return record
+        if surface_pair_count and not explained:
+            # The surfaces cross but no plane accounts for it, as when a beam
+            # passes through a low-poly prop without touching a vertex.
+            record.update(unmeasured, depth_not_measured=True)
+            return record
+        return None
+    surfaces.sort(key=lambda value: -value["penetration_m"])
+    deepest = surfaces[0]
+    record.update({
+        "penetration_depth_m": deepest["penetration_m"],
+        "move_direction": deepest["facing"],
+        "move_direction_vector": deepest["normal"],
+        "move_distance_m": deepest["penetration_m"],
+        "intersects": deepest["intersects"],
+        "surfaces": surfaces,
+    })
+    return record
+
+
+def _mirrored_pair_record(record, other_owner):
+    """The same placed-asset pair seen from the other asset: the move is reversed."""
+    mirrored = dict(record)
+    mirrored["other_owner"] = other_owner
+    vector = record.get("move_direction_vector")
+    if vector is not None:
+        flipped = [-float(value) + 0.0 for value in vector]
+        mirrored["move_direction_vector"] = flipped
+        mirrored["move_direction"] = _direction_label(flipped)
+    return mirrored
+
+
+def _measure_prop_pair(
+    own_entries, other_owner, stationary_entries, Vector, *,
+    max_distance, BVHTree, search_budget,
+):
+    """Translation search for one placed-asset pair; None when the pair does not touch."""
+    overlap_records = []
+    surface_pair_count = 0
+    contained_sample_count = 0
+    max_containment_depth = 0.0
+    for own in own_entries:
+        for other in stationary_entries:
+            if not _entry_aabb_overlap(own, other, inclusive=True):
+                continue
+            pairs = own["bvh"].overlap(other["bvh"])
+            surface_pair_count += len(pairs)
+            if pairs:
+                overlap_records.append((other, pairs))
+            own_contained, own_depth = _entry_containment(other, own, max_distance, Vector)
+            other_contained, other_depth = _entry_containment(own, other, max_distance, Vector)
+            contained_sample_count += own_contained + other_contained
+            max_containment_depth = max(max_containment_depth, own_depth, other_depth)
+    if not surface_pair_count and not contained_sample_count:
+        return None
+
+    tolerance = _PLACEMENT_INTERSECTION_TOLERANCE_M
+    record = {
+        "other_owner": other_owner,
+        "other_kind": "placed_asset",
+        "surface_intersection_triangle_pairs": surface_pair_count,
+        "contained_sample_count": contained_sample_count,
+        "max_measured_containment_depth_m": max_containment_depth,
+        "containment_tolerance_m": tolerance,
+        "surface_intersection_tolerance_m": tolerance,
+    }
+    unmeasured = {
+        "penetration_depth_m": None,
+        "move_direction": None,
+        "move_distance_m": None,
+        "intersects": True,
+        "depth_search_skipped": True,
+    }
+    if search_budget["searched"] >= search_budget["limit"]:
+        search_budget["skipped"] += 1
+        record.update(unmeasured)
+        return record
+    if time.perf_counter() >= search_budget["deadline"]:
+        search_budget["time_limited"] += 1
+        record.update(unmeasured, depth_search_time_limited=True)
+        return record
+
+    search_budget["searched"] += 1
+    try:
+        candidate = _search_prop_pair_clearance(
+            own_entries, stationary_entries, overlap_records, Vector,
+            max_distance=max_distance, BVHTree=BVHTree, deadline=search_budget["deadline"],
+        )
+    except _PlacementBudgetExhausted:
+        search_budget["time_limited"] += 1
+        record.update(unmeasured, depth_search_time_limited=True)
+        return record
+    if candidate is None:
+        # The initial overlap is known, but no candidate direction cleared
+        # it by D; keep the fact visible without fabricating a depth.
+        record.update({
+            "penetration_depth_m": None,
+            "move_direction": None,
+            "move_distance_m": None,
+            "intersects": True,
+            "depth_search_failed": True,
+            "deeply_intersecting": True,
+        })
+        return record
+    depth, direction_label, direction = candidate
+    record.update({
+        "penetration_depth_m": depth,
+        "move_direction": direction_label,
+        "move_direction_vector": [float(value) for value in direction],
+        "move_distance_m": depth,
+        "intersects": depth > tolerance
+        and not math.isclose(depth, tolerance, rel_tol=0.0, abs_tol=1e-9),
+    })
+    return record
+
+
+def _search_prop_pair_clearance(
+    own_entries, stationary_entries, overlap_records, Vector, *,
+    max_distance, BVHTree, deadline,
+):
+    """Smallest translation of the first asset that clears the second, or None."""
+    if BVHTree is None:
+        BVHTree = next((
+            type(entry["bvh"])
+            for entry in (*own_entries, *stationary_entries)
+            if callable(getattr(type(entry["bvh"]), "FromPolygons", None))
+        ), None)
+    distance_limit = (
+        _bounds_diagonal(_owner_bounds(own_entries))
+        + _bounds_diagonal(_owner_bounds(stationary_entries))
+    )
+    directions = _placement_directions(overlap_records)
+    own_triangle_count = sum(len(entry.get("triangles") or ()) for entry in own_entries)
+    other_triangle_count = sum(len(entry.get("triangles") or ()) for entry in stationary_entries)
+    if own_triangle_count <= other_triangle_count:
+        translated_entries, fixed_entries, direction_sign = own_entries, stationary_entries, 1.0
+    else:
+        translated_entries, fixed_entries, direction_sign = stationary_entries, own_entries, -1.0
+
+    for label, direction in directions:
+        if not _translated_pair_intersects(
+            translated_entries, fixed_entries, direction,
+            _PLACEMENT_INTERSECTION_TOLERANCE_M, direction_sign,
+            BVHTree, Vector, max_distance, deadline,
+        ):
+            return _PLACEMENT_INTERSECTION_TOLERANCE_M, label, direction
+    if distance_limit <= 0.0:
+        return None
+    best = None
+    for label, direction in directions:
+        # Later directions only matter if they clear within the best distance so far.
+        limit = distance_limit if best is None else best[0]
+        distance = _clearance_along_direction(
+            translated_entries, fixed_entries, direction, limit,
+            BVHTree, Vector, max_distance, direction_sign=direction_sign, deadline=deadline,
+        )
+        if distance is not None and (best is None or distance < best[0]):
+            best = (distance, label, direction)
+    return best
+
+
+def _measure_structure_row(
+    owner_name, own_entries, structure_entries, max_distance, Vector, search_budget,
+):
+    """Structure measurement under the shared per-build time budget."""
+    unmeasured = {
+        "other_owner": owner_name,
+        "other_kind": "structure",
+        "penetration_depth_m": None,
+        "move_direction": None,
+        "move_distance_m": None,
+        "intersects": True,
+        "depth_search_time_limited": True,
+    }
+    try:
+        _raise_if_past(search_budget["deadline"])
+        return _measure_structure_intersection(
+            owner_name, own_entries, structure_entries, max_distance, Vector,
+            search_budget["deadline"],
+        )
+    except _PlacementBudgetExhausted:
+        if not any(
+            _entry_aabb_overlap(own, other, inclusive=True)
+            for own in own_entries for other in structure_entries
+        ):
+            return None
+        search_budget["time_limited"] += 1
+        return unmeasured
+
+
+def _measure_asset_intersections(
+    placement_name, own_entries, placement_names, mesh_entries, Vector, *,
+    max_distance, BVHTree=None, search_budget, kind=None,
+):
+    """Intersection rows for one asset; ``kind`` limits them to structure or placed assets."""
+    if not own_entries:
+        return []
+    other_groups = {}
+    for other in mesh_entries:
+        other_owner = other["owner_name"]
+        if other_owner == placement_name or other["figure"]:
+            continue
+        if not other["structure"] and other_owner not in placement_names:
+            continue
+        key = (other_owner, "placed_asset" if other_owner in placement_names else "structure")
+        if kind is None or key[1] == kind:
+            other_groups.setdefault(key, []).append(other)
+
+    rows = []
+    for (other_owner, group_kind), stationary_entries in other_groups.items():
+        if group_kind == "structure":
+            record = _measure_structure_row(
+                other_owner, own_entries, stationary_entries, max_distance, Vector,
+                search_budget,
+            )
+        else:
+            pair_key = frozenset((placement_name, other_owner))
+            pair_records = search_budget["pair_records"]
+            if pair_key in pair_records:
+                stored = pair_records[pair_key]
+                record = None if stored is None else _mirrored_pair_record(stored, other_owner)
+            else:
+                record = _measure_prop_pair(
+                    own_entries, other_owner, stationary_entries, Vector,
+                    max_distance=max_distance, BVHTree=BVHTree, search_budget=search_budget,
+                )
+                pair_records[pair_key] = record
+        if record is not None:
+            rows.append(record)
+    return sorted(rows, key=lambda value: (value["other_kind"], value["other_owner"]))
 
 
 def _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata):
@@ -1363,6 +2808,11 @@ def _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata):
         _check_partial_occlusion(
             bpy, Vector, mesh_entries, plan, camera_position, radius, metadata,
         )
+        if frame == int(plan.get("frame_start", 1)):
+            _placement_report(
+                mesh_entries, frame, metadata, Vector,
+                max_distance=radius, BVHTree=BVHTree,
+            )
 
 
 def _named_light_object(bpy, name):
@@ -1382,9 +2832,10 @@ def _apply_worker_anomaly(bpy, plan):
     kind = anomaly.get("kind")
     event_sec = float(plan.get("event_sec", 0.0))
     frame_end = int(plan.get("frame_end", 1))
-    start_frame = min(frame_end, max(1, math.ceil(event_sec * 60 - 1e-9) + 1))
+    fps = float(plan.get("fps", 60))
+    start_frame = min(frame_end, max(1, math.ceil(event_sec * fps - 1e-9) + 1))
     duration = float(anomaly.get("timing", {}).get("duration_sec", 1.0))
-    end_frame = min(frame_end, max(1, math.ceil((event_sec + duration) * 60 - 1e-9) + 1))
+    end_frame = min(frame_end, max(1, math.ceil((event_sec + duration) * fps - 1e-9) + 1))
 
     if kind == "light_flicker":
         light_obj = _named_light_object(bpy, anomaly["light_name"])
@@ -1396,7 +2847,7 @@ def _apply_worker_anomaly(bpy, plan):
         span = end_frame - start_frame
         if span < 2:
             raise RuntimeError("light_flicker timing must span at least two rendered frames")
-        intervals = min(span, max(2, round(span / 60.0 * float(anomaly["frequency_hz"]) * 2)))
+        intervals = min(span, max(2, round(span / fps * float(anomaly["frequency_hz"]) * 2)))
         if intervals % 2:
             intervals = intervals - 1 if intervals > 2 else 2
         for index in range(intervals + 1):
@@ -1474,6 +2925,12 @@ def _run_build_scene(plan, bpy, Euler, Matrix, Vector):
         else str(getattr(bpy.app, "build_hash", "")),
         "geometry_checks": [],
         "asset_bounds": [],
+        "placement_report": [],
+        "figure_framing_checks": [],
+        "partial_occlusion": [],
+        "animation_retime": None,
+        "warnings": [],
+        "warning_details": [],
         "status": "running",
         "traceback": None,
         "child_pid": os.getpid(),
@@ -1501,12 +2958,21 @@ def _run_build_scene(plan, bpy, Euler, Matrix, Vector):
 
         # The immutable base has no shot camera or anomaly. These are added only to
         # the shot copy, after reopening the base or finishing its cache miss build.
+        # Preserve the shared Location animation's source timing before adding any
+        # shot-authored keys, which are already expressed at the plan rate. This
+        # mutates only the opened shot copy; the shared base receipt stays untouched.
+        scene = bpy.context.scene
+        metadata["animation_retime"] = _retime_scene_animation(
+            bpy, scene, target_fps=float(plan["fps"]), metadata=metadata,
+        )
         _populate_shot(bpy, Matrix, Euler, Vector, bpy.context.scene, plan, metadata)
         _apply_worker_anomaly(bpy, plan)
+        _record_figure_framing_checks(metadata, plan.get("scene", {}))
         scene = bpy.context.scene
         scene.frame_start = int(plan["frame_start"])
         scene.frame_end = int(plan["frame_end"])
-        scene.render.fps = int(plan["fps"])
+        scene.render.fps = int(plan["fps_integer"])
+        scene.render.fps_base = float(plan["fps_base"])
         scene.render.resolution_x = int(plan["width"])
         scene.render.resolution_y = int(plan["height"])
         scene.render.resolution_percentage = 100
@@ -1590,6 +3056,14 @@ def _run(plan_path: str) -> None:
     camera_settings = plan["camera"]
     metadata = {
         "asset_bounds": [],
+        "geometry_checks": [],
+        "placement_report": [],
+        "figure_framing_checks": [],
+        "partial_occlusion": [],
+        "warnings": [],
+        "warning_details": [],
+        "build_report": plan.get("build_report", {}),
+        "animation_retime": None,
         "schema_version": 1,
         "shot_id": plan["shot_id"],
         "shot_version": plan["shot_version"],
@@ -1604,7 +3078,13 @@ def _run(plan_path: str) -> None:
             "engine": plan["engine"],
             "width": plan["width"],
             "height": plan["height"],
+            "pixel_aspect": plan["pixel_aspect"],
+            "display_aspect_ratio": plan["display_aspect_ratio"],
             "fps": plan["fps"],
+            "fps_integer": plan["fps_integer"],
+            "fps_base": plan["fps_base"],
+            "render_semantics_version": plan["render_semantics_version"],
+            "output_frame": plan["render_frame_start"],
             "samples": plan["samples"],
         },
         "geometry_fingerprint": None,
@@ -1612,6 +3092,20 @@ def _run(plan_path: str) -> None:
         "elapsed_seconds": None,
         "status": "running",
     }
+    build_report = metadata["build_report"]
+    if isinstance(build_report, dict):
+        for field in ("geometry_checks", "placement_report", "figure_framing_checks", "partial_occlusion"):
+            value = build_report.get(field)
+            if isinstance(value, list):
+                metadata[field] = value
+        build_warnings = build_report.get("warnings")
+        if isinstance(build_warnings, list):
+            metadata["warnings"].extend(item for item in build_warnings if isinstance(item, str))
+        warning_details = build_report.get("warning_details")
+        if isinstance(warning_details, list):
+            metadata["warning_details"].extend(item for item in warning_details if isinstance(item, dict))
+    if not metadata["figure_framing_checks"]:
+        _record_figure_framing_checks(metadata, plan.get("scene", {}))
     # Emit identity before any geometry work so failures still leave attributable metadata.
     _write_json(output["metadata"], metadata)
     try:
@@ -1630,6 +3124,16 @@ def _run(plan_path: str) -> None:
         else:
             bpy.ops.wm.read_factory_settings(use_empty=True)
         scene = bpy.context.scene
+        if isinstance(scene_blend, dict):
+            metadata["animation_retime"] = _retime_scene_animation(
+                bpy, scene, target_fps=float(plan["fps"]), metadata=metadata,
+            )
+        else:
+            metadata["animation_retime"] = {
+                "performed": False,
+                "reason": "scene animation will be authored at the requested frame rate",
+                "target_fps": float(plan["fps"]),
+            }
         filepaths = bpy.context.preferences.filepaths
         filepaths.use_auto_save_temporary_files = False
         if filepaths.use_auto_save_temporary_files:
@@ -1648,10 +3152,8 @@ def _run(plan_path: str) -> None:
         filepaths.use_file_compression = False
         if filepaths.use_file_compression:
             raise RuntimeError("Blender .blend compression could not be disabled")
-        if (plan["mode"] == "preview") != (plan["engine"] == "workbench"):
-            raise RuntimeError(
-                "preview must use the explicit Workbench preset; masters use Eevee or Cycles"
-            )
+        if plan["engine"] == "workbench" and plan["mode"] != "preview":
+            raise RuntimeError("Workbench is available only for quick framing previews")
         engine_ids = {
             "eevee": ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"),
             "cycles": ("CYCLES",),
@@ -1675,8 +3177,7 @@ def _run(plan_path: str) -> None:
                 f"unsupported render engine {plan['engine']!r}; tried {engine_rejections}"
             )
         if plan["engine"] == "cycles":
-            _select_cycles_device(bpy, scene, plan["gpu_device"])
-            metadata["actual_device"] = plan["gpu_device"]
+            metadata["actual_device"] = _select_cycles_device(bpy, scene, plan["gpu_device"])
         else:
             import gpu
 
@@ -1712,33 +3213,152 @@ def _run(plan_path: str) -> None:
         scene.render.engine = selected
         scene.render.resolution_x, scene.render.resolution_y = plan["width"], plan["height"]
         scene.render.resolution_percentage = 100
-        scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1
-        scene.render.fps = plan["fps"]
+        scene.render.pixel_aspect_x, scene.render.pixel_aspect_y = plan["pixel_aspect"]
+        scene.render.fps = plan["fps_integer"]
+        scene.render.fps_base = plan["fps_base"]
         scene.frame_start, scene.frame_end = plan["frame_start"], plan["frame_end"]
+        render_settings = plan.get("render_settings", {})
         if plan["engine"] == "eevee":
             scene.eevee.taa_render_samples = plan["samples"]
             if scene.eevee.taa_render_samples != plan["samples"]:
-                raise RuntimeError("Eevee render samples were clamped")
+                _emit_warning(
+                    metadata, "blender_property_clamped", "Blender adjusted EEVEE render samples",
+                    property="eevee.taa_render_samples", requested=int(plan["samples"]),
+                    actual=int(scene.eevee.taa_render_samples),
+                )
+            metadata["applied_settings"]["samples"] = int(scene.eevee.taa_render_samples)
+            if plan["mode"] == "still":
+                scene.eevee.use_raytracing = bool(render_settings["eevee_raytracing"])
+                options = scene.eevee.ray_tracing_options
+                if options is None:
+                    raise RuntimeError("EEVEE ray-tracing options are unavailable in this Blender build")
+                options.use_denoise = bool(render_settings["eevee_denoise"])
+                scene.eevee.use_taa_reprojection = bool(render_settings["eevee_denoise"])
+                if scene.eevee.use_raytracing != bool(render_settings["eevee_raytracing"]):
+                    _emit_warning(
+                        metadata, "blender_property_clamped", "Blender adjusted EEVEE ray tracing",
+                        property="eevee.use_raytracing",
+                        requested=bool(render_settings["eevee_raytracing"]),
+                        actual=bool(scene.eevee.use_raytracing),
+                    )
+                if options.use_denoise != bool(render_settings["eevee_denoise"]):
+                    _emit_warning(
+                        metadata, "blender_property_clamped", "Blender adjusted EEVEE denoising",
+                        property="eevee.ray_tracing_options.use_denoise",
+                        requested=bool(render_settings["eevee_denoise"]),
+                        actual=bool(options.use_denoise),
+                    )
+                if scene.eevee.use_taa_reprojection != bool(render_settings["eevee_denoise"]):
+                    _emit_warning(
+                        metadata, "blender_property_clamped", "Blender adjusted EEVEE temporal denoising",
+                        property="eevee.use_taa_reprojection",
+                        requested=bool(render_settings["eevee_denoise"]),
+                        actual=bool(scene.eevee.use_taa_reprojection),
+                    )
         elif plan["engine"] == "cycles":
             cycles_seed = int(plan["seed"])
             if not 0 <= cycles_seed <= 2147483647:
                 raise RuntimeError("Cycles seed is outside Blender's signed 32-bit accepted range")
             scene.cycles.samples = plan["samples"]
             scene.cycles.seed = cycles_seed
-            if scene.cycles.samples != plan["samples"] or scene.cycles.seed != cycles_seed:
-                raise RuntimeError("Cycles samples or deterministic seed were clamped")
-        if (
-            (scene.render.resolution_x, scene.render.resolution_y)
-            != (plan["width"], plan["height"])
-            or scene.render.resolution_percentage != 100
-            or scene.render.fps != plan["fps"]
-        ):
-            raise RuntimeError("render dimensions or frame rate were clamped")
+            if scene.cycles.samples != plan["samples"]:
+                _emit_warning(
+                    metadata, "blender_property_clamped", "Blender adjusted Cycles samples",
+                    property="cycles.samples", requested=int(plan["samples"]),
+                    actual=int(scene.cycles.samples),
+                )
+            if scene.cycles.seed != cycles_seed:
+                _emit_warning(
+                    metadata, "blender_property_clamped", "Blender adjusted the deterministic Cycles seed",
+                    property="cycles.seed", requested=cycles_seed, actual=int(scene.cycles.seed),
+                )
+            metadata["applied_settings"]["samples"] = int(scene.cycles.samples)
+            metadata["applied_settings"]["seed"] = int(scene.cycles.seed)
+            if plan["mode"] == "still":
+                scene.cycles.use_adaptive_sampling = bool(render_settings["adaptive_sampling"])
+                scene.cycles.adaptive_threshold = float(render_settings["adaptive_threshold"])
+                scene.cycles.max_bounces = int(render_settings["max_bounces"])
+                scene.cycles.use_denoising = bool(render_settings["denoise"])
+                denoiser = _select_cycles_denoiser(scene, str(render_settings["denoiser"]))
+                scene.cycles.denoising_use_gpu = True
+                metadata["applied_settings"].update({
+                    "adaptive_sampling": scene.cycles.use_adaptive_sampling,
+                    "adaptive_threshold": scene.cycles.adaptive_threshold,
+                    "max_bounces": scene.cycles.max_bounces,
+                    "denoise": scene.cycles.use_denoising,
+                    "denoiser": denoiser,
+                    "denoising_use_gpu": scene.cycles.denoising_use_gpu,
+                })
+                cycles_still_properties = (
+                    ("cycles.use_adaptive_sampling", bool(render_settings["adaptive_sampling"]),
+                     bool(scene.cycles.use_adaptive_sampling)),
+                    ("cycles.adaptive_threshold", float(render_settings["adaptive_threshold"]),
+                     float(scene.cycles.adaptive_threshold)),
+                    ("cycles.max_bounces", int(render_settings["max_bounces"]),
+                     int(scene.cycles.max_bounces)),
+                    ("cycles.use_denoising", bool(render_settings["denoise"]),
+                     bool(scene.cycles.use_denoising)),
+                )
+                for property_name, requested_value, actual_value in cycles_still_properties:
+                    if actual_value != requested_value:
+                        _emit_warning(
+                            metadata, "blender_property_clamped",
+                            f"Blender adjusted {property_name}", property=property_name,
+                            requested=requested_value, actual=actual_value,
+                        )
+        if plan["engine"] == "eevee" and plan["mode"] == "still":
+            metadata["applied_settings"].update({
+                "eevee_raytracing": scene.eevee.use_raytracing,
+                "eevee_denoise": scene.eevee.ray_tracing_options.use_denoise,
+                "eevee_samples": scene.eevee.taa_render_samples,
+            })
+        dimension_actual = (int(scene.render.resolution_x), int(scene.render.resolution_y))
+        dimension_requested = (int(plan["width"]), int(plan["height"]))
+        if dimension_actual != dimension_requested:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted render dimensions",
+                property="render.resolution_x_y", requested=list(dimension_requested),
+                actual=list(dimension_actual),
+            )
+        if scene.render.resolution_percentage != 100:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted render resolution percentage",
+                property="render.resolution_percentage", requested=100,
+                actual=int(scene.render.resolution_percentage),
+            )
+        if scene.render.fps != plan["fps_integer"]:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted the integer frame rate",
+                property="render.fps", requested=int(plan["fps_integer"]),
+                actual=int(scene.render.fps),
+            )
+        pixel_aspect_actual = [float(scene.render.pixel_aspect_x), float(scene.render.pixel_aspect_y)]
+        if pixel_aspect_actual != [float(value) for value in plan["pixel_aspect"]]:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted pixel aspect",
+                property="render.pixel_aspect_x_y",
+                requested=[float(value) for value in plan["pixel_aspect"]],
+                actual=pixel_aspect_actual,
+            )
+        if not math.isclose(scene.render.fps_base, plan["fps_base"], rel_tol=1e-9, abs_tol=1e-9):
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted the frame-rate base",
+                property="render.fps_base", requested=float(plan["fps_base"]),
+                actual=float(scene.render.fps_base),
+            )
+        metadata["applied_settings"].update({
+            "width": int(scene.render.resolution_x),
+            "height": int(scene.render.resolution_y),
+            "pixel_aspect": pixel_aspect_actual,
+            "fps_integer": int(scene.render.fps),
+            "fps_base": float(scene.render.fps_base),
+            "fps": float(scene.render.fps) / float(scene.render.fps_base),
+        })
         metadata["applied_settings"].update(
             {
                 "seed": int(plan["seed"]),
                 "color_mode": "RGB",
-                "file_format": "PNG" if plan["mode"] == "preview" else "OPEN_EXR",
+                "file_format": "PNG" if plan["mode"] in {"preview", "still"} else "OPEN_EXR",
                 "color_depth": "8" if plan["mode"] == "preview" else "16",
                 "exr_codec": "ZIP" if plan["mode"] == "master" else None,
                 "depth_of_field": camera_settings["depth_of_field"],
@@ -1749,8 +3369,8 @@ def _run(plan_path: str) -> None:
             }
         )
         scene.render.image_settings.color_mode = "RGB"
-        scene.render.image_settings.file_format = "PNG" if plan["mode"] == "preview" else "OPEN_EXR"
-        if plan["mode"] == "preview":
+        scene.render.image_settings.file_format = "PNG" if plan["mode"] in {"preview", "still"} else "OPEN_EXR"
+        if plan["engine"] == "workbench":
             scene.render.image_settings.color_depth = "8"
             shading = scene.display.shading
             shading.light = "STUDIO"
@@ -1788,13 +3408,29 @@ def _run(plan_path: str) -> None:
                     ],
                 }
             )
+        elif plan["mode"] == "preview":
+            scene.render.image_settings.color_depth = "8"
+        elif plan["mode"] == "still":
+            scene.render.image_settings.color_depth = "16"
+            _apply_still_color_management(scene, render_settings, metadata)
         else:
             scene.render.image_settings.color_depth = "16"
             scene.render.image_settings.exr_codec = "ZIP"
+        render_frame_start = plan.get("render_frame_start")
+        frame_count = plan.get("frame_count")
+        frame_end = plan.get("frame_end")
+        expected_extension = "png" if plan["mode"] in {"preview", "still"} else "exr"
+        if (
+            type(render_frame_start) is not int or render_frame_start < 1
+            or type(frame_count) is not int or frame_count < 1
+            or type(frame_end) is not int or frame_end < 1
+            or frame_count > frame_end - render_frame_start + 1
+            or output.get("frame_extension") != expected_extension
+        ):
+            raise RuntimeError("render plan has invalid frame start, count, or output extension")
         scene.render.use_file_extension = True
-        scene.render.filepath = _force_output_path(
-            output["frames"][0], attempt_dir,
-        )
+        first_frame_path = _render_frame_output_path(output, attempt_dir, 1)
+        scene.render.filepath = first_frame_path
         scene.render.use_overwrite = False
         scene.render.use_placeholder = False
         scene.render.use_stamp = False
@@ -1804,17 +3440,15 @@ def _run(plan_path: str) -> None:
         # Use explicit paths rather than Blender's implicit frame naming.
         bpy.context.preferences.filepaths.save_version = 0
         scene.camera.data.lens = camera_settings["field_of_view_mm"]
-        scene.frame_set(plan["frame_start"])
+        scene.frame_set(render_frame_start)
         metadata["geometry_fingerprint"] = _fingerprint(scene)
-        scene.render.filepath = _force_output_path(output["frames"][0], attempt_dir)
+        scene.render.filepath = first_frame_path
         bpy.ops.wm.save_as_mainfile(filepath=output["blend"], compress=False)
-        for index, frame in enumerate(range(plan["frame_start"], plan["frame_end"] + 1), 1):
-            if index > len(output["frames"]):
-                raise RuntimeError("plan did not enumerate enough frame paths")
-            scene.frame_set(frame)
-            scene.render.filepath = _force_output_path(output["frames"][index - 1], attempt_dir)
+        for offset in range(frame_count):
+            scene.frame_set(render_frame_start + offset)
+            scene.render.filepath = _render_frame_output_path(output, attempt_dir, offset + 1)
             bpy.ops.render.render(write_still=True)
-            print("SHOTWRIGHT_PROGRESS %.8f" % (index / len(output["frames"])), flush=True)
+            print("SHOTWRIGHT_PROGRESS %.8f" % ((offset + 1) / frame_count), flush=True)
         metadata["status"] = "completed"
     except BaseException as exc:
         metadata["status"] = "failed"
@@ -1895,6 +3529,8 @@ def _run_turntable(plan, bpy, Euler, Matrix, Vector) -> None:
         "elapsed_seconds": None,
         "mesh_run_id": plan.get("mesh_run_id"),
         "turntable_run_id": plan.get("turntable_run_id"),
+        "warnings": [],
+        "warning_details": [],
     }
     started = time.monotonic()
     _write_json(metadata_path, metadata)
@@ -2036,15 +3672,31 @@ def _run_turntable(plan, bpy, Euler, Matrix, Vector) -> None:
         scene.render.use_file_extension = False
         scene.render.use_overwrite = False
         scene.render.use_stamp = False
-        if (
-            (scene.render.resolution_x, scene.render.resolution_y) != (512, 512)
-            or scene.render.resolution_percentage != 100
-            or scene.render.image_settings.file_format != "PNG"
-        ):
-            raise RuntimeError("turntable render settings were clamped")
+        if (scene.render.resolution_x, scene.render.resolution_y) != (512, 512):
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted turntable dimensions",
+                property="render.resolution_x_y", requested=[512, 512],
+                actual=[int(scene.render.resolution_x), int(scene.render.resolution_y)],
+            )
+        if scene.render.resolution_percentage != 100:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted turntable resolution percentage",
+                property="render.resolution_percentage", requested=100,
+                actual=int(scene.render.resolution_percentage),
+            )
+        if scene.render.image_settings.file_format != "PNG":
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted turntable output format",
+                property="render.image_settings.file_format", requested="PNG",
+                actual=scene.render.image_settings.file_format,
+            )
         scene.eevee.taa_render_samples = 32
         if scene.eevee.taa_render_samples != 32:
-            raise RuntimeError("turntable EEVEE render samples were clamped")
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted turntable EEVEE samples",
+                property="eevee.taa_render_samples", requested=32,
+                actual=int(scene.eevee.taa_render_samples),
+            )
 
         for yaw, view_path in zip(yaw_order, views, strict=True):
             if os.path.exists(view_path):
@@ -2097,6 +3749,10 @@ def _action_fcurves(obj: object) -> list[object]:
     action = getattr(getattr(obj, "animation_data", None), "action", None)
     if action is None:
         return []
+    return _action_fcurves_for_action(action)
+
+
+def _action_fcurves_for_action(action: object) -> list[object]:
     curves = list(getattr(action, "fcurves", ()))
     for layer in getattr(action, "layers", ()):
         for strip in getattr(layer, "strips", ()):
@@ -2108,6 +3764,276 @@ def _action_fcurves(obj: object) -> list[object]:
                 if bag:
                     curves.extend(getattr(bag, "fcurves", ()))
     return curves
+
+
+def _retime_scene_animation(bpy, scene, *, target_fps: float, metadata: dict) -> dict:
+    """Scale saved action/NLA frame coordinates so motion remains at the same seconds."""
+    source_fps = float(scene.render.fps) / float(scene.render.fps_base)
+    if not math.isfinite(source_fps) or source_fps <= 0 or not math.isfinite(target_fps) or target_fps <= 0:
+        raise RuntimeError("saved scene or requested render frame rate is invalid")
+    ratio = target_fps / source_fps
+    result = {
+        "performed": not math.isclose(ratio, 1.0, rel_tol=1e-12, abs_tol=1e-12),
+        "source_fps": source_fps,
+        "target_fps": target_fps,
+        "frame_scale": ratio,
+        "retimed_actions": 0,
+        "retimed_fcurves": 0,
+        "retimed_keyframe_points": 0,
+        "sampled_fcurves_detected": 0,
+        "sampled_curve_points_detected": 0,
+        "retimed_nla_strips": 0,
+        "retimed_timeline_markers": 0,
+        "fcurves_with_time_modifiers": 0,
+        "driver_fcurves_detected": 0,
+        "driver_fcurves_with_modifiers": 0,
+        "unsupported_strip_properties": [],
+        "animation_owner_counts": {},
+        "node_trees_scanned": 0,
+        "node_groups_scanned": 0,
+        "node_groups_with_simulation_nodes": 0,
+        "unhandled_animation_holders": [],
+    }
+    if not result["performed"]:
+        return result
+
+    def frame_time(value: float) -> float:
+        return 1.0 + (float(value) - 1.0) * ratio
+
+    def pointer(value: object) -> int:
+        return int(value.as_pointer()) if hasattr(value, "as_pointer") else id(value)
+
+    owners = {}
+    node_trees = {}
+    node_group_ids = set()
+
+    def add_owner(owner, category):
+        if owner is None:
+            return
+        owners.setdefault(pointer(owner), (owner, category))
+
+    def add_node_tree(tree):
+        if tree is None:
+            return
+        tree_id = pointer(tree)
+        if tree_id in node_trees:
+            return
+        node_trees[tree_id] = tree
+        add_owner(tree, "node_tree")
+        for node in getattr(tree, "nodes", ()):
+            child_tree = getattr(node, "node_tree", None)
+            if child_tree is not None:
+                add_node_tree(child_tree)
+
+    add_owner(scene, "scene")
+    for obj in scene.objects:
+        add_owner(obj, "object")
+        data = getattr(obj, "data", None)
+        if data is not None:
+            add_owner(data, "object_data")
+            add_node_tree(getattr(data, "node_tree", None))
+            shape_keys = getattr(data, "shape_keys", None)
+            if shape_keys is not None:
+                add_owner(shape_keys, "shape_keys")
+        for slot in getattr(obj, "material_slots", ()):
+            material = getattr(slot, "material", None)
+            if material is not None:
+                add_owner(material, "material")
+                add_node_tree(getattr(material, "node_tree", None))
+        for modifier in getattr(obj, "modifiers", ()):
+            add_node_tree(getattr(modifier, "node_group", None))
+    world = getattr(scene, "world", None)
+    if world is not None:
+        add_owner(world, "world")
+        add_node_tree(getattr(world, "node_tree", None))
+    for attribute in ("compositing_node_group", "node_tree"):
+        add_node_tree(getattr(scene, attribute, None))
+    for tree in getattr(bpy.data, "node_groups", ()):
+        node_group_ids.add(pointer(tree))
+        add_node_tree(tree)
+
+    # Retiming is limited to the active scene and the materials/world/node groups
+    # reachable from it. Count animation-bearing datablocks elsewhere in bpy.data
+    # so unsupported holders are reported instead of silently appearing retimed.
+    unhandled = {}
+    data_rna = getattr(getattr(bpy, "data", None), "bl_rna", None)
+    for prop in getattr(data_rna, "properties", ()):
+        if getattr(prop, "type", None) != "COLLECTION":
+            continue
+        collection_name = getattr(prop, "identifier", "")
+        try:
+            collection = getattr(bpy.data, collection_name)
+            for datablock in collection:
+                animation = getattr(datablock, "animation_data", None)
+                if animation is None:
+                    continue
+                datablock_id = pointer(datablock)
+                if datablock_id not in owners:
+                    drivers = list(getattr(animation, "drivers", ()))
+                    tracks = list(getattr(animation, "nla_tracks", ()))
+                    action = getattr(animation, "action", None)
+                    if action is None and not drivers and not tracks:
+                        continue
+                    unhandled.setdefault(datablock_id, {
+                        "type": getattr(getattr(datablock, "bl_rna", None), "identifier", type(datablock).__name__),
+                        "name": str(getattr(datablock, "name", collection_name)),
+                        "has_action": action is not None,
+                        "driver_fcurves": len(drivers),
+                        "nla_tracks": len(tracks),
+                    })
+        except (AttributeError, TypeError, RuntimeError):
+            continue
+
+    actions = {}
+    strips = {}
+    driver_curve_ids = set()
+    driver_curve_modifier_ids = set()
+    for owner, category in owners.values():
+        animation = getattr(owner, "animation_data", None)
+        if animation is None:
+            continue
+        counts = result["animation_owner_counts"]
+        counts[category] = counts.get(category, 0) + 1
+        for curve in getattr(animation, "drivers", ()):
+            driver_curve_ids.add(pointer(curve))
+            if getattr(curve, "modifiers", ()):
+                driver_curve_modifier_ids.add(pointer(curve))
+        action = getattr(animation, "action", None)
+        if action is not None:
+            actions[pointer(action)] = action
+
+        def visit_strips(collection):
+            for strip in collection:
+                strips[pointer(strip)] = strip
+                strip_action = getattr(strip, "action", None)
+                if strip_action is not None:
+                    actions[pointer(strip_action)] = strip_action
+                visit_strips(getattr(strip, "strips", ()))
+
+        for track in getattr(animation, "nla_tracks", ()):
+            visit_strips(getattr(track, "strips", ()))
+
+    seen_curves = set()
+    for action in actions.values():
+        result["retimed_actions"] += 1
+        for curve in _action_fcurves_for_action(action):
+            curve_id = pointer(curve)
+            if curve_id in seen_curves:
+                continue
+            seen_curves.add(curve_id)
+            sampled_points = getattr(curve, "sampled_points", ())
+            try:
+                sampled_count = len(sampled_points)
+            except (TypeError, RuntimeError):
+                sampled_count = 0
+            if sampled_count:
+                result["sampled_fcurves_detected"] += 1
+                result["sampled_curve_points_detected"] += sampled_count
+            points = list(getattr(curve, "keyframe_points", ()))
+            for point in points:
+                coordinate = point.co.copy()
+                left, right = point.handle_left.copy(), point.handle_right.copy()
+                point.co = (frame_time(coordinate.x), coordinate.y)
+                point.handle_left = (frame_time(left.x), left.y)
+                point.handle_right = (frame_time(right.x), right.y)
+            if points:
+                result["retimed_fcurves"] += 1
+                result["retimed_keyframe_points"] += len(points)
+            if getattr(curve, "modifiers", ()):
+                result["fcurves_with_time_modifiers"] += 1
+            curve.update()
+
+    for strip in strips.values():
+        changed = False
+        frame_values = {
+            name: getattr(strip, name, None)
+            for name in ("frame_start", "frame_end", "action_frame_start", "action_frame_end")
+        }
+        blend_values = {name: getattr(strip, name, None) for name in ("blend_in", "blend_out")}
+        for name, value in frame_values.items():
+            if value is None:
+                continue
+            try:
+                setattr(strip, name, frame_time(float(value)))
+                changed = True
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                result["unsupported_strip_properties"].append(name)
+        for name, value in blend_values.items():
+            if value is None:
+                continue
+            try:
+                setattr(strip, name, float(value) * ratio)
+                changed = True
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                result["unsupported_strip_properties"].append(name)
+        if changed:
+            result["retimed_nla_strips"] += 1
+
+    for marker in getattr(scene, "timeline_markers", ()):
+        marker.frame = round(frame_time(marker.frame))
+        result["retimed_timeline_markers"] += 1
+    result["driver_fcurves_detected"] = len(driver_curve_ids)
+    result["driver_fcurves_with_modifiers"] = len(driver_curve_modifier_ids)
+    result["node_trees_scanned"] = len(node_trees)
+    result["node_groups_scanned"] = len(node_group_ids)
+    result["node_groups_with_simulation_nodes"] = sum(
+        any(
+            getattr(node, "type", None) == "SIMULATION_INPUT"
+            or getattr(node, "bl_idname", None) == "GeometryNodeSimulationInput"
+            for node in getattr(tree, "nodes", ())
+        )
+        for tree in node_trees.values()
+    )
+    result["unhandled_animation_holders"] = sorted(
+        unhandled.values(), key=lambda item: (item["type"], item["name"]),
+    )
+
+    if result["sampled_fcurves_detected"]:
+        _emit_warning(
+            metadata, "animation_retime_sampled_curve_limit",
+            "Sampled F-curves were detected but not retimed; their event timing may change",
+            source_fps=source_fps, target_fps=target_fps,
+            sampled_fcurves_detected=result["sampled_fcurves_detected"],
+            sampled_curve_points_detected=result["sampled_curve_points_detected"],
+        )
+    if result["fcurves_with_time_modifiers"]:
+        _emit_warning(
+            metadata, "animation_retime_modifier_limit",
+            "Saved animation curves with time modifiers may not preserve exact event times",
+            source_fps=source_fps, target_fps=target_fps,
+            fcurves_with_time_modifiers=result["fcurves_with_time_modifiers"],
+        )
+    if result["unsupported_strip_properties"]:
+        _emit_warning(
+            metadata, "animation_retime_nla_limit",
+            "Some NLA strip time bounds could not be retimed",
+            source_fps=source_fps, target_fps=target_fps,
+            unsupported_properties=result["unsupported_strip_properties"],
+        )
+    if result["driver_fcurves_detected"]:
+        _emit_warning(
+            metadata, "animation_retime_driver_limit",
+            "Animation drivers and their expressions were not retimed and may depend on the new frame rate",
+            source_fps=source_fps, target_fps=target_fps,
+            driver_fcurves_detected=result["driver_fcurves_detected"],
+            driver_fcurves_with_modifiers=result["driver_fcurves_with_modifiers"],
+        )
+    if result["unhandled_animation_holders"]:
+        _emit_warning(
+            metadata, "animation_retime_unhandled_data",
+            "Animation holders outside the active scene were not retimed",
+            source_fps=source_fps, target_fps=target_fps,
+            unhandled_holder_count=len(result["unhandled_animation_holders"]),
+            unhandled_holders=result["unhandled_animation_holders"],
+        )
+    if result["node_groups_with_simulation_nodes"]:
+        _emit_warning(
+            metadata, "animation_retime_simulation_limit",
+            "Simulation node caches are not retimed when the render frame rate changes",
+            source_fps=source_fps, target_fps=target_fps,
+            node_groups_with_simulation_nodes=result["node_groups_with_simulation_nodes"],
+        )
+    return result
 
 
 def _configure_material_surface(material: object, spec: dict[str, object]) -> None:
@@ -2209,7 +4135,8 @@ def _add_surface_roughness(material: object) -> None:
 
 
 def _configure_compositor(
-    bpy: object, scene: object, distortion: float, exposure: float, *, monochrome: bool = False
+    bpy: object, scene: object, distortion: float, exposure: float, *,
+    monochrome: bool = False, metadata: dict | None = None,
 ) -> None:
     # Blender 5 uses a compositor node group whose output connects to a Group Output.
     tree = bpy.data.node_groups.new("Shotwright Lens Compositor", "CompositorNodeTree")
@@ -2227,7 +4154,12 @@ def _configure_compositor(
         if not math.isclose(
             float(distortion_socket.default_value), float(distortion), rel_tol=1e-6, abs_tol=1e-6
         ):
-            raise RuntimeError("Blender compositor clamped the requested barrel distortion")
+            _emit_warning(
+                metadata, "blender_property_clamped",
+                "Blender adjusted compositor barrel distortion",
+                property="compositor.barrel_distortion",
+                requested=float(distortion), actual=float(distortion_socket.default_value),
+            )
         tree.links.new(current, lens.inputs["Image"])
         current = lens.outputs["Image"]
     if exposure:
@@ -2239,7 +4171,11 @@ def _configure_compositor(
             rel_tol=1e-6,
             abs_tol=1e-6,
         ):
-            raise RuntimeError("compositor exposure was clamped")
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted compositor exposure",
+                property="compositor.exposure_ev", requested=float(exposure),
+                actual=float(exposure_node.inputs["Exposure"].default_value),
+            )
         tree.links.new(current, exposure_node.inputs["Image"])
         current = exposure_node.outputs["Image"]
     if monochrome:
@@ -2256,21 +4192,94 @@ def _configure_compositor(
         raise RuntimeError("Blender did not retain the compositor node group")
 
 
-def _select_cycles_device(bpy: object, scene: object, requested: str) -> None:
+def _select_cycles_device(bpy: object, scene: object, requested: str) -> str:
     scene.cycles.device = "GPU"
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "OPTIX"
-    prefs.get_devices()
-    matches = []
-    for device in prefs.devices:
-        selected = device.type == "OPTIX" and device.name == requested
-        device.use = selected
-        if selected:
-            matches.append(device)
-    if len(matches) != 1:
-        raise RuntimeError(
-            f"requested OptiX device {requested!r} unavailable; no CPU/iGPU fallback allowed"
-        )
+    rejections = []
+    for backend in ("OPTIX", "CUDA"):
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+            matches = [
+                device for device in prefs.devices
+                if device.type == backend and device.name == requested
+            ]
+            for device in prefs.devices:
+                device.use = device in matches
+            if len(matches) == 1:
+                if scene.cycles.device != "GPU":
+                    raise RuntimeError("Cycles did not retain GPU rendering")
+                return f"{backend}: {matches[0].name}"
+            rejections.append(f"{backend}: found {len(matches)} exact device matches")
+        except (TypeError, ValueError, RuntimeError) as exc:
+            rejections.append(f"{backend}: {type(exc).__name__}: {exc}")
+    raise RuntimeError(
+        f"requested GPU device {requested!r} unavailable through OptiX or CUDA: {rejections}; "
+        "no CPU/iGPU fallback allowed"
+    )
+
+
+def _select_cycles_denoiser(scene: object, requested: str) -> str:
+    choices = ("OPENIMAGEDENOISE", "OPTIX")
+    if requested == "OPTIX":
+        choices = ("OPTIX", "OPENIMAGEDENOISE")
+    elif requested not in {"OPENIMAGEDENOISE", "AUTO"}:
+        raise ValueError(f"unsupported Cycles denoiser preference {requested!r}")
+    rejected = []
+    for candidate in choices:
+        try:
+            scene.cycles.denoiser = candidate
+            if scene.cycles.denoiser == candidate:
+                return candidate
+            rejected.append(f"{candidate}: read back {scene.cycles.denoiser!r}")
+        except (TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"{candidate}: {type(exc).__name__}: {exc}")
+    raise RuntimeError(f"no requested Cycles denoiser is available: {rejected}")
+
+
+def _apply_still_color_management(scene: object, settings: dict, metadata: dict) -> None:
+    view = scene.view_settings
+    requested = settings.get("view_transform")
+    if requested is None and (not isinstance(view.view_transform, str) or not view.view_transform):
+        requested = "AgX"
+        view.view_transform = requested
+    if requested is not None:
+        view.view_transform = requested
+        if view.view_transform != requested:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted the view transform",
+                property="view_transform", requested=requested, actual=view.view_transform,
+            )
+    requested = settings.get("look")
+    if requested is not None:
+        view.look = requested
+        if view.look != requested:
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted the color look",
+                property="look", requested=requested, actual=view.look,
+            )
+    requested = settings.get("exposure")
+    if requested is not None:
+        view.exposure = float(requested)
+        if view.exposure != float(requested):
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted view exposure",
+                property="exposure", requested=float(requested), actual=float(view.exposure),
+            )
+    requested = settings.get("gamma")
+    if requested is not None:
+        view.gamma = float(requested)
+        if view.gamma != float(requested):
+            _emit_warning(
+                metadata, "blender_property_clamped", "Blender adjusted view gamma",
+                property="gamma", requested=float(requested), actual=float(view.gamma),
+            )
+    metadata["applied_settings"].update({
+        "view_transform": view.view_transform,
+        "look": view.look,
+        "exposure": view.exposure,
+        "gamma": view.gamma,
+    })
 
 
 def _fingerprint(scene: object) -> str:
@@ -2437,7 +4446,19 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
         raise RuntimeError(
             f"Asset {spec.get('asset_id')!r} cannot be fitted to declared dimensions: {exc}"
         ) from exc
-    center = (minimum + maximum) * 0.5
+    anchor = spec.get("anchor", "bbox_center")
+    if anchor == "bbox_center":
+        anchor_point = (minimum + maximum) * 0.5
+    elif anchor == "base_center":
+        anchor_point = Vector((
+            (minimum.x + maximum.x) * 0.5,
+            (minimum.y + maximum.y) * 0.5,
+            minimum.z,
+        ))
+    elif anchor == "origin":
+        anchor_point = Vector((0.0, 0.0, 0.0))
+    else:
+        raise RuntimeError(f"Asset {spec.get('asset_id')!r} has unsupported anchor {anchor!r}")
 
     if root is None:
         root = bpy.data.objects.new(spec["name"], None)
@@ -2447,7 +4468,7 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
     else:
         assert oriented_worlds is not None
         root.matrix_world = Matrix.Identity(4)
-    center_transform = Matrix.Translation(-center)
+    center_transform = Matrix.Translation(-anchor_point)
     for obj in imported:
         obj.parent = root
         source_world = oriented_worlds[obj] if oriented_worlds is not None else original_worlds[obj]
@@ -2455,6 +4476,7 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
     root["cctv_source_min"] = list(minimum)
     root["cctv_source_max"] = list(maximum)
     root["cctv_source_dimensions"] = [maximum[i]-minimum[i] for i in range(3)]
+    root["cctv_anchor"] = anchor
     prop_binding = {}
     if front_yaw is not None:
         root["cctv_prop_front_yaw_deg"] = front_yaw

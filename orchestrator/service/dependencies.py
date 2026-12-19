@@ -41,7 +41,12 @@ from orchestrator.domain.state import TransitionContext, check_revision, check_t
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
-from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    ProjectStore,
+    RecordNotFound,
+    VersionConflict,
+    migrate_camera_profile_payload,
+)
 
 DEFAULT_OVERLAY_FONT_PATH = (
     Path(__file__).resolve().parents[1] / "assets" / "fonts" / "DejaVuSansMono.ttf"
@@ -85,6 +90,7 @@ _CAMERA_PROFILE_SERVER_MANAGED_KEYS = frozenset({
     "version",
     "supersedes",
     "schema_version",
+    "render_semantics_version",
 })
 SCRIPT_SERVER_MANAGED_KEYS = frozenset({
     "script_id",
@@ -386,27 +392,68 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 f"cascade {plan['cascade_id']} has unknown entity type {entity_type!r}",
             )
         try:
-            before = store.validate_entity_payload(cls.model_validate(plan["before"]))
-            after = store.validate_entity_payload(cls.model_validate(plan["after"]))
+            raw_before_payload = plan["before"]
+            raw_after_payload = plan["after"]
+            before_payload = raw_before_payload
+            after_payload = raw_after_payload
+            if entity_type == "CameraProfile":
+                before_payload = migrate_camera_profile_payload(before_payload)
+                after_payload = migrate_camera_profile_payload(after_payload)
+            before = store.validate_entity_payload(cls.model_validate(before_payload))
+            after = store.validate_entity_payload(cls.model_validate(after_payload))
+            if entity_type == "CameraProfile":
+                # Normalize only the in-memory plan. The durable journal stays byte-for-byte
+                # untouched, while history comparisons use the same schema as loaded records.
+                plan["before"] = before.model_dump(mode="json")
+                plan["after"] = after.model_dump(mode="json")
             check_revision(before, after)
             record_id = _record_id(before)
             episode_id = getattr(before, "episode_id", None)
             stored_before, stored_token = store.load_with_version(
                 cls, record_id, episode_id=episode_id, version=before.version,
             )
-            if (not _same(stored_before, plan["before"])
+            if (not _same(stored_before, before.model_dump(mode="json"))
                     or stored_token != plan["expected_version"]):
                 raise ValueError("planned before payload or mutation token does not match retained history")
             # Exercise domain impact validation as well as successor validation;
             # this keeps journal payloads subject to the same accepted entity set.
             revision_impact(before, after, ())
             diff = diff_camera_profile(before, after) if isinstance(before, CameraProfile) else None
+            legacy_post_fields = {"storage_resolution", "display_aspect_ratio", "fps"}
+            raw_profile_changes: set[str] = set()
+            raw_v4_profile_revision = False
+            if entity_type == "CameraProfile":
+                raw_v4_profile_revision = (
+                    isinstance(raw_before_payload, dict)
+                    and isinstance(raw_after_payload, dict)
+                    and raw_before_payload.get("schema_version") == 4
+                    and raw_after_payload.get("schema_version") == 4
+                )
+                if raw_v4_profile_revision:
+                    excluded = {"schema_version", "version", "supersedes", "profile_name"}
+                    raw_profile_changes = {
+                        name
+                        for name in raw_before_payload.keys() | raw_after_payload.keys()
+                        if name not in excluded
+                        and raw_before_payload.get(name) != raw_after_payload.get(name)
+                    }
+                    if diff is not None:
+                        legacy_post_fields.update(diff.post_only)
+            legacy_post_scope_valid = (
+                raw_v4_profile_revision
+                and bool(raw_profile_changes)
+                and raw_profile_changes <= legacy_post_fields
+            )
             for row in plan.get("affected", ()):
                 scope = row.get("scope", "rebuild")
                 if scope not in {"post", "rebuild"}:
                     raise ValueError(f"unknown cascade scope {scope!r}")
                 if scope == "post" and not (
-                    diff is not None and diff.post_only and not diff.requires_rebuild
+                    diff is not None
+                    and (
+                        (diff.post_only and not diff.requires_rebuild)
+                        or legacy_post_scope_valid
+                    )
                 ):
                     raise ValueError("post scope requires a post-only CameraProfile revision")
                 if scope == "location_structure":
@@ -1085,9 +1132,8 @@ def _plan(store: ProjectStore, before: VersionedEntity, after: VersionedEntity,
         elif diff.post_only:
             from orchestrator.service.compose import resolve_camera_profile_for_shot
 
-            # revision_impact intentionally returns a broad candidate set. Resolve each
-            # Shot's selected profile through the same code used by DEGRADE before the
-            # post-only comparison; camera_id is descriptive and may disagree with it.
+            # Resolve each Shot's selected profile through the same code used by DEGRADE
+            # before the post-only comparison; camera_id is descriptive and may disagree.
             selected_candidates = []
             for shot in candidates:
                 try:
@@ -1220,11 +1266,11 @@ def _stale_affected(store: ProjectStore, plan: dict[str, Any], changed: list[str
             continue
         if current.status is ShotStatus.STALE:
             continue
-        if current.status in {ShotStatus.APPROVED, ShotStatus.POST_STALE}:
+        if current.status in {ShotStatus.REVIEW, ShotStatus.APPROVED, ShotStatus.POST_STALE}:
             check_transition(current.status, ShotStatus.STALE, TransitionContext())
             store.update(current.model_copy(update={"status": ShotStatus.STALE}), expected_version=token)
             changed.append(current.shot_id)
-        # Review and draft records retain their lifecycle state; the journal fences them.
+        # Unrendered states retain their lifecycle state; the journal fences them.
 
 
 def stale_scenes_for_location_structure(
@@ -1434,8 +1480,13 @@ def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
 def resume_invalidations(store: ProjectStore) -> tuple[str, ...]:
     """Roll all pending cascade plans forward under the shared service command lock."""
     with store.command():
-        validated_cascades(store)
-        plans = store.cascades(pending_only=True)
+        validated_by_id = {
+            plan["cascade_id"]: plan for plan in validated_cascades(store)
+        }
+        pending_ids = tuple(
+            plan["cascade_id"] for plan in store.cascades(pending_only=True)
+        )
+        plans = tuple(validated_by_id[cascade_id] for cascade_id in pending_ids)
         for plan in plans:
             for episode_id in plan["episode_ids"]:
                 try:
@@ -1658,6 +1709,18 @@ def _revise_camera_profile_locked(
 ) -> CameraProfileRevisionResult:
     _pending_error(store)
     store.validate_revision(revised, expected_version=expected_version)
+    head = store.load(CameraProfile, revised.camera_id)
+    # Keep the semantics marker server-managed. Legacy profiles retain their fixed
+    # master defaults for label-only and post-only edits; the first real rebuild edit
+    # upgrades them and the normal dependency cascade stales the shots using that profile.
+    revised = revised.model_copy(update={
+        "render_semantics_version": head.render_semantics_version,
+    })
+    if (
+        head.render_semantics_version == 1
+        and diff_camera_profile(head, revised).requires_rebuild
+    ):
+        revised = revised.model_copy(update={"render_semantics_version": 2})
     # validate_revision checks a model_copy payload, but returns only the head and
     # token. Revalidate into a typed instance before reading nested overlay fields.
     revised = store.validate_entity_payload(revised)
@@ -2195,17 +2258,29 @@ def create_camera_profile_from_base(
     camera_id: str,
     *,
     profile_name: str,
-    based_on: str,
+    based_on: str | None = None,
     overrides: Mapping[str, Any] | None = None,
     ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileCreationResult:
-    """Create a version-1 CameraProfile by cloning based_on and merging overrides."""
+    """Create a version-1 CameraProfile from based_on (or the model defaults) plus overrides."""
     if not isinstance(profile_name, str) or not profile_name.strip():
         raise CameraProfileRequestError("profile_name must be a non-empty string")
     patch: Mapping[str, Any] = {} if overrides is None else overrides
     with store.command():
         store.load(Project)
-        base = store.load(CameraProfile, based_on)
+        if based_on is None:
+            if not isinstance(patch, Mapping):
+                raise CameraProfileRequestError("patch must be a JSON object")
+            if patch.get("camera_mode") is None:
+                raise CameraProfileRequestError(
+                    "overrides.camera_mode is required when based_on is omitted: choose 'cctv' "
+                    "or 'non_cctv'"
+                )
+            base = CameraProfile(
+                camera_id=camera_id, profile_name=profile_name, camera_mode=patch["camera_mode"],
+            )
+        else:
+            base = store.load(CameraProfile, based_on)
         profile = merge_camera_profile_patch(
             base,
             patch,
@@ -2216,6 +2291,7 @@ def create_camera_profile_from_base(
                 "profile_name": profile_name,
                 "version": 1,
                 "supersedes": None,
+                "render_semantics_version": 2,
             },
         )
         return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)

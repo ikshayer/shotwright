@@ -163,6 +163,10 @@ class ProviderAsset(_Frozen):
     attribution: str
     attribution_surface_required: bool
     thumbnail_url: str | None = None
+    download_note: str | None = Field(
+        None,
+        description="Optional acquisition requirement or setup note for this search result.",
+    )
 
 
 class AssetSearchResult(_Frozen):

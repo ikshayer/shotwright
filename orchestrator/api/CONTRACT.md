@@ -46,14 +46,15 @@ requires the enumeration to be complete, and the UI is built against it.
 (`apply_typed_feedback` was removed; revise the script, shot or location directly instead.)
 
 `create_camera_profile` accepts `{profile_name, based_on, overrides}` at
-`POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` is required
-with `min_length=1`, `overrides` defaults to `{}`, `camera_id` comes from the path;
+`POST /projects/{project_id}/camera-profiles/{camera_id}` (`based_on` is optional with `min_length=1`;
+when omitted the profile starts from the CameraProfile defaults and `overrides.camera_mode`
+is required; `overrides` defaults to `{}`, `camera_id` comes from the path;
 non-empty objects merge recursively into model-typed fields (and matching-discriminator
 union fields); `{}`, mappings, lists, scalars, `null`, and union objects switching
 discriminator replace whole — `{}` takes model defaults, off for the four top-level
 effect fields and on with defaults for an `analog_artifacts` group, while `null`
 switches an `analog_artifacts` group off — and server-managed keys
-`camera_id`, `version`, `supersedes`, `schema_version`, `profile_name` are refused in
+`camera_id`, `version`, `supersedes`, `schema_version`, `render_semantics_version`, `profile_name` are refused in
 `overrides`). Other creation requests wrap the persisted entity:
 `create_post_profile` accepts `{"post_profile": ...}` at
 `POST /projects/{project_id}/post-profiles/{profile_name}`; `create_episode` accepts `{"episode": ...}`;

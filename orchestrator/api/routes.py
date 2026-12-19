@@ -31,6 +31,12 @@ from orchestrator.adapters.freesound.models import (
 )
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
+    BLENDER_RENDER_MAX_FPS,
+    BLENDER_RENDER_DIMENSION_MAX,
+    BLENDER_RENDER_DIMENSION_MIN,
+    BLENDER_RENDER_PIXEL_LIMIT,
+    BLENDER_PREVIEW_PIXEL_LIMIT,
+    BLENDER_STILL_PIXEL_LIMIT,
     CameraProfile,
     Episode,
     Location,
@@ -42,6 +48,7 @@ from orchestrator.domain.entities import (
     ShotOutputKind,
     StyleBible,
     VoiceConsent,
+    normalize_display_aspect_ratio,
 )
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.platform.setup import STAGE_REGISTRY
@@ -93,6 +100,7 @@ _CAMERA_PROFILE_SERVER_MANAGED_FIELDS = frozenset({
     "version",
     "supersedes",
     "schema_version",
+    "render_semantics_version",
 })
 
 
@@ -187,18 +195,16 @@ _CAMERA_PATCH_MERGE_RULE = (
 )
 
 _CREATE_CAMERA_PROFILE_SUMMARY = (
-    "Create a CameraProfile (version 1) for camera_id from required `based_on` "
-    "(404 if missing, 409 if camera_id exists). Bases: `consumer-2002` (handheld "
-    "640x480/30 fps), `dvr-2005` (colour CCTV 640x480/12 fps), `low-light-bw` "
-    "(night B&W 352x288/10 fps, 'CAM 03'). In `overrides`: "
+    "Create CameraProfile version 1. Omit `based_on` for 1920x1080, 16:9, 24 fps "
+    "(set `overrides.camera_mode`). With `based_on`, omitted fields inherit its head. "
+    "Analog bases: consumer-2002 (640x480/30 fps), dvr-2005 (640x480/12), low-light-bw "
+    "(352x288/10). Missing base: 404. Existing camera_id: 409. "
     + _CAMERA_PATCH_MERGE_RULE
     + " Server-managed keys and `profile_name` are refused in `overrides`. "
     + _camera_profile_field_summary(include_profile_name=False)
-    + " Set `camera_position` and optional `camera_target`. "
-    + "Checks overlay fit and returns the profile with `overlay_fit`; "
-    "`overlay_model.clock_format` works for `in_recording` and `on_playback`. Read "
+    + " Returns the profile and `overlay_fit`. `clock_format` supports `in_recording` and `on_playback`. See "
     + _CAMERA_PROFILE_FIELDS_RESOURCE_URI
-    + " for types, ranges and defaults."
+    + "."
 )
 
 _REVISE_CAMERA_PROFILE_SUMMARY = (
@@ -224,9 +230,14 @@ class CameraProfileCreation(BaseModel):
         min_length=1,
         description="Human-readable name for the new CameraProfile.",
     )
-    based_on: str = Field(
+    based_on: str | None = Field(
+        default=None,
         min_length=1,
-        description="Required existing project CameraProfile camera_id whose head version is cloned as the base.",
+        description=(
+            "Optional existing project CameraProfile camera_id whose head version is cloned as the base. "
+            "Omit it to start from the CameraProfile defaults (1920x1080, 16:9, 24 fps); "
+            "`overrides.camera_mode` is then required."
+        ),
     )
     overrides: dict[str, Any] = Field(
         default_factory=dict,
@@ -327,7 +338,7 @@ _PROPOSE_SHOTS_SUMMARY = (
     + " Server-managed `version=1`, `supersedes=null`, `status='draft'`, "
     "`approval_review_id=null` are enforced. Before build_scene, set the selected camera "
     "profile's `camera_position` to `[x, y, z]` metres in the Location's coordinates, using "
-    "create_camera_profile based on a seeded profile or revise_camera_profile. Read "
+    "create_camera_profile or revise_camera_profile. Read "
     + _SHOT_FIELDS_RESOURCE_URI
     + " for field semantics, AnomalySpec variants, and validation rules."
 )
@@ -515,6 +526,121 @@ class ShotResourceRequest(BaseModel):
         ge=0,
         description="Optional free disk reservation in GB (finite, >= 0).",
     )
+
+
+class RenderOptionsRequest(ShotResourceRequest):
+    """Shared dimensions and render controls for preview and master jobs."""
+
+    width: StrictInt | None = Field(
+        None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Optional render width in pixels (Blender 5.2 range 4..65,536).",
+    )
+    height: StrictInt | None = Field(
+        None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Optional render height in pixels (Blender 5.2 range 4..65,536).",
+    )
+    fps: StrictInt | StrictFloat | None = Field(
+        None, gt=0, le=BLENDER_RENDER_MAX_FPS, allow_inf_nan=False,
+        description="Optional frame rate in frames per second (maximum 240).",
+    )
+    display_aspect_ratio: str | None = Field(
+        None,
+        description=(
+            "Optional display aspect ratio as a positive N:D value, such as '16:9' or '2.39:1'; "
+            "decimal ratios normalize to reduced integer terms."
+        ),
+    )
+    engine: Literal["workbench", "eevee", "cycles"] | None = None
+    samples: StrictInt | None = Field(None, ge=1, le=8192)
+
+    @field_validator("display_aspect_ratio")
+    @classmethod
+    def normalized_aspect_ratio(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_display_aspect_ratio(value)
+
+    @model_validator(mode="after")
+    def paired_dimensions_and_pixel_limit(self) -> RenderOptionsRequest:
+        if (self.width is None) != (self.height is None):
+            raise ValueError("width and height must be supplied together")
+        if self.width is not None and (
+            self.width < BLENDER_RENDER_DIMENSION_MIN
+            or self.height < BLENDER_RENDER_DIMENSION_MIN
+            or self.width > BLENDER_RENDER_DIMENSION_MAX
+            or self.height > BLENDER_RENDER_DIMENSION_MAX
+        ):
+            raise ValueError(
+                "render width and height must each be between 4 and 65,536 pixels "
+                "(Blender 5.2 limits)"
+            )
+        if self.width is not None and self.width * self.height > BLENDER_RENDER_PIXEL_LIMIT:
+            raise ValueError("render resolution must not exceed 100 million pixels total")
+        return self
+
+
+class RenderPreviewRequest(RenderOptionsRequest):
+    """Quick framing preview controls; omitted engine keeps the flat-grey Workbench default."""
+
+    @model_validator(mode="after")
+    def preview_pixel_limit(self) -> RenderPreviewRequest:
+        if self.width is not None and self.width * self.height > BLENDER_PREVIEW_PIXEL_LIMIT:
+            raise ValueError(
+                "preview resolution must not exceed 50 million pixels total so wait_for_job can return its image"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def samples_need_a_sampled_engine(self) -> RenderPreviewRequest:
+        if self.samples is not None and self.engine in {None, "workbench"}:
+            raise ValueError("samples require engine='eevee' or engine='cycles'; Workbench has no path samples")
+        return self
+
+
+class RenderMasterRequest(RenderOptionsRequest):
+    """Full shot master controls; resolution, display aspect and fps default from the CameraProfile."""
+
+    @model_validator(mode="after")
+    def master_engine_is_renderable(self) -> RenderMasterRequest:
+        if self.engine == "workbench":
+            raise ValueError("render_master supports Cycles or EEVEE, not Workbench")
+        return self
+
+
+class RenderStillRequest(RenderOptionsRequest):
+    """Photographic still controls, with a tighter pixel cap for a single high-quality image."""
+
+    width: StrictInt | None = Field(
+        None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description=(
+            "Still image width in pixels (Blender 5.2 range 4..65,536); default long edge "
+            "1024 px at the profile display aspect (legacy v1 profiles: 1024×768)."
+        ),
+    )
+    height: StrictInt | None = Field(
+        None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description=(
+            "Still image height in pixels (Blender 5.2 range 4..65,536); default long edge "
+            "1024 px at the profile display aspect (legacy v1 profiles: 1024×768)."
+        ),
+    )
+    engine: Literal["eevee", "cycles"] | None = None
+    frame: StrictInt = Field(1, ge=1, description="One-based frame number in the shot.")
+    adaptive_sampling: bool = True
+    adaptive_threshold: StrictInt | StrictFloat = Field(0.01, gt=0, le=1, allow_inf_nan=False)
+    max_bounces: StrictInt = Field(12, ge=0, le=1024)
+    denoise: bool = True
+    denoiser: Literal["OPENIMAGEDENOISE", "OPTIX", "AUTO"] = "OPENIMAGEDENOISE"
+    eevee_raytracing: bool = True
+    eevee_denoise: bool = True
+    view_transform: Literal["AgX", "Filmic", "Standard"] | None = None
+    look: str | None = Field(None, min_length=1, max_length=128)
+    exposure: StrictInt | StrictFloat | None = Field(None, ge=-10, le=10, allow_inf_nan=False)
+    gamma: StrictInt | StrictFloat | None = Field(None, gt=0, le=5, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def still_pixel_limit(self) -> RenderStillRequest:
+        if self.width is not None and self.width * self.height > BLENDER_STILL_PIXEL_LIMIT:
+            raise ValueError("still resolution must not exceed 50 million pixels total")
+        return self
 
 
 class DegradeMediaBinding(BaseModel):
@@ -737,6 +863,10 @@ class ShotOutputsQuery(BaseModel):
 
     record_version: int | None = Field(None, ge=1)
     kind: ShotOutputKind | None = None
+    latest: bool = Field(
+        False,
+        description="Return only the newest output matching the other filters.",
+    )
 
 
 class InspectOutputQuery(BaseModel):
@@ -989,8 +1119,8 @@ def path_parameters(path: str) -> list[str]:
 OPERATIONS = (
     Operation("health", "GET", "/health", "Check API liveness. Set detailed=true for environment readiness checks.", False, "api", HealthQuery, _call("health")),
     Operation("doctor", "GET", "/doctor", "Check local pipeline binaries, ComfyUI availability and machine resources. Set deep=true for additional diagnostics.", False, "platform.doctor", DoctorQuery, _call("doctor")),
-    Operation("setup_status", "GET", "/setup-status", "Inspect per-stage readiness, settings paths, and next steps without starting workers or writing files; agy readiness runs only agy --help.", False, "platform.setup", None, _call("setup_status")),
-    Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name) and title are required; output_profile is optional and omitted means clean, undegraded output (no look is selected implicitly). story_brief, style_defaults, and default_duration_sec (default 180) are optional. Seeds three starter camera and post profile pairs (consumer-2002: handheld consumer camcorder; dvr-2005: colour DVR security camera; low-light-bw: night monochrome security camera) and installs the pinned DejaVu Sans Mono font and licence. Before build_scene, set a camera profile's camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile based on a seeded profile or revise_camera_profile. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
+    Operation("setup_status", "GET", "/setup-status", "Inspect per-stage readiness, settings paths, and next steps without starting workers or writing files; agy readiness runs only agy --help. Sketchfab downloads are optional: search and preview work without a token, while model acquisition needs a configured token.", False, "platform.setup", None, _call("setup_status")),
+    Operation("create_project", "POST", "/projects", "Create a project. payload is a bare Project, not wrapped: project_id (also its directory name) and title are required; output_profile is optional and omitted means clean, undegraded output (no look is selected implicitly). story_brief, style_defaults, and default_duration_sec (default 180) are optional. Seeds three starter camera and post profile pairs (consumer-2002: handheld consumer camcorder; dvr-2005: colour DVR security camera; low-light-bw: night monochrome security camera) and installs the pinned DejaVu Sans Mono font and licence. Before build_scene, set a camera profile's camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile or revise_camera_profile. Answers 409 if the project already exists." + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_project / store", Project, _call("create_project")),
     Operation("create_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}", _CREATE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.create_camera_profile_from_base", CameraProfileCreation, _call("create_camera_profile")),
     Operation("create_post_profile", "POST", "/projects/{project_id}/post-profiles/{profile_name}", "Create a PostProfile: a versioned video degradation chain (FFmpeg stages, pinned binaries, overlay, encode quality: preset, crf, pix_fmt, threads). Frame rate, resolution, aspect ratio, artifact schedule, and codec live on CameraProfile. payload {post_profile: PostProfile}: name must match profile_name and semver must be MAJOR.MINOR.PATCH. Profiles are never overwritten; an existing name answers 409. For a consumer-2002 camcorder clock overlay, include scale (640x480), fps (30), select (drop+freeze), setpts (clock), drawtext (element='clock', camera_id, clock_epoch, fontsize, x, y, composite_stage='in_recording'|'on_playback'), setpts (output), noise, matching overlay (font_relative='assets/fonts/overlay.ttf'), encode (preset='medium', crf=30, pix_fmt='yuv420p', threads=1), and pinned_binaries.ffmpeg copied from post_profiles/consumer-2002.json; see shotwright://references/camera-profile-fields for the full worked JSON example." + _NTSC_PIPE_PIN_GUIDANCE + _PLAYBACK_OVERLAY_GUIDANCE, True, "service.dependencies.create_post_profile", PostProfileCreation, _call("create_post_profile")),
     Operation("create_audio_post_profile", "POST", "/projects/{project_id}/audio-post-profiles/{profile_name}", "Create an audio post profile: a versioned, seeded voice degradation chain, pinned to the installed FFmpeg", True, "service.audiopost", AudioPostProfileCreation, _call("create_audio_post_profile"), requires_stages=("ffmpeg",)),
@@ -1006,19 +1136,20 @@ OPERATIONS = (
     Operation("list_episode_credits", "GET", "/projects/{project_id}/episodes/{episode_id}/credits", "List the licence credits for every asset in an episode's built scenes and current Timeline audio tracks. The result has a top-level publication_blockers list, including generated assets pending creator clearance or an unsuitable reuse scope. Read-only, but it fails unless every shot in the episode already has a build_scene output.", False, "service.credits.collect_episode_credits", None, _call("list_episode_credits")),
     Operation("propose_shots", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/propose", _PROPOSE_SHOTS_SUMMARY, True, "service.dependencies.propose_shots", ShotProposal, _call("propose_shots")),
     Operation("revise_shot", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/revise", _REVISE_SHOT_SUMMARY, True, "service.dependencies.revise_shot_fields", ShotRevision, _call("revise_shot")),
-    Operation("search_assets", "GET", "/projects/{project_id}/assets/search", "Search Poly Haven (CC0 models, textures and HDRIs) or Sketchfab (downloadable models only, CC0 or CC-BY-4.0 only); writes nothing. Params: q (required), provider (polyhaven or sketchfab), asset_type (model, texture or hdri), limit (1-50), page (1-3) and categories (slugs from list_asset_categories). Each result has a source_asset_id, licence, attribution and thumbnail_url; pass source_asset_id to asset_preview or acquire_asset.", False, "service.sourcing.search_assets", AssetSearchRequest, _call("search_assets")),
+    Operation("search_assets", "GET", "/projects/{project_id}/assets/search", "Search Poly Haven (CC0 models, textures and HDRIs) or Sketchfab (downloadable models only, CC0 or CC-BY-4.0 only); writes nothing. Params: q (required), provider (polyhaven or sketchfab), asset_type (model, texture or hdri), limit (1-50), page (1-3) and categories (slugs from list_asset_categories). Each result has a source_asset_id, licence, attribution and thumbnail_url; pass source_asset_id to asset_preview or acquire_asset. Sketchfab search and previews are public; when no token is configured, each result's download_note explains the token setup needed for acquisition.", False, "service.sourcing.search_assets", AssetSearchRequest, _call("search_assets")),
     Operation("list_asset_categories", "GET", "/projects/{project_id}/assets/categories", "List the category slugs a provider offers for an asset_type (Sketchfab offers models only), for filtering search_assets. Read-only.", False, "service.sourcing.list_asset_categories", AssetCategoryRequest, _call("list_asset_categories")),
     Operation("asset_preview", "GET", "/projects/{project_id}/assets/preview", "Fetch one search result's thumbnail as an image (JPEG, PNG or WebP, at most 2 MiB and 2048 px) so you can look at it before acquiring. Params: provider and source_asset_id (for Sketchfab, the 32-hex model uid). Read-only.", False, "service.sourcing.preview_asset", AssetPreviewRequest, _call("asset_preview")),
-    Operation("acquire_asset", "POST", "/projects/{project_id}/assets/acquire", "Download one provider asset and register a project Asset with its licence and attribution. Send provider, source_asset_id from search_assets, expected_version=0, matching asset_type, and optional asset_id. Poly Haven textures offer provider-named maps (for example `Diffuse`, `nor_gl`, `Roughness`, `AO`, `Metal`); map names are case-sensitive and come from that asset's `/files` catalog. Use `map` for one map, `maps: [...]` for a selected set, or `all_maps: true` to acquire every available texture map at the chosen resolution in one call; map sets return `{assets:[...]}`, one Asset per map. Texture formats are jpg/png. Poly Haven HDRIs use only map `hdri` and format hdr or exr. Invalid map names return the valid names for that asset. Poly Haven models are repacked as GLB; when readable, the Asset includes measured native bounds in Location metres with up/front axis metadata (`front_axis` may be unknown); if bounds are unavailable, call measure_asset. Paths follow type: `assets/models/<id>/`, `assets/textures/<id>/`, or `assets/hdris/<id>/`. Sketchfab needs the configured API token and refuses licences other than CC0-1.0 or CC-BY-4.0.", True, "service.sourcing.acquire_asset", AssetAcquireRequest, _call("acquire_asset")),
+    Operation("acquire_asset", "POST", "/projects/{project_id}/assets/acquire", "Download one provider asset and register a project Asset with its licence and attribution. Send provider, source_asset_id from search_assets, expected_version=0, matching asset_type, and optional asset_id. Poly Haven textures offer provider-named maps (for example `Diffuse`, `nor_gl`, `Roughness`, `AO`, `Metal`); map names are case-sensitive and come from that asset's `/files` catalog. Use `map` for one map, `maps: [...]` for a selected set, or `all_maps: true` to acquire every available texture map at the chosen resolution in one call; map sets return `{assets:[...]}`, one Asset per map. Texture formats are jpg/png. Poly Haven HDRIs use only map `hdri` and format hdr or exr. Invalid map names return the valid names for that asset. Poly Haven models are repacked as GLB; when readable, the Asset includes measured native bounds in Location metres with up/front axis metadata (`front_axis` may be unknown); if bounds are unavailable, call measure_asset. Paths follow type: `assets/models/<id>/`, `assets/textures/<id>/`, or `assets/hdris/<id>/`. Sketchfab acquisition needs a token: configure `[credentials].sketchfab` with the name of an environment variable that holds it (for example `SKETCHFAB_TOKEN`), or set `asset_providers.sketchfab_token_file` to a private text file containing the token. Never put the token itself in `settings.toml`. Sketchfab refuses licences other than CC0-1.0 or CC-BY-4.0.", True, "service.sourcing.acquire_asset", AssetAcquireRequest, _call("acquire_asset")),
     Operation("asset_browser", "GET", "/projects/{project_id}/assets/browser", "Render an HTML page for a person: provider search results with thumbnails and licences, plus the project's registered assets and credits. Takes the search_assets params, but q is optional; without it the page shows only the saved assets. Use search_assets for structured results.", False, "service.sourcing.search_assets", AssetBrowserRequest, _call("asset_browser")),
     Operation("search_freesound", "GET", "/projects/{project_id}/assets/freesound/search", "Search Freesound for audio effects and ambience. Returns only supported CC0 and CC-BY metadata and a safe preview URL; the search writes nothing. Configure [freesound].api_terms_basis for the applicable API terms.", False, "service.freesound.search_freesound", FreesoundSearchRequest, _call("search_freesound"), requires_stages=("freesound",)),
     Operation("acquire_freesound_sound", "POST", "/projects/{project_id}/assets/freesound/acquire", "Fetch fresh Freesound metadata, refuse unsupported licences or channel counts, download and normalize the original to a contained WAV, then register its licence, attribution and source hashes. Send sound_id and expected_version=0; asset_id defaults to freesound-{sound_id}.", True, "service.freesound.acquire_freesound_sound", FreesoundAcquireRequest, _call("acquire_freesound_sound"), requires_stages=("freesound", "ffmpeg")),
     Operation("create_asset", "POST", "/projects/{project_id}/assets", "Register a project-local asset file", True, "service.assets.register_asset", AssetRegistration, _call("create_asset"), upload=True),
     Operation("build_location", "POST", "/projects/{project_id}/locations/{location_id}/build", "Queue the current Location build_script inside the Windows AppContainer sandbox (single-attempt, runs until done or cancelled). Send expected_version and up to six preview_views. Location previews show the script-built structure and lights only; they do not include placed props. To see the dressed set, call build_scene with placements, then render_preview for framing or render_master for the full scene. Wait with wait_for_job (re-call while progressing) or stop with cancel_job, then inspect the hash-verified report with get_location_build_report. Read shotwright://references/location-scripts.", True, "script-built Location adapter", LocationBuildBody, _call("build_location"), requires_stages=("blender", "location_sandbox")),
     Operation("get_location_build_report", "GET", "/projects/{project_id}/locations/{location_id}/builds/{run_id}", "Read the compact hash-verified Location build summary first: status, warnings, per-view luma statistics, image references, bounds, and preview images. Previews show the script-built structure and lights only, not placed props; use build_scene with placements and then render_preview/render_master to inspect the dressed set. Logs are omitted by default; pass include_logs=true to return one combined log. Pass detail='objects' (with objects_offset/objects_limit) to paginate the per-object list.", False, "service.runner", LocationBuildReportQuery, _call("get_location_build_report"), returns_images=True),
-    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the Shot scene on the current script-built interior or exterior Location. Add asset-tool props through placements, then materials, environment, anomaly/figure, and camera. Set camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile based on a seeded profile or revise_camera_profile. Duration grows with placed prop count and frames (builds with placed props can take minutes). The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Run build_location first. Read shotwright://references/location-scripts.", True, "scene builder adapter", ShotResourceRequest, _call("build_scene"), requires_stages=("blender",), exclude_unset=True),
-    Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick flat-grey framing preview from the built scene. The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Requires a build_scene output for the current shot version and shot status blocking; if registered assets changed since the build, run build_scene again.", True, "preview renderer adapter", ShotResourceRequest, _call("render_preview"), requires_stages=("blender",), exclude_unset=True),
-    Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Requires shot status blocking (or building, or failed for a retry), a build_scene output that still matches the shot's Location version, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", ShotResourceRequest, _call("render_master"), requires_stages=("blender", "ffmpeg"), exclude_unset=True),
+    Operation("build_scene", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/scene", "Build the Shot scene on the current script-built interior or exterior Location. Add asset-tool props through placements, then materials, environment, anomaly/figure, and camera. Set camera_position to [x, y, z] metres in the Location's coordinates with create_camera_profile or revise_camera_profile. The result includes a per-placement world-bounds, support-gap, and intersection warning report; physical placement checks warn with measured values instead of refusing the build. Duration grows with placed prop count and frames (builds with placed props can take minutes). The payload may be empty ({}); optional fields are required_vram_gb, required_ram_gb, required_disk_gb, or resources. Run build_location first. Read shotwright://references/location-scripts.", True, "scene builder adapter", ShotResourceRequest, _call("build_scene"), requires_stages=("blender",), exclude_unset=True),
+    Operation("render_preview", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/preview", "Render a quick framing preview from the built scene. By default this is a flat-grey Workbench view for composition, not a photographic look; use render_still for realistic lighting and materials. Explicit engine/samples are honored: Workbench is flat-grey and has no path samples; choose EEVEE or Cycles to set samples. The default long edge is 640 px at the master's display aspect. Optional width/height (each 4..65,536 px, up to 50 million pixels total so the completed wait_for_job response can return a viewable image), display_aspect_ratio, and fps override the quick preview defaults. Requires a current build_scene output and Shot status blocking.", True, "preview renderer adapter", RenderPreviewRequest, _call("render_preview"), requires_stages=("blender",), exclude_unset=True),
+    Operation("render_still", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/still", "Queue one photographic still from the built Shot scene; this does not render a video or change Shot lifecycle. Defaults to Cycles on the selected NVIDIA GPU, 384 samples with adaptive sampling (0.01 threshold), 12 bounces, denoising with OpenImageDenoise then OptiX fallback, AgX/scene look, a 1024 px long edge at the master's display aspect, and 16-bit PNG. Choose EEVEE with samples/ray tracing/denoise options, or Cycles with samples/adaptive_sampling/adaptive_threshold/max_bounces/denoise/denoiser. Set width and height together (each 4..65,536 px, up to 50 million pixels total), optional display_aspect_ratio, one-based frame, view_transform/look/exposure/gamma. Omitted color settings preserve the built scene. Wait for the job; its completed result contains output_id and image_path, and the wait response includes the viewable PNG as an image block. Requires a current built scene; stills do not change Shot lifecycle.", True, "still renderer adapter", RenderStillRequest, _call("render_still"), requires_stages=("blender",), exclude_unset=True),
+    Operation("render_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/master", "Render the shot's full master with Blender from the built scene. Omitted dimensions, display aspect and fps follow the CameraProfile; override width/height together (each 4..65,536 px, up to 100 million pixels total), display_aspect_ratio (for example 16:9), fps, engine (Cycles or EEVEE) and samples. Deterministic FFV1 encoding is retained. The payload may be empty ({}); optional resource reservations are also supported. Requires shot status blocking (or building, or failed for a retry), a current build_scene output, and framing approved or not required; moves the shot to building. A shot already in review needs a revise_shot successor and a new build before it can be rendered again. Follow it with degrade_media.", True, "master renderer adapter", RenderMasterRequest, _call("render_master"), requires_stages=("blender", "ffmpeg"), exclude_unset=True),
     Operation("register_external_master", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register", "Register a contained, hash-verified external Blender master and retain its .blend source as provenance. Provide expected_version as the ShotOutput ledger token (0 when empty), shot_version, project-relative video_path and source_scene_path, their lowercase SHA-256 digests, blender_version, and rights_basis. Rights evidence is always recorded, but publication clearance requires rights_basis to start exactly with `cleared: ` followed by nonblank evidence; arbitrary evidence remains recorded and blocks publication. The video must be one readable MKV, MP4, or MOV video stream. This appends a MASTER receipt without changing Shot lifecycle state.", True, "service.master_import.register_external_master", MasterImportBody, _call("register_external_master"), requires_stages=("ffmpeg",)),
     Operation("generate_media", "POST", "/projects/{project_id}/media/generate", "Generate still media for a Shot. Send shot_id and request with a nonblank prompt and optional run_id, width, and height; or send a full request with models, keeping shot_id at the top level. Omitting request.models uses the pinned default profile (Z-Image Base + RealGen V2 at 0.6); profile may be z_image_realgen or z_image. Optional limits are required_vram_gb, required_ram_gb, required_disk_gb, or resources.", True, "media generation adapter", GenerateMediaRequestBody, _call("generate_media"), requires_stages=("comfyui",), exclude_unset=True),
     Operation("generate_prop_reference", "POST", "/projects/{project_id}/props/references", "Queue one generated prop reference image (about 3-4 min cold start; runs until done or cancelled). Wait with wait_for_job (re-call while progressing) or stop it with cancel_job, then call get_prop_reference to inspect it before generate_prop_mesh.", True, "service.props", PropReferenceBody, _call("generate_prop_reference"), requires_stages=("comfyui",)),
@@ -1054,7 +1185,7 @@ OPERATIONS = (
     Operation("inspect_take_pauses", "GET", "/projects/{project_id}/assets/{asset_id}/pauses", "Find the pauses in a registered voice take (read-only, model-free), so an agent can write a performance edit", False, "service.perfedit", PauseDetection, _call("inspect_take_pauses")),
     Operation("apply_performance_edit", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/speech/edit", "Widen a take's own pauses, add procedural breaths, a gain contour and a false start on the CPU, leaving speech samples bit-identical; the result is a new voice Asset with the source take's rights", True, "service.perfedit", PerformanceEditBody, _call("apply_performance_edit"), requires_stages=("ffmpeg",)),
     Operation("report_jobs", "GET", "/projects/{project_id}/jobs", "List jobs, optionally filtered by job_id and state, showing state, progress, elapsed_sec, current_phase, and warnings. Jobs run until they complete or you cancel them. Same-kind, equal-priority jobs start FIFO in accepted submission order; no priority field is currently exposed. A 202 submission response carries the job_id to pass here, to wait_for_job, or to cancel_job; use the progress and elapsed time to decide whether to keep waiting or stop with cancel_job. Prefer wait_for_job to block without polling, and pass include_traceback=true only when debugging a failed job.", False, "jobs.queue", JobListQuery, _call("report_jobs")),
-    Operation("wait_for_job", "GET", "/projects/{project_id}/jobs/{job_id}/wait", "Wait up to timeout_sec (default 60, max 300) per call for a job to reach a terminal state without polling. Jobs continue until completed or cancelled. Same-kind, equal-priority jobs start FIFO in accepted submission order; no priority field is currently exposed. Inspect progress, elapsed_sec, current_phase, and warnings; decide whether to wait again or cancel_job.", False, "service.runner.JobRunner.wait_for_job", WaitForJobQuery, _call("wait_for_job")),
+    Operation("wait_for_job", "GET", "/projects/{project_id}/jobs/{job_id}/wait", "Wait up to timeout_sec (default 60, max 300) per call for a job to reach a terminal state without polling. Jobs continue until completed or cancelled. Same-kind, equal-priority jobs start FIFO in accepted submission order; no priority field is currently exposed. Inspect progress, elapsed_sec, current_phase, and warnings; decide whether to wait again or cancel_job. When render_preview or render_still completes, the result includes its output_id/image_path and this wait response also returns the viewable PNG as an image block.", False, "service.runner.JobRunner.wait_for_job", WaitForJobQuery, _call("wait_for_job"), returns_images=True),
     Operation("record_review", "POST", "/projects/{project_id}/reviews", "Record an immutable creator or agent opinion about an existing target version. Send target_kind, target_id, target_version, optional episode_id, approval_state and comment; the target version must already exist. Returns the dated Review and never changes approval state.", True, "service.approval.record_review", ReviewRecording, _call("record_review")),
     Operation("list_reviews", "GET", "/projects/{project_id}/reviews", "List dated Reviews in a project. Query target_kind, target_id and episode_id as exact-match filters; the project must exist. Returns matching Review records in creation order.", False, "store", ReviewListQuery, _call("list_reviews")),
     Operation("approve_framing", "POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/framing/approve", "Creator-only: approve pending framing for a Shot after its preview exists. Send expected_version and optional review_id/comment; framing must be pending and have a current preview. Without review_id, an approving Review is recorded first. Returns the updated Shot. Agent approval requires approvals.agent_may_approve=true; otherwise use the CLI.", True, "service.approval.approve_framing", ApprovalRequest, _call("approve_framing"), creator_only=True),
@@ -1064,7 +1195,7 @@ OPERATIONS = (
     Operation("revise_camera_profile", "POST", "/projects/{project_id}/camera-profiles/{camera_id}/revise", _REVISE_CAMERA_PROFILE_SUMMARY, True, "service.dependencies.revise_camera_profile_fields", CameraProfileRevision, _call("revise_camera_profile")),
     Operation("cancel_job", "POST", "/projects/{project_id}/jobs/{job_id}/cancel", "Request cancellation of a job pending or active in this JobRunner. Send an empty object; the JobRunner must know the job id. Returns job_id, its current state, and whether cancellation was requested. An active job may remain queued or running until its worker stops and persists terminal receipts; terminal jobs return cancellation_requested=false. A self-owned job this runner lost is recovered from its saved request and returned failed; a recovery failure returns HTTP 409 with its message and leaves the job nonterminal for retry. A dead recorded owner requires reconcile_jobs. A live or ambiguous recorded owner requires cancellation through that process or waiting. A nonterminal job without a complete owner identity cannot be recovered automatically because its complete owner identity was never recorded; it remains protected.", True, "service.runner.JobRunner.cancel", EmptyRequest, _call("cancel_job")),
     Operation("reconcile_jobs", "POST", "/projects/{project_id}/jobs/reconcile", "Reconcile jobs and adapter runtime directories whose recorded owners are provably dead. Jobs with live or unverifiable owners are left unchanged and listed as protected; the response also reports runtime cleanup and stale GPU lease handling. Send an empty object.", True, "service.runner.JobRunner.reconcile_project", EmptyRequest, _call("reconcile_jobs")),
-    Operation("list_shot_outputs", "GET", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs", "List verified output receipts for a Shot across its versions. Query optional record_version and kind filters; the Episode must exist. Returns matching ShotOutput records in append order.", False, "store", ShotOutputsQuery, _call("list_shot_outputs")),
+    Operation("list_shot_outputs", "GET", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs", "List verified output receipts for a Shot across its versions. Query optional record_version and kind filters; latest=true returns only the newest matching receipt. The Episode must exist. Default order is oldest to newest.", False, "store", ShotOutputsQuery, _call("list_shot_outputs")),
     Operation("list_cuts", "GET", "/projects/{project_id}/episodes/{episode_id}/cuts", "List verified rendered cut receipts for an Episode. The Episode must exist. Returns its EpisodeOutput records in append order.", False, "store", None, _call("list_cuts")),
     Operation("inspect_output", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/frame", "Inspect one hash-verified output frame. Query at_sec (finite and non-negative; images ignore it); the output id must exist in the Episode. Preview, still, generated images, masters, degraded videos, generated videos and cuts return a PNG; scene outputs require render_preview.", False, "service.inspect.inspect_output", InspectOutputQuery, _call("inspect_output")),
     Operation("contact_sheet", "GET", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/contact-sheet", "Return a labelled PNG contact sheet from a hash-verified video output. Send frames (2–16), optional ascending times (2–16 seconds values), and mode=frames or difference; the output receipt must exist and identify a supported video. Use with inspect_output to inspect specific times, and record the opinion with record_review.", False, "service.perception.contact_sheet", ContactSheetQuery, _call("contact_sheet"), requires_stages=("ffmpeg",)),
@@ -1085,6 +1216,7 @@ ASYNC_ADAPTER_OPERATIONS = frozenset({
     "build_location",
     "build_scene",
     "render_preview",
+    "render_still",
     "render_master",
     "generate_media",
     "degrade_media",

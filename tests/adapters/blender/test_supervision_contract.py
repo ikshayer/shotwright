@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import errno
 import json
+import struct
 import subprocess
 import threading
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,19 @@ from tests.location_support import saved_scene_fields, seed_saved_scene
 def request(**changes: Any):
     """A render request that opens the saved shot scene ``setup`` seeds."""
     return scene_request(**{**saved_scene_fields(), **changes})
+
+
+def _fake_png_header(bit_depth: int) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, bit_depth, 6, 0, 0, 0)
+    chunk_type = b"IHDR"
+    checksum = zlib.crc32(chunk_type + ihdr) & 0xFFFFFFFF
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", len(ihdr))
+        + chunk_type
+        + ihdr
+        + struct.pack(">I", checksum)
+    )
 
 
 class Nvml:
@@ -97,7 +112,11 @@ class FakePopen:
                     "eevee": "BLENDER_EEVEE",
                     "cycles": "CYCLES",
                 }[plan["engine"]], "width": plan["width"],
-                "height": plan["height"], "fps": plan["fps"], "samples": plan["samples"]},
+                "height": plan["height"], "pixel_aspect": plan["pixel_aspect"],
+                "display_aspect_ratio": plan["display_aspect_ratio"],
+                "fps": plan["fps"], "fps_integer": plan["fps_integer"],
+                "fps_base": plan["fps_base"], "samples": plan["samples"],
+                "render_semantics_version": plan["render_semantics_version"]},
             "geometry_fingerprint": "a" * 64, "child_pid": 8383,
             "elapsed_seconds": 0.01, "status": "completed",
         }
@@ -123,15 +142,18 @@ class FakePopen:
                 path.write_text(json.dumps(metadata), encoding="utf-8")
             else:
                 path.write_bytes(b"BLENDER-v300")
-        for index, path_text in enumerate(paths["frames"]):
-            if self.omit == "frame" and index == 0:
+        frames_dir = Path(paths["frames_dir"])
+        extension = paths["frame_extension"]
+        for ordinal in range(1, plan["frame_count"] + 1):
+            if self.omit == "frame" and ordinal == 1:
                 continue
-            path = Path(path_text)
+            path = frames_dir / f"frame_{ordinal:06d}.{extension}"
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.suffix.lower() == ".exr":
                 path.write_bytes(b"\x76\x2f\x31\x01" + b"frame")
             else:
-                path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"frame")
+                bit_depth = 16 if plan["mode"] == "still" else 8
+                path.write_bytes(_fake_png_header(bit_depth) + b"frame")
         self.calls.append((argv, kwargs, child))
         self.completed.set()
         return child
@@ -281,10 +303,14 @@ def test_render_uses_real_queue_and_authorized_paths_on_fake_process_success(tmp
     assert child.pid != adapter.worker.pid()
     assert kwargs["cwd"] is not None
     plan = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
-    assert set(plan["outputs"]) == {"metadata", "blend", "frames"}
+    outputs = plan["outputs"]
+    assert set(outputs) == {"metadata", "blend", "frames_dir", "frame_extension"}
+    assert plan["frame_count"] == len(result.frame_paths)
+    assert outputs["frame_extension"] in {"png", "exr"}
     assert all(Path(p).is_relative_to(root.path)
-               for p in [plan["outputs"]["metadata"], plan["outputs"]["blend"],
-                         *plan["outputs"]["frames"]])
+               for p in [outputs["metadata"], outputs["blend"], outputs["frames_dir"]])
+    assert all(Path(path).parent == Path(outputs["frames_dir"])
+               for path in (root.resolve(relative) for relative in result.frame_paths))
     assert result.blend_path.startswith("renders/shot-1/v0002/run-1/")
     assert result.frame_paths and result.metadata_path and result.log_path
     assert result.generation_run.status == "completed"
@@ -511,8 +537,10 @@ def test_master_encode_runs_until_cancelled(tmp_path: Path) -> None:
     epoch = adapter._control.activate()
     try:
         with pytest.raises(JobError) as exc:
-            adapter._assemble_master(attempt_rel="encode", frame_rate=60, frame_count=900, job=job,
-                                     cancel=child.waiting.is_set)
+            adapter._assemble_master(
+                attempt_rel="encode", frame_rate=60, frame_count=900,
+                display_aspect_ratio="4:3", job=job, cancel=child.waiting.is_set,
+            )
         assert exc.value.kind is JobErrorKind.CANCELLED
         assert child.waits and child.waits[0] == pytest.approx(0.05)
         assert child.poll() is not None, "cancelled encode child was left alive"
@@ -528,8 +556,10 @@ def test_master_encode_does_not_launch_after_cancellation(tmp_path: Path) -> Non
     adapter._control.stop_for(JobErrorKind.CANCELLED)
     try:
         with pytest.raises(JobError) as exc:
-            adapter._assemble_master(attempt_rel="encode", frame_rate=60, frame_count=900, job=job,
-                                     cancel=None)
+            adapter._assemble_master(
+                attempt_rel="encode", frame_rate=60, frame_count=900,
+                display_aspect_ratio="4:3", job=job, cancel=None,
+            )
         assert exc.value.kind is JobErrorKind.CANCELLED
         assert calls == [], f"FFmpeg launched after cancellation: {calls!r}"
     finally:
