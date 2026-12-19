@@ -11,6 +11,7 @@ surface the defect was observed on.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from tests.jobs.test_queue import build, make_job
 
 
 def _report(root: ProjectRoot, job_id: str) -> dict[str, Any]:
-    reports = OperationContext._read_job_reports(object(), "project", root=root)
+    reports = OperationContext._read_job_reports(SimpleNamespace(job_runner=SimpleNamespace()), "project", root=root)
     matches = [item for item in reports if item.get("job_id") == job_id]
     assert len(matches) == 1, f"expected one report for {job_id}, observed {len(matches)}"
     return matches[0]

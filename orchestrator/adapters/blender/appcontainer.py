@@ -8,18 +8,61 @@ input and writable work/config/temp directories receive grants.
 from __future__ import annotations
 
 import ctypes
+import errno
+import logging
 import os
 import re
 import stat
 import subprocess
+import threading
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
 
 from orchestrator.jobs.process_lifetime import ChildProcessJob
 from orchestrator.platform.containment import ProjectRoot, is_symlink_or_junction
 from orchestrator.platform.errors import JobError, JobErrorKind
+
+_log = logging.getLogger(__name__)
+_CACHE_WARNINGS = threading.local()
+_WIN32_SHARING_VIOLATION = 32
+_WIN32_DIR_NOT_EMPTY = 145
+_CACHE_RETRY_DELAYS = (0.05, 0.1, 0.15, 0.2)
+
+
+@contextmanager
+def collect_profile_cache_warnings(target: list[str]) -> Iterator[None]:
+    """Capture non-fatal locked-cache warnings generated during profile cleanup."""
+    stack = getattr(_CACHE_WARNINGS, "stack", None)
+    if stack is None:
+        stack = []
+        _CACHE_WARNINGS.stack = stack
+    stack.append(target)
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _record_cache_warning(message: str) -> None:
+    _log.warning("%s", message)
+    stack = getattr(_CACHE_WARNINGS, "stack", None)
+    if stack:
+        bucket = stack[-1]
+        if message not in bucket:
+            bucket.append(message)
+
+
+def _is_locked_file_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    return (
+        winerror == _WIN32_SHARING_VIOLATION
+        or exc.errno in (errno.EACCES, errno.EBUSY)
+        or isinstance(exc, PermissionError)
+    )
 
 _SECURITY_CAPABILITIES_ATTRIBUTE = 0x00020009
 _HANDLE_LIST_ATTRIBUTE = 0x00020002
@@ -280,54 +323,103 @@ def _profile_child_name(name: str) -> str:
 def _remove_profile_file_at(parent: Path, name: str) -> None:
     """Unlink a real directory entry without resolving its leaf name."""
     candidate = parent / _profile_child_name(name)
-    info = candidate.lstat()
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return
     if _is_reparse_entry(candidate, info):
         raise ValueError(f"refusing to follow reparse entry while removing profile file: {name}")
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"profile file entry is not a regular file: {name}")
-    try:
-        candidate.unlink()
-    except PermissionError as original_error:
-        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1) or not bool(
-            info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-        )
-        if info.st_nlink != 1 or not readonly:
-            raise original_error
-        current = candidate.lstat()
-        if (
-            _is_reparse_entry(candidate, current)
-            or not stat.S_ISREG(current.st_mode)
-            or current.st_nlink != 1
-            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-        ):
-            raise original_error
-        os.chmod(candidate, current.st_mode | stat.S_IWRITE)
-        candidate.unlink()
+    last_error: PermissionError | None = None
+    for attempt_delay in (0.0, *_CACHE_RETRY_DELAYS):
+        if attempt_delay > 0:
+            time.sleep(attempt_delay)
+        try:
+            candidate.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as original_error:
+            last_error = original_error
+            try:
+                current = candidate.lstat()
+            except FileNotFoundError:
+                return
+            if _is_reparse_entry(candidate, current) or not stat.S_ISREG(current.st_mode):
+                raise ValueError(f"refusing to modify non-regular profile cache entry: {name}") from original_error
+            readonly = bool(getattr(current, "st_file_attributes", 0) & 0x1) or not bool(
+                current.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            )
+            if current.st_nlink == 1 and readonly and (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                try:
+                    os.chmod(candidate, current.st_mode | stat.S_IWRITE)
+                    candidate.unlink()
+                    return
+                except FileNotFoundError:
+                    return
+                except PermissionError as chmod_error:
+                    last_error = chmod_error
+            if not _is_locked_file_error(last_error):
+                raise last_error
+    assert last_error is not None
+    _record_cache_warning(
+        f"Left locked AppContainer profile cache file {name!r} after sandboxed process exit: {last_error}"
+    )
 
 
 def _remove_profile_directory_at(parent: Path, name: str) -> None:
     """Remove an empty real directory without resolving its leaf name."""
     candidate = parent / _profile_child_name(name)
-    info = candidate.lstat()
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return
     if _is_reparse_entry(candidate, info):
         raise ValueError(f"refusing to follow reparse entry while removing profile directory: {name}")
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"profile directory entry is not a directory: {name}")
-    try:
-        candidate.rmdir()
-    except PermissionError as original_error:
-        readonly = bool(getattr(info, "st_file_attributes", 0) & 0x1)
-        if not readonly:
-            raise original_error
-        current = candidate.lstat()
-        if (
-            _is_reparse_entry(candidate, current)
-            or not stat.S_ISDIR(current.st_mode)
-            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-        ):
-            raise original_error
-        os.chmod(candidate, current.st_mode | stat.S_IWRITE)
-        candidate.rmdir()
+    last_error: OSError | None = None
+    for attempt_delay in (0.0, *_CACHE_RETRY_DELAYS):
+        if attempt_delay > 0:
+            time.sleep(attempt_delay)
+        try:
+            candidate.rmdir()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as original_error:
+            last_error = original_error
+            winerror = getattr(original_error, "winerror", None)
+            if winerror == _WIN32_DIR_NOT_EMPTY or original_error.errno == errno.ENOTEMPTY:
+                _record_cache_warning(
+                    f"Left non-empty AppContainer profile cache directory {name!r} containing a locked cache file: {original_error}"
+                )
+                return
+            if not isinstance(original_error, PermissionError):
+                raise
+            try:
+                current = candidate.lstat()
+            except FileNotFoundError:
+                return
+            if _is_reparse_entry(candidate, current) or not stat.S_ISDIR(current.st_mode):
+                raise ValueError(f"refusing to modify non-directory profile cache entry: {name}") from original_error
+            readonly = bool(getattr(current, "st_file_attributes", 0) & 0x1)
+            if readonly and (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                try:
+                    os.chmod(candidate, current.st_mode | stat.S_IWRITE)
+                    candidate.rmdir()
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError as chmod_error:
+                    last_error = chmod_error
+            if not _is_locked_file_error(last_error):
+                raise last_error
+    assert last_error is not None
+    _record_cache_warning(
+        f"Left locked AppContainer profile cache directory {name!r} after sandboxed process exit: {last_error}"
+    )
 
 
 def _remove_profile_file(root: ProjectRoot, relative: str) -> None:
@@ -457,7 +549,10 @@ def _clear_profile_cache(root: ProjectRoot, relative: str) -> None:
             _remove_profile_reparse(current)
             continue
         # A failed lookup of an enumerated name must fail the whole cleanup.
-        info = current.lstat()
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
         if _is_reparse_entry(current, info):
             raise ValueError(f"unsupported reparse point in AppContainer profile cache: {current}")
         if stat.S_ISDIR(info.st_mode):

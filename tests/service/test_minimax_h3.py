@@ -185,7 +185,7 @@ def test_real_queue_h3_never_changes_shot_episode_or_normal_outputs(env, monkeyp
     seeded = seed_source(env.root.path)
     enabled = Settings.model_validate({**env.settings.model_dump(), 'minimax_h3': {
         'enabled': True, 'required_vram_gb': 1.0, 'required_ram_gb': 1.0,
-        'required_disk_gb': 1.0, 'throughput_floor_per_second': 0.01}})
+        'required_disk_gb': 1.0}})
     env.settings.minimax_h3 = enabled.minimax_h3
     request = compose(seeded)
     before_shot = env.store.load(Shot, 's1', episode_id='ep1').model_dump(mode='json')

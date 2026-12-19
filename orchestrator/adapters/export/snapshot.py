@@ -7,7 +7,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -95,9 +95,10 @@ class SnapshotFile:
 
 def plan_snapshot(
     store: ProjectStore, *, extra_files: Iterable[SnapshotFile] = (),
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[SnapshotFile, ...]:
     """Read the native project closure and additional bound files under one fence."""
-    snapshot = _Snapshot(store)
+    snapshot = _Snapshot(store, checkpoint=checkpoint)
     try:
         snapshot.cascades()
         snapshot.collect()
@@ -116,7 +117,8 @@ def _invalid(message: str, *, cause: BaseException | None = None) -> JobError:
 
 
 class _Snapshot:
-    def __init__(self, store: ProjectStore) -> None:
+    def __init__(self, store: ProjectStore, *, checkpoint: Callable[[], None] | None = None) -> None:
+        self.checkpoint = checkpoint
         self.store = store
         self.root = store._root
         self.files: dict[str, SnapshotFile] = {}
@@ -249,6 +251,8 @@ class _Snapshot:
             self.add(h3.report_path, h3.report_sha256)
 
     def resolve(self, relative: str) -> tuple[str, Path]:
+        if self.checkpoint is not None:
+            self.checkpoint()
         normalized = relative.replace("\\", "/")
         parts = normalized.split("/")
         resolved = self.root.resolve(normalized)

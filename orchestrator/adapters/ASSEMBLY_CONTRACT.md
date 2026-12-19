@@ -199,9 +199,9 @@ the file. **Binding, and it must be fixed before this branch merges.**
 
 The Blender launch goes through the supervisor — `self._control.launch(...)`, with
 `stopped()` checks around it and `clear_process()` after — which
-`orchestrator/adapters/blender/REVIEW.md` records as hard-won machinery for callbacks,
-deadlines, token fencing and lease release. **The new FFmpeg master encode does not.** It
-calls `self._ffmpeg_popen(...)` directly and then a bare `process.wait()`.
+`orchestrator/adapters/blender/REVIEW.md` records as necessary machinery for callbacks,
+token fencing, cancellation and lease release. **The FFmpeg master encode must use the
+same supervisor.** It must not launch an untracked child.
 
 Two concrete failures follow, and the first is the one that matters:
 
@@ -211,16 +211,14 @@ Two concrete failures follow, and the first is the one that matters:
    condition the supervisor exists to make impossible, and exactly the condition under
    which the GPU lease must be retained rather than released. A 900-frame FFV1 encode is
    long enough for this to be reached in practice, not a theoretical window.
-2. **The wall-clock budget is bypassed.** `process.wait()` takes no timeout, so a hung or
-   pathologically slow encode runs past `per_shot_wall_clock_seconds` with nothing able to
-   stop it. The watchdog cannot see it, because the watchdog watches progress and the
-   encode reports none.
+2. The encode must be supervised so cancellation stops the owned child; elapsed time and
+   progress do not impose a job cutoff.
 
 **Binding fix:** launch the encode through `self._control.launch(...)` so it is registered
-as the supervised child and is terminated or killed on stop; call `clear_process()` when it
-finishes; check `self._control.stopped()` immediately before launching and while waiting;
-and wait in a loop with a timeout that honours both the stop event and the remaining
-elapsed budget, rather than blocking indefinitely.
+as the supervised child and is stopped on cancellation; call `clear_process()` when it
+finishes; check `self._control.stopped()` immediately before launching and while waiting.
+Wait in a loop so cancellation is observed promptly. The job continues while the owned
+process is alive and no real resource failure has occurred.
 
 **Do not** treat this as defensive boilerplate. The same class of defect has already cost
 this project twice — a Windows `pid_is_alive` false positive that reported an exited

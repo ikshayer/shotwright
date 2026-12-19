@@ -7,13 +7,14 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Self
 
 from orchestrator.platform.containment import ProjectRoot
+from orchestrator.platform.errors import JobError, JobErrorKind
 
 
 _RETAINED_SLOTS_LOCK = threading.Lock()
@@ -158,27 +159,45 @@ class GpuExecutionSlot:
                 return None
             return dict(self._retained_info)
 
-    def acquire(self, timeout_seconds: float = 0) -> None:
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
-            raise TypeError("GPU slot timeout must be a finite nonnegative number")
-        timeout = float(timeout_seconds)
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError("GPU slot timeout must be a finite nonnegative number")
-        deadline = time.monotonic() + timeout
+    def acquire(
+        self,
+        timeout_seconds: float | None = 0,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
+        deadline: float | None = None
+        if timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise TypeError("GPU slot timeout must be a finite nonnegative number")
+            timeout = float(timeout_seconds)
+            if not math.isfinite(timeout) or timeout < 0:
+                raise ValueError("GPU slot timeout must be a finite nonnegative number")
+            deadline = time.monotonic() + timeout
         while True:
+            if cancel_check is not None and cancel_check():
+                raise JobError(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled while waiting for the shared GPU execution slot",
+                )
             with self._state_lock:
                 if self._handle is None:
                     break
                 if self._retained_info is None:
                     raise RuntimeError("this GpuExecutionSlot instance already holds the GPU slot")
                 retained_job = self._retained_info.get("job_id")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise GpuSlotBusy(
                     f"shared GPU execution slot is retained while worker for job {retained_job} exits"
                     if retained_job else "shared GPU execution slot is busy"
                 )
-            time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+            wait_step = 0.01 if deadline is None else min(0.01, max(0.0, deadline - time.monotonic()))
+            time.sleep(wait_step)
         while True:
+            if cancel_check is not None and cancel_check():
+                raise JobError(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled while waiting for the shared GPU execution slot",
+                )
             handle = self._path.open("r+b")
             try:
                 if os.name == "nt":
@@ -192,10 +211,44 @@ class GpuExecutionSlot:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 handle.close()
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     raise GpuSlotBusy("shared GPU execution slot is busy") from exc
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                wait_step = 0.01 if deadline is None else min(0.01, max(0.0, deadline - time.monotonic()))
+                time.sleep(wait_step)
                 continue
+            try:
+                cancelled = cancel_check is not None and cancel_check()
+            except BaseException:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+                raise
+            if cancelled:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+                raise JobError(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled while waiting for the shared GPU execution slot",
+                )
             with self._handoff_lock, self._state_lock:
                 if self._handle is not None:
                     # Defensive against concurrent acquire calls on one instance.

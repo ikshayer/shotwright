@@ -451,16 +451,25 @@ class GpuLease:
         finally:
             self._local_handoff.release()
 
-    def acquire(self, timeout_seconds: float) -> None:
+    def acquire(
+        self,
+        timeout_seconds: float | None = None,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
         slot_acquired = False
         if self.execution_slot is not None:
-            self.execution_slot.acquire(timeout_seconds)
+            self.execution_slot.acquire(timeout_seconds, cancel_check=cancel_check)
             slot_acquired = True
         try:
-            deadline = self._clock() + timeout_seconds
+            deadline = None if timeout_seconds is None else self._clock() + timeout_seconds
             while True:
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while waiting for the GPU lease",
+                    )
                 # Recovery may be checking a worker or waiting for VRAM to drain.
-                # Contention still consumes only the caller's acquisition budget.
                 with (
                     suppress(ProcessLockBusy),
                     self._locked_slot(blocking=False) as slot_owner,
@@ -497,9 +506,10 @@ class GpuLease:
                         self._attempt = LeaseAttempt(token, slot_owner)
                         self._retained_job_id = None
                         return
-                if self._clock() >= deadline:
+                if deadline is not None and self._clock() >= deadline:
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, "timed out waiting for the GPU lease")
-                time.sleep(min(0.01, max(0.0, deadline - self._clock())))
+                wait_step = 0.01 if deadline is None else min(0.01, max(0.0, deadline - self._clock()))
+                time.sleep(wait_step)
         except BaseException:
             if slot_acquired and not self._owned:
                 self.execution_slot.release()

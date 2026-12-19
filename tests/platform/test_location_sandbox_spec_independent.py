@@ -29,14 +29,13 @@ def _posix_os(module):
 
 def test_defaults_are_the_contracted_values() -> None:
     sandbox = Settings().location_sandbox
-    assert sandbox.wall_clock_seconds == 900
     assert sandbox.profile_name == "Shotwright.LocationBuilds"
 
 
 @pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
-def test_wall_clock_must_be_positive_and_finite(seconds: float) -> None:
-    with pytest.raises((SettingsError, ValueError)):
-        parse_settings({"location_sandbox": {"wall_clock_seconds": seconds}})
+def test_legacy_wall_clock_values_are_ignored(seconds: float) -> None:
+    sandbox = parse_settings({"location_sandbox": {"wall_clock_seconds": seconds}}).location_sandbox
+    assert not hasattr(sandbox, "wall_clock_seconds")
 
 
 @pytest.mark.parametrize("name", ["", "has space", "a/b", "x" * 65, "ünï"])
@@ -45,11 +44,12 @@ def test_profile_name_must_be_a_safe_name(name: str) -> None:
         parse_settings({"location_sandbox": {"profile_name": name}})
 
 
-def test_wall_clock_and_profile_name_can_be_overridden() -> None:
+def test_legacy_wall_clock_is_ignored_and_profile_name_can_be_overridden() -> None:
     sandbox = parse_settings(
         {"location_sandbox": {"wall_clock_seconds": 30, "profile_name": "Other.Profile-1"}}
     ).location_sandbox
-    assert (sandbox.wall_clock_seconds, sandbox.profile_name) == (30, "Other.Profile-1")
+    assert sandbox.profile_name == "Other.Profile-1"
+    assert not hasattr(sandbox, "wall_clock_seconds")
 
 
 @pytest.mark.parametrize("key", ["memory_limit_mb", "memory_limit_bytes", "max_memory", "memory_mb"])

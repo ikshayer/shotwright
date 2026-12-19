@@ -219,12 +219,12 @@ class _Supervisor(WorkerControl):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "Blender attempt supervisor did not stop; lease retained")
 
     def terminate(self) -> bool:
-        reason = JobErrorKind.BUDGET_EXCEEDED if not self._stop.is_set() else self._stop_reason
+        reason = JobErrorKind.CANCELLED if not self._stop.is_set() else self._stop_reason
         return self._stop_and_join(reason)
 
     def request_queue_stop(self) -> None:
         """Fence new launches and signal the current attempt without joining it."""
-        self._signal_stop(JobErrorKind.BUDGET_EXCEEDED)
+        self._signal_stop(JobErrorKind.CANCELLED)
 
     def respawn(self) -> int:
         with self._lock:
@@ -425,7 +425,6 @@ class BlenderAdapter:
                 stdout=log_stream, stderr=subprocess.STDOUT, env=environment, shell=False,
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            hard_deadline = time.monotonic() + float(self.settings.budget.per_shot_wall_clock_seconds)
             set_progress(0.1)
             while process.poll() is None:
                 if cancel and cancel():
@@ -434,10 +433,6 @@ class BlenderAdapter:
                         JobErrorKind.CANCELLED, "Blender build_scene cancelled",
                         job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                     )
-                if time.monotonic() >= hard_deadline:
-                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
-                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Blender build_scene deadline exceeded",
-                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
                 set_progress(min(0.85, job.progress + 0.02))
                 time.sleep(0.1)
             exit_code = process.wait()
@@ -632,7 +627,6 @@ class BlenderAdapter:
         error_box: list[BaseException] = []
         done = threading.Event()
         start_time = time.monotonic()
-        max_elapsed = self.settings.budget.per_shot_wall_clock_seconds
 
         def attempt_supervisor() -> None:
             run_created = False
@@ -737,8 +731,6 @@ class BlenderAdapter:
                 job.log_path = log_rel
                 child_pid = None
                 peak = None
-                started = time.monotonic()
-                hard_deadline = started + max_elapsed
                 with open(self.root.resolve(log_rel), "ab", buffering=0) as log_stream:
                     try:
                         process = self._control.launch(
@@ -759,7 +751,6 @@ class BlenderAdapter:
                         ) from exc
                     child_pid = process.pid
                     while process.poll() is None:
-                        now = time.monotonic()
                         if cancel is not None and cancel():
                             self._control.stop_for(JobErrorKind.CANCELLED)
                             raise JobError(
@@ -770,12 +761,6 @@ class BlenderAdapter:
                             kind = self._control._stop_reason or JobErrorKind.CANCELLED
                             raise JobError(kind, "turntable supervisor stopped",
                                            job_id=job.job_id, run_id=job.run_id)
-                        if now >= hard_deadline:
-                            raise JobError(
-                                JobErrorKind.BUDGET_EXCEEDED,
-                                "Blender turntable deadline exceeded",
-                                job_id=job.job_id, run_id=job.run_id,
-                            )
                         memory = queue.nvml.device_memory()
                         peak = max(peak or memory.used_mb, memory.used_mb)
                         produced = sum(self.root.resolve(path).is_file() for path in view_rels)
@@ -924,8 +909,6 @@ class BlenderAdapter:
             while not done.wait(0.05):
                 if cancel is not None and cancel():
                     self._control.stop_for(JobErrorKind.CANCELLED)
-                if time.monotonic() - start_time >= max_elapsed and not self._control.stopped():
-                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
             thread.join()
             if error_box:
                 error = error_box[0]
@@ -950,7 +933,6 @@ class BlenderAdapter:
         try:
             return queue.run(
                 job, queued_worker, partial_artifacts=(),
-                startup_allowance_seconds=self.settings.resources.startup_allowance_seconds,
             )
         except JobError as error:
             if error.kind is JobErrorKind.CANCELLED:
@@ -1070,15 +1052,17 @@ class BlenderAdapter:
         error_box: list[BaseException] = []
         done = threading.Event()
         start_time = time.monotonic()
-        startup_allowance = self.settings.resources.startup_allowance_seconds
-        max_elapsed = (
-            (startup_allowance + 10.0 if queue_managed else 10.0)
-            if request.mode == "preview"
-            else self.settings.budget.per_shot_wall_clock_seconds
-        )
+
+        def raise_if_stopped() -> None:
+            if cancel is not None and cancel() and not self._control.stopped():
+                self._control.stop_for(JobErrorKind.CANCELLED)
+            if self._control.stopped():
+                raise _stopped_error(self._control, job)
 
         def attempt_supervisor() -> None:
             try:
+                if cancel is not None and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
                 if self._control.stopped():
                     raise _CancelledBeforeLaunch("render stopped before attempt setup")
                 attempt_index = max(1, job.attempts)
@@ -1165,6 +1149,8 @@ class BlenderAdapter:
                             "BLENDER_USER_EXTENSIONS": _forward(self.root.resolve(f"{config_rel}/extensions")),
                             "CUDA_CACHE_PATH": cache_abs, "CUDA_CACHE_DISABLE": "0", "OPTIX_CACHE_PATH": cache_abs,
                             "PYTHONDONTWRITEBYTECODE": "1"})
+                if cancel is not None and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
                 if self._control.stopped():
                     raise _CancelledBeforeLaunch("render stopped before Blender launch")
                 started = time.monotonic()
@@ -1179,20 +1165,8 @@ class BlenderAdapter:
                                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc) from exc
                     child_pid = process.pid
                     peak = None
-                    hard_deadline = started + max_elapsed
                     while process.poll() is None:
-                        now = time.monotonic()
-                        if cancel is not None and cancel():
-                            self._control.stop_for(JobErrorKind.CANCELLED)
-                            raise JobError(JobErrorKind.CANCELLED, "render cancelled by caller", job_id=job.job_id,
-                                           shot_id=job.shot_id, run_id=job.run_id)
-                        if self._control.stopped():
-                            kind = self._control._stop_reason or JobErrorKind.CANCELLED
-                            raise JobError(kind, "render supervisor stopped", job_id=job.job_id,
-                                           shot_id=job.shot_id, run_id=job.run_id)
-                        if now >= hard_deadline:
-                            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Blender render deadline exceeded",
-                                           job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+                        raise_if_stopped()
                         produced = _completed_frame_count(
                             frames_directory, ext, frame_end,
                             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
@@ -1209,8 +1183,7 @@ class BlenderAdapter:
                     if self._control._stop_reason is not None:
                         raise _stopped_error(self._control, job)
                     raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), code, job)
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 try:
                     metadata = json.loads(self.root.read_text(metadata_rel, encoding="utf-8"))
                 except (OSError, ValueError) as exc:
@@ -1219,8 +1192,7 @@ class BlenderAdapter:
                 engine_id, engine_build = _verify_outputs(
                     self.root, metadata, request, frame_rels, blend_rel, metadata_rel, child_pid
                 )
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 render_elapsed = time.monotonic() - start_time
                 metadata.update({"script_sha256": script_sha, "plan_sha256": plan_digest,
                                  "argv": argv, "render_elapsed_seconds": render_elapsed,
@@ -1235,9 +1207,7 @@ class BlenderAdapter:
                 job.resource_metrics["elapsed_seconds"] = render_elapsed
                 if peak is not None:
                     job.resource_metrics["vram_peak_mb"] = peak
-                # Verified frame completion is real progress. Keep it at 1.0 through
-                # master assembly so the throughput watchdog does not mistake CPU
-                # encoding/teardown for a stalled renderer; the hard deadline still applies.
+                # Verified frame completion is real progress; master assembly may still run.
                 job.progress = 1.0
                 run_settings: dict[str, str | int | float] = {
                     "engine": plan["engine"], "mode": plan["mode"], "plan_sha256": plan_digest,
@@ -1259,13 +1229,13 @@ class BlenderAdapter:
                 generation_invocation = argv
                 assembly_outputs: list[str] = []
                 if request.mode == "master":
+                    job.current_phase = "encoding_master"
                     assembly_started = time.monotonic()
                     master_path, assembly_log_path, assembly_argv = self._assemble_master(
                         attempt_rel=attempt_rel,
                         frame_rate=frame_rate,
                         frame_count=frame_end,
                         job=job,
-                        hard_deadline=start_time + max_elapsed,
                         cancel=cancel,
                     )
                     transfer_function = "bt709"
@@ -1303,8 +1273,7 @@ class BlenderAdapter:
                         "log_path": assembly_log_path,
                     }
                     assembly_outputs.extend((master_path, assembly_log_path))
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 if request.location_structure is not None:
                     current_location = ProjectStore(self.root).load(
                         Location, request.location_structure.location_id,
@@ -1336,8 +1305,7 @@ class BlenderAdapter:
                     output_paths=[blend_rel, *frame_rels, metadata_rel, *assembly_outputs],
                     log_path=log_rel,
                     status="completed", resource_metrics=run_metrics)
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 result_box.append(RenderResult(
                     blend_path=blend_rel, frame_paths=frame_rels, metadata_path=metadata_rel,
                     log_path=log_rel, engine_id=engine_id, engine_build=engine_build,
@@ -1376,8 +1344,6 @@ class BlenderAdapter:
             while not done.wait(0.05):
                 if cancel is not None and cancel():
                     self._control.stop_for(JobErrorKind.CANCELLED)
-                if time.monotonic() - start_time >= max_elapsed and not self._control.stopped():
-                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
             thread.join()
             if error_box:
                 error = error_box[0]
@@ -1396,8 +1362,7 @@ class BlenderAdapter:
         self._control.bind_lease(epoch, lambda: queue.lease)
         if queue_managed:
             return queued_worker(job)
-        return queue.run(job, queued_worker, partial_artifacts=(base,),
-                         startup_allowance_seconds=startup_allowance)
+        return queue.run(job, queued_worker, partial_artifacts=(base,))
 
     def _verify_plan_assets(
         self, plan: dict[str, object], *, job: Job, bind_paths: bool = False
@@ -1726,7 +1691,6 @@ class BlenderAdapter:
         frame_rate: int,
         frame_count: int,
         job: Job,
-        hard_deadline: float,
         cancel: Callable[[], bool] | None,
     ) -> tuple[str, str, list[str]]:
         frames_rel = f"{attempt_rel}/frames"
@@ -1746,8 +1710,8 @@ class BlenderAdapter:
 
             def write_log(log_path: Path) -> None:
                 with log_path.open("wb") as log_stream:
-                    if time.monotonic() >= hard_deadline:
-                        self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
+                    if cancel is not None and cancel():
+                        self._control.stop_for(JobErrorKind.CANCELLED)
                     if self._control.stopped():
                         raise _stopped_error(self._control, job)
                     try:
@@ -1774,12 +1738,8 @@ class BlenderAdapter:
                                 self._control.stop_for(JobErrorKind.CANCELLED)
                             if self._control.stopped():
                                 raise _stopped_error(self._control, job)
-                            remaining = hard_deadline - time.monotonic()
-                            if remaining <= 0:
-                                self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
-                                raise _stopped_error(self._control, job)
                             try:
-                                code = process.wait(timeout=min(0.05, remaining))
+                                code = process.wait(timeout=0.05)
                                 break
                             except subprocess.TimeoutExpired:
                                 continue
@@ -1792,9 +1752,6 @@ class BlenderAdapter:
                     # confirm its exit before the GPU lease can be released.
                     self._control.clear_process(process)
                     if self._control.stopped():
-                        raise _stopped_error(self._control, job)
-                    if time.monotonic() >= hard_deadline:
-                        self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
                         raise _stopped_error(self._control, job)
                     if code != 0:
                         raise _MasterEncodeExit(code)
@@ -2091,5 +2048,5 @@ def _failure_record(error: BaseException, job: Job) -> dict[str, object]:
 
 def _stopped_error(control: _Supervisor, job: Job) -> JobError:
     kind = control._stop_reason or JobErrorKind.CANCELLED
-    message = "Blender render deadline exceeded" if kind is JobErrorKind.BUDGET_EXCEEDED else "Blender render cancelled"
-    return JobError(kind, message, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+    return JobError(kind, "Blender render cancelled or stopped by its supervisor",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)

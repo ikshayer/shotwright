@@ -81,11 +81,11 @@ class FakeAgy:
         self.stdout, self.stderr, self.exit_code = stdout, stderr, exit_code
         self.calls: list[dict[str, Any]] = []
 
-    def run(self, command: Any, *, cwd: Path, stdin_text: str, timeout_sec: int,
+    def run(self, command: Any, *, cwd: Path, stdin_text: str,
             cancel: Any = None) -> CommandOutcome:
         staged = {p.name: p.read_bytes() for p in Path(cwd).iterdir() if p.is_file()}
         self.calls.append({"command": list(command), "cwd": Path(cwd), "stdin": stdin_text,
-                           "files": staged, "timeout": timeout_sec})
+                           "files": staged})
         return CommandOutcome(exit_code=self.exit_code, stdout=self.stdout,
                               stderr=self.stderr, duration_seconds=1.5)
 
@@ -97,7 +97,7 @@ def _runner(tmp_path: Path, fake: FakeAgy, *, consent: bool = True) -> AgyRunner
     repo.mkdir(exist_ok=True)
     settings = Settings(project_root=projects, agy_review={
         "executable": sys.executable, "model": "gemini-4-hydrogen-high",
-        "timeout_sec": 600, "upload_consent": consent})
+        "upload_consent": consent})
     return AgyRunner(ProjectRoot(projects), settings, backend=fake,
                      repository_root=ProjectRoot(repo))
 
@@ -289,7 +289,7 @@ def test_invocation_is_an_argument_list_with_sandbox_and_prompt_on_stdin(
     assert "--log-file" in command
     log = Path(command[command.index("--log-file") + 1])
     assert call["cwd"] in log.parents or log.parent == call["cwd"]  # log inside staging dir
-    assert call["timeout"] == 600
+    assert "timeout" not in call
     assert call["stdin"] == call["files"]["prompt.md"].decode("utf-8")
 
 

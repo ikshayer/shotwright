@@ -1636,8 +1636,12 @@ class Job(Entity):
     lease_holder_pid: int | None = None
     gpu_slot_retained: bool = False
     state: str = "queued"
+    current_phase: str | None = None
     progress: float = Field(0.0, ge=0, le=1)
     attempts: int = Field(0, ge=0)
+    warnings: list[str] = Field(default_factory=list)
+    #: Completed jobs can return project-relative receipts via the existing journal.
+    result: dict[str, object] | None = None
     error_kind: str | None = None
     error_message: str | None = None
     error_cause: dict[str, str] | None = None

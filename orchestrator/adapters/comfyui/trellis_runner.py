@@ -185,7 +185,6 @@ class TrellisAdapter:
         self._queue: JobQueue | None = None
         self._token: str | None = None
         self._epoch = 0
-        self._deadline = 0.0
         self.transport = transport if transport is not None else HttpTransport(policy.port)
         self.profile = ComfyUIProfile(
             root=policy.comfyui_root,
@@ -198,7 +197,6 @@ class TrellisAdapter:
                 "U2NET_HOME": str(root.resolve(f"{self._runtime_rel}/rembg/models/bria-rmbg")),
             },
             custom_nodes_enabled=True,
-            startup_allowance_seconds=policy.startup_allowance_seconds,
         )
         self._control = OwnedComfyWorker(
             self._command, self.transport, popen=popen, profile=self.profile,
@@ -232,7 +230,6 @@ class TrellisAdapter:
                 raise ValueError("queue must share the TRELLIS ProjectRoot and owned worker")
             self._queue = queue
             self._cancel = cancel
-            self._deadline = time.monotonic() + self.settings.trellis.execution_timeout_seconds
             run_rel = f"props/meshes/{request.run_id}"
             self.root.make_dir(run_rel)
             for name in ("logs",):
@@ -261,7 +258,7 @@ class TrellisAdapter:
             self._fence(job)
             identity = (tuple(sorted((name, digest) for name, digest in pins.items())),
                         tuple(sorted(node_heads.items())), request.seed, request.detail)
-            stats = self._control.ensure_ready(identity, self._deadline, guard=lambda: self._fence(job))
+            stats = self._control.ensure_ready(identity, guard=lambda: self._fence(job))
             version = str(stats.get("system", {}).get("comfyui_version", ""))
             if version != COMFYUI_VERSION:
                 raise self._error(JobErrorKind.WORKER_UNREACHABLE,
@@ -674,7 +671,7 @@ class TrellisAdapter:
         return name
 
     def _wait_history(self, prompt_id: str, job: Job) -> dict[str, Any]:
-        while time.monotonic() < self._deadline:
+        while True:
             self._fence(job)
             response = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining(job))
             if not isinstance(response, dict):
@@ -689,8 +686,7 @@ class TrellisAdapter:
                                       "TRELLIS ComfyUI reports a failed generation", job)
                 return history
             job.progress = min(0.85, max(job.progress, 0.1) + 0.01)
-            time.sleep(min(0.5, self._remaining(job)))
-        raise self._error(JobErrorKind.BUDGET_EXCEEDED, "TRELLIS execution deadline exceeded", job)
+            time.sleep(0.5)
 
     def _fence(self, job: Job) -> None:
         if self._cancel is not None and self._cancel():
@@ -704,12 +700,10 @@ class TrellisAdapter:
             record = self._queue.lease._record
             if not self._queue.lease._owned or not isinstance(record, dict) or record.get("token") != self._token:
                 raise self._error(JobErrorKind.CANCELLED, "TRELLIS GPU lease was lost", job)
-        if time.monotonic() >= self._deadline:
-            raise self._error(JobErrorKind.BUDGET_EXCEEDED, "TRELLIS execution deadline exceeded", job)
 
     def _remaining(self, job: Job) -> float:
         self._fence(job)
-        return max(0.1, self._deadline - time.monotonic())
+        return 5.0
 
     def _interrupt(self) -> None:
         if self._active_prompt:

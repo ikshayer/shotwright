@@ -2,7 +2,7 @@
 
 Reference for agents planning a horror scene, sequence or episode in this pipeline: found
 footage, CCTV, analog horror or conventional coverage. The creator directs and approves. This
-guidance grants no approvals and no inference budget. Every claim here is practitioner
+guidance grants no approvals. Every claim here is practitioner
 testimony, textbook guidance or small-sample research, not measured audience response to
 your footage.
 

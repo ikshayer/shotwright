@@ -108,7 +108,7 @@ class FakeAgy:
         self.exit_code = 0
         self.calls: list[dict[str, Any]] = []
 
-    def run(self, command: Any, *, cwd: Path, stdin_text: str, timeout_sec: int,
+    def run(self, command: Any, *, cwd: Path, stdin_text: str,
             cancel: Any = None) -> CommandOutcome:
         self.calls.append({"command": list(command), "cwd": Path(cwd),
                            "files": sorted(p.name for p in Path(cwd).iterdir())})
@@ -147,7 +147,7 @@ class Env:
         (tmp_path / "slot").mkdir()
         slot_root = ProjectRoot(tmp_path / "slot")
         self.settings = Settings(project_root=base, agy_review={
-            "executable": sys.executable, "upload_consent": consent, "timeout_sec": 120})
+            "executable": sys.executable, "upload_consent": consent})
         self.settings.binaries.comfyui_root = tmp_path / "no-comfyui"
         self.fake = FakeAgy()
         self.submitted: list[Any] = []

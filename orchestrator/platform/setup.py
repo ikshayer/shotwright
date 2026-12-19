@@ -1198,6 +1198,27 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             source=spec.sources,
             render_device=render_device,
         )
+    if render_device["status"] == "warning":
+        resolved_device = render_device.get("render_device")
+        resolved_tier = render_device.get("render_device_tier")
+        resolved_discrete = (
+            isinstance(resolved_device, str)
+            and bool(resolved_device)
+            and resolved_tier == "discrete"
+        )
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="ready" if resolved_discrete else "unverified",
+            reason=f"Blender executable found at {resolved}. {render_device['message']}",
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step="Run `shotwright setup --stage blender` to detect and pin binaries.blender_vulkan_device.",
+            source=spec.sources,
+            render_device=render_device,
+        )
     reason = f"Blender executable found at {resolved}. {render_device['message']}"
     return StageStatus(
         stage=spec.stage_id,
@@ -2559,7 +2580,6 @@ def _apply_h3(settings: Settings, value: Any) -> Settings:
             h3.required_vram_gb,
             h3.required_ram_gb,
             h3.required_disk_gb,
-            h3.throughput_floor_per_second,
         )
     )
     return settings.model_copy(update={
@@ -3212,7 +3232,6 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
             "minimax_h3.required_vram_gb",
             "minimax_h3.required_ram_gb",
             "minimax_h3.required_disk_gb",
-            "minimax_h3.throughput_floor_per_second",
         ),
         sources=("Operator-managed local runtime",),
         prompt_hint="Directory containing local_runtime/ and local_models/",
@@ -3251,7 +3270,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         optional=True,
         has_enabled_flag=False,
         settings_paths=(
-            "agy_review.executable", "agy_review.model", "agy_review.timeout_sec",
+            "agy_review.executable", "agy_review.model",
             "agy_review.upload_consent", "setup.skipped_stages",
         ),
         sources=("Operator-managed agy CLI",),
@@ -3648,7 +3667,7 @@ def _wizard_outcome_from_status(
     post_ctx = SetupContext(
         settings=current,
         repo_root=ctx.repo_root,
-        run_probes=False,
+        run_probes=ctx.run_probes,
         hasher=ctx.hasher,
         extra_roots=ctx.extra_roots,
         prefer_configured=ctx.prefer_configured,

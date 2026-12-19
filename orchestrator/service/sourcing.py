@@ -358,19 +358,9 @@ def _check_space(store, incoming, settings):
         free = shutil.disk_usage(store._root.path).free
     except OSError:
         raise JobError(JobErrorKind.DISK_EXHAUSTED, "Could not determine available project disk space") from None
-    minimum = int(settings.budget.min_free_disk_gb * 1024**3)
+    minimum = int(settings.resources.min_free_disk_gb * 1024**3)
     if free - incoming < minimum:
         raise JobError(JobErrorKind.DISK_EXHAUSTED, "Provider acquisition would cross configured minimum free disk space")
-    ceiling = int(settings.budget.disk_ceiling_gb * 1024**3)
-    current = 0
-    for directory, _, names in os.walk(store._root.path):
-        for name in names:
-            try:
-                current += os.stat(os.path.join(directory, name), follow_symlinks=False).st_size
-            except OSError:
-                raise JobError(JobErrorKind.DISK_EXHAUSTED, "Could not determine current project disk usage") from None
-    if current + incoming > ceiling:
-        raise JobError(JobErrorKind.DISK_EXHAUSTED, "Provider acquisition exceeds configured project disk ceiling")
 
 
 def _check_declared_space(store, descriptor, settings, cap):

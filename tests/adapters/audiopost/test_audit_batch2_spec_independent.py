@@ -72,17 +72,28 @@ def test_m1_cancel_stops_a_running_ffmpeg_pass(tmp_path: Path, monkeypatch: pyte
     assert proc.stopped, "the FFmpeg process must be killed on cancel"
 
 
-def test_m1_a_hung_ffmpeg_pass_hits_a_hard_deadline_and_is_killed(
+def test_m1_a_hung_ffmpeg_pass_runs_until_cancelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(audiopost_runner, "_POLL_SECONDS", 0.02)
-    monkeypatch.setattr(audiopost_runner, "_FFMPEG_TIMEOUT_SECONDS", 0.2)
     proc = HangingProcess()
     adapter, run = _adapter(tmp_path, proc)
+    import threading
 
-    with pytest.raises(JobError):
-        adapter._run(run, ["ffmpeg", "-version"])
-    assert proc.stopped, "a pass past its deadline must be killed, not left running"
+    cancel_flag = [False]
+
+    def stop_later() -> None:
+        threading.Event().wait(0.15)
+        assert not proc.stopped, "FFmpeg pass must not be killed by a fixed deadline; jobs run until done or cancelled"
+        cancel_flag[0] = True
+
+    timer = threading.Thread(target=stop_later, daemon=True)
+    timer.start()
+    with pytest.raises(JobError) as info:
+        adapter._run(run, ["ffmpeg", "-version"], cancel=lambda: cancel_flag[0])
+    timer.join(5)
+    assert info.value.kind is JobErrorKind.CANCELLED
+    assert proc.stopped, "the FFmpeg process must be killed when cancelled"
 
 
 def test_m1_close_kills_in_flight_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

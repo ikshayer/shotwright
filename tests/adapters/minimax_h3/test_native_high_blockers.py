@@ -227,11 +227,7 @@ def _native_case(
             "required_vram_gb": required_vram_gb,
             "required_ram_gb": required_ram_gb,
             "required_disk_gb": 1.0,
-            "throughput_floor_per_second": 0.001,
             "runtime_dir": repository.resolve("h3-runtime"),
-            "startup_allowance_seconds": 3,
-            "execution_timeout_seconds": 20,
-            "wall_clock_seconds": 30,
         },
     })
     source_hash = hashlib.sha256(project.resolve("renders/master.mp4").read_bytes()).hexdigest()
@@ -549,8 +545,7 @@ def _queued_native_run(case: SimpleNamespace) -> None:
     adapter, queue, lease = _make_queue(case)
     case.adapter, case.queue, case.lease = adapter, queue, lease
     try:
-        queue.run(case.job, lambda job: adapter.generate_managed(case.request, job, queue=queue),
-                  startup_allowance_seconds=5)
+        queue.run(case.job, lambda job: adapter.generate_managed(case.request, job, queue=queue))
     finally:
         adapter.close()
 

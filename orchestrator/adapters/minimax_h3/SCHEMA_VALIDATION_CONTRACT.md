@@ -120,7 +120,8 @@ port 8298 is free and no pinned-runtime python survives.
 
 - Commit it under `tests/adapters/minimax_h3/data/` with its SHA-256 and the ComfyUI
   version and source commit recorded beside it.
-- Expect **~166 s** to ready; do not shorten the startup allowance to make it quicker.
+- Let the pinned server finish its readiness probe; the historical ~166 s startup
+  measurement is not a job time limit.
 - If the capture is large, keep the node entries the adapter's graph actually references
   plus `SaveVideo` and `MiniMaxH3ReferenceToVideo` in full, and say exactly what was
   dropped. **Do not hand-edit the retained entries** — a doctored schema proves nothing.
@@ -255,9 +256,9 @@ response's 710 classes**, each copied verbatim. Full response was 1,199,617 byte
 dropped-class list are in the `.README.md` beside it.
 
 **The capture reached HTTP 200 on `/object_info` in 30.4 s**, against the **166.3 s** the
-adapter took to reach *its own* ready signal in the GPU run. The adapter waits on more than
-a responding HTTP server. Worth understanding before anyone trims
-`startup_allowance_seconds` on the strength of the 30 s figure — **do not**.
+adapter took to reach *its own* ready signal in the historical GPU run. The adapter waits
+on more than a responding HTTP server. This is a historical timing distinction, not a
+current startup allowance; job lifetime has no elapsed-time cutoff.
 
 Cleanup on the capture was clean: 3-process tree, zero survivors, port 8298 released.
 

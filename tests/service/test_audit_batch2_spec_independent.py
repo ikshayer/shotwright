@@ -16,7 +16,7 @@ from orchestrator.domain.entities import (
     ShotOutputKind,
 )
 from orchestrator.platform.containment import ProjectRoot
-from orchestrator.platform.errors import JobError
+from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service import approval
 from orchestrator.service.approval import approve_episode, approve_framing
 from orchestrator.service.compose import degraded_matches_latest_master
@@ -130,7 +130,9 @@ def test_c3_export_refuses_a_fenced_cut(tmp_path: Path, monkeypatch: pytest.Monk
     assert fences
     monkeypatch.setattr(package, "dependency_fences", lambda _store: fences)
     response = fixture.export()
-    assert response.status_code in {400, 404, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
     assert "invalidation" in response.text, response.text
 

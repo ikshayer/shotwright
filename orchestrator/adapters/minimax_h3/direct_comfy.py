@@ -277,7 +277,7 @@ def prepare() -> str:
                "notes": ["Removed unused image, RAMCleanup, turbo LoRA and attention patch", "Only downloaded Ref2VA NVFP4 weights selected; FL2VA none", "Explicit silent video MediaBridge, no audio input", "Custom384x288x192 at24fps; res_multistep20/simple/denoise1", "Both decoders use sampler output0; joint audio/video MP4 h264", "No generation queued"],
                "code": h3.package_identity("direct_comfy.py"), "helper": h3.package_identity("local_h3.py")}
     write_json(run + "/prepared.json", receipt)
-    PROJECT.write_text(run + "/README.txt", f"Open {URL}; load workflow.json (also saved in workflow browser). Press Run once to test.\nOutput is under this session/output. No inference has been queued by preparation.\nServer stops on RAM safety floor, per-job30min deadline or2h idle.\nStop via: python -m orchestrator.adapters.minimax_h3.direct_comfy stop --session {run}\n")
+    PROJECT.write_text(run + "/README.txt", f"Open {URL}; load workflow.json (also saved in workflow browser). Press Run once to test.\nOutput is under this session/output. No inference has been queued by preparation.\nServer stops on the RAM safety floor, a STOP request, or after 2 hours idle.\nStop via: python -m orchestrator.adapters.minimax_h3.direct_comfy stop --session {run}\n")
     print(json.dumps({"status": receipt["status"], "session": run, "url": URL}), flush=True)
     return run
 
@@ -315,8 +315,7 @@ def serve(rel: str, *, session_root: ProjectRoot, project_root: ProjectRoot) -> 
         args.extend([f"--{leaf}-directory", str(session_root.resolve(run + "/" + leaf))])
     args.extend(["--database-url", "sqlite:///" + str(session_root.resolve(run + "/database/comfy.db")).replace("\\", "/")])
     stop = threading.Event()
-    # Direct Easy startup reached frontend import at180s without model work; allow a bounded600s import window.
-    state: dict[str, Any] = {"phase": "startup", "deadline": time.monotonic() + 600, "failure": None}
+    state: dict[str, Any] = {"phase": "startup", "failure": None}
     tree = None
     process = None
     watchdog = None
@@ -336,8 +335,6 @@ def serve(rel: str, *, session_root: ProjectRoot, project_root: ProjectRoot) -> 
                     raise MemoryError("Available RAM below2GiB for3samples")
                 if session_root.resolve(run + "/STOP").exists():
                     raise InterruptedError("Creator requested session stop")
-                if time.monotonic() > state["deadline"]:
-                    raise TimeoutError("Session deadline exceeded during " + state["phase"])
             except Exception as exc:  # noqa: BLE001 - watchdog retains and stops on every observation failure.
                 state["failure"] = {"type": type(exc).__name__, "error": str(exc), "utc": h3.utc()}
                 stop.set()
@@ -376,19 +373,23 @@ def serve(rel: str, *, session_root: ProjectRoot, project_root: ProjectRoot) -> 
             write_json(run + "/object_info.json", info, project_root=session_root)
             result.update({"status": "ready_not_queued", "ready_utc": h3.utc(), "system_stats": stats,
                            "owned_process_identities": tree.snapshot(), "queue_at_ready": http("/queue")})
-            state.update({"phase": "browser_idle", "deadline": time.monotonic() + 7200})
+            state.update({"phase": "browser_idle"})
             write_json(run + "/ready.json", result, project_root=session_root)
             print(json.dumps({"status": "ready_not_queued", "session": run, "url": URL}), flush=True)
             active = False
+            idle_started = time.monotonic()
             while not stop.wait(1.0):
                 queue = http("/queue")
                 busy = bool(queue.get("queue_running") or queue.get("queue_pending"))
                 if busy and not active:
-                    state.update({"phase": "browser_execution", "deadline": time.monotonic() + 1800})
+                    state.update({"phase": "browser_execution"})
                     session_root.append_line(run + "/queue_events.jsonl", json.dumps({"utc": h3.utc(), "event": "creator_queue_active", "queue": queue}))
                 elif active and not busy:
-                    state.update({"phase": "browser_idle", "deadline": time.monotonic() + 7200})
+                    state.update({"phase": "browser_idle"})
                     session_root.append_line(run + "/queue_events.jsonl", json.dumps({"utc": h3.utc(), "event": "creator_queue_finished"}))
+                    idle_started = time.monotonic()
+                elif not busy and not active and time.monotonic() - idle_started >= 7200:
+                    raise TimeoutError("Direct ComfyUI session stopped after 2 hours idle")
                 active = busy
     except BaseException as exc:
         result["error"] = {"type": type(exc).__name__, "error": str(exc)}

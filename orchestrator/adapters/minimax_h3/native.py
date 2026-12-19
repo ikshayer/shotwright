@@ -227,7 +227,7 @@ class NativeBackend:
         output = self.root.resolve(output_rel)
         ffmpeg, ffprobe = _resolve_ffmpeg(self.settings)
         probe = self._run_capture([ffprobe, "-protocol_whitelist", "file,pipe", "-v", "error", "-show_entries", "format=format_name,duration,start_time:stream=codec_type,width,height,r_frame_rate,avg_frame_rate,start_time,duration,duration_ts,time_base,nb_frames,sample_rate,channels", "-of", "json", str(source)],
-                             cwd=self.root.path, cancel=cancel, timeout=30,
+                             cwd=self.root.path, cancel=cancel,
                              env=self._contained_env(run_rel + "/temp"))
         if probe.returncode != 0:
             raise JobError(JobErrorKind.INVALID_MANIFEST, "ffprobe rejected the bound H3 video source")
@@ -287,11 +287,11 @@ class NativeBackend:
                    "-vf", filters, "-frames:v", str(round(request.duration_seconds * request.fps)),
                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output)]
         run_receipt = self._run_owned(command, cwd=self.root.path, cancel=cancel,
-                                      timeout=120, env=self._contained_env(run_rel + "/temp"))
+                                      env=self._contained_env(run_rel + "/temp"))
         if not output.is_file() or output.stat().st_size <= 0:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "H3 proxy creation produced no video")
         proxy_probe = self._run_capture([ffprobe, "-protocol_whitelist", "file,pipe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(output)], cwd=self.root.path,
-                                   cancel=cancel, timeout=30,
+                                   cancel=cancel,
                                    env=self._contained_env(run_rel + "/temp"))
         try:
             proxy_info = json.loads(proxy_probe.stdout.decode("utf-8"))
@@ -386,14 +386,14 @@ class NativeBackend:
             return process
 
     def _run_capture(self, command: list[str], *, cwd: Path,
-                     cancel: Callable[[], bool] | None, timeout: float,
+                     cancel: Callable[[], bool] | None,
                      env: dict[str, str]) -> Any:
         return _run_capture(command, cwd=cwd, popen=self._launch_popen, cancel=self._guard_cancel(cancel),
-                             timeout=timeout, env=env, tree_factory=self._owned_tree)
+                             env=env, tree_factory=self._owned_tree)
 
     def _run_owned(self, command: list[str], *, cwd: Path, cancel: Callable[[], bool] | None,
-                   timeout: float, env: dict[str, str]) -> dict[str, Any]:
-        return _run_owned(command, cwd=cwd, popen=self._launch_popen, cancel=self._guard_cancel(cancel), timeout=timeout,
+                   env: dict[str, str]) -> dict[str, Any]:
+        return _run_owned(command, cwd=cwd, popen=self._launch_popen, cancel=self._guard_cancel(cancel),
                           env=env, tree_factory=self._owned_tree)
 
     def _guard_cancel(self, cancel: Callable[[], bool] | None) -> Callable[[], bool]:
@@ -522,7 +522,7 @@ class NativeBackend:
         path = self.root.resolve(av_path)
         ffmpeg, ffprobe = _resolve_ffmpeg(self.settings)
         probe = self._run_capture([ffprobe, "-protocol_whitelist", "file,pipe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
-                             cwd=self.root.path, cancel=cancel, timeout=30,
+                             cwd=self.root.path, cancel=cancel,
                              env=self._contained_env(run_rel + "/temp"))
         if probe.returncode:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "H3 output failed ffprobe validation")
@@ -556,14 +556,14 @@ class NativeBackend:
         if wav.exists():
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "refusing to overwrite an existing decoded H3 WAV")
         wav_receipt = self._run_owned([ffmpeg, "-hide_banner", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i", str(path), "-map", "0:a:0", "-vn", "-c:a", "pcm_f32le", str(wav)],
-                                      cwd=self.root.path, cancel=cancel, timeout=120,
+                                      cwd=self.root.path, cancel=cancel,
                                       env=self._contained_env(run_rel + "/temp"))
         # Decode both streams fully; stream metadata alone does not prove readability.
         decode_receipt = self._run_owned([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", str(path), "-f", "null", "-"],
-                                         cwd=self.root.path, cancel=cancel, timeout=120,
+                                         cwd=self.root.path, cancel=cancel,
                                          env=self._contained_env(run_rel + "/temp"))
         wav_probe = self._run_capture([ffprobe, "-protocol_whitelist", "file,pipe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels,duration_ts,time_base", "-of", "json", str(wav)], cwd=self.root.path,
-                                 cancel=cancel, timeout=30,
+                                 cancel=cancel,
                                  env=self._contained_env(run_rel + "/temp"))
         if wav_probe.returncode or not wav.is_file() or wav.stat().st_size < 48:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "H3 decoded WAV is missing or invalid")
@@ -725,10 +725,8 @@ class NativeBackend:
         _write_json(root, run_rel + "/events/server-launch.json", {
             "argv": command, "session": session_rel, "identities": self._tree.snapshot(),
             "runtime_provenance": runtime["provenance"]})
-        settings = self.settings.minimax_h3
-        startup_deadline = time.monotonic() + min(float(settings.startup_allowance_seconds), 600.0)
         try:
-            while time.monotonic() < startup_deadline:
+            while True:
                 if cancel and cancel():
                     raise JobError(JobErrorKind.CANCELLED, "H3 cancelled during server startup")
                 if process.poll() is not None:
@@ -736,8 +734,6 @@ class NativeBackend:
                 if repo.resolve(session_rel + "/ready.json").is_file():
                     break
                 time.sleep(0.25)
-            else:
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED, "H3 server startup deadline exceeded")
             ready = json.loads(repo.read_text(session_rel + "/ready.json"))
             schema = self._request("GET", "/object_info", timeout=30)
             maximum = _validate_live_schema(graph, schema)
@@ -796,10 +792,9 @@ class NativeBackend:
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "H3 rejected graph nodes: " + json.dumps(submitted["node_errors"], ensure_ascii=False))
             root.write_text(run_rel + "/events/submission-response.json", json.dumps(submitted, allow_nan=False))
             progress(0.12)
-            execution_deadline = time.monotonic() + min(float(settings.execution_timeout_seconds), 1800.0)
             history: dict[str, Any] | None = None
             last_log_bytes = 0
-            while time.monotonic() < execution_deadline:
+            while True:
                 if cancel and cancel():
                     raise JobError(JobErrorKind.CANCELLED, "H3 generation cancelled")
                 if process.poll() is not None:
@@ -833,8 +828,6 @@ class NativeBackend:
                     except OSError:
                         pass
                 time.sleep(0.5)
-            if history is None:
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED, "MiniMax H3 execution deadline exceeded")
             recorded_prompt = history.get("prompt")
             if not isinstance(recorded_prompt, list) or len(recorded_prompt) < 5 or not _same_api_graph(recorded_prompt[2], graph):
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "H3 completed history graph differs from the exact submitted graph")
@@ -1384,16 +1377,13 @@ def _resolve_ffmpeg(settings: Settings) -> tuple[str, str]:
 
 
 def _run_capture(command: list[str], *, cwd: Path, popen: Callable[..., Any],
-                 cancel: Callable[[], bool] | None, timeout: float,
+                 cancel: Callable[[], bool] | None,
                  env: dict[str, str], tree_factory: Callable[[Any], Any] | None = None) -> Any:
-    """Run a bounded, cancellation-aware probe and capture its small JSON output."""
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("process timeout must be finite and positive")
+    """Run a cancellation-aware probe and capture its small JSON output."""
     process = popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     tree = tree_factory(process) if tree_factory else None
-    deadline = time.monotonic() + timeout
     while True:
         if cancel and cancel():
             if tree:
@@ -1405,19 +1395,8 @@ def _run_capture(command: list[str], *, cwd: Path, popen: Callable[..., Any],
                 process.kill()
                 process.wait()
             raise JobError(JobErrorKind.CANCELLED, "H3 probe cancelled")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if tree:
-                receipt = tree.stop()
-                if not _process_tree_verified(receipt):
-                    raise JobError(JobErrorKind.INTERNAL, "timed-out H3 probe cleanup is unresolved")
-                _forget_tracked(tree_factory, process)
-            elif process.poll() is None:
-                process.kill()
-                process.wait()
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "H3 probe timed out")
         try:
-            stdout, stderr = process.communicate(timeout=min(0.2, remaining))
+            stdout, stderr = process.communicate(timeout=0.2)
             break
         except subprocess.TimeoutExpired:
             if tree:
@@ -1431,16 +1410,13 @@ def _run_capture(command: list[str], *, cwd: Path, popen: Callable[..., Any],
 
 
 def _run_owned(command: list[str], *, cwd: Path, popen: Callable[..., Any],
-               cancel: Callable[[], bool] | None, timeout: float,
+               cancel: Callable[[], bool] | None,
                env: dict[str, str] | None = None,
                tree_factory: Callable[[Any], Any] | None = None) -> dict[str, Any]:
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("process timeout must be finite and positive")
     process = popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     tree = tree_factory(process) if tree_factory else None
-    deadline = time.monotonic() + timeout
     try:
         while True:
             if cancel and cancel():
@@ -1453,18 +1429,8 @@ def _run_owned(command: list[str], *, cwd: Path, popen: Callable[..., Any],
                     process.kill()
                     process.wait()
                 raise JobError(JobErrorKind.CANCELLED, "H3 media process cancelled")
-            if time.monotonic() >= deadline:
-                if tree:
-                    receipt = tree.stop()
-                    if not _process_tree_verified(receipt):
-                        raise JobError(JobErrorKind.INTERNAL, "timed-out H3 media process cleanup is unresolved")
-                    _forget_tracked(tree_factory, process)
-                elif process.poll() is None:
-                    process.kill()
-                    process.wait()
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED, "H3 media process timed out")
             try:
-                stdout, stderr = process.communicate(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
+                stdout, stderr = process.communicate(timeout=0.2)
                 break
             except subprocess.TimeoutExpired:
                 if tree:

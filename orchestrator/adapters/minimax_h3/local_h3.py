@@ -244,8 +244,8 @@ def catalog() -> dict[str, Any]:
 
 
 def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
-          progress: dict[str, Any], deadline_seconds: int = 7200) -> dict[str, Any]:
-    """One bounded atomic transfer. Caller decides whether a retry is permitted."""
+          progress: dict[str, Any]) -> dict[str, Any]:
+    """One atomic, hash-verified transfer. Caller decides whether a retry is permitted."""
     target = _runtime_project().resolve(rel)
     if target.exists():
         actual = identity(rel)
@@ -255,7 +255,6 @@ def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
     staged_rel = rel + "." + uuid.uuid4().hex + ".partial"
     staged = _runtime_project().resolve(staged_rel)
     started = utc()
-    until = time.monotonic() + deadline_seconds
     count = 0
     hashed = hashlib.sha256()
     try:
@@ -268,8 +267,6 @@ def fetch(url: str, rel: str, *, expected_bytes: int, expected_sha256: str,
                     raise ValueError(f"HTTP size differs: {content_length} expected {expected_bytes}")
                 last_update = 0.0
                 while True:
-                    if time.monotonic() >= until:
-                        raise TimeoutError("Overall model transfer deadline exceeded")
                     block = response.read(4 * 1024 * 1024)
                     if not block:
                         break
@@ -661,7 +658,7 @@ class OwnedProcessTree:
         return depth
 
 def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
-             progress: dict[str, Any], deadline_seconds: int = 7200) -> dict[str, Any]:
+             progress: dict[str, Any]) -> dict[str, Any]:
     """Official HFHub/Xet in an isolated child; only exact bytes/hash enter load paths."""
     import psutil
     target = _runtime_project().resolve(rel)
@@ -711,9 +708,6 @@ def fetch_hf(component: dict[str, Any], rel: str, *, invocation: str,
                 if _runtime_project().resolve(cancel_rel).exists():
                     progress["termination"] = stop_owned_tree(process)
                     raise RuntimeError("Acquisition canceled by contained marker; retained remaining stage/cache files")
-                if time.monotonic() - clock_start > deadline_seconds:
-                    progress["termination"] = stop_owned_tree(process)
-                    raise TimeoutError("Bounded HF child transfer deadline exceeded; retained remaining stage/cache files")
                 observed_processes = []
                 try:
                     owner = psutil.Process(process.pid)
@@ -869,7 +863,7 @@ def command(
     run_rel: str,
     name: str,
     *,
-    timeout: int = 180,
+    timeout: int | None = None,
     evidence_root: ProjectRoot | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
@@ -896,6 +890,7 @@ def probe(
     root = project_root or _runtime_project()
     result = command(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format",
                       "-of", "json", str(root.resolve(rel))], run_rel, name,
+                     timeout=30,
                      evidence_root=evidence_root)
     return json.loads(result.stdout)
 
@@ -1108,8 +1103,7 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         "start_sample": 0, "fps": "24/1", "time_base": "1/24", "timeline_duration_seconds": 8,
         "status_history": [], "media": {}, "transforms": {},
         "policy": {"admission_available_ram_bytes": 6 * GIB, "stop_available_ram_bytes": 2 * GIB,
-                   "stop_consecutive_samples": 3, "startup_deadline_seconds": 180,
-                   "generation_deadline_seconds": 1800, "sample_interval_seconds": 1,
+                   "stop_consecutive_samples": 3, "sample_interval_seconds": 1,
                    "limits_are_configured_safety_policy_not_measured_model_demand": True}}
     process = None
     owned_tree: OwnedProcessTree | None = None
@@ -1118,7 +1112,6 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
     watchdog_stop = threading.Event()
     watchdog_thread = None
     watchdog_faults: list[Exception] = []
-    watchdog_deadline = {"at": float("inf"), "phase": "not_started"}
     termination_lock = threading.Lock()
     def terminate_owned() -> dict[str, Any] | None:
         nonlocal cleanup_error
@@ -1221,8 +1214,6 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                              "isolated_env": RUNTIME + "/env", "model_root": MODEL,
                              "network": "loopback server,offline native nodes,HF/Transformers offline,remote proxies closed; noOSfirewall claim",
                              "gpu": result["device"], "graph_evidence": evidence, **({"extension": package_identity("h3_staging/__init__.py"), "loader": package_identity("h3_staging/custom_nodes/h3_staging/__init__.py"), "extra_paths_config": identity(run_rel + "/extra_model_paths.yaml")} if staged else {})}
-        deadline = time.monotonic() + 180
-        watchdog_deadline.update({"at": deadline, "phase": "startup"})
         def watch() -> None:
             low = 0
             while not watchdog_stop.is_set():
@@ -1244,8 +1235,6 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                     low = low + 1 if reading["ram_available_bytes"] < 2 * GIB else 0
                     if low >= 3:
                         raise MemoryError("Available RAM below configured2GiB stop floor for3consecutive watchdog samples")
-                    if time.monotonic() >= watchdog_deadline["at"]:
-                        raise TimeoutError(f"Independent watchdog {watchdog_deadline['phase']} deadline exceeded")
                 except Exception as exc:  # noqa: BLE001 - every observation failure must stop the owned child and propagate.
                     if watchdog_stop.is_set():
                         break
@@ -1256,7 +1245,7 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                 watchdog_stop.wait(1.0)
         watchdog_thread = threading.Thread(target=watch, name="H3-parent-watchdog", daemon=False)
         watchdog_thread.start()
-        while time.monotonic() < deadline:
+        while True:
             check_watchdog()
             if process.poll() is not None:
                 raise RuntimeError(f"Owned Comfy process exited during startup: {process.returncode}")
@@ -1265,13 +1254,10 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                 break
             except (OSError, TimeoutError, json.JSONDecodeError):
                 time.sleep(1)
-        else:
-            raise TimeoutError("Owned Comfy startup exceeded180s")
         if not any("RTX 5070 Ti Laptop" in d.get("name", "") and d.get("type") == "cuda" for d in stats.get("devices", [])):
             raise RuntimeError("Comfy system_stats did not report expected CUDA device; noCPUfallback accepted")
         check_watchdog()
-        # Setup is still model-free; allow bounded schema/graph preparation before queueing.
-        watchdog_deadline.update({"at": time.monotonic() + 180, "phase": "schema_preparation"})
+        # Schema and graph preparation remain model-free and continue until complete or stopped.
         write_json(run_rel + "/system_stats.json", stats)
         info = http("/object_info", timeout=30)
         write_json(run_rel + "/object_info.json", info)
@@ -1292,7 +1278,6 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
             result["status"] = "prepared_not_queued"
             return result
         check_watchdog()
-        watchdog_deadline.update({"at": time.monotonic() + 1800, "phase": "generation_and_export"})
         submitted = http("/prompt", {"prompt": graph, "client_id": run_id}, timeout=30)
         write_json(run_rel + "/prompt_response.json", submitted)
         if submitted.get("node_errors") or not submitted.get("prompt_id"):
@@ -1302,10 +1287,10 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
         result["status"] = "queued"
         result["status_history"].append({"status": "queued", "prompt_id": prompt_id, "utc": utc()})
         write_json(run_rel + "/generation.json", result)
-        until = time.monotonic() + 1800
+        generation_started = time.monotonic()
         next_history = 0.0
         history = None
-        while time.monotonic() < until:
+        while True:
             check_watchdog()
             if process.poll() is not None:
                 raise RuntimeError(f"Owned Comfy process exited: {process.returncode}")
@@ -1321,10 +1306,8 @@ def run_local(*, prepare_only: bool = False, staged: bool = False, audio_diagnos
                         break
                 next_history = time.monotonic() + 3
             time.sleep(1)
-        else:
-            raise TimeoutError("Configured generation deadline1800s exceeded")
         check_watchdog()
-        result["generation_wall_seconds"] = time.monotonic() - (until - 1800)
+        result["generation_wall_seconds"] = time.monotonic() - generation_started
         if audio_diagnostic:
             receipt_rel = run_rel + "/audio_diagnostic/receipt.json"
             if not _runtime_project().resolve(receipt_rel).is_file():

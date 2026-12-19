@@ -380,8 +380,8 @@ Steps 50, guidance 4.0 and 256×256 are fixed. Widen them only with measured evi
 **Runner**
 - Launch `orchestrator/adapters/matfuse/worker.py` with `settings.matfuse.python_exe`, as one
   supervised subprocess per job. Reuse the supervision pattern of the IndexTTS-2 worker:
-  cancellation, deadline, kill-tree and a JSON request/result file. Do not write a third launcher
-  style.
+  cancellation, process-tree cleanup and a JSON request/result file. Do not write a third
+  launcher style. The worker runs until completion, cancellation or process/resource failure.
 - Verify the pins before launch, from `settings.matfuse.model_dir` and `settings.matfuse.clip_dir`
   against pins copied into a pin table from `pinned-source.json`.
 - The environment is offline: `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
@@ -417,8 +417,6 @@ Steps 50, guidance 4.0 and 256×256 are fixed. Widen them only with measured evi
 | `port` | `8189`, and must differ from `binaries.comfyui_port`. |
 | `rembg_model_path` | Absolute. Required when enabled. |
 | `required_vram_gb`, `required_ram_gb`, `required_disk_gb` | Per detail level, as a mapping `{clutter, standard, hero}`. Required when enabled; no silent default. Measured starting values: VRAM 3 / 5 / 7, RAM 6 / 8 / 11, disk 2 / 2 / 2. |
-| `startup_allowance_seconds` | Default 300. Measured live (A2.8): the server listened 31 s and 75 s after its runtime was created, and the prompt was accepted 55 s and 105 s after submission. |
-| `execution_timeout_seconds` | `1200` |
 
 ### `[matfuse]` (`MatfuseSettings`)
 
@@ -427,7 +425,6 @@ Steps 50, guidance 4.0 and 256×256 are fixed. Widen them only with measured evi
 | `enabled` | `false` |
 | `python_exe`, `model_dir`, `clip_dir` | Required when enabled, absolute, verified. |
 | `required_vram_gb`, `required_ram_gb`, `required_disk_gb` | Required when enabled. Measured starting values: VRAM 3, RAM 4, disk 0.1. |
-| `execution_timeout_seconds` | `300` |
 
 **References** use the existing image settings and reservations.
 
@@ -523,11 +520,14 @@ and accepted all 16. The resolutions follow.
 - No Shot or Episode is loaded.
 - `Job.shot_id` and `Job.episode_id` are `None`, and `Job.target_id` is the request's `record_id`.
 - The run id propagates through `_job_run_id` as today.
-- No Shot lifecycle changes, and no budget charge to a shot or episode.
+- No Shot lifecycle changes or GPU/elapsed usage charge to a shot or episode; actual usage stays
+  on the job record.
 
 **New `AdapterKind`s and attempts**
 - Kinds: `PROP_REFERENCE`, `PROP_MESH`, `PROP_TURNTABLE`, `SURFACE_MAPS`. All are GPU kinds.
-- Attempt limit is 1 for all four, like Stable Audio: a nine-minute mesh is never retried blindly.
+- Retry only errors classified as transient, using the queue's bounded retry-with-backoff policy.
+  Never derive retry count from elapsed time, GPU minutes or project size; validation and other
+  terminal failures are not retried.
 
 **Version checks**
 - Target ids must not exist at submission, and are checked again inside the persistence command.
@@ -555,8 +555,8 @@ runner does, A1.9 containment).
 - Drop `--disable-all-custom-nodes`. Only the copied nodes are present to load.
 - Record the install's ComfyUI version in `tool_version`.
 
-**Readiness.** Readiness honours the profile's `startup_allowance_seconds`. The 150 s cap stays
-only for the main profile.
+**Readiness.** The readiness check polls the owned server while its process is alive. Each HTTP
+request has its normal bounded request timeout, but startup has no total elapsed-time cutoff.
 
 **If copying the node directories exceeds 200 MiB**, stop and report instead of junctioning them.
 
@@ -679,7 +679,8 @@ The submission descriptions say to poll `pipeline_report_jobs` and then call the
 
 ### A1.10 Attempts, cancellation and terminal state (accepts finding 10)
 
-- **Attempts:** 1 for all four kinds (A1.1).
+- **Retries:** transient errors use the queue's bounded retry-with-backoff policy; terminal
+  errors and caller cancellation do not retry.
 - **Cancel before dispatch:** no receipt and no files, as in audio A3.4.
 - **Cancel during a run:**
   - stop the worker (owned ComfyUI shutdown, Blender or MatFuse kill-tree);
@@ -690,7 +691,7 @@ The submission descriptions say to poll `pipeline_report_jobs` and then call the
   persistence begins, a cancel is too late and is reported as such.
 - **Carried over unchanged from the audio contract:**
   - lease retention when shutdown cannot be confirmed;
-  - deadlines reset per invocation;
+  - each invocation reports its own progress and elapsed time, with no runtime cutoff;
   - `ENOSPC` maps to `DISK_EXHAUSTED`;
   - graph link-type validation;
   - loaders name the verified basenames (A3.2 #3).
@@ -740,13 +741,13 @@ The image runner's shot binding is **not** generalised.
 
 - **Turntable:** a distinct `TurntableRequest` through the Blender adapter's supervision, with its
   own render settings. The preview path is unchanged.
-- **MatFuse:** extract IndexTTS-2's generic supervision (spawn, kill-tree, deadline, JSON
+- **MatFuse:** extract IndexTTS-2's generic supervision (spawn, kill-tree, cancellation, JSON
   request/result) into a shared helper. Make that a separate structural change, with the
   IndexTTS-2 tests unchanged.
   - Request: `{prompt, seed, steps, guidance, size, out_dir, model_dir, clip_dir}`.
   - Result: `{maps: {role: path}, timings, vram_peak_mib}`.
-  - One timer, `execution_timeout_seconds`, which includes model loading.
-- **Cached adapters** reset their deadlines per invocation (A1.10).
+- **Cached adapters** continue tracking each invocation separately; elapsed time is observable
+  and does not limit the job.
 
 ### A1.15 Seeds
 
@@ -883,9 +884,9 @@ the CLI:
 | `generate_surface_maps` | 88 s | |
 
 Server start, from runtime creation to listening, took 31 s (`standard`) and 75 s (`hero`).
-Submission to accepted prompt took 55 s and 105 s. The 300 s `startup_allowance_seconds`
-default therefore keeps about a threefold margin over the slowest start, and stays. Peak VRAM
-and RAM for TRELLIS were not captured: the job's `resource_metrics` were empty.
+Submission to accepted prompt took 55 s and 105 s. These historical measurements remain useful
+for planning, but startup allowances are no longer configured or enforced. Peak VRAM and RAM
+for TRELLIS were not captured: the job's `resource_metrics` were empty.
 
 The live runs found three faults, each fixed with a regression test:
 

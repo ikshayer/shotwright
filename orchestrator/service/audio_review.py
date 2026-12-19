@@ -784,14 +784,5 @@ def list_audio_reviews(
 
 
 def settings_for_audio_review(settings: Any) -> Any:
-    """Apply one-attempt and Qwen-specific watchdog budgets to the queue settings."""
-    policy = settings.qwen_review
-    budget = settings.budget.model_copy(update={
-        "retries_per_shot": 0,
-        "per_shot_wall_clock_seconds": policy.wall_clock_seconds,
-    })
-    resources = settings.resources.model_copy(update={
-        "startup_allowance_seconds": policy.startup_allowance_seconds,
-        "throughput_floor_per_second": 0.0,
-    })
-    return settings.model_copy(update={"budget": budget, "resources": resources})
+    """Return validated settings for queued Qwen audio review execution."""
+    return settings.model_copy()

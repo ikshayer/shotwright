@@ -53,8 +53,8 @@ files' git blob ids against the publishers (`config.yaml`, `w2v-bert-2.0/config.
   re-hashes only a file whose key changed. Nothing is cached on disk, so each new process
   verifies once. Measure and report the cold verification time.
 - Verification runs **before** the worker is launched. Report whether it runs inside the
-  GPU lease. If it does, its time must fit inside `indextts2.startup_allowance_seconds`
-  with margin, or it moves before lease acquisition without weakening the check.
+  GPU lease. Do not apply a startup allowance to verification; chunked hashing continues
+  until completion or caller cancellation.
 
 ## R3 — Identity
 
@@ -78,14 +78,15 @@ injected pin table; plus one test that the real table has the R1 published value
 
 ## Verified (2026-11-22)
 
-- **Real GPU take.** On the `_work/cf_real` scratch project, a take generated with
-  verification on completed in 136 s end to end; the scratch per-shot GPU-minute ceiling
-  was raised because the copied shot had already spent 134 minutes. The GenerationRun's
+- **Historical real GPU take.** On the `_work/cf_real` scratch project, a take generated with
+  verification on completed in 136 s end to end; the scratch project had a per-shot GPU-minute
+  ceiling raised because the copied shot had already spent 134 minutes. That old ledger limit
+  is historical and does not apply to current jobs. The GenerationRun's
   `tool_version` ends in `weights sha256
   856510dabd8007753fd647d7169bc1752378f96d930f6db672672af84c5bda32`, the real table's
   digest.
-- **Cold verification.** It measured 14.7 s for 8.9 GB, inside the GPU lease, against the
-  300 s startup allowance.
+- **Cold verification.** It measured 14.7 s for 8.9 GB, inside the GPU lease. The elapsed
+  measurement is informational; verification has no startup cutoff.
 - **Pin list.** It has 22 entries. The review proposed unpinning Qwen's
   `added_tokens.json` and `special_tokens_map.json`. That was rejected: transformers'
   `from_pretrained` still opens `special_tokens_map.json` when present, and an extra pin

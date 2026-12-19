@@ -81,8 +81,9 @@ transition, `_fail_shot_after_job_error`), ASSEMBLE takes its own path:
   `episode_id` set. It must not load any Shot by `record_id`. Use whatever
   `AdapterRequest` fields fit (e.g. `record_id=episode_id`, and the Episode's mutation
   token as `record_version`); document the choice.
-- Admission uses the existing `preflight_cpu` (free RAM, free disk plus
-  `min_free_disk_gb`, project disk ceiling) with the request's `required_disk_gb`.
+- Admission uses the existing `preflight_cpu` (free RAM and free disk plus
+  `resources.min_free_disk_gb`) with the request's `required_disk_gb`. Low disk and large
+  project size are recorded as warnings; project size does not block assembly.
 - The adapter calls `assemble_episode(store, encoder, episode_id=..., run_id=job.run_id,
   budget_seconds=..., credit_card_duration_sec=...)` with a real `TimelineAssembler`
   built from the project's `ProjectRoot`, `Settings` and a fresh `CpuProcessSupervisor`.
@@ -93,9 +94,8 @@ transition, `_fail_shot_after_job_error`), ASSEMBLE takes its own path:
 - ffprobe: resolve it as `adapters/export/package_media.py` does (the sibling of an
   absolute `settings.binaries.ffmpeg_exe`, else `ffprobe` on PATH) and pass it to
   `TimelineAssembler(ffprobe_exe=...)`.
-- Budget: add `BudgetSettings.cut_assembly_wall_clock_seconds: float = 900.0`, with a
-  comment that it is an **unmeasured placeholder** (no cut encode has been timed on this
-  machine). Pass it as `budget_seconds`.
+- The assembly job has no fixed duration limit. Record elapsed time and progress so the
+  caller can decide whether to keep waiting or cancel.
 - `api/app.py`: a dedicated submission branch for `assemble_cut` (the generic async
   branch requires a `shot_id`), and an `adapter_for` case building the assembly adapter.
 - `api/cli.py`: `assemble_cut` waits by default like other async operations. Add it to
@@ -107,7 +107,7 @@ transition, `_fail_shot_after_job_error`), ASSEMBLE takes its own path:
 The Codex review reproduced two HIGH and three MEDIUM defects; the parent fixed them:
 
 - **A1 — No FFmpeg outlives a failed job.** When assembly ends without a receipt (an
-  exception, a budget stop, a cancellation, a worker exit), the adapter stops the
+  exception, a cancellation, or a worker exit), the adapter stops the
   supervisor and waits until its child has exited, before re-raising.
 - **A2 — Partial outputs are quarantined (FR-27).** The job's cut is named after its
   run id (`assemble_episode(output_id=job.run_id)`). After a failed or cancelled

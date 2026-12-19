@@ -23,7 +23,6 @@ from orchestrator.adapters.tts.core import (
     TtsResult,
     TtsSetupError,
     VoiceReferenceBinding,
-    repository_root,
     sha256_file,
     validate_speech_text,
 )
@@ -124,15 +123,7 @@ def effective_indextts2_settings(settings: Settings) -> Settings:
         policy.required_vram_gb, policy.required_ram_gb, policy.required_disk_gb,
     )):
         raise TtsSetupError("IndexTTS-2 requires explicit positive resource reservations")
-    budget = settings.budget.model_copy(update={
-        "retries_per_shot": 0,
-        "per_shot_wall_clock_seconds": policy.startup_allowance_seconds + policy.execution_timeout_seconds,
-    })
-    resources = settings.resources.model_copy(update={
-        "startup_allowance_seconds": policy.startup_allowance_seconds,
-        "throughput_floor_per_second": 0.0,
-    })
-    return settings.model_copy(update={"budget": budget, "resources": resources})
+    return settings.model_copy()
 
 
 # --- composition ------------------------------------------------------------------------

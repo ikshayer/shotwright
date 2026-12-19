@@ -265,7 +265,7 @@ class Env:
             event.set()
         def close_runner() -> None:
             with contextlib.suppress(Exception):
-                self.runner.close()
+                self.runner.shutdown()
 
         closer = threading.Thread(target=close_runner, daemon=True)
         closer.start()
@@ -722,18 +722,16 @@ def test_r3_an_output_job_has_no_shot_but_its_episode_and_changes_no_shot_state(
     assert store.load_with_version(Episode, EP) == before["episode"]
     assert sorted(str(p) for p in (env.root.path / "assets").rglob("*")) == before["assets"],         "an Asset was registered"
     assert store.list_reviews() == before["reviews"] == [], "a Review was created"
-    budgets = json.loads((env.root.path / "jobs" / "budgets.json").read_text(encoding="utf-8"))
-    assert EP in budgets["episode_seconds"], "GPU-seconds were not charged to the episode"
-    assert job["job_id"] in budgets["shot_seconds"]
+    assert job["resource_metrics"]["gpu_seconds"] >= 0, "GPU-seconds were not recorded on the job"
+    assert not (env.root.path / "jobs" / "budgets.json").exists(), "the removed budget ledger was written"
 
 
-def test_r3_an_asset_job_has_neither_shot_nor_episode_and_is_charged_under_its_job_id(env: Env) -> None:
+def test_r3_an_asset_job_has_neither_shot_nor_episode_and_records_its_own_gpu_seconds(env: Env) -> None:
     job, _review_id = env.run_review(asset_body())
     assert job["state"] == "completed", job
     assert job["shot_id"] is None and job["episode_id"] is None
-    budgets = json.loads((env.root.path / "jobs" / "budgets.json").read_text(encoding="utf-8"))
-    assert job["job_id"] in budgets["shot_seconds"]
-    assert EP not in budgets["episode_seconds"]
+    assert job["resource_metrics"]["gpu_seconds"] >= 0, "GPU-seconds were not recorded on the job"
+    assert not (env.root.path / "jobs" / "budgets.json").exists(), "the removed budget ledger was written"
 
 
 def test_r3_the_helper_reads_only_a_hash_checked_staged_copy_and_it_is_removed(
@@ -901,16 +899,15 @@ def test_r4_settings_defaults() -> None:
     assert section.required_vram_gb == 8.0
     assert section.required_ram_gb == 6.0
     assert section.required_disk_gb == 8.0
-    assert section.startup_allowance_seconds == 960
-    assert section.wall_clock_seconds == 1800  # contract A1
+    assert not hasattr(section, "startup_allowance_seconds")
+    assert not hasattr(section, "wall_clock_seconds")
     assert section.max_interval_seconds == 120  # contract A1
 
 
 @pytest.mark.parametrize("bad", [
     {"required_vram_gb": 0}, {"required_ram_gb": -1}, {"required_disk_gb": 0},
-    {"startup_allowance_seconds": 0}, {"wall_clock_seconds": -5}, {"max_interval_seconds": 0},
-    {"wall_clock_seconds": float("nan")}, {"max_interval_seconds": float("inf")},
-    {"required_vram_gb": True}, {"wall_clock_seconds": "2700"}, {"unknown_field": 1},
+    {"max_interval_seconds": 0}, {"max_interval_seconds": float("inf")},
+    {"required_vram_gb": True}, {"unknown_field": 1},
 ])
 def test_r4_invalid_settings_are_rejected_at_load(bad: dict[str, Any]) -> None:
     """AMBIGUOUS: the contract says only "following indextts2's shape"; that section rejects
@@ -922,7 +919,7 @@ def test_r4_invalid_settings_are_rejected_at_load(bad: dict[str, Any]) -> None:
 def test_r4_valid_overrides_are_accepted() -> None:
     settings = parse_settings({"qwen_review": {"wall_clock_seconds": 120, "max_interval_seconds": 30,
                                                "required_vram_gb": 6.5}})
-    assert settings.qwen_review.wall_clock_seconds == 120
+    assert not hasattr(settings.qwen_review, "wall_clock_seconds")
     assert settings.qwen_review.max_interval_seconds == 30
     assert settings.qwen_review.required_vram_gb == 6.5
 
@@ -945,16 +942,13 @@ def test_r4_a_reservation_the_gpu_cannot_meet_is_refused_at_submission(make_env:
     assert env.jobs() == []
 
 
-def test_r4_the_watchdog_does_not_fail_a_long_batch_that_is_within_its_limits(
+def test_r4_a_long_unprogressed_batch_completes_without_a_watchdog(
         env: Env, media: dict[str, bytes]) -> None:
-    """Two batches of 550 s with no progress inside either: the first gap is longer than the
-    generic 150 s startup allowance, and progress per second after the first batch is under
-    the generic 0.001 floor. The native supervisor's own limit is 900 s per batch."""
+    """Large elapsed-time jumps with little progress do not stop advisory review work."""
     env.add_asset("long", media["long_wav"], "assets/audio/long.wav")
 
     def long_batch(number: int, windows: Any) -> None:
         env.clock.advance(550)
-        time.sleep(0.4)  # let the 10 ms watchdog poll observe the jump before progress moves
 
     env.fake.on_infer = long_batch
     job, review_id = env.run_review(asset_body("long"))
@@ -964,9 +958,9 @@ def test_r4_the_watchdog_does_not_fail_a_long_batch_that_is_within_its_limits(
     assert env.record(review_id)["status"] == "completed"
 
 
-def test_r4_wall_clock_exhaustion_requests_a_queue_stop_and_fails_budget_exceeded(
+def test_r4_elapsed_time_does_not_stop_advisory_review(
         make_env: Callable[..., Env], media: dict[str, bytes]) -> None:
-    env = make_env(wall_clock_seconds=100)
+    env = make_env()
     env.add_asset("long", media["long_wav"], "assets/audio/long.wav")
     worker = env.worker()
     stops: list[float] = []
@@ -978,17 +972,15 @@ def test_r4_wall_clock_exhaustion_requests_a_queue_stop_and_fails_budget_exceede
 
     worker.request_queue_stop = spying_stop
 
-    def blow_the_budget(number: int, windows: Any) -> None:
+    def long_batch(number: int, windows: Any) -> None:
         if number == 1:
             env.clock.advance(150)
-            time.sleep(0.6)  # the watchdog polls every 10 ms and sees the deadline here
 
-    env.fake.on_infer = blow_the_budget
+    env.fake.on_infer = long_batch
     job, _review_id = env.run_review(asset_body("long"))
-    assert job["state"] == "failed"
-    assert job["error_kind"] == "budget_exceeded"
-    assert stops, "the worker was not stopped through request_queue_stop"
-    assert env.fake.batches == [[1, 2, 3]], "a batch was launched after the budget was exhausted"
+    assert job["state"] == "completed"
+    assert not stops, "elapsed-time monitoring stopped the review"
+    assert env.fake.batches == [[1, 2, 3], [4, 5]]
 
 
 # --------------------------------------------------------------------------

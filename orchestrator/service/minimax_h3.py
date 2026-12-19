@@ -78,22 +78,15 @@ class H3PromoteBody(BaseModel):
 
 
 def effective_h3_settings(settings: Settings) -> Settings:
-    """Copy general settings and apply only the H3-specific operational policy."""
+    """Copy general settings after verifying H3 admission reservations."""
     policy = settings.minimax_h3
     if not policy.enabled:
         raise H3SetupError("MiniMax H3 is disabled; configure [minimax_h3] with explicit admission reservations")
     if any(value is None or value <= 0 for value in (
         policy.required_vram_gb, policy.required_ram_gb, policy.required_disk_gb,
-        policy.throughput_floor_per_second,
     )):
-        raise H3SetupError("MiniMax H3 requires explicit positive resource reservations and throughput floor")
-    budget = settings.budget.model_copy(update={"retries_per_shot": 0,
-                                                "per_shot_wall_clock_seconds": policy.wall_clock_seconds})
-    resources = settings.resources.model_copy(update={
-        "startup_allowance_seconds": policy.startup_allowance_seconds,
-        "throughput_floor_per_second": policy.throughput_floor_per_second,
-    })
-    return settings.model_copy(update={"budget": budget, "resources": resources})
+        raise H3SetupError("MiniMax H3 requires explicit positive resource reservations")
+    return settings.model_copy()
 
 
 def compose_h3_request(

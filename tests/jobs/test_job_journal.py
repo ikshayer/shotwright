@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import subprocess
 import sys
 import threading
@@ -29,7 +30,7 @@ def _snapshot(job_id: str, state: str, *, attempts: int = 0) -> dict[str, Any]:
 
 def _reports(root: ProjectRoot) -> list[dict[str, Any]]:
     # Exercise the existing API reader without requiring unrelated app setup.
-    return OperationContext._read_job_reports(object(), "project", root=root)
+    return OperationContext._read_job_reports(SimpleNamespace(job_runner=SimpleNamespace()), "project", root=root)
 
 
 def _by_id(root: ProjectRoot, job_id: str) -> dict[str, Any]:

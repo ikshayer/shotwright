@@ -79,7 +79,8 @@ def _contained_env(root: ProjectRoot, work_rel: str,
     return scrub_worker_environment(env, sensitive_names=sensitive_names)
 
 
-def _run(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900,
+def _run(command: list[str], *, root: ProjectRoot, work_rel: str,
+         cancel: Callable[[], bool] | None = None,
          sensitive_names: Collection[str] = ()) -> subprocess.CompletedProcess[str]:
     command = _local_protocol_command(command)
     process = subprocess.Popen(command, cwd=root.path,
@@ -88,7 +89,16 @@ def _run(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int =
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        if cancel is None:
+            stdout, stderr = process.communicate()
+        else:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel():
+                        raise JobError(JobErrorKind.CANCELLED, "Qwen media subprocess cancelled by its caller")
     except BaseException:
         process.kill()
         try:
@@ -109,7 +119,8 @@ def _require_disk_space(root: ProjectRoot) -> int:
     return free
 
 
-def _run_bytes(command: list[str], *, root: ProjectRoot, work_rel: str, timeout: int = 900,
+def _run_bytes(command: list[str], *, root: ProjectRoot, work_rel: str,
+               cancel: Callable[[], bool] | None = None,
                sensitive_names: Collection[str] = ()) -> bytes:
     command = _local_protocol_command(command)
     process = subprocess.Popen(command, cwd=root.path,
@@ -117,7 +128,16 @@ def _run_bytes(command: list[str], *, root: ProjectRoot, work_rel: str, timeout:
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        if cancel is None:
+            stdout, stderr = process.communicate()
+        else:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel():
+                        raise JobError(JobErrorKind.CANCELLED, "Qwen media subprocess cancelled by its caller")
     except BaseException:
         process.kill()
         try:
@@ -278,7 +298,8 @@ class NativeBackend:
         return self._analyzer
 
     def probe(self, media_rel: str, *, work_rel: str, modality: str,
-              input_format: str | None = None) -> MediaInfo:
+              input_format: str | None = None,
+              cancel: Callable[[], bool] | None = None) -> MediaInfo:
         source = self.root.resolve(media_rel)
         if not source.is_file():
             raise QwenRequestError(f"media file does not exist: {media_rel}")
@@ -287,12 +308,14 @@ class NativeBackend:
             command.extend(["-probesize", "32", "-analyzeduration", "0", "-f", input_format])
         command.append(str(source))
         result = _run(command,
-                      root=self.root, work_rel=work_rel, sensitive_names=self.sensitive_names)
+                      root=self.root, work_rel=work_rel, cancel=cancel,
+                      sensitive_names=self.sensitive_names)
         data = json.loads(result.stdout)
         probe_command = command
         self.last_probe = {"command": _local_protocol_command(probe_command), "exit_code": result.returncode,
                            "stderr": result.stderr,
                            "version": _run(["ffprobe", "-version"], root=self.root, work_rel=work_rel,
+                                           cancel=cancel,
                                            sensitive_names=self.sensitive_names).stdout.splitlines()[0],
                            "streams_format": data}
         streams = data.get("streams", [])
@@ -326,12 +349,15 @@ class NativeBackend:
         return MediaInfo(duration, rate, channels, width, height, fps, astart, vstart)
 
     def prepare(self, media_rel: str, window: WindowSpec, *, work_rel: str, modality: str,
-                input_format: str | None = None) -> PreparedWindow:
+                input_format: str | None = None,
+                cancel: Callable[[], bool] | None = None) -> PreparedWindow:
         src = self.root.resolve(media_rel)
         _require_disk_space(self.root)
         out_rel = f"{work_rel}/prepared/window_{window.index:03d}.mkv"
         out = self.root.resolve(out_rel)
         probe_options = {"input_format": input_format} if input_format is not None else {}
+        if cancel is not None:
+            probe_options["cancel"] = cancel
         info = self.probe(media_rel, work_rel=work_rel, modality=modality, **probe_options)
         input_options = (
             ["-probesize", "32", "-analyzeduration", "0", "-f", input_format]
@@ -355,19 +381,22 @@ class NativeBackend:
         prepared_process: list[subprocess.CompletedProcess[str]] = []
         def run_prepare(_: Path) -> None:
             prepared_process.append(_run(command, root=self.root, work_rel=work_rel,
+                                         cancel=cancel,
                                          sensitive_names=self.sensitive_names))
         self.root.write_with(out_rel, run_prepare)
         proc = prepared_process[0]
         # Capture native float PCM as bytes for objective metrics.
         pcm = _run_bytes(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(out), "-map", "0:a:0",
                           "-f", "f32le", "-acodec", "pcm_f32le", "-"], root=self.root, work_rel=work_rel,
+                          cancel=cancel,
                           sensitive_names=self.sensitive_names)
         try:
             metrics = _metrics(pcm, info.sample_rate, info.channels)
         except (ValueError, OverflowError) as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"prepared native PCM is corrupt: {exc}", cause=exc) from exc
         prepared_probe = _run(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(out)],
-                              root=self.root, work_rel=work_rel, sensitive_names=self.sensitive_names)
+                              root=self.root, work_rel=work_rel, cancel=cancel,
+                              sensitive_names=self.sensitive_names)
         probe_data = json.loads(prepared_probe.stdout)
         out_audio = next((stream for stream in probe_data.get("streams", []) if stream.get("codec_type") == "audio"), None)
         out_video = next((stream for stream in probe_data.get("streams", []) if stream.get("codec_type") == "video"), None)
@@ -383,6 +412,7 @@ class NativeBackend:
         prep = {"sample_interval": [first, last], "requested_interval_seconds": [window.start_seconds, window.end_seconds],
                 "ffmpeg_command": command, "ffmpeg_version": _run(["ffmpeg", "-version"], root=self.root,
                                                                       work_rel=work_rel,
+                                                                      cancel=cancel,
                                                                       sensitive_names=self.sensitive_names).stdout.splitlines()[0],
                 "ffprobe_command": ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", str(out)],
                 "ffmpeg_exit_code": proc.returncode, "ffmpeg_stdout": proc.stdout,
@@ -403,7 +433,6 @@ class NativeBackend:
         result_rel = f"{work_rel}/batches/{run_id}_worker_result.json"
         stdout_rel, stderr_rel = f"{work_rel}/batches/{run_id}_stdout.log", f"{work_rel}/batches/{run_id}_stderr.log"
         resources_rel = f"{work_rel}/batches/{run_id}_resources.jsonl"
-        module = analyze
         items = [{"media": str(self.root.resolve(item.media_path)), "start": spec.source_start_seconds,
                   "media_sha256": item.media_sha256} for item, spec in zip(prepared, windows, strict=True)]
         monitor_stop = threading.Event()
@@ -507,8 +536,8 @@ class NativeBackend:
             error_kind = JobErrorKind.MISSING_MODEL_ARTIFACT
         elif "disk" in failure_text.lower() and "space" in failure_text.lower():
             error_kind = JobErrorKind.DISK_EXHAUSTED
-        elif "900 second" in failure_text.lower() or "available ram below" in failure_text.lower():
-            error_kind = JobErrorKind.BUDGET_EXCEEDED
+        elif "available ram below" in failure_text.lower():
+            error_kind = JobErrorKind.OUT_OF_MEMORY
         if not cleanup_ok:
             error_kind = JobErrorKind.WORKER_UNREACHABLE
         if progress_errors:
@@ -682,7 +711,11 @@ class QwenAdapter:
                         alive = type(pid) is int and pid > 0 and pid_is_alive(pid)
                         if alive:
                             raise QwenSetupError("a live production GPU lease exists; Qwen helper will not launch")
+                if cancel is not None and cancel():
+                    raise JobError(JobErrorKind.CANCELLED, "Qwen audio review cancelled by its caller")
                 probe_options = {"input_format": input_format} if input_format is not None else {}
+                if isinstance(self.backend, NativeBackend) and cancel is not None:
+                    probe_options["cancel"] = cancel
                 info = self.backend.probe(
                     request.media, work_rel=run_rel, modality=request.modality, **probe_options,
                 )
@@ -729,6 +762,8 @@ class QwenAdapter:
                             if _sha(media_path) != report["media"]["sha256"]:
                                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "source media changed during helper execution")
                             prepare_options = {"input_format": input_format} if input_format is not None else {}
+                            if isinstance(self.backend, NativeBackend) and cancel is not None:
+                                prepare_options["cancel"] = cancel
                             item = self.backend.prepare(
                                 request.media, window, work_rel=run_rel, modality=request.modality,
                                 **prepare_options,
@@ -832,7 +867,7 @@ class QwenAdapter:
             raise
         except Exception as exc:  # noqa: BLE001 - unknown execution failures map to INTERNAL
             err = JobError.from_exception(exc, origin="adapter")
-            report["status"] = "failed"
+            report["status"] = "cancelled" if err.kind is JobErrorKind.CANCELLED else "failed"
             report["errors"].append({"family": "job", "kind": err.kind.value, "message": err.message, "retryable": err.retryable,
                                      "remediation": err.remediation, "traceback": __import__("traceback").format_exc()})
         if report["status"] in {"failed", "cancelled"}:

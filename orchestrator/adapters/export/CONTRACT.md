@@ -178,8 +178,9 @@ ambiguity for export to resolve.
 Once a shot is finalised the superseded candidates are discardable, which is retention
 rather than export: `RetentionSettings.unapproved_versions_per_shot` (default 3) and
 `purge_previews` already exist for exactly this, and the media is not small -- the three
-candidates generated on 2026-11-15 alone are 0.6-1.2 MB each, against a
-`disk_ceiling_gb` of 40. **The purge trigger on finalisation is not yet implemented.**
+candidates generated on 2026-11-15 alone are 0.6-1.2 MB each. Large projects are reported
+as a storage warning; project size does not block a job. **The purge trigger on finalisation
+is not yet implemented.**
 
 ## 4. Proposed shape, once D1-D5 are answered
 

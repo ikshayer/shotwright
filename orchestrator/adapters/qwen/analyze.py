@@ -558,7 +558,7 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                    project_root: Path | str | None = None,
                    runtime_directory: Path | str | None = None,
                    sensitive_names: Collection[str] = ()) -> tuple[dict, dict]:
-    """Launch only the isolated runtime worker and enforce the 900s/low-RAM limits."""
+    """Launch only the isolated runtime worker and enforce the low-RAM safety guard."""
     _validate_analysis_prompt(analysis_prompt)
     worker_project = Path(project_root).expanduser().resolve(strict=False) if project_root is not None else PROJECT.path
     worker_runtime = (Path(runtime_directory).expanduser().resolve(strict=False)
@@ -678,8 +678,6 @@ def run_supervised(items: list[dict], mode: str, max_new_tokens: int, duration_l
                 low_samples = low_samples + 1 if available < 2 * 1024**3 else 0
                 if low_samples >= 3:
                     stopped = "available RAM below 2 GiB for three consecutive samples"
-                elif ((time.monotonic() - began if should_stop is None else now - began) >= 900):
-                    stopped = "900 second inference deadline exceeded"
                 if stopped:
                     tree_events = tree.stop()
                     break

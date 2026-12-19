@@ -7,7 +7,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -55,7 +55,6 @@ class TimelineEncoder(Protocol):
         output_relative: str,
         log_relative: str,
         font_relative: str | None = None,
-        budget_seconds: float | None = None,
         card_text_files: dict[int, tuple[str, int]] | None = None,
         narrative_duration_sec: float | None = None,
         shot_profiles: dict[str, PostProfileSpec] | None = None,
@@ -154,7 +153,6 @@ def assemble_episode(
     episode_id: str,
     timeline: Timeline | None = None,
     run_id: str | None = None,
-    budget_seconds: float | None = None,
     credit_card_duration_sec: float = 5.0,
     output_id: str | None = None,
     clock_offset_seconds: float = 0.0,
@@ -327,7 +325,6 @@ def assemble_episode(
         "output_relative": output_relative,
         "log_relative": log_relative,
         "font_relative": font_relative,
-        "budget_seconds": budget_seconds,
     }
     if audio_asset_bindings:
         encode_kwargs["audio_sources"] = tuple(
@@ -493,7 +490,7 @@ def _shot_output_binding(shot_id: str, output: ShotOutput) -> dict[str, object]:
 
 
 def _audio_asset_bindings(
-    store: ProjectStore, paths: Sequence[str],
+    store: ProjectStore, paths: Sequence[str], *, checkpoint: Callable[[], None] | None = None,
 ) -> list[dict[str, str]]:
     """Resolve ordered Timeline paths to verified, rights-cleared audio assets."""
     if not paths:
@@ -503,10 +500,14 @@ def _audio_asset_bindings(
     allowed_scopes = {"project", "commercial", "commercial_use", "public"}
     bindings: list[dict[str, str]] = []
     for path in paths:
+        if checkpoint is not None:
+            checkpoint()
         if not isinstance(path, str) or not path.strip():
             raise _invalid("Timeline.audio_tracks entries must be non-empty registered asset paths")
         matching_ids: list[str] = []
         for registry_file in registry_files:
+            if checkpoint is not None:
+                checkpoint()
             try:
                 raw = json.loads(store._root.read_text(
                     f"assets/registry/{registry_file.name}", encoding="utf-8",
@@ -546,7 +547,7 @@ def _audio_asset_bindings(
                 f"voice Asset {asset.asset_id!r} lacks consent to include the recorded voice"
             )
         license_name = _canonical_audio_license(asset.license)
-        stable_audio_verified = is_verified_stable_audio_asset(store, asset)
+        stable_audio_verified = is_verified_stable_audio_asset(store, asset, checkpoint=checkpoint)
         if license_name == "stability-ai-community-license-output" and not stable_audio_verified:
             raise _invalid(
                 f"audio Asset {asset.asset_id!r} claims Stable Audio provenance without a matching "
@@ -588,6 +589,8 @@ def _audio_asset_bindings(
                     raise _invalid(f"audio Asset {asset.asset_id!r} is not a RIFF/WAVE file")
                 digest_hash.update(header)
                 while block := stream.read(1024 * 1024):
+                    if checkpoint is not None:
+                        checkpoint()
                     digest_hash.update(block)
             digest = digest_hash.hexdigest()
         except (ContainmentError, OSError, ValueError) as exc:
@@ -714,6 +717,8 @@ def validate_cut_input_manifest(
     store: ProjectStore,
     cut: EpisodeOutput,
     timeline: Timeline,
+    *,
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[tuple[Shot, ...], str, str]:
     """Verify a cut's immutable source receipts are still the current Shot outputs."""
     manifest, relative, digest = _read_cut_input_manifest(store, cut)
@@ -728,6 +733,8 @@ def validate_cut_input_manifest(
         )
     shots: list[Shot] = []
     for row in rows:
+        if checkpoint is not None:
+            checkpoint()
         shot_id = row["shot_id"]
         try:
             shot = store.load(Shot, shot_id, episode_id=cut.episode_id)
@@ -761,7 +768,7 @@ def validate_cut_input_manifest(
                 f"cut {cut.output_id!r} playback overlay font dependencies changed; "
                 "reassemble and approve the current cut"
             )
-        expected_audio = _audio_asset_bindings(store, timeline.audio_tracks)
+        expected_audio = _audio_asset_bindings(store, timeline.audio_tracks, checkpoint=checkpoint)
         if manifest["audio_assets"] != expected_audio:
             raise _invalid(
                 f"cut {cut.output_id!r} audio inputs changed; reassemble and approve the current cut"

@@ -41,7 +41,6 @@ from .profile import (
     LOUDNESS_TOLERANCE_LU,
     TARGET_LUFS,
     LoudnessMeasurementError,
-    LoudnormMeasurement,
     build_filter_graph,
     noise_seed,
     parse_integrated_loudness,
@@ -55,7 +54,6 @@ __all__ = [
 ]
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]+$"
-_FFMPEG_TIMEOUT_SECONDS = 120.0
 _POLL_SECONDS = 0.25
 
 
@@ -174,12 +172,19 @@ def _measure_command(ffmpeg_exe: Path, encoded: Path) -> list[str]:
             "-i", str(encoded), "-af", "ebur128=framelog=quiet", "-f", "null", "-"]
 
 
-def capture_ffmpeg_identity(ffmpeg_exe: Path, popen: Callable[..., Any] | None = None) -> str:
+def capture_ffmpeg_identity(
+    ffmpeg_exe: Path,
+    popen: Callable[..., Any] | None = None,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> str:
     """Run `ffmpeg -hide_banner -version` and return its normalised banner.
 
     `popen` defaults to `subprocess.Popen` looked up at call time, not bound at import, so
     a substitute installed later (tests, sandboxes) is honoured.
     """
+    if cancel is not None and cancel():
+        raise JobError(JobErrorKind.CANCELLED, "FFmpeg identity probe cancelled")
     popen = popen or subprocess.Popen
     argv = [str(ffmpeg_exe), "-hide_banner", "-version"]
     try:
@@ -201,13 +206,14 @@ def capture_ffmpeg_identity(ffmpeg_exe: Path, popen: Callable[..., Any] | None =
                 windows_job.close()
                 windows_job = None
     try:
-        stdout, stderr = proc.communicate(timeout=_FFMPEG_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        _stop_ffmpeg_process(proc, windows_job)
-        raise JobError(
-            JobErrorKind.BUDGET_EXCEEDED,
-            f"{Path(argv[0]).name} -version did not finish within {_FFMPEG_TIMEOUT_SECONDS:g} s; killed",
-        ) from None
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=_POLL_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel():
+                    _stop_ffmpeg_process(proc, windows_job)
+                    raise JobError(JobErrorKind.CANCELLED, "FFmpeg identity probe cancelled") from None
     except BaseException:
         if getattr(proc, "poll", lambda: 0)() is None:
             _stop_ffmpeg_process(proc, windows_job)
@@ -456,7 +462,7 @@ class AudioPostAdapter:
         cwd: Path | None = None,
         launch_error_prefix: str = "FFmpeg launch failed",
     ) -> tuple[bytes, bytes, int | None]:
-        """Run one FFmpeg process with supervision, timeout, cancellation, and tree cleanup."""
+        """Run one FFmpeg process with cancellation supervision and tree cleanup."""
         with self._active_lock:
             if self._closed:
                 raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran")
@@ -496,7 +502,6 @@ class AudioPostAdapter:
             _stop_ffmpeg_process(proc, windows_job)
             raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran")
 
-        deadline = time.monotonic() + _FFMPEG_TIMEOUT_SECONDS
         try:
             while True:
                 try:
@@ -506,12 +511,6 @@ class AudioPostAdapter:
                     if self._is_stopped(cancel):
                         _stop_ffmpeg_process(proc, windows_job)
                         raise run.error(JobErrorKind.CANCELLED, "audio post cancelled while FFmpeg ran") from None
-                    if time.monotonic() >= deadline:
-                        _stop_ffmpeg_process(proc, windows_job)
-                        raise run.error(
-                            JobErrorKind.BUDGET_EXCEEDED,
-                            f"FFmpeg did not finish within {_FFMPEG_TIMEOUT_SECONDS:g} s; killed",
-                        ) from None
         except BaseException:
             if getattr(proc, "poll", lambda: 0)() is None:
                 _stop_ffmpeg_process(proc, windows_job)

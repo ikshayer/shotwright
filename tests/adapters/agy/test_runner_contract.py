@@ -1,10 +1,9 @@
-"""Agy runner limits and owned dummy-process lifecycle tests."""
+"""Agy runner validation and owned dummy-process lifecycle tests."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -47,7 +46,7 @@ def test_agy_runner_refuses_intervals_longer_than_1800_seconds_before_backend_ca
         root,
         Settings(project_root=tmp_path, agy_review={
             "executable": str(executable), "model": "gemini-4-hydrogen-high",
-            "timeout_sec": 1800, "upload_consent": True,
+            "upload_consent": True,
         }),
         backend=backend,
         repository_root=ProjectRoot(repo_path),
@@ -81,11 +80,11 @@ def _cleanup_dummy_pids(pids: list[int]) -> None:
                 pass
 
 
-def _run_dummy_tree(tmp_path: Path, *, termination: str) -> tuple[object, list[int]]:
+def _run_dummy_tree(tmp_path: Path) -> tuple[object, list[int]]:
     child_code = "import time; time.sleep(60)"
-    child_pid_file = tmp_path / f"dummy-child-{termination}.pid"
-    parent_pid_file = tmp_path / f"dummy-parent-{termination}.pid"
-    ready_file = tmp_path / f"dummy-ready-{termination}.txt"
+    child_pid_file = tmp_path / "dummy-child.pid"
+    parent_pid_file = tmp_path / "dummy-parent.pid"
+    ready_file = tmp_path / "dummy-ready.txt"
     parent_code = (
         "import json, os, subprocess, sys, time\n"
         "from pathlib import Path\n"
@@ -101,15 +100,12 @@ def _run_dummy_tree(tmp_path: Path, *, termination: str) -> tuple[object, list[i
     def cancel_after_spawn() -> bool:
         return ready_file.exists()
 
-    cancel = cancel_after_spawn if termination == "cancel" else None
-    timeout_sec = 5 if termination == "cancel" else 2
     try:
         outcome = SubprocessBackend().run(
             [sys.executable, "-c", parent_code],
             cwd=tmp_path,
             stdin_text="",
-            timeout_sec=timeout_sec,
-            cancel=cancel,
+            cancel=cancel_after_spawn,
         )
         pids = json.loads(outcome.stdout)
         return outcome, [pids["parent_pid"], pids["child_pid"]]
@@ -132,16 +128,14 @@ def _wait_until_dead(pids: list[int]) -> bool:
     return not any(psutil.pid_exists(pid) for pid in pids)
 
 
-@pytest.mark.parametrize("termination", ["timeout", "cancel"])
 def test_subprocess_backend_terminates_dummy_parent_and_child_tree(
-    tmp_path: Path, termination: str,
+    tmp_path: Path,
 ) -> None:
-    outcome, owned_pids = _run_dummy_tree(tmp_path, termination=termination)
+    outcome, owned_pids = _run_dummy_tree(tmp_path)
     try:
-        assert outcome.timed_out is (termination == "timeout")
-        assert outcome.cancelled is (termination == "cancel")
+        assert outcome.cancelled
         assert _wait_until_dead(owned_pids), (
-            f"owned dummy process tree survived {termination}: {owned_pids}"
+            f"owned dummy process tree survived cancellation: {owned_pids}"
         )
     finally:
         _cleanup_dummy_pids(owned_pids)

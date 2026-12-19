@@ -43,7 +43,7 @@ from orchestrator.domain.entities import (
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.api.app import create_app
-from orchestrator.platform.settings import Settings
+from orchestrator.platform.settings import Settings, parse_settings
 from orchestrator.service.compose import derive_postprofile_spec_for_shot, postprofile_spec_sha256
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
@@ -493,12 +493,12 @@ def test_a1_a_failure_mid_encode_leaves_no_ffmpeg_and_quarantines_partials(
     original_check = TimelineAssembler._check_running
     seen_alive_at: list[float] = []
 
-    def failing_check(self: Any, deadline: float, context: str) -> None:
+    def failing_check(self: Any, context: str) -> None:
         if any(p.poll() is None for p in encode.encoders()):
             seen_alive_at.append(time.monotonic())
             if time.monotonic() - seen_alive_at[0] > 1.5:
                 raise JobError(JobErrorKind.INTERNAL, "injected failure mid-encode")
-        original_check(self, deadline, context)
+        original_check(self, context)
 
     monkeypatch.setattr(TimelineAssembler, "_check_running", failing_check)
     job_id = submit(client)
@@ -861,17 +861,13 @@ def test_assemble_cut_openapi_route() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_r4_cut_assembly_budget_defaults_to_900_seconds() -> None:
-    assert Settings().budget.cut_assembly_wall_clock_seconds == 900.0
+def test_r4_job_budget_settings_are_removed() -> None:
+    assert not hasattr(Settings(), "budget")
 
 
-def test_r4_cut_assembly_budget_must_be_positive() -> None:
-    from pydantic import ValidationError
-
-    from orchestrator.platform.settings import BudgetSettings
-
-    with pytest.raises(ValidationError):
-        BudgetSettings(cut_assembly_wall_clock_seconds=0)
+def test_r4_legacy_cut_assembly_budget_is_ignored() -> None:
+    settings = parse_settings({"budget": {"cut_assembly_wall_clock_seconds": 0, "gpu_minutes_per_shot": 0}})
+    assert not hasattr(settings, "budget")
 
 
 # --------------------------------------------------------------------------

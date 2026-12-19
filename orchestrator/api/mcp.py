@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import errno
 import http.client
 import importlib.metadata
 import importlib.resources
@@ -83,7 +84,6 @@ _LONG_SYNCHRONOUS_PATHS = (
     ("POST", "/projects/{project_id}/assets/acquire"),
     ("POST", "/projects/{project_id}/assets/freesound/acquire"),
     ("POST", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/masters/register"),
-    ("POST", "/projects/{project_id}/export"),
 )
 
 
@@ -123,19 +123,107 @@ def _is_timeout_error(error: BaseException) -> bool:
             current = reason
             continue
         return False
+
+
+def _is_connection_lost_error(error: BaseException) -> bool:
+    current: Any = error
+    while current is not None:
+        if isinstance(
+            current,
+            (
+                ConnectionRefusedError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                BrokenPipeError,
+                http.client.RemoteDisconnected,
+            ),
+        ):
+            return True
+        if isinstance(current, urllib.error.URLError):
+            reason = current.reason
+            if isinstance(reason, str):
+                lower = reason.lower()
+                return (
+                    "connection refused" in lower
+                    or "connection reset" in lower
+                    or "actively refused" in lower
+                    or "remote end closed" in lower
+                )
+            current = reason
+            continue
+        return False
+    return False
+
+
+def _is_connection_refused_before_dispatch(error: BaseException) -> bool:
+    """Return true only when the TCP connection was refused before HTTP dispatch."""
+    current: Any = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if isinstance(current, OSError) and current.errno == errno.ECONNREFUSED:
+            return True
+        if isinstance(current, urllib.error.URLError):
+            reason = current.reason
+            if isinstance(reason, str):
+                lower = reason.lower()
+                return "connection refused" in lower or "actively refused" in lower
+            current = reason
+            continue
+        # Inspect the actual transport cause. A reset during a retry can have an
+        # earlier refusal in its exception context, which says nothing about this call.
+        if isinstance(current, ConnectionLostError):
+            current = current.__cause__
+            continue
+        return False
+    return False
+
+
+def _ambiguous_mutation_read_tool(operation_name: str | None, *, asynchronous: bool) -> str:
+    """Suggest where to inspect a mutation whose response was lost."""
+    if asynchronous:
+        return "pipeline_report_jobs"
+    read_tools = {
+        "record_review": "pipeline_list_reviews",
+        "approve_cut": "pipeline_list_reviews",
+        "approve_shot": "pipeline_list_reviews",
+        "approve_framing": "pipeline_list_reviews",
+        "acquire_asset": "pipeline_asset_browser",
+        "acquire_freesound_sound": "pipeline_asset_browser",
+        "create_project": "pipeline_list_projects",
+        "export": "pipeline_report_jobs",
+        "generate_media": "pipeline_report_jobs",
+        "cancel_job": "pipeline_report_jobs",
+        "reconcile_jobs": "pipeline_report_jobs",
+    }
+    return read_tools.get(operation_name or "", "the corresponding read tool")
+
+
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
 _PROBE_CHUNK_BYTES = 16 * 1024
 _LOG_TAIL_MAX_BYTES = 64 * 1024
 _WINDOWS_AUTOSTART_BOOTSTRAP = (
-    "import subprocess, sys\n"
+    "import datetime, subprocess, sys\n"
     "if sys.stdin.buffer.read(1) != b'\\x01': raise SystemExit(125)\n"
     "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
     "child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=sys.stdout.buffer, "
     "stderr=subprocess.STDOUT, creationflags=flags)\n"
-    "raise SystemExit(child.wait())\n"
+    "code = child.wait()\n"
+    "ts = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
+    "try:\n"
+    "    sys.stdout.buffer.write(f'[bootstrap] {ts} server child pid={child.pid} exited with code={code}\\n'.encode('utf-8'))\n"
+    "    sys.stdout.buffer.flush()\n"
+    "except OSError:\n"
+    "    pass\n"
+    "raise SystemExit(code)\n"
 )
 _ASYNC_SUFFIX = (
-    " Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state."
+    " Asynchronous: answers 202 with a job record. Jobs continue until completed or cancelled. "
+    "Use pipeline_wait_for_job or pipeline_report_jobs to inspect progress, elapsed_sec, "
+    "current_phase, and warnings; the AI decides whether to wait again or cancel with "
+    "pipeline_cancel_job."
 )
 _COMPONENT_PREFIX = "#/components/schemas/"
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
@@ -276,6 +364,10 @@ class TransportError(Exception):
     """The server could not be reached or did not answer in time."""
 
 
+class ConnectionLostError(TransportError):
+    """The server connection was refused or reset because the server process stopped."""
+
+
 class Transport(Protocol):
     def request(
         self,
@@ -382,7 +474,14 @@ class LoopbackTransport:
             if _is_timeout_error(error):
                 raise TransportError(
                     "the request to the orchestrator timed out; the operation may still be "
-                    "running; check report_jobs / list before retrying"
+                    "running. Check pipeline_report_jobs for submitted jobs (including export) "
+                    "or the corresponding read tool for other operations before retrying."
+                ) from error
+            if _is_connection_lost_error(error):
+                raise ConnectionLostError(
+                    f"cannot reach the orchestrator server at {self._base_url}; it may not be running "
+                    "or may have exited during the request "
+                    f"({type(error).__name__}: {error})"
                 ) from error
             raise TransportError(
                 f"cannot reach the orchestrator server at {self._base_url}; it may not be "
@@ -590,8 +689,14 @@ class _RpcError(Exception):
 
 
 class McpServer:
-    def __init__(self, transport: Transport) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        *,
+        restart_server: Callable[[], bool | None] | None = None,
+    ) -> None:
         self._transport = transport
+        self._restart_server = restart_server
         self._manifest: dict[str, Any] | None = None
         self._closed = False
 
@@ -669,8 +774,10 @@ class McpServer:
                     "Read script-fields before drafting or revising a Script, location-scripts "
                     "before creating or revising a Location build script, and shot-fields "
                     "before proposing or revising a Shot. "
-                    "Generation and render jobs can take several minutes by design; wait with "
-                    "pipeline_wait_for_job (call again if timed_out is true) rather than cancelling. "
+                    "Generation, build, render, and export jobs run until they complete or you cancel them. "
+                    "Inspect elapsed_sec, progress, and current_phase with pipeline_wait_for_job "
+                    "(call again while work continues) or pipeline_report_jobs; you decide whether "
+                    "to keep waiting or stop a job with pipeline_cancel_job. "
                     "Tools for stages that are not ready are hidden; call "
                     "pipeline_setup_status to see their status and how to enable them. "
                     "An auto-started Shotwright server outlives this MCP session while "
@@ -723,8 +830,25 @@ class McpServer:
             return self._call_tool(params)
         raise _RpcError(_METHOD_NOT_FOUND, f"method not found: {method}")
 
+    def _try_restart_server(self) -> None:
+        if self._restart_server is None:
+            raise RuntimeError(
+                "auto-restart is unavailable (connected to an external server or started with --no-auto-start)"
+            )
+        time.sleep(0.25)
+        retained_ownership = self._restart_server()
+        if retained_ownership is False:
+            # The restart path adopted another live server. It is now external to
+            # this adapter, so future failures must not trigger another start attempt.
+            self._restart_server = None
+        self._manifest = None
+
     def _refresh_manifest(
-        self, *, fresh: bool = False, refresh_operation: str | None = None,
+        self,
+        *,
+        fresh: bool = False,
+        refresh_operation: str | None = None,
+        allow_restart: bool = True,
     ) -> list[dict[str, Any]]:
         """Fetch the manifest fresh, keep it for routing, and return the MCP tools."""
         query: list[tuple[str, str]] = []
@@ -732,9 +856,27 @@ class McpServer:
             query.append(("fresh", "true"))
         if refresh_operation is not None:
             query.append(("refresh_operation", refresh_operation))
-        response = self._transport.request(
-            "GET", "/tool-manifest", query=query or None,
-        )
+        try:
+            response = self._transport.request(
+                "GET", "/tool-manifest", query=query or None,
+            )
+        except ConnectionLostError as error:
+            if not allow_restart:
+                raise
+            if self._restart_server is None:
+                raise TransportError(
+                    f"{error}. Auto-restart is disabled (--no-auto-start or external server); "
+                    "start or restart shotwright-serve and retry."
+                ) from error
+            try:
+                self._try_restart_server()
+                response = self._transport.request(
+                    "GET", "/tool-manifest", query=query or None,
+                )
+            except Exception as restart_error:
+                raise TransportError(
+                    f"{error}. Automatic server restart failed: {restart_error}"
+                ) from restart_error
         if response.status != 200:
             raise _RpcError(
                 _INTERNAL_ERROR,
@@ -782,55 +924,146 @@ class McpServer:
             except _RpcError as error:
                 return _tool_error(error.message)
             return {"content": [{"type": "text", "text": text}]}
-        manifest_fetched_for_call = self._manifest is None
-        operation_name = name[len(TOOL_PREFIX):] if name.startswith(TOOL_PREFIX) else None
-        if manifest_fetched_for_call:
-            self._refresh_manifest(fresh=True, refresh_operation=operation_name or "")
-        assert self._manifest is not None
-        tool = _find_tool(self._manifest, name)
-        hidden_tools = self._manifest.get("hidden_tools", {})
-        hidden = (
-            hidden_tools.get(operation_name)
-            if operation_name is not None and isinstance(hidden_tools, dict)
-            else None
-        )
-        requirements = tool.get("requires_stages") if tool is not None else None
-        any_requirements = tool.get("requires_any_stages") if tool is not None else None
-        stage_gated = (
-            (isinstance(requirements, list) and bool(requirements))
-            or (isinstance(any_requirements, list) and bool(any_requirements))
-            or (isinstance(hidden, list) and bool(hidden))
-        )
+        restarted_notice: str | None = None
 
-        # A discovery manifest is a snapshot. Refresh only operations identified as
-        # stage-gated, so a cached list can neither dispatch an operation whose stage has
-        # become unavailable nor keep blocking one whose stage has become ready.
-        if stage_gated and not manifest_fetched_for_call:
-            self._refresh_manifest(refresh_operation=operation_name)
-            assert self._manifest is not None
-            tool = _find_tool(self._manifest, name)
-            hidden_tools = self._manifest.get("hidden_tools", {})
-            hidden = (
-                hidden_tools.get(operation_name)
-                if operation_name is not None and isinstance(hidden_tools, dict)
-                else None
-            )
-        if tool is None:
-            hidden_error = _hidden_tool_error(name, hidden)
-            if hidden_error is not None:
-                return hidden_error
-            raise _RpcError(_INVALID_PARAMS, f"unknown tool: {name}")
-        try:
-            method, path, query, body = _route(tool["http"], arguments)
-        except ValueError as error:
-            return _tool_error(str(error))
-        try:
-            response = self._transport.request(method, path, query=query, json_body=body)
-        except TransportError as error:
-            return _tool_error(str(error))
-        if tool.get("returns_images") is True and 200 <= response.status < 300:
-            return _render_image_envelope(response)
-        return _render(response)
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            if restarted_notice is not None:
+                content = result.get("content")
+                if isinstance(content, list):
+                    content.append({"type": "text", "text": restarted_notice})
+            return result
+
+        for attempt in range(2):
+            manifest_fetched_for_call = self._manifest is None
+            operation_name = name[len(TOOL_PREFIX):] if name.startswith(TOOL_PREFIX) else None
+            request_dispatched = False
+            method: str | None = None
+            tool = None
+            try:
+                if manifest_fetched_for_call:
+                    self._refresh_manifest(
+                        fresh=True,
+                        refresh_operation=operation_name or "",
+                        allow_restart=False,
+                    )
+                assert self._manifest is not None
+                tool = _find_tool(self._manifest, name)
+                hidden_tools = self._manifest.get("hidden_tools", {})
+                hidden = (
+                    hidden_tools.get(operation_name)
+                    if operation_name is not None and isinstance(hidden_tools, dict)
+                    else None
+                )
+                requirements = tool.get("requires_stages") if tool is not None else None
+                any_requirements = tool.get("requires_any_stages") if tool is not None else None
+                stage_gated = (
+                    (isinstance(requirements, list) and bool(requirements))
+                    or (isinstance(any_requirements, list) and bool(any_requirements))
+                    or (isinstance(hidden, list) and bool(hidden))
+                )
+
+                # A discovery manifest is a snapshot. Refresh only operations identified as
+                # stage-gated, so a cached list can neither dispatch an operation whose stage has
+                # become unavailable nor keep blocking one whose stage has become ready.
+                if stage_gated and not manifest_fetched_for_call:
+                    self._refresh_manifest(
+                        refresh_operation=operation_name,
+                        allow_restart=False,
+                    )
+                    assert self._manifest is not None
+                    tool = _find_tool(self._manifest, name)
+                    hidden_tools = self._manifest.get("hidden_tools", {})
+                    hidden = (
+                        hidden_tools.get(operation_name)
+                        if operation_name is not None and isinstance(hidden_tools, dict)
+                        else None
+                    )
+                if tool is None:
+                    hidden_error = _hidden_tool_error(name, hidden)
+                    if hidden_error is not None:
+                        return finish(hidden_error)
+                    if restarted_notice is not None:
+                        return finish(_tool_error(f"unknown tool: {name}"))
+                    raise _RpcError(_INVALID_PARAMS, f"unknown tool: {name}")
+                try:
+                    method, path, query, body = _route(tool["http"], arguments)
+                except ValueError as error:
+                    return finish(_tool_error(str(error)))
+                # Set this immediately before transport entry: a refusal at connect
+                # time is distinguishable from a reset after the HTTP request was sent.
+                request_dispatched = True
+                response = self._transport.request(method, path, query=query, json_body=body)
+                break
+            except ConnectionLostError as error:
+                # A manifest refresh can fail before the tool call. Once dispatched,
+                # only a GET or a refused connection is safe to send again.
+                ambiguous_mutation = (
+                    request_dispatched
+                    and (method is None or method.upper() != "GET")
+                    and not _is_connection_refused_before_dispatch(error)
+                )
+                read_tool = _ambiguous_mutation_read_tool(
+                    operation_name, asynchronous=bool(tool and tool.get("asynchronous")),
+                )
+                if self._restart_server is None:
+                    if ambiguous_mutation:
+                        return finish(_tool_error(
+                            f"Outcome unknown; check with {read_tool} before retrying. "
+                            f"{error}. Auto-restart is disabled (--no-auto-start or external server); "
+                            "start or restart shotwright-serve after checking the result."
+                        ))
+                    return finish(_tool_error(
+                        f"{error}. Auto-restart is disabled (--no-auto-start or external server); "
+                        "start or restart shotwright-serve and retry."
+                    ))
+                if attempt == 0:
+                    try:
+                        self._try_restart_server()
+                    except Exception as restart_error:  # noqa: BLE001
+                        if ambiguous_mutation:
+                            return finish(_tool_error(
+                                f"Outcome unknown; check with {read_tool} before retrying. "
+                                f"{error}. Automatic server restart failed: {restart_error}"
+                            ))
+                        return finish(_tool_error(
+                            f"{error}. Automatic server restart failed: {restart_error}"
+                        ))
+                    restarted_notice = (
+                        "Note: The Shotwright server restarted. If jobs "
+                        "were running when the server process exited, they were interrupted "
+                        "and will show as failed after reconciliation. Call "
+                        "pipeline_reconcile_jobs, or they will be reconciled on the next change."
+                    )
+                    if ambiguous_mutation:
+                        return finish(_tool_error(
+                            f"Outcome unknown; check with {read_tool} before retrying."
+                        ))
+                    continue
+                if ambiguous_mutation:
+                    return finish(_tool_error(
+                        f"Outcome unknown; check with {read_tool} before retrying. "
+                        f"{error}. The server exited again after its one restart for this call."
+                    ))
+                return finish(_tool_error(
+                    f"{error}. The server exited again immediately after automatic restart."
+                ))
+            except TransportError as error:
+                # Timeouts and incomplete responses can also follow a committed
+                # mutation, even when the transport does not request a restart.
+                if request_dispatched and method is not None and method.upper() != "GET":
+                    read_tool = _ambiguous_mutation_read_tool(
+                        operation_name, asynchronous=bool(tool and tool.get("asynchronous")),
+                    )
+                    return finish(_tool_error(
+                        f"Outcome unknown; check with {read_tool} before retrying. {error}"
+                    ))
+                return finish(_tool_error(str(error)))
+        result = (
+            _render_image_envelope(response)
+            if tool.get("returns_images") is True and 200 <= response.status < 300
+            else _render(response)
+        )
+        return finish(result)
 
 
 def _route(
@@ -1542,6 +1775,8 @@ def _ensure_server_running(
     env[TOKEN_ENV] = token
     env[INSTANCE_ID_ENV] = instance_id
     env[JOBS_OUTLIVE_AI_SESSION_ENV] = "true"
+    # Unbuffered output so a crash's last log lines (and uvicorn's stdout access log) reach shotwright-serve.log.
+    env["PYTHONUNBUFFERED"] = "1"
     popen_kwargs: dict[str, Any] = {}
     if os.name == "nt":
         startupinfo = subprocess.STARTUPINFO()
@@ -1739,14 +1974,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(redact(str(error), token), file=sys.stderr)
         return 2
     base_url = _base_url(settings)
-    owned_server: subprocess.Popen[bytes] | None = None
+    owned_servers: list[subprocess.Popen[bytes]] = []
+    log_dir = (
+        Path(os.path.abspath(resolved.path.expanduser())).parent
+        if resolved.path is not None
+        else default_settings_dir()
+    )
     if not args.no_auto_start:
         try:
-            log_dir = (
-                Path(os.path.abspath(resolved.path.expanduser())).parent
-                if resolved.path is not None
-                else default_settings_dir()
-            )
             owned_server = _ensure_server_running(
                 base_url,
                 token,
@@ -1755,17 +1990,47 @@ def main(argv: Sequence[str] | None = None) -> int:
                 startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
                 log_dir=log_dir,
             )
+            if owned_server is not None:
+                owned_servers.append(owned_server)
         except _AutoStartError as error:
             print(redact(str(error), token), file=sys.stderr)
             return 2
+
+    def _restart_owned_server() -> bool:
+        # Ownership is dynamic: a previous restart can discover and adopt another live
+        # server. Once that happens this adapter must not start or replace it later.
+        if not owned_servers:
+            return False
+        while owned_servers:
+            _release_process(owned_servers.pop())
+        restarted = _ensure_server_running(
+            base_url,
+            token,
+            settings_path=resolved.path,
+            sensitive_names=tuple(settings.credentials.values()),
+            startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
+            log_dir=log_dir,
+        )
+        if restarted is not None:
+            owned_servers.append(restarted)
+            return True
+        return False
+
+    restart_callback = (
+        _restart_owned_server if (not args.no_auto_start and bool(owned_servers)) else None
+    )
     transport = LoopbackTransport(base_url, token, timeout=args.timeout)
     try:
-        serve_stdio(McpServer(transport), sys.stdin.buffer, sys.stdout.buffer)
+        serve_stdio(
+            McpServer(transport, restart_server=restart_callback),
+            sys.stdin.buffer,
+            sys.stdout.buffer,
+        )
     except BrokenPipeError:
         pass  # the client closed its end; there is nobody left to answer
     finally:
-        if owned_server is not None:
-            _release_process(owned_server)
+        while owned_servers:
+            _release_process(owned_servers.pop())
     return 0
 
 

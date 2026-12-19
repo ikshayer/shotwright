@@ -38,7 +38,6 @@ from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.service.audio_review import MAX_AGY_INTERVAL_SECONDS
 
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
-_MEDIA_TIMEOUT_SECONDS = 900
 _MAX_AUDIO_PACKET_PROBE_PACKETS = 1_000_000
 _AUDIO_COVERAGE_TOLERANCE_SECONDS = 0.05
 
@@ -49,7 +48,6 @@ class CommandOutcome:
     stdout: str
     stderr: str
     duration_seconds: float
-    timed_out: bool = False
     cancelled: bool = False
     stdin_write_error: str | None = None
     stdin_write_broken_pipe: bool = False
@@ -57,7 +55,7 @@ class CommandOutcome:
 
 class ProcessBackend(Protocol):
     def run(self, command: Sequence[str], *, cwd: Path, stdin_text: str,
-            timeout_sec: int, cancel: Callable[[], bool] | None = None) -> CommandOutcome: ...
+            cancel: Callable[[], bool] | None = None) -> CommandOutcome: ...
 
 
 class _Tail:
@@ -93,12 +91,10 @@ class SubprocessBackend:
         self.sensitive_names = tuple(sensitive_names)
 
     def run(self, command: Sequence[str], *, cwd: Path, stdin_text: str,
-            timeout_sec: int, cancel: Callable[[], bool] | None = None) -> CommandOutcome:
+            cancel: Callable[[], bool] | None = None) -> CommandOutcome:
         args = [str(item) for item in command]
         if not args or not isinstance(stdin_text, str):
             raise ValueError("process command and stdin text are required")
-        if type(timeout_sec) is not int or timeout_sec <= 0:
-            raise ValueError("timeout_sec must be a positive integer")
         windows_job: ChildProcessJob | None = None
         if os.name == "nt":
             # Fail closed if an owned descendant-kill boundary cannot be created.
@@ -108,7 +104,6 @@ class SubprocessBackend:
         stdout_tail, stderr_tail = _Tail(), _Tail()
         writer_error: list[tuple[BaseException, bool]] = []
         threads: list[threading.Thread] = []
-        timed_out = False
         cancelled = False
         callback_error: BaseException | None = None
         try:
@@ -157,7 +152,6 @@ class SubprocessBackend:
                 thread.start()
                 threads.append(thread)
 
-            deadline = began + timeout_sec
             while process.poll() is None:
                 if cancel is not None:
                     try:
@@ -168,11 +162,8 @@ class SubprocessBackend:
                         callback_error = exc
                         cancelled = True
                         break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    break
                 time.sleep(0.1)
-            if cancelled or timed_out:
+            if cancelled:
                 self._stop_tree(process, windows_job)
             else:
                 process.wait()
@@ -185,7 +176,7 @@ class SubprocessBackend:
             return CommandOutcome(
                 exit_code=process.returncode, stdout=stdout_tail.text(), stderr=stderr_tail.text(),
                 duration_seconds=max(0.0, time.monotonic() - began),
-                timed_out=timed_out, cancelled=cancelled,
+                cancelled=cancelled,
                 stdin_write_error=str(writer_failure[0]) if writer_failure else None,
                 stdin_write_broken_pipe=writer_failure[1] if writer_failure else False,
             )
@@ -521,13 +512,12 @@ class AgyRunner:
             "--sandbox", "--disable-slash-commands", "--log-file", str(log_path),
         ]
         outcome = self.backend.run(
-            command, cwd=self.stage_root.resolve(stage_rel), stdin_text=prompt,
-            timeout_sec=self.settings.agy_review.timeout_sec, cancel=cancel,
+            command, cwd=self.stage_root.resolve(stage_rel), stdin_text=prompt, cancel=cancel,
         )
         if (not isinstance(outcome, CommandOutcome)
                 or (outcome.exit_code is not None and type(outcome.exit_code) is not int)
                 or not isinstance(outcome.stdout, str) or not isinstance(outcome.stderr, str)
-                or not isinstance(outcome.timed_out, bool) or not isinstance(outcome.cancelled, bool)
+                or not isinstance(outcome.cancelled, bool)
                 or (outcome.stdin_write_error is not None
                     and not isinstance(outcome.stdin_write_error, str))
                 or not isinstance(outcome.stdin_write_broken_pipe, bool)):
@@ -541,11 +531,6 @@ class AgyRunner:
         report["agy_provenance"]["duration_seconds"] = duration_seconds
         report["agy_provenance"]["raw_stdout"] = _bounded_text(outcome.stdout)
         report["agy_provenance"]["raw_stderr"] = _bounded_text(outcome.stderr)
-        if outcome.timed_out:
-            error = JobError(JobErrorKind.BUDGET_EXCEEDED,
-                             f"agy audio review exceeded timeout_sec={self.settings.agy_review.timeout_sec}")
-            report["errors"] = [_job_error_record(error)]
-            raise AgyRunFailure(error, report)
         if outcome.cancelled:
             error = JobError(JobErrorKind.CANCELLED, "agy audio review was cancelled")
             report["status"] = "cancelled"
@@ -646,13 +631,10 @@ class AgyRunner:
             "-of", "json", str(source_path),
         ]
         outcome = self._media_process.run(
-            command, cwd=self.stage_root.path, stdin_text="", timeout_sec=_MEDIA_TIMEOUT_SECONDS,
-            cancel=cancel,
+            command, cwd=self.stage_root.path, stdin_text="", cancel=cancel,
         )
         if outcome.cancelled:
             raise JobError(JobErrorKind.CANCELLED, "agy review was cancelled during media probing")
-        if outcome.timed_out:
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ffprobe exceeded the media probing timeout")
         if outcome.exit_code != 0:
             detail = _bounded_text(outcome.stderr) or f"exit status {outcome.exit_code}"
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"ffprobe failed during agy review: {detail}")
@@ -723,15 +705,11 @@ class AgyRunner:
         if need_start:
             first = self._media_process.run(
                 [*common, "-read_intervals", "%+#1", str(source_path)],
-                cwd=self.stage_root.path, stdin_text="", timeout_sec=_MEDIA_TIMEOUT_SECONDS,
-                cancel=cancel,
+                cwd=self.stage_root.path, stdin_text="", cancel=cancel,
             )
             if first.cancelled:
                 raise JobError(JobErrorKind.CANCELLED,
                                "agy review was cancelled during audio packet probing")
-            if first.timed_out:
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                               "ffprobe exceeded the audio packet probing timeout")
             if first.exit_code != 0:
                 detail = _bounded_text(first.stderr) or f"exit status {first.exit_code}"
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
@@ -748,15 +726,11 @@ class AgyRunner:
         last = self._media_process.run(
             [*common, "-read_intervals", f"%+#{_MAX_AUDIO_PACKET_PROBE_PACKETS}",
              str(source_path)],
-            cwd=self.stage_root.path, stdin_text="", timeout_sec=_MEDIA_TIMEOUT_SECONDS,
-            cancel=cancel,
+            cwd=self.stage_root.path, stdin_text="", cancel=cancel,
         )
         if last.cancelled:
             raise JobError(JobErrorKind.CANCELLED,
                            "agy review was cancelled during audio packet probing")
-        if last.timed_out:
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                           "ffprobe exceeded the audio packet probing timeout")
         if last.exit_code != 0:
             detail = _bounded_text(last.stderr) or f"exit status {last.exit_code}"
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
@@ -780,13 +754,10 @@ class AgyRunner:
 
     def _run_media(self, command: Sequence[str], *, cancel: Callable[[], bool] | None) -> None:
         outcome = self._media_process.run(
-            command, cwd=self.stage_root.path, stdin_text="", timeout_sec=_MEDIA_TIMEOUT_SECONDS,
-            cancel=cancel,
+            command, cwd=self.stage_root.path, stdin_text="", cancel=cancel,
         )
         if outcome.cancelled:
             raise JobError(JobErrorKind.CANCELLED, "agy review was cancelled during local media staging")
-        if outcome.timed_out:
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "FFmpeg exceeded the media staging timeout")
         if outcome.exit_code != 0:
             detail = _bounded_text(outcome.stderr) or f"exit status {outcome.exit_code}"
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"FFmpeg failed during agy review staging: {detail}")

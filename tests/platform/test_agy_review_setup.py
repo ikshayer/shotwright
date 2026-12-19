@@ -28,24 +28,19 @@ def test_agy_review_settings_defaults_and_valid_overrides() -> None:
     defaults = Settings().agy_review
     assert defaults.executable == "agy"
     assert defaults.model == "gemini-4-hydrogen-high"
-    assert defaults.timeout_sec == 1800
+    assert not hasattr(defaults, "timeout_sec")
     assert defaults.upload_consent is False
 
     configured = parse_settings({"agy_review": {
         "executable": "D:/tools/agy.exe",
         "model": "gemini-4-hydrogen-high",
-        "timeout_sec": 90,
         "upload_consent": True,
     }})
     assert configured.agy_review.executable == "D:/tools/agy.exe"
-    assert configured.agy_review.timeout_sec == 90
     assert configured.agy_review.upload_consent is True
 
 
 @pytest.mark.parametrize("section", [
-    {"timeout_sec": 0},
-    {"timeout_sec": -1},
-    {"timeout_sec": "1800"},
     {"upload_consent": "yes"},
     {"unknown_setting": True},
 ])
@@ -136,3 +131,7 @@ def test_missing_executable_does_not_run_help_probe(
     row = _stage(settings, tmp_path)
     assert row["status"] != "ready"
     assert "agy" in (row["reason"] + row["next_step"]).lower()
+
+def test_legacy_agy_timeout_is_ignored_not_enforced() -> None:
+    configured = parse_settings({"agy_review": {"timeout_sec": 90}})
+    assert not hasattr(configured.agy_review, "timeout_sec")

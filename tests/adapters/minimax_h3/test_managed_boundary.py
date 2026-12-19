@@ -43,7 +43,6 @@ def test_real_queue_unowned_lease_never_invokes_backend(tmp_path):
                 "required_vram_gb": 1.0,
                 "required_ram_gb": 1.0,
                 "required_disk_gb": 1.0,
-                "throughput_floor_per_second": 0.1,
             }
         }
     )

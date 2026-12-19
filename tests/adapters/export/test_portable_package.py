@@ -128,11 +128,24 @@ class _Fixture:
         app = create_app(settings=self.settings, token=_TOKEN)
         try:
             with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-                return client.post(
+                submitted = client.post(
                     f"/projects/{_PROJECT}/export",
                     headers={"X-Loopback-Token": _TOKEN},
                     json=self.body | edits,
                 )
+                if submitted.status_code >= 400:
+                    return submitted
+                assert submitted.status_code == 202, submitted.text
+                job_id = submitted.json()["job_id"]
+                response = client.get(
+                    f"/projects/{_PROJECT}/jobs/{job_id}/wait",
+                    headers={"X-Loopback-Token": _TOKEN},
+                    params={"timeout_sec": 60},
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["job_id"] == job_id
+                assert not response.json()["timed_out"], response.text
+                return response
         finally:
             app.state.context.job_runner.close()
 
@@ -302,7 +315,9 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
 
     response = fixture.export()
     assert response.status_code == 200, response.text
-    payload = response.json()
+    report = response.json()
+    assert report["state"] == "completed", response.text
+    payload = report["result"]
     bundle = f"exports/{payload['export_id']}"
     assert payload == {
         "export_id": payload["export_id"],
@@ -311,6 +326,7 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
         "manifest_path": f"{bundle}/manifest.json",
         "receipt_path": f"{bundle}/export.json",
         "publication_blockers": [],
+        "warnings": report["warnings"],
     }
     receipt = fixture.store.load(Export, payload["export_id"])
     manifest = fixture.root.read_bytes(payload["manifest_path"])
@@ -396,10 +412,18 @@ def test_export_rejects_inconsistent_requests_without_a_bundle(tmp_path: Path, f
     response = fixture.export(**edits)
     if failure == "token":
         assert response.status_code == 409, response.text
+        assert _read_files(fixture.root) == before
     else:
-        assert response.status_code in {400, 404, 409, 422}, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()["state"] == "failed", response.text
+        assert response.json()["error_kind"] in {
+            JobErrorKind.INVALID_MANIFEST.value, JobErrorKind.CORRUPT_ARTIFACT.value,
+        }, response.text
         assert "missing_adapter" not in response.text
-    assert _read_files(fixture.root) == before
+        assert {k: v for k, v in _read_files(fixture.root).items()
+                if not k.startswith("state/jobs/")
+                and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_export_rejects_a_retained_cut_sidecar_at_a_private_reference_path(
@@ -434,9 +458,14 @@ def test_export_rejects_a_retained_cut_sidecar_at_a_private_reference_path(
 
     response = fixture.export()
 
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "private reference" in response.text
-    assert _read_files(fixture.root) == before
+    assert {k: v for k, v in _read_files(fixture.root).items()
+            if not k.startswith("state/jobs/")
+            and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_video_only_cut_cannot_drop_declared_timeline_audio(tmp_path: Path) -> None:
@@ -444,9 +473,14 @@ def test_video_only_cut_cannot_drop_declared_timeline_audio(tmp_path: Path) -> N
     fixture = _setup(tmp_path, cut, intended_audio=True)
     before = _read_files(fixture.root)
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "audio" in response.text.lower()
-    assert _read_files(fixture.root) == before
+    assert {k: v for k, v in _read_files(fixture.root).items()
+            if not k.startswith("state/jobs/")
+            and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_cli_exports_a_silent_cut_with_an_explicit_aac_track(tmp_path: Path, capsys) -> None:

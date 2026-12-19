@@ -86,7 +86,7 @@ The body is `{expected_version, take_asset_id, profile_name}`.
   match its checksum. Its `voice_consent` must be set and must not be `licensed_recording`.
   A post-processed clip is a voice that will be heard, and a licensed recording may only
   lend emotion.
-- The job binds to the Shot (budgets and journal), through `JobRunner`, as a new **CPU**
+- The job binds to the Shot (binding and journal), through `JobRunner`, as a new **CPU**
   `AdapterKind.AUDIO_POST`: `preflight_cpu`, no GPU lease. Like the speech kinds it is a
   sidecar: it never changes the Shot, its status, its approval or its `ShotOutput`s.
 - Validation is synchronous; an invalid request creates no job and writes no files.

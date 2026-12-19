@@ -250,8 +250,8 @@ def test_z_image_hash_mismatch_in_any_base_role_is_rejected(tmp_path: Path, role
 
 
 @pytest.mark.parametrize("family,lora,expected", [
-    ("z_image", False, Z_IMAGE_STARTUP_ALLOWANCE),
-    ("z_image", True, Z_IMAGE_STARTUP_ALLOWANCE),
+    ("z_image", False, None),
+    ("z_image", True, None),
 ])
 def test_startup_allowance_is_per_family(
         tmp_path: Path, family: str, lora: bool, expected: float) -> None:

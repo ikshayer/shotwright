@@ -35,13 +35,13 @@ def _parse(section: dict[str, object], *, tmp_path: Path | None = None):
     return parse_settings(values)
 
 
-def test_trellis_defaults_disabled_with_contract_allowances() -> None:
+def test_trellis_defaults_disabled_without_job_deadlines() -> None:
     settings = Settings()
     section = settings.trellis
     assert section.enabled is False
     assert section.port == 8189
-    assert section.startup_allowance_seconds == 300
-    assert section.execution_timeout_seconds == 1200
+    assert not hasattr(section, "startup_allowance_seconds")
+    assert not hasattr(section, "execution_timeout_seconds")
 
 
 def test_complete_enabled_section_preserves_paths_and_per_detail_reservations(tmp_path: Path) -> None:

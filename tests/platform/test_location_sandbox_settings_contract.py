@@ -13,9 +13,9 @@ def test_location_sandbox_has_wall_clock_and_persistent_profile_defaults() -> No
         "Settings omitted the Location sandbox section; "
         f"observed fields {sorted(Settings.model_fields)!r}"
     )
-    assert sandbox.wall_clock_seconds == 900, (
-        "Location build deadline default did not match the contract; "
-        f"observed {sandbox.wall_clock_seconds!r}"
+    assert not any("wall_clock" in name.casefold() for name in sandbox.model_fields), (
+        "Location sandbox retained a fixed wall-clock setting; "
+        f"observed fields {sorted(sandbox.model_fields)!r}"
     )
     assert isinstance(sandbox.profile_name, str) and sandbox.profile_name.strip(), (
         "Location sandbox did not configure a persistent AppContainer profile name; "

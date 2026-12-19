@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import os
 import threading
-import time
 from collections.abc import Callable
 from typing import Protocol
 
@@ -235,16 +234,9 @@ class MinimaxH3Adapter:
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
         attempt = self.worker.begin(epoch, token, invoke)
-        deadline = time.monotonic() + float(getattr(cfg, "wall_clock_seconds", 2400))
         try:
             while attempt.is_alive():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self.worker.terminate()
-                    if attempt.is_alive():
-                        raise JobError(JobErrorKind.INTERNAL, "H3 attempt cleanup unresolved; lease retained")
-                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "H3 attempt exceeded its managed deadline")
-                attempt.join(timeout=min(0.2, remaining))
+                attempt.join(timeout=0.2)
             if errors:
                 error = errors[0]
                 if isinstance(error, BaseException):

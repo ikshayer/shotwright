@@ -90,6 +90,14 @@ def run_doctor(
     _safe_probe(checks, "comfyui", lambda: _check_comfyui(checks, settings))
     _safe_probe(checks, "host_resources", lambda: _check_resources(checks, settings))
     _safe_probe(checks, "model_roots", lambda: _check_model_roots(checks, settings))
+    if settings._deprecated_keys:
+        checks.append(_check(
+            "deprecated_settings",
+            "warning",
+            "Deprecated settings keys ignored (jobs now run until done or cancelled): "
+            + ", ".join(settings._deprecated_keys),
+            deprecated_keys=list(settings._deprecated_keys),
+        ))
     _safe_probe(checks, "freesound", lambda: checks.append(check_freesound(settings)))
     _safe_probe(checks, "stable_audio", lambda: checks.append(check_stable_audio(settings)))
     _safe_probe(checks, "trellis", lambda: checks.append(check_trellis(settings)))
@@ -513,16 +521,55 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
     volume = _existing_path(settings.project_root)
     try:
         free_disk = shutil.disk_usage(volume).free / 1024**3
-        disk_status = "ok" if free_disk >= settings.budget.min_free_disk_gb else "blocked"
+        min_free = settings.resources.min_free_disk_gb
+        warn_free = max(min_free + 10.0, min_free * 2.0)
+        if free_disk < min_free:
+            disk_status = "blocked"
+            disk_msg = (
+                f"{free_disk:.2f} GiB free at {volume}; configured hard minimum is "
+                f"{min_free:.2f} GiB."
+            )
+        elif free_disk < warn_free:
+            disk_status = "warning"
+            disk_msg = (
+                f"{free_disk:.2f} GiB free at {volume}; disk space is getting low "
+                f"(hard refusal minimum is {min_free:.2f} GiB)."
+            )
+        else:
+            disk_status = "ok"
+            disk_msg = (
+                f"{free_disk:.2f} GiB free at {volume}; configured minimum is "
+                f"{min_free:.2f} GiB."
+            )
         checks.append(_check(
             "project_volume", disk_status,
-            f"{free_disk:.2f} GiB free at {volume}; configured minimum is "
-            f"{settings.budget.min_free_disk_gb:.2f} GiB.",
+            disk_msg,
             path=str(volume), free_gib=round(free_disk, 3),
-            configured_minimum_gib=settings.budget.min_free_disk_gb,
+            configured_minimum_gib=min_free,
         ))
     except OSError as exc:
         checks.append(_check("project_volume", "blocked", f"Could not measure project volume space: {exc}"))
+
+    if settings.project_root.is_dir():
+        try:
+            project_gib = _directory_size_bytes(settings.project_root) / 1024**3
+        except OSError as exc:
+            checks.append(_check(
+                "project_size", "warning",
+                f"Could not measure project storage under {settings.project_root}: {exc}",
+                path=str(settings.project_root),
+            ))
+        else:
+            size_status = "warning" if project_gib >= 40.0 else "ok"
+            size_msg = (
+                f"Project storage under {settings.project_root} is {project_gib:.2f} GiB (>= 40 GiB; large project warning)."
+                if size_status == "warning"
+                else f"Project storage under {settings.project_root} is {project_gib:.2f} GiB."
+            )
+            checks.append(_check(
+                "project_size", size_status, size_msg,
+                path=str(settings.project_root), size_gib=round(project_gib, 3),
+            ))
 
     try:
         nvml = PynvmlProbe(device_index=0)
@@ -1147,10 +1194,13 @@ def check_blender_render_device(
     if not run_probe:
         return _check(
             "blender_render_device",
-            "warning" if configured is not None else "skipped",
+            "warning",
             f"Configured binaries.blender_vulkan_device={configured!r} is unverified (not probed)."
             if configured is not None
-            else "binaries.blender_vulkan_device is unset (not probed).",
+            else (
+                "binaries.blender_vulkan_device is unset (not probed). "
+                "Run `shotwright setup --stage blender` to detect and pin binaries.blender_vulkan_device."
+            ),
             configured_vulkan_device=configured,
         )
     probe = probe_blender_vulkan_adapters(blender)
@@ -1197,6 +1247,28 @@ def check_blender_render_device(
     if configured is None:
         has_integrated = any(item["tier"] == "integrated" for item in adapters)
         if has_integrated and selected_tier == "discrete":
+            engine_probe = _check_blender_engine(blender, settings)
+            if engine_probe.get("status") == "ok":
+                resolved_renderer = str(engine_probe.get("renderer") or selected_name)
+                renderer_matches_discrete = (
+                    resolved_renderer.casefold() == selected_name.casefold()
+                    or selected_name.casefold() in resolved_renderer.casefold()
+                )
+                if renderer_matches_discrete:
+                    return _check(
+                        "blender_render_device",
+                        "warning",
+                        f"binaries.blender_vulkan_device is unset, though Blender resolves "
+                        f"{resolved_renderer!r} ({selected_id}). Run `shotwright setup --stage blender` "
+                        f"to pin binaries.blender_vulkan_device={selected_id!r}.",
+                        configured_vulkan_device=None,
+                        render_device=resolved_renderer,
+                        render_device_tier=selected_tier,
+                        adapters=adapters,
+                        selected_device_id=selected_id,
+                        selected_name=selected_name,
+                        selected_tier=selected_tier,
+                    )
             return _check(
                 "blender_render_device",
                 "blocked",
@@ -1297,6 +1369,28 @@ def _check_blender_engine(executable: Path, settings: Settings) -> dict[str, Any
         engine=report.get("engine"), renderer=renderer,
         configured_vulkan_device=vulkan_device,
     )
+
+
+def _directory_size_bytes(root: Path) -> int:
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue
+        except OSError:
+            raise
+    return total
 
 
 def _existing_path(path: Path) -> Path:

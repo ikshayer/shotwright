@@ -38,6 +38,7 @@ from .appcontainer import (
     AppContainerIdentity,
     AppContainerProcess,
     check_blender_appcontainer_readiness,
+    collect_profile_cache_warnings,
     ensure_appcontainer_profile,
     grant_run_access,
     launch_appcontainer_process,
@@ -1392,7 +1393,8 @@ class LocationBuildAdapter:
             if self.root.resolve(run_rel).exists():
                 raise self._error(
                     JobErrorKind.INVALID_MANIFEST,
-                    f"Location build run {request.run_id!r} already has output files; submit a new run",
+                    f"Location build run {request.run_id!r} already has output files; "
+                    "Location builds are single-attempt, so submit a new run with a new run_id",
                     job,
                 )
             self.root.make_dir(run_rel)
@@ -1493,7 +1495,6 @@ class LocationBuildAdapter:
             stage_root.write_text("input/inspection_payload.json", json.dumps(inspection_payload, sort_keys=True, indent=2))
 
             check_blender_appcontainer_readiness(self.settings.binaries.blender_exe)
-            deadline = time.monotonic() + float(self.settings.location_sandbox.wall_clock_seconds)
             author_environment = self._sandbox_environment(
                 stage_root=stage_root,
                 cache_path=stage_root.resolve("work/author/cache"),
@@ -1512,7 +1513,7 @@ class LocationBuildAdapter:
             )
             exit_author = self._run_phase(
                 author_argv, stage_root.resolve("work/author"), author_environment,
-                author_stdout_path, author_stderr_path, identity, queue, job, cancel, deadline,
+                author_stdout_path, author_stderr_path, identity, queue, job, cancel,
                 progress_range=(0.10, 0.50),
                 profile_name=self.settings.location_sandbox.profile_name,
                 profile_cache_path=profile_cache_path,
@@ -1589,7 +1590,7 @@ class LocationBuildAdapter:
             job.progress = max(job.progress, 0.55)
             exit_inspect = self._run_phase(
                 inspect_argv, stage_root.resolve("work/inspection"), inspection_environment,
-                inspect_stdout_path, inspect_stderr_path, identity, queue, job, cancel, deadline,
+                inspect_stdout_path, inspect_stderr_path, identity, queue, job, cancel,
                 progress_range=(0.60, 0.95),
                 profile_name=self.settings.location_sandbox.profile_name,
                 profile_cache_path=profile_cache_path,
@@ -1689,6 +1690,7 @@ class LocationBuildAdapter:
             stderr_tail = _bounded(_combined_logs(author_stderr, inspect_stderr), _LOG_TAIL_BYTES)
             report.update({
                 "success": success,
+                "warnings": list(job.warnings),
                 "failure_kind": error_kind.value if error_kind else None,
                 "error": error_message or report.get("error"),
                 "exit_code": exit_inspect,
@@ -1806,13 +1808,15 @@ class LocationBuildAdapter:
         queue: JobQueue,
         job: Job,
         cancel: Callable[[], bool] | None,
-        deadline: float,
+        deadline: float | None = None,
+        *,
         profile_name: str,
         profile_cache_path: Path,
         stage_root: ProjectRoot,
         phase: str,
         progress_range: tuple[float, float] | None = None,
     ) -> int:
+        del deadline
         attempt = self._control.begin()
         process: AppContainerProcess | None = None
         if progress_range is not None:
@@ -1822,7 +1826,7 @@ class LocationBuildAdapter:
             start_progress, end_progress = 0.0, 0.0
 
         def check_disk_reserve() -> None:
-            minimum_gib = float(self.settings.budget.min_free_disk_gb)
+            minimum_gib = float(self.settings.resources.min_free_disk_gb)
             volumes: dict[str, tuple[str, Path]] = {}
             for label, path in (
                 ("Location staging", stage_root.path),
@@ -1884,13 +1888,6 @@ class LocationBuildAdapter:
                 if not queue.lease._owned:
                     self._control.terminate()
                     raise self._error(JobErrorKind.CANCELLED, "GPU lease was lost during Location build", job)
-                if time.monotonic() >= deadline:
-                    self._control.terminate()
-                    raise self._error(
-                        JobErrorKind.BUDGET_EXCEEDED,
-                        f"Location build exceeded the {self.settings.location_sandbox.wall_clock_seconds:g} second wall-clock limit",
-                        job,
-                    )
                 if progress_range is not None:
                     now_tick = time.monotonic()
                     if now_tick - last_progress_tick >= 1.0:
@@ -1906,11 +1903,10 @@ class LocationBuildAdapter:
             primary_error = sys.exc_info()[1]
             cleanup_errors: list[BaseException] = []
             tree_stopped = True
+            cache_warnings: list[str] = []
             try:
                 if process is not None:
-                    tree_stopped = process.poll() is not None
-                    if not tree_stopped:
-                        tree_stopped = self._control.terminate()
+                    tree_stopped = self._control.terminate()
                     process.close()
                     if process.poll() is None:
                         try:
@@ -1929,16 +1925,32 @@ class LocationBuildAdapter:
                         job,
                     ))
             else:
+                phase_root = stage_root.resolve(f"work/{phase}")
+                for cache_name in ("cache", "localappdata"):
+                    cache_dir = phase_root / cache_name
+                    for delay in (0.0, 0.05, 0.1, 0.2):
+                        if delay > 0:
+                            time.sleep(delay)
+                        try:
+                            _safe_remove_tree(cache_dir)
+                            break
+                        except _StagingTreeRemovalError as remove_exc:
+                            if delay >= 0.2:
+                                msg = f"Left locked {phase} {cache_name} entry after sandbox exit: {remove_exc}"
+                                if msg not in cache_warnings:
+                                    cache_warnings.append(msg)
+                                break
+                        except BaseException as cleanup_error:
+                            cleanup_errors.append(cleanup_error)
+                            break
                 try:
-                    phase_root = stage_root.resolve(f"work/{phase}")
-                    for cache_name in ("cache", "localappdata"):
-                        _safe_remove_tree(phase_root / cache_name)
+                    with collect_profile_cache_warnings(cache_warnings):
+                        prepare_profile_caches(profile_name)
                 except BaseException as cleanup_error:
                     cleanup_errors.append(cleanup_error)
-                try:
-                    prepare_profile_caches(profile_name)
-                except BaseException as cleanup_error:
-                    cleanup_errors.append(cleanup_error)
+            for warning in cache_warnings:
+                if warning not in job.warnings:
+                    job.warnings.append(warning)
             try:
                 if cleanup_errors:
                     if primary_error is None:

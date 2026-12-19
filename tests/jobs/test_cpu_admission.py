@@ -55,13 +55,11 @@ def make_job(**changes):
 
 
 def make_queue(tmp_path, *, ram=32.0, disk=100.0, min_free=5.0,
-               ceiling=200.0, nvml=None, host_error=None,
-               disk_error=None):
+               nvml=None, host_error=None, disk_error=None):
     q = object.__new__(JobQueue)
     q.root = ProjectRoot(tmp_path)
     q.settings = SimpleNamespace(
-        budget=SimpleNamespace(min_free_disk_gb=min_free,
-                               disk_ceiling_gb=ceiling)
+        resources=SimpleNamespace(min_free_disk_gb=min_free)
     )
     q.host = Host(ram=ram, disk=disk, ram_error=host_error,
                   disk_error=disk_error)
@@ -117,8 +115,6 @@ def test_cpu_ram_refusal_is_correlated_and_host_specific(tmp_path):
     "kwargs, expected_kind",
     [
         ({"disk": 7.0, "min_free": 5.0}, JobErrorKind.DISK_EXHAUSTED),
-        # Empty project size plus required output exceeds this positive ceiling.
-        ({"ceiling": 1.0, "min_free": 0.0}, JobErrorKind.BUDGET_EXCEEDED),
     ],
 )
 def test_cpu_disk_refusals_keep_taxonomy_and_correlation(

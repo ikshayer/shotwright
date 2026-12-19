@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from orchestrator.platform.settings import Settings, SettingsError, parse_settings
@@ -63,19 +61,17 @@ def test_indextts2_reservations_are_strict_finite_positive_numbers(
     ],
 )
 @pytest.mark.parametrize("timeout", [0, -0.1])
-def test_tts_timeouts_must_be_greater_than_zero(
+def test_legacy_tts_timeout_settings_are_ignored(
     section: str, key: str, timeout: float
 ) -> None:
     values: dict[str, object] = {key: timeout, **INDEX_RESERVATIONS}
 
-    with pytest.raises(SettingsError):
-        parse_settings({section: values})
+    settings = parse_settings({section: values})
+    assert not hasattr(getattr(settings, section), key)
 
 
-def test_tts_timeout_defaults_are_positive() -> None:
+def test_tts_timeout_settings_are_removed() -> None:
     settings = Settings()
 
-    assert math.isfinite(settings.indextts2.startup_allowance_seconds)
-    assert settings.indextts2.startup_allowance_seconds > 0
-    assert math.isfinite(settings.indextts2.execution_timeout_seconds)
-    assert settings.indextts2.execution_timeout_seconds > 0
+    assert not hasattr(settings.indextts2, "startup_allowance_seconds")
+    assert not hasattr(settings.indextts2, "execution_timeout_seconds")

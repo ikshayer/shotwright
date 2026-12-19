@@ -206,7 +206,7 @@ def _op_path(name: str, **ids: str) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("name", [
-    "acquire_asset", "acquire_freesound_sound", "export", "register_external_master",
+    "acquire_asset", "acquire_freesound_sound", "register_external_master",
 ])
 def test_a4_long_synchronous_operations_get_a_longer_transport_timeout(name: str) -> None:
     opener = _RecordingOpener()

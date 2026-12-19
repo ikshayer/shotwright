@@ -89,16 +89,17 @@ SHA-256 verified at this point, the demuxer, the brief, `brief_actor`, mode and 
   `file,pipe` protocol restriction). This closes, for this path, the demuxer-allowlist gap
   the helper's `VALIDATION.md` records. The Backend protocol gains a keyword-only
   `input_format: str | None = None` on `probe` and `prepare`; existing callers keep working.
-- **Cancellation.** `orchestrator/adapters/qwen/analyze.py:run_supervised` gains a keyword
+- **Cancellation and lifetime.** `orchestrator/adapters/qwen/analyze.py:run_supervised` gains a keyword
   `should_stop: Callable[[], bool] | None = None`. The supervisor loop checks it at least
   every 0.25 s (resource sampling stays at its 5 s cadence). When it returns true the loop
-  stops the owned tree exactly as its existing RAM/900 s stops do and returns a failure
-  result marked as caller-cancelled. Nothing else in `analyze.py` changes (this is the second
+  stops the owned tree and returns a failure result marked as caller-cancelled. Genuine RAM
+  pressure and a dead process remain safety stops; elapsed time and silence do not stop the
+  job. Nothing else in `analyze.py` changes (this is the second
   narrow edit to that file the parent has authorised; the first was the `BaseException`
   catch). `run_managed` checks `cancel()` before each window preparation and before each
   batch, and passes it as `should_stop`. A cancelled job ends `CANCELLED` with its partial
-  report persisted (R5). An FFmpeg window preparation already running is not interrupted
-  (each is bounded by the helper's existing timeout); that limit is documented.
+  report persisted (R5). An FFmpeg window preparation already running remains supervised
+  until completion, resource failure, process exit, or caller cancellation.
 - **Worker control.** The adapter exposes `.worker` for the lease, following
   `IndexTTS2WorkerControl`: `pid()` is the orchestrator's pid; `request_queue_stop()` sets the
   stop flag the supervisor polls; `terminate()` sets it and waits for the active run's
@@ -114,7 +115,7 @@ SHA-256 verified at this point, the demuxer, the brief, `brief_actor`, mode and 
   (`QwenSetupError`, e.g. missing runtime) → `MISSING_MODEL_ARTIFACT`; `QwenRequestError` →
   `INVALID_MANIFEST`.
 
-## R4 — Settings and budgets
+## R4 — Settings and resource admission
 
 A new settings section `qwen_review` (following `indextts2`'s shape and its `queue_settings`
 special case in `_DefaultRuntime.for_kind`):
@@ -124,14 +125,11 @@ special case in `_DefaultRuntime.for_kind`):
 | `required_vram_gb` | 8.0 | the helper's measured admission guard |
 | `required_ram_gb` | 6.0 | same |
 | `required_disk_gb` | 8.0 | same |
-| `startup_allowance_seconds` | 960 | one batch (up to 3 windows) runs up to the 900 s native deadline with no intermediate progress |
-| `wall_clock_seconds` | 1800 (A1) | **unmeasured placeholder** beyond the two validated runs (131 s for 8 s, 308 s for 35 s) |
 | `max_interval_seconds` | 120 (A1) | 5 windows, 2 batches |
 
-The throughput watchdog must not fail a job whose native supervisor is still within its
-own limits: the job advances `job.progress` as each window completes, and the kind uses the
-startup allowance above for the gap before the first. The wall-clock budget, when reached,
-stops the worker through `request_queue_stop` and fails `BUDGET_EXCEEDED`.
+`max_interval_seconds` bounds the requested source interval; it is not a job-duration limit.
+Queued review continues until the helper finishes or the AI cancels it. Progress, phase,
+elapsed time and actual GPU use remain visible for the AI to decide whether to wait again.
 
 ## R5 — The report
 
@@ -168,11 +166,10 @@ stack table (Qwen2.5-Omni as an advisory reviewer with its VRAM slot) and `docs/
 
 ## Adjudications after the test author's questions (2026-11-21)
 
-- **A1 — Budget arithmetic.** A review job is budgeted under its job id, so the existing
-  per-shot GPU ceiling (`gpu_minutes_per_shot`, 20 min) applies to it and is the binding
-  limit. Defaults become `max_interval_seconds = 120` (5 windows, 2 batches; ~750 s at the
-  measured rate) and `wall_clock_seconds = 1800`. A ceiling reached first fails
-  `BUDGET_EXCEEDED` like any other job; nothing special-cases it.
+- **A1 — Historical limit proposal, superseded by Round 1a.** The original design applied
+  the then-existing per-shot GPU ceiling and proposed `wall_clock_seconds = 1800`; neither
+  is an active job limit. `max_interval_seconds = 120` still constrains the requested source
+  interval (5 windows, 2 batches), not elapsed runtime.
 - **A2 — Order of cleanup and persistence.** Remove the staged copy first, then persist the
   project report, whose `errors` include a removal failure if there was one. The report
   is written once, after everything that goes into it is known.
@@ -180,8 +177,8 @@ stack table (Qwen2.5-Omni as an advisory reviewer with its VRAM slot) and `docs/
   `job.py`, which is what the lease reads. `QwenAdapter` has no worker attribute; its
   managed entry takes `cancel` and the job adapter wires the control's stop flag into it.
 - **A4 — Stop between batches.** `request_queue_stop()` and `terminate()` set the same flag
-  `cancel` reads, so a stop requested between batches prevents the next batch and the run
-  ends `cancelled` (or, for the wall-clock path, the job fails `BUDGET_EXCEEDED`).
+  `cancel` reads, so an AI cancellation requested between batches prevents the next batch
+  and the run ends `cancelled`.
 - **A5 — Refused report write.** `audio_review_id` is unique per job, so an existing report
   file means corruption: the job fails `INTERNAL` and the existing file is left unchanged.
 - **A6 — `list_audio_reviews` filters.** `target_id` without `target_kind`, or an unknown

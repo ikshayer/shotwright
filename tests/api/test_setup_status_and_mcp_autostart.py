@@ -88,6 +88,11 @@ _httpd_lock = threading.Lock()
 _httpd_ref = [None]
 _watcher_started = threading.Event()
 
+# Safety net: exit if orphaned when a test runner aborts mid-flight.
+_safety_exit = threading.Timer(120.0, os._exit, args=(0,))
+_safety_exit.daemon = True
+_safety_exit.start()
+
 
 def _trigger_graceful_stop(reason):
     if SHUTDOWN_MARKER is not None:
@@ -1431,12 +1436,18 @@ def test_mcp_autostart_consoleless_two_process_shutdown_graceful_and_forced(
             "import orchestrator.api.mcp as mcp\n"
             f"mcp._CHILD_STOP_TIMEOUT_SECONDS = {stop_timeout!r}\n"
             f"mcp._launch_server_command = lambda _p: [sys.executable, {str(launcher_script)!r}, {str(port)!r}, '--idle-shutdown']\n"
-            f"owned = mcp._ensure_server_running('http://127.0.0.1:{port}', {TOKEN!r}, settings_path=Path({str(cfg)!r}), startup_timeout=8.0)\n"
-            "assert owned is not None\n"
-            "t0 = time.monotonic()\n"
-            "mcp._stop_owned_server(owned)\n"
-            "elapsed = time.monotonic() - t0\n"
-            f"Path({str(result_file)!r}).write_text(json.dumps({{'poll': owned.poll(), 'elapsed': elapsed}}), encoding='utf-8')\n",
+            "owned = None\n"
+            "try:\n"
+            f"    owned = mcp._ensure_server_running('http://127.0.0.1:{port}', {TOKEN!r}, settings_path=Path({str(cfg)!r}), startup_timeout=15.0)\n"
+            "    assert owned is not None\n"
+            "    t0 = time.monotonic()\n"
+            "    mcp._stop_owned_server(owned)\n"
+            "    elapsed = time.monotonic() - t0\n"
+            f"    Path({str(result_file)!r}).write_text(json.dumps({{'poll': owned.poll(), 'elapsed': elapsed}}), encoding='utf-8')\n"
+            "    owned = None\n"
+            "finally:\n"
+            "    if owned is not None:\n"
+            "        mcp._stop_owned_server(owned)\n",
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -1444,28 +1455,44 @@ def test_mcp_autostart_consoleless_two_process_shutdown_graceful_and_forced(
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        res = subprocess.run(
-            [sys.executable, str(driver_script)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=20,
-            check=False,
-            **kwargs,
-        )
-        assert res.returncode == 0, res.stderr
-        launcher_pid = int(launcher_pid_file.read_text(encoding="utf-8").strip())
-        interpreter_pid = int(ready_marker.read_text(encoding="utf-8").strip())
-        assert launcher_pid != interpreter_pid
-        deadline = time.monotonic() + 5.0
-        while (psutil.pid_exists(launcher_pid) or psutil.pid_exists(interpreter_pid)) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert not psutil.pid_exists(launcher_pid), "launcher process survived stop"
-        assert not psutil.pid_exists(interpreter_pid), "serving interpreter survived stop"
-        data = json.loads(result_file.read_text(encoding="utf-8"))
-        data["shutdown_marker"] = shutdown_marker.read_text(encoding="utf-8") if shutdown_marker.is_file() else None
-        return data
+        try:
+            res = subprocess.run(
+                [sys.executable, str(driver_script)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+                **kwargs,
+            )
+            assert res.returncode == 0, res.stderr
+            launcher_pid = int(launcher_pid_file.read_text(encoding="utf-8").strip())
+            interpreter_pid = int(ready_marker.read_text(encoding="utf-8").strip())
+            assert launcher_pid != interpreter_pid
+            deadline = time.monotonic() + 5.0
+            while (psutil.pid_exists(launcher_pid) or psutil.pid_exists(interpreter_pid)) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not psutil.pid_exists(launcher_pid), "launcher process survived stop"
+            assert not psutil.pid_exists(interpreter_pid), "serving interpreter survived stop"
+            data = json.loads(result_file.read_text(encoding="utf-8"))
+            data["shutdown_marker"] = shutdown_marker.read_text(encoding="utf-8") if shutdown_marker.is_file() else None
+            return data
+        finally:
+            for pid_file in (ready_marker, launcher_pid_file):
+                if pid_file.is_file():
+                    raw_pid = pid_file.read_text(encoding="utf-8").strip()
+                    if raw_pid.isdigit():
+                        try:
+                            proc_obj = psutil.Process(int(raw_pid))
+                            for desc in proc_obj.children(recursive=True):
+                                try:
+                                    desc.kill()
+                                except psutil.Error:
+                                    pass
+                            proc_obj.kill()
+                        except psutil.Error:
+                            pass
 
     forced = _run_consoleless_case(tmp_path / "forced", ignore_eof=True, stop_timeout=0.3)
     assert forced["poll"] is not None

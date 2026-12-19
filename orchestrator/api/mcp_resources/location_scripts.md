@@ -1,10 +1,13 @@
 # Location build scripts
 
 Use `pipeline_build_location` to run a Location's `build_script` in the Windows
-AppContainer sandbox. Send the Location's current `expected_version`; optional
+AppContainer sandbox (single-attempt, runs until complete or cancelled). Monitor elapsed
+time, progress, and phase; you decide whether to keep waiting or stop it.
+Send the Location's current `expected_version`; optional
 `preview_views` contains zero to six `{position, target, lens_mm}` camera requests. Wait
-for completion with `pipeline_wait_for_job` (max 300 s per call; re-call if `timed_out` is
-true, or check `pipeline_report_jobs`), then call `pipeline_get_location_build_report`
+for completion with `pipeline_wait_for_job` (up to 300 s per call; re-call while progressing
+or check `pipeline_report_jobs` for `elapsed_sec` and `current_phase`, or cancel via
+`pipeline_cancel_job`), then call `pipeline_get_location_build_report`
 with the job's `run_id` to read the verified report and preview images. Build the Location
 before its Shot scene.
 
@@ -38,7 +41,7 @@ fitting model (`search_assets` / `acquire_asset`) or generate one
 (`generate_prop_reference` → `generate_prop_mesh` → `render_prop_turntable` →
 `register_prop`, plus optional `generate_surface_maps`) and place it through
 `AssetPlacement`. See `shotwright://references/scene-realism` for the full prop workflow,
-expected job times (several minutes per step — wait rather than cancelling), and scene
+expected job times (jobs run until done or cancelled — inspect `elapsed_sec`, `progress`, and `current_phase` via `wait_for_job` or `report_jobs`), and scene
 dressing rules. The script also does not create cameras, figures, anomalies, or shot
 animation; Shotwright adds placements, material overrides, the environment, shot-specific
 figure/anomaly elements, and the shot camera after opening the structure. Name each
@@ -66,8 +69,8 @@ ground.name = "Ground"
 Scripts run with Blender background mode, factory startup, and auto-execution disabled,
 inside a Windows AppContainer with no network access. The script may use Blender Python
 and the declared asset paths. Keep geometry, materials, and light creation self-contained;
-pack any asset data the resulting `.blend` needs. Builds have a wall-time limit and no
-memory limit. On platforms without Windows AppContainer support, `pipeline_build_location`
+pack any asset data the resulting `.blend` needs. The sandbox has no memory limit. On
+platforms without Windows AppContainer support, `pipeline_build_location`
 fails closed and reports that the sandbox is unavailable.
 
 The trusted inspector and downstream scene worker use the same `.blend` safety policy.

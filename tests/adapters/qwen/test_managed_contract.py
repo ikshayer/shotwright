@@ -284,12 +284,9 @@ class LeaseEnv:
     """The production composition: a real ``GpuLease`` holding the execution slot, in a ``JobQueue``."""
 
     def __init__(self, root: ProjectRoot, worker: Any | None = None, *,
-                 attempt_limit: int | None = None, retries_per_shot: int | None = None) -> None:
+                 attempt_limit: int | None = None) -> None:
         self.root = root
-        extra: dict[str, Any] = {}
-        if retries_per_shot is not None:
-            extra["budget"] = {"retries_per_shot": retries_per_shot}
-        self.settings = Settings(project_root=root.path, **extra)
+        self.settings = Settings(project_root=root.path)
         self.slot = GpuExecutionSlot(root)
         self.lease = GpuLease(root, self.settings, nvml=_Nvml(), worker=worker or _Worker(),
                               execution_slot=self.slot)
@@ -821,15 +818,22 @@ def test_v2_bytes_changed_after_the_first_check_are_corrupt_before_any_preparati
     assert not [w for w in (locals().get("report") or {}).get("windows", []) if w.get("raw_response")]
 
 
-@pytest.mark.parametrize("attempt_limit,expected", [
-    (1, JobErrorKind.OUT_OF_MEMORY), (None, JobErrorKind.BUDGET_EXCEEDED)])
-def test_v5_the_per_queue_attempt_limit_keeps_the_retryable_kind_and_the_default_relabels(
-        project: ProjectRoot, attempt_limit: int | None, expected: JobErrorKind) -> None:
-    env = LeaseEnv(project, attempt_limit=attempt_limit, retries_per_shot=0)
+@pytest.mark.parametrize("attempt_limit,expected_attempts", [(1, 1), (None, 2)])
+def test_v5_retryable_kind_is_preserved_and_uses_a_sane_retry_ceiling(
+        project: ProjectRoot, monkeypatch: pytest.MonkeyPatch,
+        attempt_limit: int | None, expected_attempts: int) -> None:
+    import orchestrator.jobs.queue as queue_module
+
+    monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: None)
+    env = LeaseEnv(project, attempt_limit=attempt_limit)
+    attempts = 0
 
     def fail(_lease: Any) -> None:
+        nonlocal attempts
+        attempts += 1
         raise JobError(JobErrorKind.OUT_OF_MEMORY, "synthetic OOM")
 
     with pytest.raises(JobError) as raised:
         env.run(fail)
-    assert raised.value.kind is expected
+    assert raised.value.kind is JobErrorKind.OUT_OF_MEMORY
+    assert attempts == expected_attempts

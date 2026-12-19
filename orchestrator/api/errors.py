@@ -112,6 +112,10 @@ class OutputInspectionInvalid(Exception):
     """The requested output or frame position cannot produce a preview frame."""
 
 
+class ProjectStorageUnavailable(Exception):
+    """Configured project storage root is missing or unreadable (e.g. disconnected drive)."""
+
+
 #: Keys promoted to the top level of every body when the exception supplies them, so a
 #: client can read them without knowing which exception it is looking at (Amendment 1).
 _PROMOTED = ("expected", "actual", "current", "limit", "observed", "remediation")
@@ -136,6 +140,7 @@ MAPPED: tuple[type[BaseException], ...] = (
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
     LocationSchemaError,
+    ProjectStorageUnavailable,
 )
 
 
@@ -228,6 +233,13 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="output")
     if isinstance(exc, RecordNotFound):
         return 404, error_body("not_found", str(exc))
+    if isinstance(exc, ProjectStorageUnavailable):
+        return 503, error_body(
+            "project_storage_unavailable",
+            str(exc),
+            retryable=True,
+            remediation="Verify the configured project_root volume/directory is mounted and readable, then retry.",
+        )
     if isinstance(exc, ContainmentError):
         return 400, error_body("containment_error", str(exc), field="path", value=exc.path)
     if isinstance(exc, UploadRejected):

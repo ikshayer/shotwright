@@ -181,32 +181,18 @@ def _track_lease_acquires(queue: JobQueue) -> list[float]:
     return calls
 
 
-def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_floor(
+def test_slow_frame_render_reports_monotonic_bounded_progress_without_watchdog(
     tmp_path: Path,
 ) -> None:
     fake = _SlowRenderPopen()
-    # Any positive floor exercises the watchdog. The fake writes one of 61 frames per monitor
-    # poll, so the rate check fails whenever one poll gap exceeds 1 / (61 * floor) seconds:
-    # 164 ms at 0.1, which a loaded CI runner exceeds. 0.02 allows 0.8 s.
     root, settings, adapter, queue, job = setup(
         tmp_path,
-        floor=0.02,
         popen=fake,
     )
     fake.root = root
     fake.progress_probe = lambda: job.progress
     acquire_calls = _track_lease_acquires(queue)
 
-    # Shorten only the startup window for this regression. With no first progress,
-    # this render's >3 second fake run must hit BUDGET_EXCEEDED at 2 seconds.
-    # The real JobQueue.run/_watch/transitions still execute with a positive floor.
-    real_run = queue.run
-
-    def run_with_bounded_startup(*args: Any, **kwargs: Any) -> Any:
-        kwargs["startup_allowance_seconds"] = 2.0
-        return real_run(*args, **kwargs)
-
-    queue.run = run_with_bounded_startup  # type: ignore[method-assign]
     profile = render_request().camera_profile.model_copy(update={"fps": 12.0})
     request = render_request(duration_sec=1.01, camera_profile=profile)
 
@@ -217,9 +203,7 @@ def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_flo
         f"{job.error_message}"
     )
     assert job.state == "completed", f"real JobQueue left render in state {job.state!r}"
-    assert settings.resources.throughput_floor_per_second == 0.02, (
-        "the watchdog floor must stay nonzero for this regression"
-    )
+    assert not hasattr(settings.resources, "throughput_floor_per_second")
     assert fake.plan is not None and fake.plan["fps"] == 60
     assert fake.plan["frame_end"] == 61, (
         f"1.01 seconds at the 60 fps master should plan 61 frames, got {fake.plan!r}"

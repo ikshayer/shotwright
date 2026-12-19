@@ -493,7 +493,9 @@ def test_r2_export_refuses_a_mismatched_cut_review(tmp_path: Path) -> None:
                version=episode.approved_cut_version),
     )
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
 
 
@@ -501,7 +503,9 @@ def test_r2_export_refuses_an_agent_cut_review_while_the_setting_is_off(tmp_path
     fixture = _export_setup(tmp_path, b"registered local cut fixture")
     _reapprove_cut_with(fixture, _cut_review("agent-gate", fixture, actor="agent"))
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "agent_may_approve" in response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
 
@@ -515,12 +519,15 @@ def test_r2_export_accepts_an_agent_cut_review_only_while_the_setting_is_on(
     _reapprove_cut_with(fixture, _cut_review("agent-gate", fixture, actor="agent"))
 
     refused = fixture.export()
-    assert refused.status_code in {400, 409, 422}, refused.text
+    assert refused.status_code == 200, refused.text
+    assert refused.json()["state"] == "failed", refused.text
+    assert refused.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, refused.text
 
     fixture.settings = Settings(project_root=tmp_path,
                                 approvals=ApprovalSettings(agent_may_approve=True))
     accepted = fixture.export()
     assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "completed", accepted.text
 
 
 # --------------------------------------------------------------------------

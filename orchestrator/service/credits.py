@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -75,7 +75,9 @@ def canonical_license(value: str) -> str:
     return stripped
 
 
-def is_verified_stable_audio_asset(store: ProjectStore, asset: Asset) -> bool:
+def is_verified_stable_audio_asset(
+    store: ProjectStore, asset: Asset, *, checkpoint: Callable[[], None] | None = None,
+) -> bool:
     """Verify the service-owned Stable Audio receipt and the registered WAV bytes."""
     if (
         asset.type != "audio"
@@ -118,7 +120,15 @@ def is_verified_stable_audio_asset(store: ProjectStore, asset: Asset) -> bool:
     ):
         return False
     try:
-        digest = hashlib.sha256(store._root.read_bytes(asset.file_path)).hexdigest()
+        if checkpoint is None:
+            digest = hashlib.sha256(store._root.read_bytes(asset.file_path)).hexdigest()
+        else:
+            hasher = hashlib.sha256()
+            with store._root.resolve(asset.file_path).open("rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    checkpoint()
+                    hasher.update(block)
+            digest = hasher.hexdigest()
     except (OSError, ValueError) as exc:
         raise _invalid(
             f"Stable Audio Asset {asset.asset_id!r} output cannot be verified: {exc}",

@@ -5,7 +5,6 @@ Written from AUDIO_SOURCES_CONTRACT.md section 3 as amended by A1.4 and A1.5.
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import pytest
@@ -94,20 +93,15 @@ def test_a_disabled_section_needs_no_reservations_or_paths() -> None:
 
 @pytest.mark.parametrize("key", ["startup_allowance_seconds", "execution_timeout_seconds"])
 @pytest.mark.parametrize("bad", [0, -0.1, float("nan"), float("inf"), True, "30"])
-def test_timeouts_are_strict_finite_positive_numbers(tmp_path: Path, key: str, bad: object) -> None:
-    with pytest.raises(SettingsError):
-        _parse(_enabled(tmp_path, **{key: bad}))
+def test_legacy_timeout_values_are_ignored(tmp_path: Path, key: str, bad: object) -> None:
+    section = _parse(_enabled(tmp_path, **{key: bad})).stable_audio
+    assert not hasattr(section, key)
 
 
-def test_timeout_defaults_follow_the_contract() -> None:
+def test_timeout_settings_are_removed() -> None:
     section = Settings().stable_audio
-    assert section.execution_timeout_seconds == 600
-    # A1.5: derived from verification.json as total wall (169.328 s) minus summed per-clip
-    # generation (13.3 + 8.05 + 6.25 = 27.6 s) = 141.7 s, so a default below it would be
-    # shorter than the measured pin hashing plus boot. ASSUMPTION: anything from the
-    # derivation up to the execution timeout is a faithful reading of the amendment.
-    assert math.isfinite(section.startup_allowance_seconds)
-    assert 141.7 <= section.startup_allowance_seconds <= section.execution_timeout_seconds
+    assert not hasattr(section, "startup_allowance_seconds")
+    assert not hasattr(section, "execution_timeout_seconds")
 
 
 def test_max_seconds_defaults_to_30() -> None:

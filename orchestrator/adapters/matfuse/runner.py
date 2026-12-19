@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,7 +63,7 @@ class MatFuseResult:
 
 
 class MatFuseAdapter:
-    """Own one subprocess per request, with one absolute deadline per invocation."""
+    """Own one subprocess per request."""
 
     def __init__(
         self,
@@ -89,8 +88,6 @@ class MatFuseAdapter:
         stops_seen = self.control.stop_count()
         if not self._lock.acquire(blocking=False):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "MatFuse adapter already has an active run")
-        started = time.monotonic()
-        deadline = started + self.settings.matfuse.execution_timeout_seconds
         attempt: WorkerAttempt | None = None
         process = None
         log_stream = None
@@ -170,7 +167,6 @@ class MatFuseAdapter:
             returncode = wait_for_worker(
                 process, attempt, cancel=lambda: self._cancelled(cancel),
                 cancellation_message="MatFuse generation cancelled",
-                deadline=lambda: (deadline, "MatFuse execution_timeout_seconds exceeded"),
                 job=job,
             )
             if returncode != 0:

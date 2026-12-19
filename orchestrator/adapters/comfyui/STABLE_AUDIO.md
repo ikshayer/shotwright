@@ -32,18 +32,16 @@ enabled = true
 required_vram_gb = 6.5
 required_ram_gb = 6
 required_disk_gb = 1
-startup_allowance_seconds = 220
-execution_timeout_seconds = 600
 max_seconds = 30
 checkpoint_path = "E:/AI/pipeline-models/stable-audio/stable_audio_3_medium.safetensors"
 text_encoder_path = "E:/AI/pipeline-models/stable-audio/t5gemma_b_b_ul2.safetensors"
 ```
 
-`startup_allowance_seconds` defaults to 220 seconds. Every take hashes the pinned weights
-and boots ComfyUI, and a live 5-second take spent about 147 seconds on that (185.75 s wall,
-39.0 s generating; spike 33 in `docs/SPIKE_FINDINGS.md`). A take wrote 3.5 MB, so 1 GB of
-disk reservation is ample; RAM is the tight resource, because the checkpoint loads into
-host memory. The worker checks the
+Every take hashes the pinned weights and boots ComfyUI. A live 5-second take spent about
+147 seconds on that (185.75 s wall, 39.0 s generating; spike 33 in
+`docs/SPIKE_FINDINGS.md`); that is a measurement, not a time limit. A take wrote 3.5 MB, so
+1 GB of disk reservation is ample; RAM is the tight resource, because the checkpoint loads
+into host memory. The worker checks the
 live `EmptyLatentAudio.seconds` limit before submitting the ComfyUI graph; keep
 `max_seconds` at or below that live limit. The final WAV must also fit
 `upload.max_audio_bytes`.
@@ -51,7 +49,9 @@ live `EmptyLatentAudio.seconds` limit before submitting the ComfyUI graph; keep
 Inspect readiness with `shotwright inspect-stable-audio`. Submit a take through
 `generate_stable_audio` with `prompt`, `seconds`, an explicit 32-bit-range `seed`, and
 the current Shot mutation token as `expected_version`. The CLI waits for completion by
-default; its process owns worker cleanup.
+default; its process owns worker cleanup. The job continues until generation completes or
+the AI cancels it; progress, phase and elapsed time are available for the AI to decide
+whether to wait again.
 
 The generated output is recorded with
 `license = "Stability-AI-Community-License-output"` and the Stable Audio 3 Medium model

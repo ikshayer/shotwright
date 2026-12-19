@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,19 +30,13 @@ COMFYUI_VERSION = "0.44.0"
 
 @dataclass(frozen=True, slots=True)
 class ComfyUIProfile:
-    """Install and launch policy for one owned ComfyUI runtime.
-
-    ``startup_allowance_seconds`` is unset for the established main profile, which keeps
-    its 150 second readiness cap. Secondary profiles can set their configured allowance
-    without inheriting that cap.
-    """
+    """Install and launch policy for one owned ComfyUI runtime."""
 
     root: Path
     python_exe: Path
     port: int
     extra_env: Mapping[str, str] = field(default_factory=dict)
     custom_nodes_enabled: bool = False
-    startup_allowance_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path) or not self.root.is_absolute():
@@ -52,11 +47,6 @@ class ComfyUIProfile:
             raise ValueError("invalid ComfyUI profile port")
         if type(self.custom_nodes_enabled) is not bool:
             raise ValueError("custom_nodes_enabled must be a boolean")
-        if self.startup_allowance_seconds is not None:
-            allowance = self.startup_allowance_seconds
-            if (isinstance(allowance, bool) or not isinstance(allowance, (int, float))
-                    or not math.isfinite(allowance) or allowance <= 0):
-                raise ValueError("startup_allowance_seconds must be a positive finite number")
         if not isinstance(self.extra_env, Mapping) or any(
                 not isinstance(key, str) or not key or "=" in key or "\0" in key
                 or not isinstance(value, str) or "\0" in value
@@ -144,6 +134,36 @@ def build_command(settings: Settings | None = None, *, profile: ComfyUIProfile |
     return command
 
 
+_PORT_OWNERS_LOCK = threading.Lock()
+_PORT_OWNERS: dict[tuple[str, int], weakref.ref[OwnedComfyWorker]] = {}
+
+
+def _port_owner_key(profile: ComfyUIProfile) -> tuple[str, int]:
+    return (os.path.normcase(os.path.realpath(str(profile.root))), profile.port)
+
+
+def _find_listening_pid(port: int) -> tuple[int | None, str | None]:
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if (
+                conn.status == psutil.CONN_LISTEN
+                and conn.laddr
+                and getattr(conn.laddr, "port", None) == port
+            ):
+                ip = getattr(conn.laddr, "ip", "")
+                if ip in {"127.0.0.1", "0.0.0.0", "::1", "::", ""}:
+                    pid = conn.pid
+                    if pid:
+                        try:
+                            name = psutil.Process(pid).name()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error):
+                            name = None
+                        return pid, name
+    except (psutil.Error, OSError):
+        pass
+    return None, None
+
+
 class OwnedComfyWorker(ComfyWorkerControl):
     """Lease supervisor PID is this process; an owned child is started lazily."""
     def __init__(self, command_factory: Callable[[], list[str]], transport: HttpTransport, *,
@@ -151,7 +171,6 @@ class OwnedComfyWorker(ComfyWorkerControl):
                  cwd: Path | None = None, port: int | None = None,
                  profile: ComfyUIProfile | None = None,
                  sensitive_names: Iterable[str] = (),
-                 clock: Callable[[], float] = time.monotonic,
                  runtime_process_state: Callable[[str, int | None], None] | None = None) -> None:
         if profile is None:
             if cwd is None or port is None:
@@ -171,7 +190,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
             cwd = profile.root / "ComfyUI"
         assert cwd is not None and port is not None
         super().__init__([str(profile.python_exe)], port=port, cwd=cwd)
-        self.command_factory, self.transport, self._popen, self.clock = command_factory, transport, popen, clock
+        self.command_factory, self.transport, self._popen = command_factory, transport, popen
         self.profile = profile
         self.sensitive_names = tuple(sensitive_names)
         self.runtime_dir, self.port, self.server_log = runtime_dir, port, server_log
@@ -234,7 +253,57 @@ class OwnedComfyWorker(ComfyWorkerControl):
         self._endpoint_verified = True
         return stats
 
-    def ensure_ready(self, identity: object, deadline: float, guard: Callable[[], None] | None = None) -> dict:
+    def _stop_other_owned_port_workers(self) -> None:
+        key = _port_owner_key(self.profile)
+        with _PORT_OWNERS_LOCK:
+            others: list[OwnedComfyWorker] = []
+            for entry_key, ref in list(_PORT_OWNERS.items()):
+                worker = ref()
+                if worker is None:
+                    _PORT_OWNERS.pop(entry_key, None)
+                    continue
+                if worker is not self and entry_key == key:
+                    others.append(worker)
+        for other in others:
+            if other.child_pid is not None or other.has_unconfirmed_process_tree:
+                if not other.terminate(interrupt=False):
+                    raise JobError(
+                        JobErrorKind.WORKER_UNREACHABLE,
+                        f"previous owned ComfyUI child on port {self.port} could not be stopped before hand-off",
+                    )
+
+    def _stop_owned_worker_for_pid(self, pid: int | None) -> bool:
+        if pid is None:
+            return False
+        with _PORT_OWNERS_LOCK:
+            matches = [
+                ref()
+                for ref in list(_PORT_OWNERS.values())
+                if (w := ref()) is not None and w is not self and w.child_pid == pid
+            ]
+        stopped_any = False
+        for other in matches:
+            if not other.terminate(interrupt=False):
+                raise JobError(
+                    JobErrorKind.WORKER_UNREACHABLE,
+                    f"previous owned ComfyUI child (PID {pid}) on port {self.port} could not be stopped before hand-off",
+                )
+            stopped_any = True
+        return stopped_any
+
+    def _register_port_owner(self) -> None:
+        key = _port_owner_key(self.profile)
+        with _PORT_OWNERS_LOCK:
+            _PORT_OWNERS[key] = weakref.ref(self)
+
+    def _unregister_port_owner(self) -> None:
+        key = _port_owner_key(self.profile)
+        with _PORT_OWNERS_LOCK:
+            ref = _PORT_OWNERS.get(key)
+            if ref is not None and ref() is self:
+                _PORT_OWNERS.pop(key, None)
+
+    def ensure_ready(self, identity: object, guard: Callable[[], None] | None = None) -> dict:
         reusable: subprocess.Popen[bytes] | None = None
         if guard is not None: guard()
         with self._lock:
@@ -248,8 +317,26 @@ class OwnedComfyWorker(ComfyWorkerControl):
                 if self._child is not None and not self._stop_child():
                     self._unsafe_stop = True
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, "old ComfyUI child could not be stopped")
+                self._stop_other_owned_port_workers()
                 if _port_open(self.port):
-                    raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI port is occupied by an unowned process")
+                    pid, proc_name = _find_listening_pid(self.port)
+                    if not self._stop_owned_worker_for_pid(pid) or _port_open(self.port):
+                        pid, proc_name = _find_listening_pid(self.port)
+                        owner_desc = (
+                            f" (PID {pid}" + (f", {proc_name}" if proc_name else "") + ")"
+                            if pid is not None
+                            else ""
+                        )
+                        remedy = (
+                            f"Stop process PID {pid} (e.g. `taskkill /PID {pid} /F` on Windows or `kill {pid}`) "
+                            f"to free port {self.port}, or configure another binaries.comfyui_port."
+                            if pid is not None
+                            else f"Stop the process listening on 127.0.0.1:{self.port} or configure another binaries.comfyui_port."
+                        )
+                        raise JobError(
+                            JobErrorKind.WORKER_UNREACHABLE,
+                            f"ComfyUI port {self.port} is occupied by an unowned process{owner_desc}. {remedy}",
+                        )
                 if guard is not None: guard()
                 if self.runtime_process_state is not None:
                     self.runtime_process_state("starting", None)
@@ -265,6 +352,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                                                   sensitive_names=self.sensitive_names,
                                               ))
                     self._known_descendants = []
+                    self._register_port_owner()
                 except OSError as exc:
                     if self._log_stream is not None:
                         self._log_stream.close(); self._log_stream = None
@@ -304,7 +392,7 @@ class OwnedComfyWorker(ComfyWorkerControl):
                                    "ComfyUI child survived a cancelled readiness check", cause=exc) from exc
                 raise
         try:
-            result = self._wait_ready(deadline, child, guard)
+            result = self._wait_ready(child, guard)
             self._endpoint_verified = True
             return result
         except Exception:
@@ -390,10 +478,8 @@ class OwnedComfyWorker(ComfyWorkerControl):
         if epoch is not None and isinstance(token, str):
             self.request_stop(epoch, token)
 
-    def publish(self, epoch: object, token: str, deadline: float, writer: Callable[[], None],
-                *, deadline_clock: Callable[[], float] = time.monotonic,
-                deadline_value: float | None = None) -> None:
-        """Linearize success artifacts against unload, timeout, and token release."""
+    def publish(self, epoch: object, token: str, writer: Callable[[], None]) -> None:
+        """Linearize success artifacts against unload and token release."""
         with self._lock:
             lease = self._lease_provider() if self._lease_provider else None
             record = getattr(lease, "_record", None)
@@ -402,25 +488,19 @@ class OwnedComfyWorker(ComfyWorkerControl):
                     or not getattr(lease, "_owned", False) or persisted != token
                     or self._attempt_stop is None or self._attempt_stop.is_set()):
                 raise JobError(JobErrorKind.CANCELLED, "success publication fenced by epoch or lease")
-            if self.clock() >= deadline or (deadline_value is not None and deadline_clock() >= deadline_value):
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded before publication")
             writer()
 
-    def _wait_ready(self, deadline: float, child: subprocess.Popen[bytes], guard: Callable[[], None] | None) -> dict:
-        allowance = self.profile.startup_allowance_seconds
-        if allowance is None:
-            allowance = 150.0
-        boot_deadline = min(deadline, self.clock() + allowance)
-        while self.clock() < boot_deadline:
+    def _wait_ready(self, child: subprocess.Popen[bytes], guard: Callable[[], None] | None) -> dict:
+        while True:
             if guard is not None:
                 guard()
             if child.poll() is not None:
                 raise JobError(JobErrorKind.WORKER_UNREACHABLE, f"ComfyUI exited during startup ({child.returncode})")
             try:
-                stats = self.transport.request("GET", "/system_stats", timeout=min(2.0, max(.1, boot_deadline-self.clock())))
+                stats = self.transport.request("GET", "/system_stats", timeout=2.0)
             except JobError as exc:
                 if exc.kind is not JobErrorKind.WORKER_UNREACHABLE: raise
-                time.sleep(min(.25, max(0, boot_deadline-self.clock())))
+                time.sleep(.25)
                 continue
             system = stats.get("system")
             if not isinstance(system, dict):
@@ -435,7 +515,6 @@ class OwnedComfyWorker(ComfyWorkerControl):
             if child.poll() is not None:
                 raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI exited after readiness")
             return stats
-        raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI startup readiness deadline exceeded")
 
     def unload(self) -> None:
         if self._unsafe_stop:
@@ -594,7 +673,11 @@ class OwnedComfyWorker(ComfyWorkerControl):
 
     def close(self) -> None:
         self._closed = True
-        if not self.terminate(): raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI child shutdown unconfirmed")
+        try:
+            if not self.terminate():
+                raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI child shutdown unconfirmed")
+        finally:
+            self._unregister_port_owner()
 
 
 def _port_open(port: int) -> bool:

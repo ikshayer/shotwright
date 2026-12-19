@@ -10,9 +10,9 @@ P0 TEXT-TO-IMAGE only using Z-Image Base (with optional RealGen V2 LoRA). No arb
 caller graph, image input (including reference media), downloads, video/3D, API integration,
 entity mutations/approval, ControlNet, ReferenceLatent or continuity claims.
 Tiled decode is mandatory. Own a resident server; never adopt another server.
-No invented resource demands: caller supplies Job declarations. Existing
-JobQueue lacks startup grace; require throughput_floor_per_second=0 BEFORE
-writes. Hard wall deadline/cancellation remain enforced. Calibration jobs with
+No invented resource demands: caller supplies Job declarations. Jobs pass the shared
+resource preflight and GPU lease before writes, then run until completion or cancellation.
+Progress and elapsed time are reported for the caller's decisions. Calibration jobs with
 zero demand are explicitly not production resource-admission validation.
 
 ## Files and public interfaces
@@ -77,8 +77,11 @@ extra-forbid, reject nonfinite numbers, with revalidation at adapter entry.
   as Blender does: start child only after real persisted lease ownership.
   WorkerControl PID identifies lease supervisor; child PID recorded separately.
   A resident process may remain only with models unloaded after measured release.
-  Initial/restart boot readiness uses /system_stats, requires version match 0.21.1,
-  within whole call deadline (startup cap no greater than that). Reject occupied port
+  ComfyUI ownership is keyed by normalized runtime root and port. Under the shared GPU
+  lease, a new adapter identity stops a sibling adapter's owned child before handoff;
+  an unowned listener is refused with its port, PID when known, and steps to free it.
+  Initial/restart boot readiness uses /system_stats and requires a version match. Wait
+  until the owned child is ready, exits, or the job is cancelled. Reject occupied port
   before Popen; no adoption/interrupt/free of unrelated server. Confirm child still
   alive after readiness. Runtime directory unique; outputs/config persist.
   Model config is JSON-as-YAML: only exact pin parent directories for three categories,
@@ -135,23 +138,24 @@ extra-forbid, reject nonfinite numbers, with revalidation at adapter entry.
   status progress from submission/completion, not fabricated throughput; telemetry
   measures NVML baseline/peak and worker torch stats when available, no footprint claim.
 
-## Race, deadline, failure contract (binding)
+## Race, cancellation, failure contract (binding)
 
-Use monotonic whole-generate hard deadline, covering boot/hash/HTTP/output/retries,
-plus existing queue ceilings. No unbounded blocking network/Popen joins.
-Cancellation/timeout stops accepting launches/submissions, sends /interrupt AND
+No duration limit is applied to generation. Low-level HTTP operations use bounded
+request timeouts, while the generation loop continues until ComfyUI completes, an owned
+child exits, a real resource failure occurs, or the job is cancelled.
+Cancellation stops accepting launches/submissions, sends /interrupt AND
 POST /queue {'delete':[active_prompt_id]} to owned server when ID known, waits for
 confirmed quiescence or terminates owned child, joins attempt supervisor before
 return/release/quarantine; no background callback may later submit/write success.
 If /prompt response is late/ID unknown, killing owned server prevents orphan work.
 Termination fallback must confirm death. Retain lease/fail WORKER_UNREACHABLE if
-stop cannot be confirmed. Cancellation must complete within lease TTL for responsive
-OS/processes; bound cleanup waits. Deadlines surface BUDGET_EXCEEDED, user cancel
-CANCELLED. On successful unload do not accidentally stop an idle resident process.
+stop cannot be confirmed. Keep process teardown bounded so cancellation can safely
+return its lease. Cancellation surfaces CANCELLED. On successful unload do not
+accidentally stop an idle resident process.
 Fence callbacks using both invocation epoch AND persisted lease token, including
 before begin/Popen, response, validation, AFTER unload BEFORE token release, reuse
-and retries. A released/stopped token cannot rearm; new retry token can. Queue's
-watchdog may return without joining its callable, so adapter must quiesce it itself.
+and retries. A released/stopped token cannot rearm; a new retry token can. The adapter
+must quiesce its attempt thread itself before returning or releasing its lease.
 No success publication if stop races validation/provenance writing.
 
 Errors use closed JobError kinds only. CUDA out-of-memory/bad allocation ->
@@ -219,9 +223,13 @@ actual injected Popen call, not invent another ownership API. Child PID remains
 separately verified alive. This covers accidental port takeover; no malicious local
 process trust boundary or cross-process orchestrator support is claimed.
 
-## Amendment 3 — startup-aware throughput floor (binding)
+## Amendment 3 — observable generation lifetime (binding)
 
-The initial zero-only throughput-floor limitation is superseded. ComfyAdapter.generate accepts a positive configured floor and passes startup_allowance_seconds=33.5 to queue.run, grounded in PRD §8.4 and spike 03’s measured clean boot with the adapter’s disabled custom-node set. The 150.5 s ambient-node boot is not applicable. Queue watchdog behavior, whole-generate hard deadline, cancellation, endpoint/child ownership, callback fencing, cleanup, lease handling and output behavior remain unchanged. Do not fake progress or claim measured production resource reservations.
+Generation continues until ComfyUI completes, an owned child exits, a real resource
+failure occurs, or the caller cancels. Report measured progress and elapsed time so the
+caller can decide whether to continue waiting. Do not generate synthetic progress or use
+progress rate as a failure condition. Keep endpoint ownership, callback fencing, cleanup,
+GPU lease handling, and output validation intact.
 
 ## Amendment 4 - ComfyUI 0.44.0, Z-Image, RealGen, and pinned profiles (binding, later wins)
 
@@ -299,11 +307,8 @@ SaveImage stays node `"13"`. The runner reads the seed via `workflow.py`:
   `family`, `cfg`, and `lora_strength` (only when present); `sampler` is
   `family_sampler(family)`. Role-keyed `*_id`/`*_sha256`/`*_license` keys now include
   `lora_*` when present. `metadata.json` likewise records `family`.
-- Z-Image startup allowance (`COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS = 161`):
-  Z-Image pre-progress work hashes 14.90 GB of pins (lora included). Scaling from the
-  historical 128.4 s bound on the earlier 11.94 GB pin set gives
-  `128.4 x 14.90 / 11.94`, rounded up: **161 s**, documented as DERIVED until replaced
-  by a direct measurement.
+- Z-Image pin hashing and server startup contribute to measured elapsed time. The adapter
+  exposes progress after ComfyUI accepts the prompt; no startup duration is enforced.
 
 ### A4.5 Pinned model profiles (the machine-readable manifest)
 

@@ -21,7 +21,8 @@ Windows AppContainer launcher in `appcontainer.py`. The adapter stages declared 
 and per-run writable folders, grants access only to the staged folders and configured
 Blender installation, and launches Blender with `--background --factory-startup
 --disable-autoexec`. The persistent AppContainer profile retains NVIDIA caches. The
-wall-clock setting is enforced through `ChildProcessJob`; there is no memory limit.
+The build runs until completion or cancellation; the AppContainer remains the machine and
+data boundary. There is no memory limit.
 Non-Windows hosts fail closed.
 
 The sandbox worker produces a standalone structure `.blend`, JSON report and EEVEE

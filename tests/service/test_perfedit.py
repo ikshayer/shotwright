@@ -1,5 +1,9 @@
 """PerformanceEdit JobRunner and finalization tests."""
 
+# These imported fixtures are intentionally made available to pytest in this module.
+# Ruff otherwise treats their names as collisions with fixture parameters below.
+# ruff: noqa: F811
+
 from __future__ import annotations
 
 import hashlib
@@ -26,8 +30,8 @@ from tests.adapters.perfedit.test_contract import (
     assert_map_tiles_output,
     assert_source_spans_rebuild,
     pcm_samples,
-    perfedit_adapter_factory,
-    perfedit_service,
+    perfedit_adapter_factory,  # noqa: F401
+    perfedit_service,  # noqa: F401
     register_take,
     spans_for,
     submit_and_wait,
@@ -234,24 +238,33 @@ def test_cancel_during_breath_synthesis_kills_ffmpeg_and_writes_no_take_or_asset
         env.store.load(Asset, f"perfedit-{result[0].run_id}")
 
 
-def test_breath_ffmpeg_timeout_kills_hung_process_and_fails_job(perfedit_service, monkeypatch) -> None:
+def test_breath_ffmpeg_runs_until_cancelled(perfedit_service, monkeypatch) -> None:
     client, _app, env, fake, _lease_states, _adapter = perfedit_service
     runner_module = importlib.import_module("orchestrator.adapters.perfedit.runner")
-    monkeypatch.setattr(runner_module, "_FFMPEG_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(runner_module, "_POLL_SECONDS", 0.02)
     fake.hang_on_breath = True
     source = register_take(env.store, env.root)
-    job = submit_and_wait(
-        client,
-        env,
-        apply_body(
+    response = client.post(
+        APPLY_PATH,
+        json=apply_body(
             env.store,
             source,
             pauses=[{"index": 0, "target_ms": 500, "breath": {"duration_ms": 100, "gain_db": -8}}],
         ),
+        headers={TOKEN_HEADER: TOKEN},
     )
-
-    assert job.state == "failed", job.model_dump(mode="json")
-    assert fake.hanging_processes
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    assert fake.breath_started.wait(2)
+    assert fake.hanging_processes[0].communicate_started.wait(2)
+    import time
+    time.sleep(0.06)
+    assert not fake.hanging_processes[0].killed.is_set(), (
+        "breath process must not be killed by a fixed deadline; jobs run until done or cancelled"
+    )
+    env.runner.cancel("p1", job_id)
+    job = env.runner.wait("p1", job_id)
+    assert job.state == "cancelled", job.model_dump(mode="json")
     assert fake.hanging_processes[0].killed.is_set()
     assert job.run_id
     take_path = f"generated/perfedit/s1/v0001/{job.run_id}/take.wav"

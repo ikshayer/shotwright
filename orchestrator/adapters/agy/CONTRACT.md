@@ -8,9 +8,9 @@ not sign in, submit prompts, inspect account usage, or test quota.
 ## Settings and setup
 
 Settings.agy_review maps to [agy_review]: executable: str = "agy" (bare names
-resolve on PATH), model: str = "gemini-4-hydrogen-high", positive integer
-timeout_sec: int = 1800, and upload_consent: bool = False. Consent is explicit and
-persisted; neither a found executable nor --accept-found implies consent.
+resolve on PATH), model: str = "gemini-4-hydrogen-high", and upload_consent: bool =
+False. Consent is explicit and persisted; neither a found executable nor --accept-found
+implies consent.
 
 The optional agy_review stage follows the qwen_review skip/wizard pattern. It is found
 only when the configured executable resolves and [resolved_executable, "--help"] exits
@@ -38,7 +38,8 @@ Qwen remains the existing GPU AdapterKind.AUDIO_REVIEW. agy uses a CPU-classifie
 AdapterKind.AGY_AUDIO_REVIEW, never acquires the production GPU lease/slot, and has one
 attempt with no automatic retry. A stable contained process-wide lock under repository
 application data serializes agy invocations across project queues; retain its lock inode.
-Cancellation/timeout may kill only the process tree started by that job.
+The job continues until agy exits or the caller cancels it. Cancellation may kill only the
+process tree started by that job.
 
 Quota exhaustion maps to existing retryable JobErrorKind.PROVIDER_RATE_LIMIT to preserve
 the closed shared enumeration. The error message and review record identify
@@ -93,8 +94,8 @@ all modes have overall_summary: string.
 Invoke with an argv list and cwd=staging dir using the command shape
 `agy --model <model> --sandbox --disable-slash-commands --log-file <log>`. Send the prompt
 only on stdin; do not pass it as an argument. These flags must be confirmed by agy --help.
-Never use a shell string. Enforce timeout_sec, drain stdout/stderr
-while retaining bounded text, and terminate only the owned process tree on timeout/cancel.
+Never use a shell string. Drain stdout/stderr while retaining bounded text, and terminate
+only the owned process tree on cancellation.
 After reacquiring the project lock, atomically arbitrate cancellation and claim the job
 runner's finalizing state before writing the immutable review record. A winning cancellation
 persists a cancelled review; once finalizing is claimed, later cancel requests cannot change

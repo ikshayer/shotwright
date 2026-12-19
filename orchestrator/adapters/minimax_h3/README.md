@@ -6,7 +6,7 @@ The supported input mode is video plus prompt only. Source audio is not reused: 
 
 ## Enablement and resource policy
 
-H3 is disabled unless `[minimax_h3]` is explicitly enabled with positive operator admission reservations and a positive throughput floor. For example:
+H3 is disabled unless `[minimax_h3]` is explicitly enabled with positive operator resource-admission reservations. For example:
 
 ```toml
 [minimax_h3]
@@ -14,13 +14,15 @@ enabled = true
 required_vram_gb = 8.0
 required_ram_gb = 6.0
 required_disk_gb = 8.0
-throughput_floor_per_second = 0.0001
-startup_allowance_seconds = 600.0
-execution_timeout_seconds = 1800.0
-wall_clock_seconds = 2400.0
 ```
 
-The `8 / 6 / 8` reservations and `0.0001` throughput floor above are example operator policy values, not measured model minima, capacity guarantees, or a recommendation for every machine. Configure values for the host and workload. H3 inherits the global job, episode, disk, and wall-clock ceilings; it sets retries per shot to zero. The queue continues to recompute remaining GPU/time budget and account actual spend; reservations declare demand, not available capacity. The `experimental` request flag does not relax admission or runtime guards.
+The `8 / 6 / 8` reservations above are example admission values, not measured model minima,
+capacity guarantees, or a recommendation for every machine. Configure them for the host and
+workload. They describe resource demand and do not reserve or cap GPU minutes or elapsed time.
+H3 jobs continue until generation completes or the AI cancels them; progress, phase, elapsed
+time and actual GPU use remain visible for the AI. Transient errors use the queue's bounded
+retry-with-backoff policy. The `experimental` request flag does not relax admission or runtime
+guards.
 
 Do not install packages, download weights, or modify the ComfyUI/model environment for this adapter. Runtime, model, helper, controller, and plugin identities are checked against the retained local pins before inference.
 
@@ -30,7 +32,7 @@ Do not install packages, download weights, or modify the ComfyUI/model environme
 - Supply exactly one of `prompt` or `prompt_file`. `prompt_file` is a UTF-8 file relative to the project root. Its text, including whitespace and line endings after UTF-8 decoding, is preserved; the nonblank prompt limit is 65,536 UTF-8 bytes.
 - `expected_version` is the current Shot mutation token used for concurrency control. `shot_version` is the historical Shot content version whose output receipt is used as the source. They are separate values.
 - Defaults are 8 seconds, 384x288, 24 fps, and 20 steps. The graph uses the `simple` scheduler, `res_multistep` sampler, and denoise 1.0. The seed is derived from `(shot_id, degrade_seed, "minimax_h3_ambience")` and bounded by the live RandomNoise schema.
-- The recorded baseline shapes are 8 s at 384x288, 8 s at 352x288, and 16.5 s at 352x288, all at 24 fps and 20 steps. Other shapes require `experimental = true`. The adapter also checks installed schema bounds, exact frame-grid arithmetic, resources, and normal job budgets. Experimental settings are labeled in receipts; they are not treated as tested.
+- The recorded baseline shapes are 8 s at 384x288, 8 s at 352x288, and 16.5 s at 352x288, all at 24 fps and 20 steps. Other shapes require `experimental = true`. The adapter also checks installed schema bounds, exact frame-grid arithmetic, and resource admission. Experimental settings are labeled in receipts; they are not treated as tested.
 
 Duration is limited to 0.2 through 30 seconds in 0.1-second increments; dimensions must be multiples of 32 from 32 through 16384; fps is 1 through 120; steps are 1 through 10000. Duration times fps must be an exact integer of at least five frames. These input bounds do not promise that the installed runtime or hardware can complete a setting.
 

@@ -49,16 +49,15 @@ def _png_dimensions(path: Path) -> tuple[int, int]:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 class FakeProcessBackend:
-    def __init__(self, *, exit_code: int | None, stdout: str = "", stderr: str = "", timed_out: bool = False,
+    def __init__(self, *, exit_code: int | None, stdout: str = "", stderr: str = "",
                  cancelled: bool = False) -> None:
         self.exit_code = exit_code
         self.stdout = stdout
         self.stderr = stderr
-        self.timed_out = timed_out
         self.cancelled = cancelled
         self.calls: list[dict[str, Any]] = []
 
-    def run(self, command: Sequence[str], *, cwd: Path, stdin_text: str, timeout_sec: int,
+    def run(self, command: Sequence[str], *, cwd: Path, stdin_text: str,
             cancel=None) -> CommandOutcome:
         stage = Path(cwd)
         files = list(stage.iterdir())
@@ -70,7 +69,7 @@ class FakeProcessBackend:
         log_path.write_text("fake agy log", encoding="utf-8")
         self.calls.append({
             "command": list(command), "cwd": stage, "stdin_text": stdin_text,
-            "timeout_sec": timeout_sec, "cancel": cancel,
+            "cancel": cancel,
             "files": [path.name for path in files], "prompt": prompt_path.read_text(encoding="utf-8"),
             "audio_paths": audio_paths, "frame_paths": frame_paths,
             "audio_sha256": hashlib.sha256(audio_paths[0].read_bytes()).hexdigest() if audio_paths else None,
@@ -81,7 +80,7 @@ class FakeProcessBackend:
         })
         return CommandOutcome(
             exit_code=self.exit_code, stdout=self.stdout, stderr=self.stderr,
-            duration_seconds=7.25, timed_out=self.timed_out, cancelled=self.cancelled,
+            duration_seconds=7.25, cancelled=self.cancelled,
         )
 
 
@@ -131,7 +130,7 @@ def _fixture(tmp_path: Path, *, backend: FakeProcessBackend, mode: str = "audio"
         project_root=tmp_path,
         agy_review={
             "executable": sys.executable, "model": "gemini-4-hydrogen-high",
-            "timeout_sec": 123, "upload_consent": True,
+            "upload_consent": True,
         },
     )
     adapter = AgyAudioReviewAdapter(
@@ -169,7 +168,7 @@ def test_success_stages_one_wav_runs_with_contract_flags_and_persists_provenance
         assert flag in command
     assert Path(command[command.index("--log-file") + 1]) == call["log_path"]
     assert not call["cwd"].exists()
-    assert call["timeout_sec"] == 123
+    assert "timeout_sec" not in call, "agy runs until done or cancelled"
     assert call["stdin_text"] == call["prompt"]
     assert "Creator brief: preserve the low motor bed; the hiss is intentional." in call["prompt"]
     assert len(call["audio_paths"]) == 1 and call["frame_paths"] == []
@@ -230,14 +229,7 @@ def test_quota_failure_is_retryable_typed_and_cleans_staging(tmp_path: Path) -> 
     assert "review_backend_quota_exhausted" in json.dumps(record).lower()
 
 
-def test_timeout_and_cancel_are_terminal_paths_that_remove_staging(tmp_path: Path) -> None:
-    timed_out_backend = FakeProcessBackend(exit_code=None, timed_out=True)
-    adapter, request, job, queue, _project_path = _fixture(tmp_path / "timeout", backend=timed_out_backend)
-    with pytest.raises(Exception):
-        adapter.invoke(request, job, queue=queue)
-    assert len(timed_out_backend.calls) == 1
-    assert not timed_out_backend.calls[0]["cwd"].exists()
-
+def test_cancel_is_a_terminal_path_that_removes_staging(tmp_path: Path) -> None:
     cancelled_backend = FakeProcessBackend(exit_code=None, cancelled=True)
     adapter, request, job, queue, _project_path = _fixture(tmp_path / "cancel", backend=cancelled_backend)
     cancel = lambda: False
@@ -320,7 +312,7 @@ def test_joint_stages_one_frame_per_second_at_capped_native_width(tmp_path: Path
         project_root,
         Settings(project_root=tmp_path, agy_review={
             "executable": sys.executable, "model": "gemini-4-hydrogen-high",
-            "timeout_sec": 123, "upload_consent": True,
+            "upload_consent": True,
         }),
         backend=fake, repository_root=ProjectRoot(repo_path),
     )

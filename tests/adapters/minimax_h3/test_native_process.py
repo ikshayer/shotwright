@@ -125,9 +125,7 @@ def native_control(tmp_path, monkeypatch):
     settings = Settings.model_validate({'project_root': project.path, 'minimax_h3': {
         'enabled': True, 'runtime_dir': runtime_directory,
         'required_vram_gb': 1.0, 'required_ram_gb': 1.0,
-        'required_disk_gb': 1.0, 'throughput_floor_per_second': .001,
-        'startup_allowance_seconds': 3, 'execution_timeout_seconds': 3,
-        'wall_clock_seconds': 12}})
+        'required_disk_gb': 1.0}})
     request = H3Request(shot_id='s1', shot_version=1, run_id='cpu-control',
         video_path='renders/master.mp4', source_sha256=hashlib.sha256(b'CPU source fixture').hexdigest(),
         source_output_id='master1', prompt='quiet corridor')
@@ -178,7 +176,7 @@ def native_control(tmp_path, monkeypatch):
                 raise KeyboardInterrupt('controlled keyboard interruption')
             if state.mode == 'system_exit':
                 raise SystemExit('controlled system exit')
-            if state.mode in {'timeout', 'cancel'}:
+            if state.mode == 'cancel':
                 return {}
             executed = json.loads(json.dumps(state.graph))
             if state.mode == 'graph':
@@ -290,7 +288,7 @@ def assert_owned_stopped(control):
     assert control.sentry.poll() is None, 'unrelated CPU sentry was terminated'
 
 
-@pytest.mark.parametrize('mode', ['keyboard', 'system_exit', 'timeout', 'cancel'])
+@pytest.mark.parametrize('mode', ['keyboard', 'system_exit', 'cancel'])
 def test_native_interruptions_stop_real_owned_tree_and_preserve_sentry(native_control, mode):
     native_control.mode = mode
     with pytest.raises((JobError, KeyboardInterrupt, SystemExit)):

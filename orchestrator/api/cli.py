@@ -77,6 +77,7 @@ def _error_payload(exc: Exception) -> dict[str, Any]:
 #: User-facing labels for locally owned asynchronous jobs, especially on interruption.
 _LOCALLY_OWNED_JOBS = {
     "assemble_cut": "Cut assembly",
+    "export": "Export",
     "generate_h3_candidate": "H3",
     "generate_indextts2_speech": "IndexTTS-2",
     "generate_stable_audio": "Stable Audio",
@@ -152,6 +153,10 @@ def _command_callback(operation_name: str):
                 # Keep every identifier the submission returned (run_id, asset_id, ...); the
                 # next step in a chain needs them, and HTTP callers already receive them.
                 result = {**submitted, "job_id": job.job_id, "state": job.state}
+                if operation_name == "export":
+                    if job.result is None:
+                        raise RuntimeError(f"completed export job {job.job_id} has no package result")
+                    result.update(job.result)
                 if operation_name == "generate_h3_candidate":
                     if root is None:
                         raise RuntimeError("project root is required to read the H3 candidate receipt")

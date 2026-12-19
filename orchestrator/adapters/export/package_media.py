@@ -5,13 +5,14 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import math
 import subprocess
 import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import Any, Callable
 
+from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
 from orchestrator.platform.worker_env import scrub_worker_environment
@@ -60,12 +61,10 @@ class DeliveryEvidence:
 def encode_delivery(
     ffmpeg: Path, *, source: Path, output: Path, temporary_directory: Path,
     expected_resolution: tuple[int, int], expected_frame_rate: int, expected_sar: str,
-    timeline_has_audio: bool, budget_seconds: float, sensitive_names: tuple[str, ...] = (),
+    timeline_has_audio: bool, sensitive_names: tuple[str, ...] = (),
+    cancel: Callable[[], bool] | None = None,
 ) -> DeliveryEvidence:
     """Verify the bound cut and make a playable MP4 in the private package stage."""
-    if not math.isfinite(budget_seconds) or budget_seconds <= 0:
-        raise JobError(JobErrorKind.INVALID_MANIFEST, "export wall-clock budget must be finite and positive")
-    deadline = time.monotonic() + budget_seconds
     ffmpeg = _resolve_executable(ffmpeg)
     sibling = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
     ffprobe = sibling if ffmpeg.is_absolute() and sibling.is_file() else Path("ffprobe")
@@ -73,8 +72,8 @@ def encode_delivery(
     env.update({key: str(temporary_directory) for key in ("TMP", "TEMP", "TMPDIR")})
 
     raw_identity = _run(
-        [str(ffmpeg), "-hide_banner", "-version"], deadline, env, source.parent,
-        "FFmpeg identity probe", JobErrorKind.WORKER_UNREACHABLE,
+        [str(ffmpeg), "-hide_banner", "-version"], env, source.parent,
+        "FFmpeg identity probe", JobErrorKind.WORKER_UNREACHABLE, cancel=cancel,
     )
     try:
         identity = normalize_ffmpeg_identity(raw_identity.decode("utf-8"))
@@ -84,7 +83,7 @@ def encode_delivery(
     if not identity.strip():
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "FFmpeg returned no build identity")
 
-    before = _probe(ffprobe, source, deadline, env)
+    before = _probe(ffprobe, source, env, cancel=cancel)
     ratio = Fraction(expected_sar.replace(":", "/"))
     if (before.resolution, before.frame_rate, before.sample_aspect_ratio) != (
         expected_resolution, expected_frame_rate, ratio,
@@ -101,10 +100,10 @@ def encode_delivery(
             "Mix those tracks into a new cut and approve it before exporting",
         )
     _run(
-        _command(ffmpeg, source, output, before), deadline, env, output.parent,
-        "FFmpeg package delivery", JobErrorKind.CORRUPT_ARTIFACT,
+        _command(ffmpeg, source, output, before), env, output.parent,
+        "FFmpeg package delivery", JobErrorKind.CORRUPT_ARTIFACT, cancel=cancel,
     )
-    after = _probe(ffprobe, output, deadline, env)
+    after = _probe(ffprobe, output, env, cancel=cancel)
     _verify_delivery(before, after, silent_audio)
     return DeliveryEvidence(
         identity, after, silent_audio,
@@ -147,14 +146,16 @@ def _command(ffmpeg: Path, source: Path, output: Path, media: CutMedia) -> list[
     ]
 
 
-def _probe(ffprobe: Path, path: Path, deadline: float, env: dict[str, str]) -> CutMedia:
+def _probe(
+    ffprobe: Path, path: Path, env: dict[str, str], *, cancel: Callable[[], bool] | None = None,
+) -> CutMedia:
     raw = _run(
         [str(ffprobe), "-v", "error", *_INPUT_OPTIONS,
          "-show_entries",
          ("stream=index,codec_name,codec_type,width,height,sample_aspect_ratio,"
          "avg_frame_rate,r_frame_rate,duration:stream_disposition=attached_pic:format=duration"),
          "-of", "json", str(path)],
-        deadline, env, path.parent, f"FFprobe for {path.name}", JobErrorKind.CORRUPT_ARTIFACT,
+        env, path.parent, f"FFprobe for {path.name}", JobErrorKind.CORRUPT_ARTIFACT, cancel=cancel,
     )
     try:
         payload = json.loads(raw.decode("utf-8"))
@@ -210,27 +211,47 @@ def _verify_delivery(source: CutMedia, delivered: CutMedia, silent_audio: bool) 
 
 
 def _run(
-    argv: list[str], deadline: float, env: dict[str, str], cwd: Path,
+    argv: list[str], env: dict[str, str], cwd: Path,
     label: str, failure_kind: JobErrorKind,
+    *, cancel: Callable[[], bool] | None = None,
 ) -> bytes:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise JobError(JobErrorKind.BUDGET_EXCEEDED, f"{label} exceeded the export wall-clock budget")
+    if cancel is not None and cancel():
+        raise JobError(JobErrorKind.CANCELLED, f"export cancelled before {label} started")
     try:
-        result = subprocess.run(
-            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-            shell=False, timeout=remaining, check=False,
+        process = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                       f"{label} exceeded the export wall-clock budget", cause=exc) from exc
     except OSError as exc:
         kind = JobErrorKind.DISK_EXHAUSTED if exc.errno == errno.ENOSPC else JobErrorKind.WORKER_UNREACHABLE
         raise JobError(kind, f"could not launch {label}: {exc}", cause=exc) from exc
-    if result.returncode:
-        detail = result.stderr.decode("utf-8", "replace")[-2500:].strip()
+
+    descendants: list[Any] = []
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel():
+                    raise JobError(JobErrorKind.CANCELLED, f"export cancelled while {label} was running")
+        if cancel is not None and cancel():
+            raise JobError(JobErrorKind.CANCELLED, f"export cancelled after {label} completed")
+    except BaseException:
+        # A request cancellation ends the owned media process before stage cleanup can
+        # remove files that FFmpeg may still be writing.
+        while not kill_process_tree(process, known_descendants=descendants):
+            time.sleep(0.2)
+        try:
+            process.communicate()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise
+
+    if process.returncode:
+        detail = (stderr or b"").decode("utf-8", "replace")[-2500:].strip()
         if "no space left" in detail.lower() or "disk full" in detail.lower():
             failure_kind = JobErrorKind.DISK_EXHAUSTED
-        raise JobError(failure_kind, f"{label} exited {result.returncode}: {detail}")
-    return result.stdout
+        raise JobError(failure_kind, f"{label} exited {process.returncode}: {detail}")
+    return stdout or b""
 

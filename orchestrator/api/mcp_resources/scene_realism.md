@@ -31,17 +31,17 @@ CGI. Instead, either:
      placement to overlay normal and roughness while keeping the GLB's own colour and
      metallic maps.
 
-**These jobs are slow by design — wait for them rather than cancelling.** Use
-`wait_for_job` (up to 300 s per call; if `timed_out` is true, call `wait_for_job` again or
-check `report_jobs`):
+**Jobs run until complete or cancelled.** Monitor `elapsed_sec`, `progress`, and
+`current_phase` with `wait_for_job` (up to 300 s per call; call again while work continues)
+or `report_jobs`. You decide whether to keep waiting or stop a job with `cancel_job`.
 
-| Step | Expected wall time | Output / timeout |
+| Step | Observed timing | Output |
 |---|---|---|
-| `generate_prop_reference` (Z-Image cold start) | 3–4 min | 768 × 768 image |
-| `generate_prop_mesh` (`standard` detail) | ~7.5 min | ~25k faces (20 min exec + 5 min startup limit) |
-| `generate_prop_mesh` (`hero` detail) | ~7.7 min | ~100k faces, ~13 MB GLB |
-| `render_prop_turntable` | ~20 s | four-view sheet |
-| `generate_surface_maps` (MatFuse) | ~1.5 min | four 256 px maps (5 min exec limit) |
+| `generate_prop_reference` (Z-Image cold start) | ~3–4 min typical | 768 × 768 image |
+| `generate_prop_mesh` (`standard` detail) | ~7.5 min typical | ~25k faces |
+| `generate_prop_mesh` (`hero` detail) | ~7.7 min typical | ~100k faces, ~13 MB GLB |
+| `render_prop_turntable` | ~20 s typical | four-view sheet |
+| `generate_surface_maps` (MatFuse) | ~1.5 min typical | four 256 px maps |
 
 TRELLIS's server takes 0.5–1.5 min to start of that mesh time.
 

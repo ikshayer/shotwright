@@ -45,8 +45,6 @@ runtime_dir = "/absolute/path/to/index-tts"  # optional; checkout root
 required_vram_gb = 8.0           # required when enabled; strict finite positive numbers
 required_ram_gb = 12.0
 required_disk_gb = 1.0
-startup_allowance_seconds = 300.0  # > 0; model load (measured 42-53 s, spike 05)
-execution_timeout_seconds = 900.0  # > 0
 use_fp16 = true
 ```
 
@@ -135,11 +133,10 @@ No seed field: IndexTTS-2 sampling is not deterministic, and the report must say
 
 ### 4.1 Jobs
 
-- `generate_indextts2_speech` binds the job to the Shot (budgets and the job journal key on the Shot),
+- `generate_indextts2_speech` binds the job to the Shot (the job journal key uses the Shot),
   through the existing `JobRunner`. `AdapterKind` member: `TTS_INDEXTTS2`.
-- `TTS_INDEXTTS2` is a **GPU** kind: `queue.run` with the lease, budget checks and
-  watchdog, reservations taken from `[indextts2]`, retries per shot **zero** (no automatic
-  retries, same as H3).
+- `TTS_INDEXTTS2` is a **GPU** kind: `queue.run` with the lease and resource preflight,
+  reservations taken from `[indextts2]`, and retry behavior from the job error policy.
 - It does not modify the Shot, its status, its approval, or any `ShotOutput`. It behaves
   like H3 candidates in that respect: a take is an input the agent may choose to attach.
 
@@ -156,9 +153,9 @@ No seed field: IndexTTS-2 sampling is not deterministic, and the report must say
   and writes a JSON result file: load seconds, generation seconds, and
   `torch.cuda.max_memory_allocated()` / `max_memory_reserved()` in bytes. These are the
   first VRAM measurements of IndexTTS-2 in this project; they go into the report.
-- The process must be killable by the lease and watchdog: whatever worker object the GPU
-  lease requires must expose this subprocess (its pid, terminate), so cancellation, the
-  startup allowance and the execution timeout all end the process and release the GPU.
+- The process must be killable by the lease and process supervisor: whatever worker
+  object the GPU lease requires must expose this subprocess (its pid, terminate), so
+  cancellation or confirmed process failure can end it before the GPU is released.
   The implementer reads `orchestrator/jobs/lease.py` and the H3 worker to satisfy this.
 
 ### 4.3 Output validation
@@ -261,8 +258,8 @@ through HTTP or the CLI. That is acceptable: it is the creator's act.
 
 Use the existing `JobError` taxonomy and the H3 error mapping as the model: validation
 failures are client errors before any job exists; a missing runtime or weight mismatch is
-a setup/artifact error naming the path; timeouts, cancellation and subprocess failures are job
-failures recorded on the `GenerationRun`. Subprocess stderr goes to the log file, and the
+a setup/artifact error naming the path; cancellation, resource failures and unexpected
+subprocess exits are job failures recorded on the `GenerationRun`. Subprocess stderr goes to the log file, and the
 error message carries its last few lines.
 
 ## 7. Documentation

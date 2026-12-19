@@ -709,24 +709,10 @@ class IndexTTS2Adapter:
             except OSError as exc:
                 raise job_error(JobErrorKind.WORKER_UNREACHABLE,
                                 f"IndexTTS-2 launch failed: {exc}", job, exc) from exc
-            def deadline() -> tuple[float, str]:
-                if loaded_at is None:
-                    return (
-                        started + cfg.startup_allowance_seconds,
-                        f"IndexTTS-2 had not loaded its models within "
-                        f"{cfg.startup_allowance_seconds:g} s "
-                        "([indextts2].startup_allowance_seconds)",
-                    )
-                return (
-                    loaded_at + cfg.execution_timeout_seconds,
-                    f"IndexTTS-2 generation exceeded {cfg.execution_timeout_seconds:g} s "
-                    "([indextts2].execution_timeout_seconds)",
-                )
-
-            def update_progress(now: float) -> None:
+            def update_progress(_now: float) -> None:
                 nonlocal loaded_at
                 if loaded_at is None and self._model_loaded(result_rel):
-                    loaded_at = now
+                    loaded_at = _now
                     job.progress = 0.5
 
             returncode = wait_for_worker(
@@ -734,7 +720,6 @@ class IndexTTS2Adapter:
                 attempt,
                 cancel=cancel,
                 cancellation_message="IndexTTS-2 synthesis cancelled",
-                deadline=deadline,
                 on_poll=update_progress,
                 poll_seconds=_POLL_SECONDS,
                 job=job,

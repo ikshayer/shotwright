@@ -54,7 +54,7 @@ def test_complete_enabled_matfuse_section_uses_contract_values(tmp_path: Path) -
     assert section.python_exe == tmp_path / "matfuse-python.exe"
     assert section.model_dir == tmp_path / "model"
     assert section.clip_dir == tmp_path / "clip"
-    assert section.execution_timeout_seconds == 300
+    assert not hasattr(section, "execution_timeout_seconds")
 
 
 @pytest.mark.parametrize("key", [*PATH_FIELDS, *RESERVATIONS])
@@ -99,9 +99,9 @@ def test_matfuse_verify_paths_reports_missing_configured_paths(tmp_path: Path, k
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, "300", float("nan"), float("inf")])
-def test_matfuse_timeout_must_be_a_finite_positive_number(tmp_path: Path, bad: object) -> None:
-    with pytest.raises(SettingsError):
-        _parse(_enabled(tmp_path, execution_timeout_seconds=bad))
+def test_legacy_matfuse_timeout_is_ignored(tmp_path: Path, bad: object) -> None:
+    section = _parse(_enabled(tmp_path, execution_timeout_seconds=bad)).matfuse
+    assert not hasattr(section, "execution_timeout_seconds")
 
 
 def test_disabled_matfuse_needs_no_runtime_configuration() -> None:

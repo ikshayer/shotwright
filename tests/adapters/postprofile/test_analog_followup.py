@@ -11,12 +11,10 @@ import time
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, BinaryIO
 
 import pytest
 
-import orchestrator.adapters.postprofile.runner as postprofile_runner
 from orchestrator.adapters.postprofile.profile import (
     build_filter_graph_parts,
     validate_profile,
@@ -144,7 +142,6 @@ def test_slow_ntsc_transfer_below_thirty_fps_can_complete(
         return child
 
     adapter = PostProfileAdapter(lab.root, settings, popen=popen)
-    adapter.set_deadline(time.monotonic() + 15.0)
     started_at = time.monotonic()
     result = adapter.degrade(request)
     elapsed = time.monotonic() - started_at
@@ -156,8 +153,8 @@ def test_slow_ntsc_transfer_below_thirty_fps_can_complete(
 
 
 @analog_cases.needs_ffmpeg
-def test_exact_frame_transfer_leaves_finalization_to_deadline_and_retains_settings_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_exact_frame_transfer_can_be_cancelled_during_encoder_finalization(
+    tmp_path: Path,
 ) -> None:
     lab = analog_cases._Lab(tmp_path / "project")
     executable = Path(sys.executable).resolve()
@@ -203,33 +200,26 @@ def test_exact_frame_transfer_leaves_finalization_to_deadline_and_retains_settin
             child.stdin = EncoderInput(child.stdin)
         return child
 
-    deadline = time.monotonic() + 25.0
-    finalization_checks = 0
-
-    def monotonic() -> float:
-        if finalization_checks == 3:
-            return deadline + 1.0
-        if finalization_checks:
-            # Advance within the deadline so the still-running encoder reaches finalization.
-            return max(time.monotonic(), deadline - 5.0)
-        return time.monotonic()
-
-    def sleep(seconds: float) -> None:
-        nonlocal finalization_checks
-        if transfer_complete.is_set():
-            finalization_checks += 1
-        time.sleep(seconds)
-
-    monkeypatch.setattr(postprofile_runner, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep))
     adapter = PostProfileAdapter(lab.root, settings, popen=popen)
-    adapter.set_deadline(deadline)
-    with pytest.raises(JobError) as caught:
-        adapter.degrade(request)
+    cancel = threading.Event()
+    adapter.set_cancel_check(cancel.is_set)
+    outcome: list[BaseException] = []
 
-    assert transfer_complete.is_set(), "the encoder did not receive all expected raw frames"
-    assert finalization_checks == 3
-    assert caught.value.kind is JobErrorKind.BUDGET_EXCEEDED
-    assert "deadline" in caught.value.message
+    def invoke() -> None:
+        try:
+            adapter.degrade(request)
+        except Exception as exc:  # collect across the worker thread for the assertion below.
+            outcome.append(exc)
+
+    worker = threading.Thread(target=invoke, daemon=True)
+    worker.start()
+    assert transfer_complete.wait(20), "the encoder did not receive all expected raw frames"
+    cancel.set()
+    worker.join(20)
+    assert not worker.is_alive(), "parent cancellation did not stop encoder finalization"
+
+    assert len(outcome) == 1 and isinstance(outcome[0], JobError)
+    assert outcome[0].kind is JobErrorKind.CANCELLED
     assert all(child.poll() is not None for child in children)
     analog_cases._assert_failed_run_has_no_video(lab, request.run_id)
     metadata = json.loads(lab.root.read_bytes(f"post/S003/v0001/{request.run_id}/metadata.json"))

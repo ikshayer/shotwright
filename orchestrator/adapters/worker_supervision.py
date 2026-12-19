@@ -250,18 +250,12 @@ def wait_for_worker(
     *,
     cancel: Callable[[], bool] | None,
     cancellation_message: str,
-    deadline: Callable[[], tuple[float, str]],
     on_poll: Callable[[float], None] | None = None,
     poll_seconds: float = 0.2,
     job: Any = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> int | None:
-    """Wait for a worker with a caller-defined deadline and optional progress polling.
-
-    ``deadline`` returns an absolute value from ``clock`` and the terminal message. It can
-    be a single fixed deadline (including model load) or switch phases when ``on_poll``
-    observes a model-loaded marker.
-    """
+    """Wait for a worker until completion or cancellation, with optional progress polling."""
     while True:
         try:
             process.communicate(timeout=poll_seconds)
@@ -275,10 +269,6 @@ def wait_for_worker(
             raise _job_error(JobErrorKind.CANCELLED, cancellation_message, job)
         if on_poll is not None:
             on_poll(now)
-        deadline_at, message = deadline()
-        if now > deadline_at:
-            kill_process_tree(process, known_descendants=attempt.known_descendants)
-            raise _job_error(JobErrorKind.BUDGET_EXCEEDED, message, job)
     return process.returncode
 
 

@@ -192,7 +192,12 @@ incomplete fixture, not a routing fault. Its `r"degrad|post.?profile"` matcher a
 And the profile had to be written with `store.create()`, since `CameraProfile` is a
 `VersionedEntity` and the store refuses `save()` with a message that says exactly that.
 
-### What the pipeline hits now, and it is not the adapter
+### Historical diagnosis: watchdog false failures (superseded by Round 1a)
+
+The following log and analysis record a past failure mode; they are retained as historical
+debugging evidence and do not define current job termination behavior. Round 1a removed
+throughput/stall termination. Current jobs continue until completion or AI cancellation,
+subject to genuine resource admission and dead-process checks.
 
 ```
 error_kind: budget_exceeded
@@ -202,22 +207,19 @@ error_origin: null
 states: queued, queued, queued, running, queued, failed, failed
 ```
 
-**The throughput watchdog is killing a healthy render.** Two distinct defects:
+At the time, the throughput watchdog killed a healthy render. Two defects were found:
 
-1. **A render reports no progress, so it is indistinguishable from a stall.** The floor
-   exists to catch VRAM thrash. Once the startup allowance lapses, a job whose `progress`
-   stays at `0.0` is failed — and the Blender adapter does not report progress during the
+1. **A render reported no progress, so it was indistinguishable from a stall.** The floor
+   attempted to catch VRAM thrash. Once the startup allowance lapsed, a job whose `progress`
+   stayed at `0.0` was failed — and the Blender adapter did not report progress during the
    render. §8.4 measures 0.56–0.63 s/frame, so a 12-second shot at a 60 fps master is
    several minutes of legitimate silence.
 
-   Note what this means: the original adapter reviews demanded `throughput_floor_per_second=0`
-   for exactly this reason. FR-12 made the queue startup-aware and the floor pass made the
-   adapters pass an allowance, but **neither made an adapter report progress**, so the floor
-   is still unusable for a real render — it now fails later rather than immediately. Either
-   the adapter reports progress per frame, or the floor stays off for render-class work.
-   Deciding that is the next piece.
+   At that point, adapter reviews requested `throughput_floor_per_second=0` because real
+   render progress was not yet reported. Round 1a removed the throughput floor and stall
+   watchdog; progress remains observational and informs the AI.
 
-2. **The startup allowance has no margin.** `resources.startup_allowance_seconds` defaults
+2. **Historical startup-allowance finding.** `resources.startup_allowance_seconds` then defaulted
    to `74.0`, and §8.4's measured cold Blender shader cache is **~74 s**. A bound equal to
    its own measurement fails about half the time. This is the same error already corrected
    once for ComfyUI, where a 33.5 s clean-boot figure was used as a bound for work that also
@@ -225,8 +227,8 @@ states: queued, queued, queued, running, queued, failed, failed
 
 3. **`error_origin` is `null` for queue-raised failures that are not `INTERNAL`.** The
    diagnosability work sets `job_queue` only when the kind is `INTERNAL`, so a
-   `BUDGET_EXCEEDED` raised by the watchdog names no layer. Any queue-raised failure should
-   say `job_queue`.
+   queue-raised `BUDGET_EXCEEDED` failures named no layer. That watchdog failure path has
+   been removed; unrelated queue-raised failures still identify `job_queue` as their origin.
 
 ### Still open
 

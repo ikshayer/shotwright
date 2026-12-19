@@ -26,7 +26,7 @@ from orchestrator.api import mcp
 from orchestrator.api.app import create_app
 from orchestrator.platform.settings import Settings
 
-from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+from .conftest import TOKEN, TOKEN_HEADER
 
 
 def _all_ready_setup_status(settings: Settings) -> dict[str, Any]:
@@ -422,9 +422,9 @@ def test_tools_from_manifest_rewrites_transitive_recursive_refs_without_mutating
         isinstance(node, str) and "#/components/" in node
         for node in _walk(schema)
     )
-    assert tools[1]["description"].endswith(
-        " Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state."
-    )
+    assert "Asynchronous: answers 202 with a job record." in tools[1]["description"]
+    assert "Jobs continue until completed or cancelled." in tools[1]["description"]
+    assert "pipeline_wait_for_job" in tools[1]["description"]
     assert "readOnlyHint" in tools[0]["annotations"] and tools[0]["annotations"]["readOnlyHint"] is True
     assert tools[1]["annotations"] == {"readOnlyHint": False}
     assert "$defs" not in tools[1]["inputSchema"]
@@ -874,9 +874,9 @@ def test_async_202_is_listed_and_survives_in_tool_result(
     listing = server.handle(_rpc("tools/list"))
     assert listing is not None
     tool = next(tool for tool in listing["result"]["tools"] if tool["name"] == "pipeline_submit_async")
-    assert "Asynchronous: answers 202 with a job record; call pipeline_wait_for_job for its state." in tool[
-        "description"
-    ]
+    assert "Asynchronous: answers 202 with a job record." in tool["description"]
+    assert "Jobs continue until completed or cancelled." in tool["description"]
+    assert "pipeline_wait_for_job" in tool["description"]
     response = server.handle(
         _rpc("tools/call", params={"name": "pipeline_submit_async", "arguments": {}})
     )

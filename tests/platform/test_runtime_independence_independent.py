@@ -1070,7 +1070,7 @@ def test_enabled_incomplete_h3_runtime_is_misconfigured_not_ready(hermetic, defe
     settings = Settings(
         project_root=hermetic.project,
         minimax_h3={"runtime_dir": str(runtime), "enabled": True, "required_vram_gb": 8, "required_ram_gb": 8,
-                    "required_disk_gb": 8, "throughput_floor_per_second": 0.001},
+                    "required_disk_gb": 8},
     )
     assert stage_status("minimax_h3", settings, hermetic.repo).status in {"misconfigured", "missing"}
     assert doctor.check_minimax_h3_runtime(settings)["status"] == "blocked"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import importlib.util
 import json
@@ -836,8 +837,80 @@ def _force_output_path(path, attempt_dir):
     return os.path.realpath(path)
 
 
-def _mesh_bvhs(bpy, BVHTree, Vector):
-    """Create world-space object and connected-component BVHs."""
+def _mesh_entry_from_cached_spec(BVHTree, obj, mat_world, spec):
+    local_vectors = spec["local_vectors"]
+    vertices = [mat_world @ coord for coord in local_vectors]
+    triangles = spec["triangles"]
+    bvh = BVHTree.FromPolygons(vertices, triangles, all_triangles=True, epsilon=0.0)
+    components = [
+        {
+            "bvh": BVHTree.FromPolygons(
+                [vertices[index] for index in original_indices],
+                local_triangles,
+                all_triangles=True,
+                epsilon=0.0,
+            ),
+        }
+        for original_indices, local_triangles in spec["component_specs"]
+    ]
+    sample_points = [vertices[index] for index in spec["sample_indices"]]
+    return {
+        "object": obj,
+        "bvh": bvh,
+        "components": components,
+        "transparent_face_indices": spec["transparent_faces"],
+        "figure": spec["figure"],
+        "structure": spec["structure"],
+        "owner_name": spec["owner_name"],
+        "sample_points": sample_points,
+    }
+
+
+def _material_transparency_signature(materials, safety_policy, *, ignore_transparency):
+    if ignore_transparency:
+        return ()
+    return tuple(
+        safety_policy.material_is_transparent_or_transmissive(getattr(slot, "material", slot))
+        for slot in materials
+    )
+
+
+def _mesh_local_signature(mesh, safety_policy, *, ignore_transparency):
+    vertex_count = len(mesh.vertices)
+    buf = array.array("f", [0.0]) * (vertex_count * 3)
+    mesh.vertices.foreach_get("co", buf)
+    polygon_signature = tuple(
+        (tuple(int(index) for index in polygon.vertices), int(polygon.material_index))
+        for polygon in mesh.polygons
+    )
+    mesh.calc_loop_triangles()
+    triangles = tuple(tuple(int(index) for index in triangle.vertices) for triangle in mesh.loop_triangles)
+    triangle_material_indices = tuple(int(triangle.material_index) for triangle in mesh.loop_triangles)
+    materials = tuple(getattr(mesh, "materials", ()))
+    material_transparency_signature = _material_transparency_signature(
+        materials,
+        safety_policy,
+        ignore_transparency=ignore_transparency,
+    )
+    transparent_faces = frozenset(
+        triangle_index
+        for triangle_index, material_index in enumerate(triangle_material_indices)
+        if not ignore_transparency
+        and 0 <= material_index < len(material_transparency_signature)
+        and material_transparency_signature[material_index]
+    )
+    return (
+        buf.tobytes(),
+        polygon_signature,
+        triangles,
+        triangle_material_indices,
+        material_transparency_signature,
+        transparent_faces,
+    )
+
+
+def _mesh_bvhs(bpy, BVHTree, Vector, *, cache=None):
+    """Create world-space object and connected-component BVHs, reusing static geometry."""
     scene = bpy.context.scene
     depsgraph = bpy.context.evaluated_depsgraph_get()
     safety_policy = _shared_safety_policy()
@@ -847,19 +920,94 @@ def _mesh_bvhs(bpy, BVHTree, Vector):
         if obj.type != "MESH" or obj.hide_render:
             continue
         evaluated = obj.evaluated_get(depsgraph)
+        if getattr(evaluated, "hide_render", False):
+            continue
+        mat_world = evaluated.matrix_world
+        mat_key = tuple(float(value) for row in mat_world for value in row)
+        owner = obj
+        while owner.parent is not None:
+            owner = owner.parent
+        is_figure = _is_figure_object(obj)
+        is_structure = obj.name in structure_names
+        ignore_transparency = is_structure or is_figure
+        material_transparency_signature = _material_transparency_signature(
+            getattr(evaluated, "material_slots", ()),
+            safety_policy,
+            ignore_transparency=ignore_transparency,
+        )
+        has_deform = (
+            bool(getattr(obj, "modifiers", ()))
+            or bool(getattr(obj.data, "shape_keys", None))
+            or bool(getattr(obj.data, "animation_data", None))
+        )
+        cache_key = (
+            obj.name,
+            obj.as_pointer() if hasattr(obj, "as_pointer") else id(obj),
+        )
+        cached = cache.get(cache_key) if cache is not None else None
+        if (
+            cached is not None
+            and not has_deform
+            and not cached["has_deform"]
+            and cached["figure"] == is_figure
+            and cached["structure"] == is_structure
+            and cached["owner_name"] == owner.name
+            and cached["material_transparency_signature"] == material_transparency_signature
+        ):
+            if cached["mat_key"] == mat_key:
+                result.append(cached["entry"])
+                continue
+            entry = _mesh_entry_from_cached_spec(BVHTree, obj, mat_world, cached)
+            cached["mat_key"] = mat_key
+            cached["entry"] = entry
+            result.append(entry)
+            continue
+
         mesh = evaluated.to_mesh()
         try:
-            mesh.calc_loop_triangles()
-            vertices = [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices]
-            triangles = [tuple(triangle.vertices) for triangle in mesh.loop_triangles]
-            if not vertices or not triangles:
+            if not mesh.vertices:
                 continue
-            bvh = BVHTree.FromPolygons(vertices, triangles, all_triangles=True, epsilon=0.0)
+            (
+                coord_bytes,
+                polygon_signature,
+                triangles,
+                triangle_material_indices,
+                mesh_material_transparency_signature,
+                transparent_faces,
+            ) = _mesh_local_signature(
+                mesh,
+                safety_policy,
+                ignore_transparency=ignore_transparency,
+            )
+            if (
+                cached is not None
+                and cached["coord_bytes"] == coord_bytes
+                and cached["polygon_signature"] == polygon_signature
+                and cached["triangle_signature"] == triangles
+                and cached["triangle_material_indices"] == triangle_material_indices
+                and cached["material_transparency_signature"] == mesh_material_transparency_signature
+                and cached["transparent_faces"] == transparent_faces
+                and cached["figure"] == is_figure
+                and cached["structure"] == is_structure
+                and cached["owner_name"] == owner.name
+            ):
+                if cached["mat_key"] == mat_key:
+                    result.append(cached["entry"])
+                    continue
+                entry = _mesh_entry_from_cached_spec(BVHTree, obj, mat_world, cached)
+                cached["mat_key"] = mat_key
+                cached["entry"] = entry
+                result.append(entry)
+                continue
+
+            local_vectors = [vertex.co.copy() for vertex in mesh.vertices]
+            if not local_vectors or not triangles:
+                continue
 
             # Partition the evaluated surface by shared vertices. This deliberately
             # does not require a manifold mesh: each disconnected component gets its
             # own oriented first-hit containment vote.
-            parents = list(range(len(vertices)))
+            parents = list(range(len(local_vectors)))
 
             def find(index):
                 while parents[index] != index:
@@ -880,45 +1028,39 @@ def _mesh_bvhs(bpy, BVHTree, Vector):
             component_triangles = {}
             for triangle in triangles:
                 component_triangles.setdefault(find(triangle[0]), []).append(triangle)
-            components = []
+            component_specs = []
             for component in component_triangles.values():
                 original_indices = sorted({vertex for triangle in component for vertex in triangle})
                 remap = {original: local for local, original in enumerate(original_indices)}
-                component_vertices = [vertices[index] for index in original_indices]
                 local_triangles = [tuple(remap[index] for index in triangle) for triangle in component]
-                components.append({
-                    "bvh": BVHTree.FromPolygons(
-                        component_vertices, local_triangles, all_triangles=True, epsilon=0.0,
-                    ),
-                })
+                component_specs.append((original_indices, local_triangles))
 
-            owner = obj
-            while owner.parent is not None:
-                owner = owner.parent
-            is_figure = _is_figure_object(obj)
-            is_structure = obj.name in structure_names
-            transparent_faces = set()
-            if not is_structure and not is_figure:
-                materials = tuple(getattr(mesh, "materials", ()))
-                for triangle_index, triangle in enumerate(mesh.loop_triangles):
-                    material_index = int(getattr(triangle, "material_index", 0))
-                    if 0 <= material_index < len(materials) and safety_policy.material_is_transparent_or_transmissive(
-                        materials[material_index]
-                    ):
-                        transparent_faces.add(triangle_index)
-            result.append({
-                "object": obj,
-                "bvh": bvh,
-                "components": components,
-                "transparent_face_indices": transparent_faces,
+            sample_indices = (
+                list(range(0, len(local_vectors), max(1, len(local_vectors) // 32)))[:32]
+                if is_figure else []
+            )
+            spec = {
+                "has_deform": has_deform,
+                "coord_bytes": coord_bytes,
+                "polygon_signature": polygon_signature,
+                "triangle_signature": triangles,
+                "triangle_material_indices": triangle_material_indices,
+                "material_transparency_signature": mesh_material_transparency_signature,
+                "mat_key": mat_key,
+                "local_vectors": local_vectors,
+                "triangles": list(triangles),
+                "component_specs": component_specs,
+                "transparent_faces": set(transparent_faces),
                 "figure": is_figure,
                 "structure": is_structure,
                 "owner_name": owner.name,
-                "sample_points": (
-                    [vertices[index] for index in range(0, len(vertices), max(1, len(vertices) // 32))][:32]
-                    if _is_figure_object(obj) else []
-                ),
-            })
+                "sample_indices": sample_indices,
+            }
+            entry = _mesh_entry_from_cached_spec(BVHTree, obj, mat_world, spec)
+            if cache is not None:
+                spec["entry"] = entry
+                cache[cache_key] = spec
+            result.append(entry)
         finally:
             evaluated.to_mesh_clear()
     return result
@@ -1209,10 +1351,11 @@ def _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata):
         if obj.type == "MESH":
             radius = max(radius, float(obj.dimensions.length) * 3.0)
     frames = _anomaly_check_frames(plan)
+    bvh_cache = {}
     for frame in frames:
         scene.frame_set(frame)
         bpy.context.view_layer.update()
-        mesh_entries = _mesh_bvhs(bpy, BVHTree, Vector)
+        mesh_entries = _mesh_bvhs(bpy, BVHTree, Vector, cache=bvh_cache)
         camera_position, _ = _camera_pose_geometry(
             bpy, Vector, mesh_entries, frame, metadata, max_distance=radius,
         )

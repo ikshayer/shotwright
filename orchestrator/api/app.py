@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import asyncio
+import faulthandler
 import hashlib
 import hmac
 import html
@@ -217,6 +218,7 @@ from .errors import (
     CreatorOnly,
     MissingAdapter,
     OutputInspectionInvalid,
+    ProjectStorageUnavailable,
     RequestMismatch,
     describe,
     error_body,
@@ -466,8 +468,14 @@ def _validate_and_canonicalize_path_ids(
         if context.root is None:
             continue
         if field == "project_id":
-            project_path = context.root.resolve(value)
-            if not project_path.is_dir():
+            try:
+                project_path = context.root.resolve(value)
+                project_exists = project_path.is_dir()
+            except OSError as exc:
+                raise ProjectStorageUnavailable(
+                    f"project storage unavailable while reading {value!r}: {exc}"
+                ) from exc
+            if not project_exists:
                 continue
             project_root = ProjectRoot(
                 project_path,
@@ -630,6 +638,24 @@ def _annotate_recorded_review_failure(exc: Exception, review_id: str) -> None:
     exc.args = (message,)
 
 
+def _ensure_project_root_storage_readable(root: ProjectRoot) -> None:
+    try:
+        info = os.stat(root.path)
+    except FileNotFoundError as exc:
+        raise ProjectStorageUnavailable(
+            f"project storage unavailable: configured project_root {root.path} does not exist"
+        ) from exc
+    except OSError as exc:
+        raise ProjectStorageUnavailable(
+            f"project storage unavailable at {root.path}: {exc}"
+        ) from exc
+    import stat
+    if not stat.S_ISDIR(info.st_mode):
+        raise ProjectStorageUnavailable(
+            f"project storage unavailable: configured project_root {root.path} is not a directory"
+        )
+
+
 class OperationContext:
     """Runtime dependencies and the shared dispatcher used by HTTP and CLI."""
 
@@ -778,11 +804,24 @@ class OperationContext:
     def _project_root(self, project_id: str, *, create: bool = False) -> ProjectRoot:
         if self.root is None:
             raise RuntimeError("project root is not configured")
+        _ensure_project_root_storage_readable(self.root)
         resolved = self.root.resolve(project_id)
         if create:
             self.root.make_dir(project_id)
-        elif not resolved.is_dir():
-            raise RecordNotFound(f"project {project_id!r} does not exist")
+        else:
+            try:
+                info = os.stat(resolved)
+            except FileNotFoundError as exc:
+                # The volume may have disappeared after the first root check.
+                _ensure_project_root_storage_readable(self.root)
+                raise RecordNotFound(f"project {project_id!r} does not exist") from exc
+            except OSError as exc:
+                raise ProjectStorageUnavailable(
+                    f"project storage unavailable for {project_id!r}: {exc}"
+                ) from exc
+            import stat
+            if not stat.S_ISDIR(info.st_mode):
+                raise RecordNotFound(f"project {project_id!r} does not exist")
         return ProjectRoot(
             resolved,
             use_windows_share_delete_reads=self.settings.use_windows_share_delete_reads,
@@ -958,8 +997,15 @@ class OperationContext:
             created = create_project(store, project)
             return created.model_dump(mode="json")
         if operation == "list_projects":
+            _ensure_project_root_storage_readable(self.root)
             projects = []
-            for path in sorted(self.root.path.iterdir(), key=lambda item: item.name):
+            try:
+                entries = sorted(self.root.path.iterdir(), key=lambda item: item.name)
+            except OSError as exc:
+                raise ProjectStorageUnavailable(
+                    f"project storage unavailable at {self.root.path}: {exc}"
+                ) from exc
+            for path in entries:
                 try:
                     contained = self.root.resolve(path.name)
                     if not contained.is_dir():
@@ -1335,10 +1381,17 @@ class OperationContext:
                     _CANONICAL_JOB_ID, data["project_id"], data["job_id"],
                 ),
             )
+            if getattr(job, "current_phase", None) == "finalizing":
+                return {
+                    "job_id": job.job_id, "state": job.state,
+                    "current_phase": job.current_phase, "cancellation_requested": False,
+                }
             requested = (
                 (previous is not None and previous.get("state") not in TERMINAL_STATES)
                 or (previous is None and job.state not in TERMINAL_STATES)
             )
+            if job.state == "completed":
+                requested = False
             return {
                 "job_id": job.job_id,
                 "state": job.state,
@@ -1430,14 +1483,16 @@ class OperationContext:
             except PerceptionInvalid as exc:
                 raise OutputInspectionInvalid(str(exc)) from exc
         if operation == "export":
-            from orchestrator.adapters.export.package import export_project
-
-            return export_project(
-                self._store(data["project_id"]), self.settings,
-                episode_id=data["episode_id"],
-                cut_output_id=data["cut_output_id"],
-                expected_version=data["expected_version"],
+            if self.job_runner is None:
+                raise RuntimeError("default JobRunner was not configured")
+            request = AdapterRequest(
+                kind=AdapterKind.EXPORT,
+                payload={"cut_output_id": data["cut_output_id"]},
+                record_id=data["episode_id"], episode_id=data["episode_id"],
+                record_version=data["expected_version"],
             )
+            job = self.job_runner.submit(data["project_id"], request)
+            return {"job_id": job.job_id, "state": job.state}
         if operation == "create_asset":
             uploads = data.get("uploads", ())
             if len(uploads) != 1:
@@ -1669,11 +1724,15 @@ class OperationContext:
                 data["job_id"],
                 timeout_sec=timeout_sec,
             )
+            try:
+                project_root = self._project_root(data["project_id"])
+            except (OSError, ProjectStorageUnavailable):
+                project_root = None
             formatted = _format_job_report(
                 record,
                 settings=self.settings,
                 include_traceback=bool(data.get("include_traceback", False)),
-                project_root=self._project_root(data["project_id"]),
+                project_root=project_root,
             )
             formatted["timed_out"] = timed_out
             return formatted
@@ -2316,8 +2375,20 @@ class OperationContext:
         state: str | None = None,
         include_traceback: bool = False,
     ) -> list[dict[str, Any]]:
-        project_root = root or self._project_root(project_id)
-        records = read_job_records(project_root, discover_job_ids(project_root))
+        try:
+            project_root = root or self._project_root(project_id)
+            records = read_job_records(project_root, discover_job_ids(project_root))
+        except (OSError, ProjectStorageUnavailable):
+            retained = getattr(self.job_runner, "unpersisted_job_reports", None)
+            if not callable(retained):
+                raise
+            records = retained(project_id, job_id=job_id)
+            if records is None:
+                raise
+            project_root = None
+        overlay = getattr(self.job_runner, "untracked_self_report_overlay", None)
+        if callable(overlay):
+            records = [overlay(project_id, record) for record in records]
         settings = getattr(self, "settings", None)
         return [
             _format_job_report(
@@ -2335,39 +2406,31 @@ class OperationContext:
 def _expected_duration_hint(
     job_type: Any, *, settings: Settings | None = None
 ) -> str | None:
+    del settings
     if not isinstance(job_type, str):
         return None
     if job_type == "prop_mesh":
-        if settings is not None:
-            return (
-                f"TRELLIS GGUF Q8_0 measured ~309s (startup allowance "
-                f"{int(settings.trellis.startup_allowance_seconds)}s, "
-                f"timeout {int(settings.trellis.execution_timeout_seconds)}s)."
-            )
-        return "TRELLIS GGUF Q8_0 measured ~309s."
+        return (
+            "TRELLIS GGUF Q8_0 (observed ~5 min on benchmark; scales with mesh complexity, "
+            "runs until done or cancelled)."
+        )
     if job_type == "generate_audio":
-        if settings is not None:
-            return (
-                "Stable Audio ~186s cold for a 5s take (~147s startup + ~39s generation "
-                f"measured; startup allowance {int(settings.stable_audio.startup_allowance_seconds)}s)."
-            )
-        return "Stable Audio ~186s cold for a 5s take (~147s startup + ~39s generation measured)."
+        return (
+            "Stable Audio (~186s cold for a 5s take measured; scales with duration and model load, "
+            "runs until done or cancelled)."
+        )
     if job_type == "scene":
-        return "Blender scene assembly measured ~0.3-2.1s."
+        return (
+            "Blender scene assembly duration grows with placed prop count, mesh complexity, and checked frames "
+            "(builds with placed props can take several minutes; runs until done or cancelled)."
+        )
     if job_type == "location_build":
-        if settings is not None:
-            return (
-                "Sandboxed Blender location build "
-                f"(wall-clock limit {int(settings.location_sandbox.wall_clock_seconds)}s)."
-            )
-        return None
+        return "Sandboxed Blender location build (single-attempt, runs until done or cancelled)."
     if job_type == "render":
-        if settings is not None:
-            return (
-                "Blender render (measured master ~488-1047s by engine; "
-                f"wall-clock budget {int(settings.budget.per_shot_wall_clock_seconds)}s)."
-            )
-        return "Blender render (measured master ~488-1047s by engine)."
+        return (
+            "Blender render (measured master ~488-1047s by engine; scales with resolution, samples, "
+            "and frame count, runs until done or cancelled)."
+        )
     return None
 
 
@@ -2445,6 +2508,8 @@ def _format_job_report(
     payload.setdefault("created_at", None)
     payload.setdefault("started_at", None)
     payload.setdefault("finished_at", None)
+    payload.setdefault("current_phase", None)
+    payload.setdefault("warnings", [])
     payload["elapsed_sec"] = elapsed_seconds(payload)
     hint = _expected_duration_hint(payload.get("type"), settings=settings)
     if hint is not None:
@@ -3230,8 +3295,34 @@ class _DefaultRuntime:
             return root
 
     def project_root(self, project_id: str) -> ProjectRoot:
+        try:
+            root_info = os.stat(self.root.path)
+        except FileNotFoundError as exc:
+            raise ProjectStorageUnavailable(
+                f"project storage unavailable: configured project_root {self.root.path} does not exist"
+            ) from exc
+        except OSError as exc:
+            raise ProjectStorageUnavailable(
+                f"project storage unavailable at {self.root.path}: {exc}"
+            ) from exc
+        import stat
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise ProjectStorageUnavailable(
+                f"project storage unavailable: configured project_root {self.root.path} is not a directory"
+            )
         path = self.root.resolve(project_id)
-        if not path.is_dir():
+        try:
+            info = os.stat(path)
+        except FileNotFoundError as exc:
+            # Distinguish an unknown project on a readable volume from a drive
+            # that vanished after the initial configured-root check.
+            _ensure_project_root_storage_readable(self.root)
+            raise RecordNotFound(f"project {project_id!r} does not exist") from exc
+        except OSError as exc:
+            raise ProjectStorageUnavailable(
+                f"project storage unavailable for {project_id!r}: {exc}"
+            ) from exc
+        if not stat.S_ISDIR(info.st_mode):
             raise RecordNotFound(f"project {project_id!r} does not exist")
         return self._canonical_root(path)
 
@@ -3284,6 +3375,9 @@ class _DefaultRuntime:
                 elif kind is AdapterKind.ASSEMBLE:
                     from orchestrator.adapters.timeline.job import CutAssemblyAdapter
                     adapter = CutAssemblyAdapter(project_root, self.settings)
+                elif kind is AdapterKind.EXPORT:
+                    from orchestrator.adapters.export.package import ProjectExportAdapter
+                    adapter = ProjectExportAdapter(project_root, self.settings)
                 elif kind is AdapterKind.AUDIO_REVIEW:
                     from orchestrator.adapters.qwen.job import QwenAudioReviewAdapter
                     adapter = QwenAudioReviewAdapter(project_root, self.settings)
@@ -3322,7 +3416,14 @@ class _DefaultRuntime:
                              execution_slot=GpuExecutionSlot(repo_root))
             queue = JobQueue(root, queue_settings, lease, ProjectStore(root), nvml=self._nvml,
                              host=SystemHostResources(), quarantine=ProjectQuarantine(root),
-                             attempt_limit=1 if kind in {AdapterKind.AUDIO_REVIEW, AdapterKind.AGY_AUDIO_REVIEW} or kind in {
+                             # Audio reviews write one immutable project report per job ID, and
+                             # single-attempt GPU generation / location-build kinds must never
+                             # automatically retry.
+                             attempt_limit=1 if kind in {
+                                 AdapterKind.AUDIO_REVIEW, AdapterKind.AGY_AUDIO_REVIEW,
+                                 AdapterKind.LOCATION_BUILD,
+                                 AdapterKind.GENERATE_AUDIO, AdapterKind.TTS_INDEXTTS2,
+                                 AdapterKind.H3_CANDIDATE,
                                  AdapterKind.PROP_REFERENCE, AdapterKind.PROP_MESH,
                                  AdapterKind.PROP_TURNTABLE, AdapterKind.SURFACE_MAPS,
                              } else None)
@@ -3366,6 +3467,10 @@ def serve(
 
     import uvicorn
 
+    try:
+        faulthandler.enable(all_threads=True)
+    except Exception:  # noqa: BLE001 - captured streams in tests may lack fileno().
+        pass
     ensure_process_job_object()
     idle_timeout = (
         float(settings.server.idle_shutdown_seconds)

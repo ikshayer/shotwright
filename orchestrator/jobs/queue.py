@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shutil
@@ -32,14 +31,6 @@ class HostResources(Protocol):
 
 class Quarantine(Protocol):
     def quarantine(self, paths: Sequence[Path]) -> Path: ...
-
-
-def _budget_seconds(value: object, mapping: str, key: str) -> float:
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value < 0):
-        raise JobError(JobErrorKind.INVALID_MANIFEST,
-                       f"jobs/budgets.json {mapping}[{key!r}] must be finite and nonnegative")
-    return float(value)
 
 
 def _raise_walk_error(error: OSError) -> None:
@@ -105,7 +96,6 @@ class JobQueue:
         self.nvml, self.host, self.quarantine, self.clock = nvml, host, quarantine, clock
         self.owner_pid, self.owner_create_time = current_process_identity()
         self.attempt_limit = attempt_limit
-        self._budget_lock = threading.Lock()
         self._watch_context = threading.local()
         self._recovery_lock = threading.Lock()
         self._recovery_stop = threading.Event()
@@ -152,12 +142,18 @@ class JobQueue:
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                            remediation=remediation)
         free_disk = self.host.free_disk_gb(self.root.path)
-        disk_required = job.required_disk_gb + self.settings.budget.min_free_disk_gb
+        disk_required = job.required_disk_gb + self.settings.resources.min_free_disk_gb
         if free_disk < disk_required:
             raise JobError(JobErrorKind.DISK_EXHAUSTED,
                            f"free disk precondition failed: {free_disk:.2f} GB available, "
                            f"{disk_required:.2f} GB required",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+        if free_disk < disk_required + 10.0:
+            self._append_warning(
+                job,
+                f"Low disk space: {free_disk:.2f} GiB free (hard refusal minimum "
+                f"{self.settings.resources.min_free_disk_gb:.2f} GiB + {job.required_disk_gb:.2f} GiB job).",
+            )
         if self.root.path.exists():
             project_size_bytes = 0
             for current, directories, filenames in os.walk(
@@ -173,76 +169,52 @@ class JobQueue:
                     _safe_file_size(Path(current) / name) for name in filenames
                 )
             project_size = project_size_bytes / 1024**3
-            if project_size + job.required_disk_gb > self.settings.budget.disk_ceiling_gb:
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                               "project disk ceiling would be exceeded by this job",
-                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+            job.resource_metrics["project_size_gb"] = round(project_size, 3)
+            if project_size + job.required_disk_gb >= 40.0:
+                self._append_warning(
+                    job,
+                    f"Large project storage: {project_size:.2f} GiB used (40 GiB advisory threshold).",
+                )
+
+    @staticmethod
+    def _append_warning(job: Job, message: str) -> None:
+        if message not in job.warnings:
+            job.warnings.append(message)
 
     def run(self, job: Job, worker_fn: Callable[[Job], T], *,
             partial_artifacts: Sequence[Path] = (),
             startup_allowance_seconds: float | None = None,
             on_success: Callable[[T], None] | None = None,
+            cancel_check: Callable[[], bool] | None = None,
             journal_terminal: bool = True) -> T:
-        if startup_allowance_seconds is not None:
-            try:
-                finite_allowance = math.isfinite(startup_allowance_seconds)
-            except (OverflowError, TypeError):
-                finite_allowance = False
-            if (isinstance(startup_allowance_seconds, bool)
-                    or not isinstance(startup_allowance_seconds, (int, float))
-                    or not finite_allowance or startup_allowance_seconds < 0):
-                raise ValueError("startup_allowance_seconds must be a finite nonnegative number")
-        startup_allowance = (
-            self.settings.resources.startup_allowance_seconds
-            if startup_allowance_seconds is None
-            else startup_allowance_seconds
-        )
+        del startup_allowance_seconds  # Deprecated: jobs run until done or cancelled.
+        job.current_phase = "queued"
         self._transition(job, "queued")
-        budget_key = job.shot_id or job.job_id
         try:
-            shot_remaining, episode_remaining = self._remaining_budget(job, budget_key)
-            if shot_remaining <= 0:
-                raise self._budget_exhausted(job, "per-shot")
-            if episode_remaining <= 0:
-                raise self._budget_exhausted(job, "per-episode")
             self.preflight(job)
         except JobError as error:
             if journal_terminal:
+                job.current_phase = "failed"
                 self._transition(job, "failed", error=error)
             raise
-        deadline = self.clock() + self.settings.budget.per_shot_wall_clock_seconds
         last_error: JobError | None = None
-        retry_policy = None
         acquired_here = False
         attempt: LeaseAttempt | None = None
         release_failed = False
         while True:
-            now = self.clock()
-            if now >= deadline:
-                last_error = JobError(JobErrorKind.BUDGET_EXCEEDED, "per-shot wall-clock budget exceeded",
-                                      job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                break
-            shot_remaining, episode_remaining = self._remaining_budget(job, budget_key)
-            remaining_gpu = min(shot_remaining, episode_remaining)
-            if remaining_gpu <= 0:
-                last_error = self._budget_exhausted(
-                    job, "per-shot" if shot_remaining <= episode_remaining else "per-episode",
-                )
-                break
-            # Lease contention consumes the ordinary wall-clock allowance, not the
-            # GPU-minute ledger. GPU allowance is recomputed once the lease is held.
             acquired_here = False
             release_failed = False
             watch_thread: threading.Thread | None = None
             watch_done: threading.Event | None = None
             retained_after_cuda_error = False
             try:
-                if job.attempts >= self.settings.budget.retries_per_shot + 1:
-                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "per-shot attempt ceiling reached",
-                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
                 job.attempts += 1
+                job.current_phase = "acquiring_lease"
                 try:
-                    self.lease.acquire(timeout_seconds=max(0.0, deadline - self.clock()))
+                    if cancel_check is None:
+                        self.lease.acquire(timeout_seconds=None)
+                    else:
+                        self.lease.acquire(timeout_seconds=None, cancel_check=cancel_check)
                 except GpuSlotBusy as exc:
                     raise JobError(
                         JobErrorKind.WORKER_UNREACHABLE,
@@ -259,40 +231,25 @@ class JobQueue:
                 # holder for a lease that was genuinely still held.
                 job.lease_holder_pid = self.lease.worker.pid()
                 start = self.clock()
-                # Re-read after any bounded lease wait: another queue may have used
-                # the remaining project budget while this attempt waited for admission.
-                shot_remaining, episode_remaining = self._remaining_budget(job, budget_key)
-                remaining_gpu = min(shot_remaining, episode_remaining)
-                if remaining_gpu <= 0:
-                    raise self._budget_exhausted(
-                        job, "per-shot" if shot_remaining <= episode_remaining else "per-episode",
-                    )
-                gpu_deadline = start + remaining_gpu
-                attempt_deadline = min(deadline, gpu_deadline)
-                deadline_message = (
-                    "remaining per-shot/per-episode GPU-minute budget exceeded"
-                    if gpu_deadline < deadline else "per-shot wall-clock budget exceeded"
-                )
-                if start >= attempt_deadline:
-                    raise JobError(JobErrorKind.BUDGET_EXCEEDED, "GPU-minute budget exhausted before worker start",
-                                   job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
                 self._persist(job)
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while acquiring the GPU lease",
+                        job_id=job.job_id,
+                        shot_id=job.shot_id,
+                        run_id=job.run_id,
+                    )
                 self.preflight(job)
+                job.current_phase = "running"
                 self._transition(job, "running")
                 try:
-                    self._watch_context.startup_allowance_seconds = startup_allowance
-                    self._watch_context.deadline_message = deadline_message
                     try:
-                        result = self._watch(worker_fn, job, attempt_deadline)
+                        result = self._watch(worker_fn, job)
                     finally:
                         watch_thread = getattr(self._watch_context, "worker_thread", None)
                         watch_done = getattr(self._watch_context, "worker_done", None)
-                        for attr in (
-                            "startup_allowance_seconds",
-                            "deadline_message",
-                            "worker_thread",
-                            "worker_done",
-                        ):
+                        for attr in ("worker_thread", "worker_done"):
                             if hasattr(self._watch_context, attr):
                                 delattr(self._watch_context, attr)
                 except JobError as error:
@@ -305,15 +262,15 @@ class JobQueue:
                     if (last_error.kind is JobErrorKind.INTERNAL
                             and "watchdog could not confirm worker stopped" in last_error.message):
                         try:
-                            self._charge_budget(job, budget_key, self.clock() - start)
-                        except Exception as charge_error:  # noqa: BLE001 - a ledger failure annotates the primary job error.
+                            self._record_gpu_seconds(job, self.clock() - start)
+                        except Exception as record_error:  # noqa: BLE001 - metric failure annotates the primary job error.
                             last_error.add_note(
-                                f"GPU usage ledger update also failed: "
-                                f"{type(charge_error).__name__}: {charge_error}"
+                                f"GPU usage metric update also failed: "
+                                f"{type(record_error).__name__}: {record_error}"
                             )
                         release_failed = True
                         break
-                    self._charge_budget(job, budget_key, self.clock() - start)
+                    self._record_gpu_seconds(job, self.clock() - start)
                     try:
                         self._release_lease(
                             job,
@@ -324,24 +281,19 @@ class JobQueue:
                         raise
                     acquired_here = False
                     policy = last_error.kind.policy.retry
-                    budget_attempt_limit = self.settings.budget.retries_per_shot + 1
-                    if (self.attempt_limit is None and policy is not None
-                            and job.attempts >= budget_attempt_limit < policy.max_attempts):
-                        last_error = JobError(JobErrorKind.BUDGET_EXCEEDED,
-                                              "per-shot attempt ceiling reached",
-                                              job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                    effective_limit = min(
-                        self.attempt_limit or budget_attempt_limit,
-                        policy.max_attempts if policy else 1,
+                    effective_limit = (
+                        min(self.attempt_limit, policy.max_attempts if policy else 1)
+                        if self.attempt_limit is not None
+                        else (policy.max_attempts if policy else 1)
                     )
                     if not last_error.retryable or job.attempts >= effective_limit:
                         break
-                    retry_policy = last_error.kind.policy.retry
-                    if retry_policy is not None:
-                        time.sleep(retry_policy.delay_before_retry(job.attempts))
+                    if policy is not None:
+                        time.sleep(policy.delay_before_retry(job.attempts))
+                    job.current_phase = "queued"
                     self._transition(job, "queued", error=last_error)
                 else:
-                    self._charge_budget(job, budget_key, self.clock() - start)
+                    self._record_gpu_seconds(job, self.clock() - start)
                     try:
                         self._release_lease(job)
                     except Exception:
@@ -357,11 +309,18 @@ class JobQueue:
                                 run_id=job.run_id, origin="runner",
                             )
                             break
+                    job.current_phase = "completed"
                     self._transition(job, "completed")
                     return result
             except Exception as exc:  # noqa: BLE001 - worker callables may expose arbitrary failure types.
                 if isinstance(exc, JobError):
-                    last_error = exc
+                    last_error = JobError.from_exception(
+                        exc,
+                        job_id=job.job_id,
+                        shot_id=job.shot_id,
+                        run_id=job.run_id,
+                        origin="job_queue",
+                    )
                 else:
                     last_error = JobError.from_exception(exc, job_id=job.job_id,
                                                          shot_id=job.shot_id, run_id=job.run_id)
@@ -387,19 +346,16 @@ class JobQueue:
                 if release_failed:
                     break
                 retry_policy = last_error.kind.policy.retry
-                budget_attempt_limit = self.settings.budget.retries_per_shot + 1
-                if (self.attempt_limit is None and retry_policy is not None
-                        and job.attempts >= budget_attempt_limit < retry_policy.max_attempts):
-                    last_error = JobError(JobErrorKind.BUDGET_EXCEEDED, "per-shot attempt ceiling reached",
-                                          job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-                effective_limit = min(
-                    self.attempt_limit or budget_attempt_limit,
-                    retry_policy.max_attempts if retry_policy else 1,
+                effective_limit = (
+                    min(self.attempt_limit, retry_policy.max_attempts if retry_policy else 1)
+                    if self.attempt_limit is not None
+                    else (retry_policy.max_attempts if retry_policy else 1)
                 )
                 if not last_error.retryable or job.attempts >= effective_limit:
                     break
                 if retry_policy is not None:
                     time.sleep(retry_policy.delay_before_retry(job.attempts))
+                job.current_phase = "queued"
                 self._transition(job, "queued", error=last_error)
         assert last_error is not None
         if acquired_here and release_failed and attempt is not None and self.lease.mark_retained(
@@ -413,22 +369,17 @@ class JobQueue:
                 watch_done=watch_done,
                 after_cuda_error=retained_after_cuda_error,
             )
-        # The pid is NOT cleared here. `_release_lease` clears it exactly when a release
-        # succeeds, so a terminal record still naming a pid means the lease is genuinely
-        # still held by it — which is precisely the case an operator has to clean up.
-        # Clearing unconditionally here erased that, in the one record that reports it.
-        # A caller with terminal receipts to write passes journal_terminal=False and
-        # journals the terminal state itself, after those receipts. Journalling it here
-        # first would let a crash in between leave a terminal job with no receipt, which
-        # restart reconciliation (it only replays queued/running jobs) cannot repair.
         if last_error.kind is JobErrorKind.CANCELLED:
+            job.current_phase = "cancelled"
             try:
                 self.quarantine.quarantine(partial_artifacts)
             finally:
                 if journal_terminal:
                     self._transition(job, "cancelled", error=last_error)
-        elif journal_terminal:
-            self._transition(job, "failed", error=last_error)
+        else:
+            job.current_phase = "failed"
+            if journal_terminal:
+                self._transition(job, "failed", error=last_error)
         raise last_error
 
     def _release_lease(self, job: Job, *, after_cuda_error: bool = False) -> None:
@@ -539,16 +490,11 @@ class JobQueue:
             self._recovery_threads[job_id] = thread
             thread.start()
 
-    def _watch(self, worker_fn: Callable[[Job], T], job: Job, deadline: float) -> T:
-        """Run work in a managed thread; detect stalls and require confirmed worker stop."""
+    def _watch(self, worker_fn: Callable[[Job], T], job: Job) -> T:
+        """Run work in a managed thread; maintain lease heartbeats and progress updates."""
         result: list[T] = []
         errors: list[BaseException] = []
         done = threading.Event()
-        deadline_message = getattr(
-            self._watch_context,
-            "deadline_message",
-            "per-shot wall-clock budget exceeded",
-        )
 
         def invoke() -> None:
             try:
@@ -561,49 +507,12 @@ class JobQueue:
         thread = threading.Thread(target=invoke, name=f"job-{job.job_id}", daemon=True)
         self._watch_context.worker_thread = thread
         self._watch_context.worker_done = done
-        last_progress = job.progress
-        startup_started = self.clock()
-        last_change = startup_started
-        startup_complete = False
         last_persisted_progress = float(job.progress)
+        last_persisted_phase = job.current_phase
         last_persisted_at = time.monotonic()
         thread.start()
         last_heartbeat = time.monotonic()
-        configured_floor = self.settings.resources.throughput_floor_per_second
-        startup_allowance_seconds = getattr(
-            self._watch_context,
-            "startup_allowance_seconds",
-            self.settings.resources.startup_allowance_seconds,
-        )
         while not done.wait(0.01):
-            now = self.clock()
-            if now >= deadline:
-                # Adapter supervisors expose a nonblocking stop request; the held-lease
-                # cleanup below joins and verifies shutdown. Legacy worker controls without
-                # that seam must synchronously confirm termination before the attempt retires.
-                self._stop_worker_fail_closed(
-                    message="watchdog could not confirm worker stopped before hard deadline",
-                    prefer_request_stop=True,
-                )
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED, deadline_message)
-            if configured_floor > 0:
-                if not startup_complete:
-                    if job.progress > last_progress:
-                        last_progress, last_change = job.progress, now
-                        startup_complete = True
-                    elif now - startup_started >= startup_allowance_seconds:
-                        self._fail_throughput_stall()
-                elif job.progress > last_progress:
-                    progress_rate = (job.progress - last_progress) / max(now - last_change, 1e-9)
-                    last_progress, last_change = job.progress, now
-                    if progress_rate < configured_floor:
-                        self._fail_throughput_stall()
-                elif job.progress >= 1.0:
-                    # All expected artifacts are complete; allow process teardown and
-                    # verification to finish under the hard deadline.
-                    pass
-                elif now - last_change >= 1.0 / configured_floor:
-                    self._fail_throughput_stall()
             heartbeat_interval = max(1.0, self.lease.ttl_seconds / 3)
             if time.monotonic() - last_heartbeat >= heartbeat_interval:
                 try:
@@ -620,17 +529,22 @@ class JobQueue:
                     raise
                 last_heartbeat = time.monotonic()
             current_progress = float(job.progress)
+            current_phase = job.current_phase
             now_monotonic = time.monotonic()
             if (
-                current_progress > last_persisted_progress
-                and (
-                    current_progress - last_persisted_progress >= 0.05
-                    or current_progress >= 1.0
-                    or now_monotonic - last_persisted_at >= 2.0
+                current_phase != last_persisted_phase
+                or (
+                    current_progress > last_persisted_progress
+                    and (
+                        current_progress - last_persisted_progress >= 0.05
+                        or current_progress >= 1.0
+                        or now_monotonic - last_persisted_at >= 2.0
+                    )
                 )
             ):
                 self._persist(job)
                 last_persisted_progress = current_progress
+                last_persisted_phase = current_phase
                 last_persisted_at = now_monotonic
         if errors:
             error = errors[0]
@@ -665,81 +579,17 @@ class JobQueue:
         if done is not None and not done.wait(0.5):
             raise JobError(JobErrorKind.INTERNAL, message, cause=cause) from cause
 
-    def _fail_throughput_stall(self) -> None:
-        self._stop_worker_fail_closed(
-            message="throughput watchdog could not confirm worker stopped",
-            prefer_request_stop=False,
-        )
-        raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                       "VRAM thrash suspected: job progress rate fell below configured floor")
-
-    def _remaining_budget(self, job: Job, key: str) -> tuple[float, float]:
-        """Return finite, nonnegative remaining shot and episode GPU seconds."""
-        path = "jobs/budgets.json"
-        with self._budget_lock:
-            budget = self._read_budget(path)
-        shot_seconds = _budget_seconds(budget["shot_seconds"].get(key, 0), "shot_seconds", key)
-        episode_key = job.episode_id or job.run_id or "unassigned"
-        episode_seconds = _budget_seconds(
-            budget["episode_seconds"].get(episode_key, 0), "episode_seconds", episode_key,
-        )
-        shot_limit = self.settings.budget.gpu_minutes_per_shot * 60
-        episode_limit = self.settings.budget.gpu_minutes_per_episode * 60
-        if (not math.isfinite(shot_limit) or shot_limit <= 0
-                or not math.isfinite(episode_limit) or episode_limit <= 0):
-            raise JobError(JobErrorKind.INVALID_MANIFEST,
-                           "configured GPU-minute ceilings must be finite and positive")
-        shot_remaining = max(0.0, shot_limit - shot_seconds)
-        episode_remaining = max(0.0, episode_limit - episode_seconds)
-        if not math.isfinite(shot_remaining) or not math.isfinite(episode_remaining):
-            raise JobError(JobErrorKind.INVALID_MANIFEST,
-                           "remaining GPU-minute budgets must be finite")
-        return shot_remaining, episode_remaining
-
-    def _read_budget(self, path: str) -> dict[str, dict[str, object]]:
-        try:
-            budget = json.loads(self.root.read_text(path, encoding="utf-8"))
-        except FileNotFoundError:
-            return {"shot_seconds": {}, "episode_seconds": {}}
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise JobError(JobErrorKind.INVALID_MANIFEST,
-                           "jobs/budgets.json is not valid JSON", cause=exc) from exc
-        if (not isinstance(budget, dict)
-                or not isinstance(budget.get("shot_seconds"), dict)
-                or not isinstance(budget.get("episode_seconds"), dict)):
-            raise JobError(JobErrorKind.INVALID_MANIFEST,
-                           "jobs/budgets.json must contain shot_seconds and episode_seconds objects")
-        return budget
-
-    def _budget_exhausted(self, job: Job, scope: str) -> JobError:
-        return JobError(JobErrorKind.BUDGET_EXCEEDED, f"{scope} GPU-minute ceiling exhausted",
-                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-
-    def _charge_budget(self, job: Job, key: str, elapsed: float) -> None:
+    def _record_gpu_seconds(self, job: Job, elapsed: float) -> None:
         if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0:
             raise JobError(JobErrorKind.INTERNAL, "measured lease duration must be finite and nonnegative",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
-        path = "jobs/budgets.json"
-        episode_key = job.episode_id or job.run_id or "unassigned"
-        with self._budget_lock:
-            budget = self._read_budget(path)
-            shot_seconds = _budget_seconds(budget["shot_seconds"].get(key, 0), "shot_seconds", key) + elapsed
-            episode_seconds = _budget_seconds(
-                budget["episode_seconds"].get(episode_key, 0), "episode_seconds", episode_key,
-            ) + elapsed
-            # Record the measured consumption before enforcing the hard cap. A job
-            # that overruns must not make its consumed GPU time disappear.
-            budget["shot_seconds"][key] = shot_seconds
-            budget["episode_seconds"][episode_key] = episode_seconds
-            self.root.write_text(path, json.dumps(budget, sort_keys=True, indent=2))
-        if shot_seconds > self.settings.budget.gpu_minutes_per_shot * 60:
-            raise self._budget_exhausted(job, "per-shot")
-        if episode_seconds > self.settings.budget.gpu_minutes_per_episode * 60:
-            raise self._budget_exhausted(job, "per-episode")
+        prior = float(job.resource_metrics.get("gpu_seconds", 0.0) or 0.0)
+        job.resource_metrics["gpu_seconds"] = prior + float(elapsed)
 
     def _transition(self, job: Job, state: str, *, error: JobError | None = None) -> None:
         if job.owner_pid is None and job.owner_create_time is None:
             job.owner_pid, job.owner_create_time = self.owner_pid, self.owner_create_time
+        job.current_phase = state
         job.state = state
         stamp_job_state(job, state)
         job.error_kind = error.kind.value if error else None

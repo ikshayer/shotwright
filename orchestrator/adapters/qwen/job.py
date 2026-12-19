@@ -67,7 +67,7 @@ def _exception_cleanup_is_verified(exc: BaseException) -> bool:
 
 
 class QwenAudioReviewWorkerControl:
-    """Expose the active supervisor to the production GPU lease and watchdog."""
+    """Expose the active supervisor to the production GPU lease and cancellation path."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()

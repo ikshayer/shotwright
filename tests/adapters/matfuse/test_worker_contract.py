@@ -7,12 +7,15 @@ import hashlib
 import importlib
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from PIL import Image
 
+from orchestrator.adapters.worker_supervision import WorkerAttempt, wait_for_worker
 from orchestrator.domain.entities import Job
 from orchestrator.jobs.lease import GpuLease, MemoryReading
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine
@@ -211,7 +214,6 @@ def test_worker_json_contract_offline_environment_stderr_and_four_verified_maps(
 
     result = queue.run(
         job, lambda active: adapter.invoke(request, active, queue=queue),
-        startup_allowance_seconds=settings.resources.startup_allowance_seconds,
     )
 
     assert len(calls) == 1
@@ -254,7 +256,6 @@ def test_pin_mismatch_is_refused_before_child_launch(
     with pytest.raises(Exception, match="pin|hash|manifest|model|clip"):
         queue.run(
             job, lambda active: adapter.invoke(request, active, queue=queue),
-            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
         )
 
     assert calls == [], "MatFuse launched before verifying both pinned model directories"
@@ -290,7 +291,6 @@ def test_stop_during_pin_verification_fences_launch_and_releases_owned_lease(
     with pytest.raises(JobError) as captured:
         queue.run(
             job, lambda active: adapter.invoke(request, active, queue=queue),
-            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
         )
 
     assert captured.value.kind is JobErrorKind.CANCELLED
@@ -327,7 +327,6 @@ def test_worker_exit_status_classifies_only_disk_exhaustion_as_disk_error(
     with pytest.raises(JobError) as captured:
         queue.run(
             job, lambda active: adapter.invoke(request, active, queue=queue),
-            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
         )
 
     assert len(calls) == 1
@@ -346,28 +345,28 @@ def test_worker_main_returns_dedicated_status_for_enospc(monkeypatch: pytest.Mon
     assert worker.main(["request.json"]) == worker.EXIT_DISK_EXHAUSTED
 
 
-def test_execution_timeout_covers_worker_start_and_model_loading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_legacy_execution_timeout_is_ignored_and_worker_runs_until_cancelled(
+    tmp_path: Path,
 ) -> None:
-    root, settings, _python, model_dir, clip_dir = _settings_and_dirs(tmp_path, timeout=0.05)
+    _, settings, _, _, _ = _settings_and_dirs(tmp_path, timeout=0.05)
+    assert not hasattr(settings.matfuse, "execution_timeout_seconds")
     child = _Child(hang=True)
-    calls: list[object] = []
+    attempt = WorkerAttempt(process=child)
+    cancel = threading.Event()
 
-    def hanging_popen(*_args: object, **_kwargs: object) -> _Child:
-        calls.append(object())
-        return child
+    def request_cancel() -> None:
+        time.sleep(0.1)
+        assert not child.terminated and not child.killed
+        cancel.set()
 
-    module, adapter, queue = _adapter(root, settings, hanging_popen, monkeypatch)
-    request = _request(module, "material-1", "run-1")
-    job = Job(job_id="matfuse-timeout", type="surface_maps", target_id="material-1", run_id="run-1")
-
-    with pytest.raises(Exception, match="deadline|timeout|exceed|budget"):
-        queue.run(
-            job, lambda active: adapter.invoke(request, active, queue=queue),
-            startup_allowance_seconds=settings.resources.startup_allowance_seconds,
+    cancellation = threading.Thread(target=request_cancel)
+    cancellation.start()
+    with pytest.raises(JobError) as caught:
+        wait_for_worker(
+            child, attempt, cancel=cancel.is_set,
+            cancellation_message="MatFuse generation cancelled", poll_seconds=0.01,
         )
-
-    assert calls and (child.terminated or child.killed), (
-        "shared worker supervision did not stop the child when its single execution timeout elapsed"
-    )
+    cancellation.join(2)
+    assert caught.value.kind is JobErrorKind.CANCELLED
+    assert child.terminated or child.killed
 

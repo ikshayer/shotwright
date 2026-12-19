@@ -12,7 +12,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -115,6 +116,7 @@ class AdapterKind(StrEnum):
     AUDIO_POST = "audio_post"
     PERFORMANCE_EDIT = "performance_edit"
     ASSEMBLE = "cut_assembly"
+    EXPORT = "export"
     AUDIO_REVIEW = "qwen_audio_review"
     AGY_AUDIO_REVIEW = "agy_audio_review"
     PROP_REFERENCE = "prop_reference"
@@ -123,12 +125,14 @@ class AdapterKind(StrEnum):
     SURFACE_MAPS = "surface_maps"
 
 
+#: Both operations bind an Episode mutation token without changing a Shot.
+_EPISODE_KINDS = frozenset({AdapterKind.ASSEMBLE, AdapterKind.EXPORT})
 #: Kinds that never take the GPU lease: they pass CPU admission and run outside the GPU lock.
 _CPU_KINDS = frozenset({
     AdapterKind.SCENE, AdapterKind.DEGRADE, AdapterKind.AUDIO_POST,
-    AdapterKind.PERFORMANCE_EDIT, AdapterKind.ASSEMBLE, AdapterKind.AGY_AUDIO_REVIEW,
+    AdapterKind.PERFORMANCE_EDIT, *_EPISODE_KINDS, AdapterKind.AGY_AUDIO_REVIEW,
 })
-#: Kinds that run under the GPU lease, the budget ledger and the watchdog.
+#: Kinds that run under the GPU lease and shared execution slot.
 _GPU_KINDS = frozenset({
     AdapterKind.LOCATION_BUILD,
     AdapterKind.RENDER, AdapterKind.GENERATE, AdapterKind.H3_CANDIDATE,
@@ -156,6 +160,15 @@ _PROP_KINDS = frozenset({
     AdapterKind.SURFACE_MAPS,
 })
 _PROP_ASSET_KINDS = frozenset({AdapterKind.PROP_REFERENCE, AdapterKind.SURFACE_MAPS})
+#: GPU kinds that never automatically retry (single queue attempt).
+_SINGLE_ATTEMPT_GPU_KINDS = frozenset({
+    AdapterKind.LOCATION_BUILD,
+    AdapterKind.GENERATE_AUDIO,
+    AdapterKind.TTS_INDEXTTS2,
+    AdapterKind.H3_CANDIDATE,
+    AdapterKind.AUDIO_REVIEW,
+    *_PROP_KINDS,
+})
 
 
 @dataclass(frozen=True)
@@ -259,6 +272,13 @@ class _AdapterShim:
             return AdapterResult(artifact_path=result.av_path, value=result)
         if self.kind in _TAKE_KINDS:
             return self.adapter.invoke(request, job, queue=queue, cancel=self.cancel_check)
+        if self.kind is AdapterKind.EXPORT:
+            result = self.adapter.invoke(
+                request, job, queue=queue,
+                cancel=self.cancel_check or _cancel_callback(request.payload),
+                begin_finalization=self.begin_finalization,
+            )
+            return AdapterResult(artifact_path=result["output_path"], value=result)
         if self.kind is AdapterKind.ASSEMBLE:
             receipt = self.adapter.invoke(
                 request,
@@ -361,7 +381,6 @@ class _AdapterShim:
             result = self.adapter.degrade(
                 degradation,
                 cancel=self.cancel_check or _cancel_callback(request.payload),
-                deadline=time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds,
             )
             artifact = result.output_path
         return AdapterResult(artifact_path=artifact, value=result)
@@ -398,6 +417,10 @@ class JobRunner:
         #: Jobs whose result is being registered; a cancel no longer applies to them.
         self._finalizing: set[tuple[str, str]] = set()
         self._active: dict[tuple[str, str], AdapterRequest] = {}
+        self._active_jobs: dict[tuple[str, str], Job] = {}
+        # Terminal snapshots retained after a journal failure, including exports
+        # whose package rename succeeded before the completed append failed.
+        self._failed_unpersisted: dict[tuple[str, str], Job] = {}
         self._project_locks: dict[str, threading.Lock] = {}
         self._reconcile_lock = threading.Lock()
         self._reconciled_projects: set[str] = set()
@@ -441,6 +464,46 @@ class JobRunner:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                time.sleep(min(0.01, remaining))
+
+    @contextmanager
+    def _timed_recovery_locks(
+        self,
+        root: ProjectRoot,
+        project_lock: threading.Lock,
+        job_id: str,
+        deadline: float,
+    ) -> Iterator[bool]:
+        """Acquire per-job and project locks before ``deadline`` without disturbing incumbents."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield False
+                return
+            try:
+                with job_record_lock(root, job_id, blocking=False):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        yield False
+                        return
+                    if not project_lock.acquire(
+                        timeout=min(remaining, threading.TIMEOUT_MAX),
+                    ):
+                        yield False
+                        return
+                    try:
+                        if time.monotonic() >= deadline:
+                            yield False
+                            return
+                        yield True
+                        return
+                    finally:
+                        project_lock.release()
+            except ProcessLockBusy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield False
+                    return
                 time.sleep(min(0.01, remaining))
 
     def _job_owner_conflict(self, job: Job, message: str) -> VersionConflict:
@@ -493,6 +556,7 @@ class JobRunner:
             job_id=job.job_id,
             shot_id=job.shot_id,
             run_id=job.run_id,
+            cause=RuntimeError(message),
         )
         recovery_failure: str | None = None
         shot_protectors: list[dict[str, Any]] = []
@@ -526,7 +590,7 @@ class JobRunner:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise CommandDeadlineExceeded("job recovery deadline expired before terminal state persistence")
                 receipts_replayed = True
-        except CommandDeadlineExceeded:
+        except (CommandDeadlineExceeded, AppendDeadlineExceeded):
             raise
         except Exception as exc:  # noqa: BLE001 - keep recovery failure visible and retryable.
             recovery_failure = f"terminal recovery hook failed: {type(exc).__name__}: {exc}"
@@ -637,6 +701,21 @@ class JobRunner:
                     with self._condition:
                         tracked = self._job_is_tracked_locked(key)
                         submission_reserved = key in self._submitting
+                        retained = self._failed_unpersisted.get(key)
+                    if retained is not None and retained.state == "completed":
+                        # The export was published. Do not recover a stale running
+                        # snapshot as an interrupted job after a journal outage.
+                        try:
+                            append_job(root, retained, lock_held=True)
+                        except Exception as exc:  # noqa: BLE001 - preserve the result for another flush.
+                            report["errors"].append({
+                                "job_id": job.job_id,
+                                "message": f"could not journal published export: {type(exc).__name__}: {exc}",
+                            })
+                            continue
+                        with self._condition:
+                            self._failed_unpersisted.pop(key, None)
+                        continue
                     owner_is_self = (
                         owner_pid == self.owner_pid
                         and owner_create_time == self.owner_create_time
@@ -792,10 +871,10 @@ class JobRunner:
 
             with store.command():
                 _pending_error(store)
-        if request.kind is AdapterKind.ASSEMBLE:
+        if request.kind in _EPISODE_KINDS:
             episode_id = request.episode_id or request.record_id
             if request.record_id != episode_id:
-                raise ValueError("assembly record_id must match its episode_id")
+                raise ValueError("Episode job record_id must match its episode_id")
             request = AdapterRequest(
                 kind=request.kind,
                 payload=request.payload,
@@ -832,13 +911,32 @@ class JobRunner:
             except RecordNotFound as exc:
                 raise RecordNotFound(f"bound Shot {request.record_id!r} does not exist") from exc
             episode_id = bound_shot.episode_id
-            degradation = compose_degrade_request(
-                store,
-                shot_id=request.record_id,
-                episode_id=episode_id,
-                run_id=uuid.uuid4().hex,
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
+            try:
+                degradation = compose_degrade_request(
+                    store,
+                    shot_id=request.record_id,
+                    episode_id=episode_id,
+                    run_id=uuid.uuid4().hex,
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+            except JobError as exc:
+                if exc.kind is JobErrorKind.INVALID_MANIFEST and "has no master output" in exc.message:
+                    pending_master = self._find_pending_master_render(
+                        project_id,
+                        store._root,
+                        shot_id=request.record_id,
+                        shot_version=bound_shot.version,
+                    )
+                    if pending_master is not None:
+                        master_job_id, master_state = pending_master
+                        raise ResultNotFinished(
+                            f"Shot {request.record_id!r} version {bound_shot.version} master render "
+                            f"job {master_job_id!r} is still {master_state}; wait for it to finish before degrading",
+                            job_id=master_job_id,
+                            state=master_state,
+                            remediation="Wait for the master render job to complete with wait_for_job, then retry degrade_media.",
+                        ) from exc
+                raise
             if request.record_version != degradation.shot_version:
                 raise ValueError(
                     f"degrade request must target current Shot version {degradation.shot_version}; "
@@ -925,7 +1023,7 @@ class JobRunner:
                     run_id=audio_review_id,
                     created_at=utc_now_iso(),
                 )
-            elif request.kind is AdapterKind.ASSEMBLE:
+            elif request.kind in _EPISODE_KINDS:
                 # AdapterRequest.record_id identifies the Episode and record_version binds
                 # its current mutation token; this kind has no Shot binding.
                 episode_id = request.record_id
@@ -948,6 +1046,7 @@ class JobRunner:
                     shot_id=None, episode_id=episode_id,
                     run_id=_job_run_id(request),
                     created_at=utc_now_iso(),
+                    current_phase="queued",
                 )
             else:
                 try:
@@ -984,6 +1083,7 @@ class JobRunner:
                     shot_id=request.record_id, episode_id=episode_id,
                     run_id=_job_run_id(request),
                     created_at=utc_now_iso(),
+                    current_phase="queued",
                 )
             job.owner_pid = self.owner_pid
             job.owner_create_time = self.owner_create_time
@@ -1005,6 +1105,7 @@ class JobRunner:
                 with self._condition:
                     if self._closing or self._closed:
                         job.state = "cancelled"
+                        job.current_phase = "cancelled"
                         stamp_job_state(job, "cancelled")
                         job.error_kind = JobErrorKind.CANCELLED.value
                         self._cancelled.add(submission_key)
@@ -1084,12 +1185,17 @@ class JobRunner:
                         return submitting_job.model_copy(deep=True)
                     raise RecordNotFound(f"job {job_id!r} does not exist")
                 self._condition.wait(remaining)
+            retained = self._failed_unpersisted.get(key)
+            if retained is not None and retained.state == "completed":
+                return retained.model_copy(deep=True)
             record = read_job(root, job_id)
             if record is None:
                 raise RecordNotFound(f"job {job_id!r} does not exist")
             job = Job.model_validate(record)
             if key in self._finalizing:
                 # Its result is being registered; the cancel arrived too late to stop it.
+                if job.type == AdapterKind.EXPORT and job.state not in TERMINAL_STATES:
+                    return job.model_copy(update={"current_phase": "finalizing"})
                 return job
             if job.state not in {"completed", "failed", "cancelled"}:
                 active_request = self._active.get(key)
@@ -1149,7 +1255,7 @@ class JobRunner:
                         # hooks in the worker's failure path. Keep the journal nonterminal
                         # until that path has completed.
                         wait_for_adapter_stop = (
-                            active_request.kind is AdapterKind.ASSEMBLE
+                            active_request.kind in _EPISODE_KINDS
                             or active_request.is_analog_degrade
                             or active_request.kind in _PROP_KINDS
                             or active_request.kind is AdapterKind.AGY_AUDIO_REVIEW
@@ -1159,6 +1265,7 @@ class JobRunner:
                                 or pending_request.kind not in _AUDIO_REVIEW_KINDS):
                             # Other queued jobs have not started work and owe no receipt.
                             job.state = "cancelled"
+                            job.current_phase = "cancelled"
                             stamp_job_state(job, "cancelled")
                             job.error_kind = JobErrorKind.CANCELLED.value
                             # Keep reconciliation and a second cancel from mistaking the
@@ -1173,15 +1280,13 @@ class JobRunner:
         if release_command is not None:
             release_command()
         if journal_queued_cancel:
-            write_timed_out = False
             try:
                 if deadline is None:
                     append_job(root, job)
                 elif not self._append_job_before_deadline(root, job, deadline):
-                    write_timed_out = True
                     _LOGGER.warning(
-                        "shutdown could not acquire the job journal lock before its deadline; "
-                        "job %s remains nonterminal for reconciliation",
+                        "queued cancellation for job %s could not acquire the journal lock before "
+                        "its deadline; the queued job remains in the dispatcher for terminal persistence",
                         job_id,
                     )
                     record = read_job(root, job_id)
@@ -1192,12 +1297,6 @@ class JobRunner:
                 with self._condition:
                     self._submitting.discard(key)
                     self._submitting_jobs.pop(key, None)
-                    if write_timed_out:
-                        self._pending = deque(
-                            item for item in self._pending
-                            if (item[0], item[2].job_id) != key
-                        )
-                        self._cancelled.discard(key)
                     self._condition.notify_all()
         if recover_untracked_self:
             project_lock = self._project_lock_for(project_id)
@@ -1240,32 +1339,12 @@ class JobRunner:
             # per-job OS lock nonblocking so a concurrent journal writer cannot make
             # this API request wait forever; if the project serializer is occupied,
             # return the latest journal state without disturbing recovery.
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            with self._timed_recovery_locks(root, project_lock, job_id, deadline) as acquired:
+                if not acquired:
                     return current_job_state()
-                try:
-                    with job_record_lock(root, job_id, blocking=False):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return current_job_state()
-                        if not project_lock.acquire(
-                            timeout=min(remaining, threading.TIMEOUT_MAX),
-                        ):
-                            return current_job_state()
-                        try:
-                            if time.monotonic() >= deadline:
-                                return current_job_state()
-                            # The project lock is already held. Passing None prevents
-                            # the audio-review hook from trying to acquire it again.
-                            return recover_with_record_lock(recovery_project_lock=None)
-                        finally:
-                            project_lock.release()
-                except ProcessLockBusy:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return current_job_state()
-                    time.sleep(min(0.01, remaining))
+                # The project lock is already held. Passing None prevents
+                # the audio-review hook from trying to acquire it again.
+                return recover_with_record_lock(recovery_project_lock=None)
         if wait_for_adapter_stop:
             with self._condition:
                 while key in self._active:
@@ -1286,6 +1365,191 @@ class JobRunner:
             while self._pending or self._active or self._submitting:
                 self._condition.wait()
 
+    def _find_pending_master_render(
+        self,
+        project_id: str,
+        root: ProjectRoot,
+        *,
+        shot_id: str,
+        shot_version: int,
+    ) -> tuple[str, str] | None:
+        def matches_master_request(req: AdapterRequest) -> bool:
+            if req.kind is not AdapterKind.RENDER:
+                return False
+            if req.record_id != shot_id:
+                return False
+            if req.record_version != shot_version:
+                return False
+            payload = req.payload
+            if isinstance(payload, RenderRequest):
+                return payload.mode == "master" and payload.shot_version == shot_version
+            if isinstance(payload, dict):
+                if payload.get("mode") != "master":
+                    return False
+                payload_version = payload.get("shot_version", req.record_version)
+                return type(payload_version) is int and payload_version == shot_version
+            return False
+
+        with self._condition:
+            for (proj, _job_id), req in self._active.items():
+                if proj != project_id:
+                    continue
+                active_job = self._active_jobs.get((proj, _job_id))
+                if matches_master_request(req):
+                    return _job_id, (active_job.state if active_job is not None else "running")
+            for proj, req, pending_job in self._pending:
+                if proj == project_id and matches_master_request(req):
+                    return pending_job.job_id, pending_job.state
+        for record in read_job_records(root, discover_job_ids(root)):
+            if (
+                record.get("type") == AdapterKind.RENDER.value
+                and record.get("shot_id") == shot_id
+                and record.get("state") in {"queued", "running"}
+            ):
+                job_id = record.get("job_id")
+                state = record.get("state")
+                if isinstance(job_id, str) and isinstance(state, str):
+                    req = _read_recovery_request(root, job_id)
+                    if req is not None and matches_master_request(req):
+                        return job_id, state
+        return None
+
+    def untracked_self_report_overlay(
+        self, project_id: str, record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Return a read-only failed snapshot for an untracked self-owned job."""
+        if record.get("state") in TERMINAL_STATES:
+            return record
+        job_id = record.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            return record
+        key = (project_id, job_id)
+        with self._condition:
+            unpersisted = self._failed_unpersisted.get(key)
+            if unpersisted is not None:
+                return unpersisted.model_dump(mode="json")
+            if self._job_is_tracked_locked(key):
+                return record
+        owner_is_self = (
+            record.get("owner_pid") == self.owner_pid
+            and record.get("owner_create_time") == self.owner_create_time
+        )
+        if not owner_is_self:
+            return record
+        try:
+            latest = read_job(self.store_for(project_id)._root, job_id)
+        except Exception:  # noqa: BLE001 - do not infer a lost job when storage cannot be re-read.
+            return record
+        if latest is None:
+            return record
+        if latest.get("state") in TERMINAL_STATES:
+            return latest
+        with self._condition:
+            unpersisted = self._failed_unpersisted.get(key)
+            if unpersisted is not None:
+                return unpersisted.model_dump(mode="json")
+            if self._job_is_tracked_locked(key):
+                return latest
+        latest_owner_is_self = (
+            latest.get("owner_pid") == self.owner_pid
+            and latest.get("owner_create_time") == self.owner_create_time
+        )
+        if not latest_owner_is_self:
+            return latest
+        job = Job.model_validate(latest)
+        error = JobError(
+            JobErrorKind.INTERNAL,
+            f"job {job_id!r} owner PID {self.owner_pid!r} is this process, "
+            "but the job is no longer tracked; recovered as failed",
+            job_id=job.job_id,
+            shot_id=job.shot_id,
+            run_id=job.run_id,
+            origin="recovery",
+        )
+        _apply_job_failure(job, error, self.settings)
+        return job.model_dump(mode="json")
+
+    def unpersisted_job_reports(
+        self, project_id: str, *, job_id: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Return retained terminal snapshots when project storage cannot be read."""
+        with self._condition:
+            project_jobs = [
+                (saved_id, job.model_copy(deep=True))
+                for (saved_project, saved_id), job in self._failed_unpersisted.items()
+                if saved_project == project_id
+            ]
+        if not project_jobs:
+            return None
+        return [
+            job.model_dump(mode="json")
+            for saved_id, job in project_jobs
+            if job_id is None or saved_id == job_id
+        ]
+
+    def _recover_untracked_self_for_wait(
+        self,
+        store: ProjectStore,
+        project_id: str,
+        job_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any] | None:
+        key = (project_id, job_id)
+        root = store._root
+        project_lock = self._project_lock_for(project_id)
+
+        def run_locked() -> dict[str, Any] | None:
+            with self._condition:
+                if self._job_is_tracked_locked(key):
+                    return None
+            raw = read_job(root, job_id)
+            if raw is None:
+                raise RecordNotFound(f"job {job_id!r} does not exist")
+            if raw.get("state") in TERMINAL_STATES:
+                return raw
+            job = Job.model_validate(raw)
+            try:
+                outcome = self._recover_job_locked(
+                    store,
+                    job,
+                    owner_status="untracked_self",
+                    project_lock=None,
+                    deadline=deadline,
+                )
+            except (CommandDeadlineExceeded, AppendDeadlineExceeded):
+                return None
+            if outcome["status"] == "recovery_failed":
+                recovered_job = outcome["job"]
+                error = JobError(
+                    JobErrorKind.INTERNAL,
+                    f"untracked job {job_id!r} recovery failed: {outcome['message']}",
+                    job_id=recovered_job.job_id,
+                    shot_id=recovered_job.shot_id,
+                    run_id=recovered_job.run_id,
+                    cause=RuntimeError(str(outcome["message"])),
+                    origin="recovery",
+                )
+                _apply_job_failure(recovered_job, error, self.settings)
+                try:
+                    append_job(
+                        root, recovered_job, lock_held=True, append_deadline=deadline,
+                    )
+                except Exception:  # noqa: BLE001
+                    with self._condition:
+                        self._failed_unpersisted[key] = recovered_job
+                return recovered_job.model_dump(mode="json")
+            return outcome["job"].model_dump(mode="json")
+
+        if deadline is None:
+            with job_record_lock(root, job_id):
+                with project_lock:
+                    return run_locked()
+        with self._timed_recovery_locks(root, project_lock, job_id, deadline) as acquired:
+            if not acquired:
+                return None
+            return run_locked()
+
     def wait_for_job(
         self,
         project_id: str,
@@ -1300,24 +1564,86 @@ class JobRunner:
         """
         if not math.isfinite(timeout_sec) or timeout_sec < 0 or timeout_sec > 300.0:
             raise ValueError("timeout_sec must be finite and in [0, 300]")
-        store = self.store_for(project_id)
         key = (project_id, job_id)
         deadline = time.monotonic() + float(timeout_sec)
+        try:
+            store = self.store_for(project_id)
+        except Exception as storage_error:  # noqa: BLE001 - return a retained terminal snapshot without storage.
+            with self._condition:
+                while key in self._active and key not in self._failed_unpersisted:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(remaining)
+                unpersisted = self._failed_unpersisted.get(key)
+            if unpersisted is not None:
+                return unpersisted.model_dump(mode="json"), False
+            raise storage_error
         while True:
-            record = read_job(store._root, job_id)
+            try:
+                record = read_job(store._root, job_id)
+            except Exception as storage_error:  # noqa: BLE001 - wait for, or return, an in-memory terminal snapshot.
+                with self._condition:
+                    while key in self._active and key not in self._failed_unpersisted:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._condition.wait(remaining)
+                    unpersisted = self._failed_unpersisted.get(key)
+                if unpersisted is not None:
+                    return unpersisted.model_dump(mode="json"), False
+                raise storage_error
             if record is not None and record.get("state") in TERMINAL_STATES:
                 return record, False
+            untracked_self_record = False
             with self._condition:
-                tracked = (
-                    key in self._submitting
-                    or key in self._active
-                    or any(
-                        queued_project == project_id and queued_job.job_id == job_id
-                        for queued_project, _, queued_job in self._pending
+                unpersisted = self._failed_unpersisted.get(key)
+                tracked = self._job_is_tracked_locked(key)
+                if unpersisted is None and not tracked:
+                    if record is None:
+                        raise RecordNotFound(f"job {job_id!r} does not exist")
+                    owner_is_self = (
+                        record.get("owner_pid") == self.owner_pid
+                        and record.get("owner_create_time") == self.owner_create_time
                     )
+                    if owner_is_self:
+                        untracked_self_record = True
+            if unpersisted is not None:
+                try:
+                    self._append_job_before_deadline(store._root, unpersisted, deadline)
+                except Exception:  # noqa: BLE001 - best-effort flush of recorded failure.
+                    pass
+                try:
+                    flushed = read_job(store._root, job_id)
+                except Exception:  # noqa: BLE001 - storage may have disappeared after the first read.
+                    flushed = None
+                if flushed is not None and flushed.get("state") in TERMINAL_STATES:
+                    with self._condition:
+                        self._failed_unpersisted.pop(key, None)
+                    return flushed, False
+                return unpersisted.model_dump(mode="json"), False
+            if untracked_self_record:
+                recovered = self._recover_untracked_self_for_wait(
+                    store, project_id, job_id, deadline=deadline,
                 )
-                if record is None and not tracked:
-                    raise RecordNotFound(f"job {job_id!r} does not exist")
+                if recovered is not None:
+                    return recovered, False
+                with self._condition:
+                    unpersisted = self._failed_unpersisted.get(key)
+                    tracked = self._job_is_tracked_locked(key)
+                if unpersisted is not None:
+                    return unpersisted.model_dump(mode="json"), False
+                try:
+                    latest = read_job(store._root, job_id)
+                except Exception:  # noqa: BLE001
+                    latest = None
+                if latest is not None and latest.get("state") in TERMINAL_STATES:
+                    return latest, False
+                if tracked and deadline - time.monotonic() > 0:
+                    continue
+                return (latest if latest is not None else record), True
+            with self._condition:
+                tracked = self._job_is_tracked_locked(key)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if record is None:
@@ -1326,7 +1652,7 @@ class JobRunner:
                 if tracked:
                     self._condition.wait(remaining)
                     continue
-            time.sleep(min(0.5, max(0.05, remaining)))
+            time.sleep(min(0.5, remaining))
 
     def wait(self, project_id: str, job_id: str) -> Job:
         """Wait for one submitted job and read its final project-local record."""
@@ -1337,6 +1663,9 @@ class JobRunner:
                    or any(queued_project == project_id and queued_job.job_id == job_id
                           for queued_project, _, queued_job in self._pending)):
                 self._condition.wait()
+            retained = self._failed_unpersisted.get(key)
+            if retained is not None and retained.state == "completed":
+                return retained.model_copy(deep=True)
         store = self.store_for(project_id)
         record = read_job(store._root, job_id)
         if record is None:
@@ -1461,6 +1790,24 @@ class JobRunner:
                     self._condition.wait(remaining)
 
             self._stop_dispatcher(join_timeout=1.0)
+            # A queued cancellation whose journal lock stayed busy can remain in the
+            # in-memory queue after the dispatcher has stopped. Leave its persisted
+            # queued snapshot for reconciliation, but drop the dead runner's queue
+            # ownership so wait/report can recover it as failed in this process too.
+            with self._condition:
+                remaining_pending: deque[tuple[str, AdapterRequest, Job]] = deque()
+                for pending_project_id, pending_request, pending_job in self._pending:
+                    pending_key = (pending_project_id, pending_job.job_id)
+                    if pending_job.job_id in unconfirmed and pending_key in self._cancelled:
+                        self._cancelled.discard(pending_key)
+                        _LOGGER.warning(
+                            "queued job %s was left untracked by runner shutdown with its queued journal for recovery",
+                            pending_job.job_id,
+                        )
+                        continue
+                    remaining_pending.append((pending_project_id, pending_request, pending_job))
+                self._pending = remaining_pending
+                self._condition.notify_all()
             close_errors: list[Exception] = []
 
             def close_adapters() -> None:
@@ -1509,6 +1856,7 @@ class JobRunner:
                     # A pending audio review still owns work while its report and terminal
                     # snapshot are written, even though no adapter has started.
                     self._active[key] = request
+                    self._active_jobs[key] = job
             if cancelled_pending:
                 if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
                     threading.Thread(
@@ -1517,34 +1865,60 @@ class JobRunner:
                         name=f"agy-cancel-{job.job_id}", daemon=True,
                     ).start()
                     continue
+                cancel_error = JobError(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled before adapter start",
+                    job_id=job.job_id,
+                    shot_id=job.shot_id,
+                    run_id=job.run_id,
+                    origin="runner",
+                )
+                terminal_job = job.model_copy(deep=True)
                 try:
+                    store = self.store_for(project_id)
                     if request.kind in _AUDIO_REVIEW_KINDS:
-                        store = self.store_for(project_id)
-                        error = JobError(
-                            JobErrorKind.CANCELLED,
-                            "audio review cancelled before adapter start",
-                            job_id=job.job_id,
-                            shot_id=job.shot_id,
-                            run_id=job.run_id,
-                        )
-                        self._persist_audio_review_terminal(store, request, job, error)
-                        terminal_job = job.model_copy(deep=True)
-                        terminal_job.state = "cancelled"
-                        stamp_job_state(terminal_job, "cancelled")
-                        terminal_job.error_kind = error.kind.value
-                        terminal_job.error_message = error.message
+                        cancel_error.message = "audio review cancelled before adapter start"
+                        cancel_error.args = (cancel_error.message,)
+                        self._persist_audio_review_terminal(store, request, job, cancel_error)
+                        _apply_job_failure(terminal_job, cancel_error, self.settings)
                         append_job(store._root, terminal_job)
-                except Exception:  # noqa: BLE001 - a failed terminal write stays recoverable and must not kill dispatch.
+                    else:
+                        latest = read_job(store._root, job.job_id)
+                        if latest is not None and latest.get("state") not in TERMINAL_STATES:
+                            terminal_job = Job.model_validate(latest)
+                            _apply_job_failure(terminal_job, cancel_error, self.settings)
+                            append_job(store._root, terminal_job)
+                except Exception as write_error:  # noqa: BLE001 - a failed terminal write stays recoverable and must not kill dispatch.
                     _LOGGER.exception(
-                        "could not persist cancelled pending job %s; it remains nonterminal",
+                        "could not persist cancelled pending job %s; retaining its terminal snapshot for reads",
                         job.job_id,
                     )
+                    _apply_job_failure(terminal_job, cancel_error, self.settings)
+                    try:
+                        latest = read_job(self.store_for(project_id)._root, job.job_id)
+                    except Exception:  # noqa: BLE001 - retain the terminal snapshot if storage is unavailable.
+                        latest = None
+                    if latest is None or latest.get("state") not in TERMINAL_STATES:
+                        terminal_job.error_message = (
+                            f"{cancel_error.message}; also failed to persist cancellation: "
+                            f"{type(write_error).__name__}: {write_error}"
+                        )
+                        terminal_job.error_cause = {
+                            "type": type(write_error).__qualname__,
+                            "message": str(write_error) or type(write_error).__name__,
+                        }
+                        with self._condition:
+                            self._failed_unpersisted[key] = terminal_job.model_copy(deep=True)
                 finally:
                     with self._condition:
                         self._active.pop(key, None)
+                        self._active_jobs.pop(key, None)
                         self._cancelled.discard(key)
                         self._condition.notify_all()
                 continue
+            with self._condition:
+                self._active[key] = request
+                self._active_jobs[key] = job
             threading.Thread(target=self._execute, args=(project_id, request, job, key),
                              name=f"adapter-{job.job_id}", daemon=True).start()
 
@@ -1578,6 +1952,7 @@ class JobRunner:
         finally:
             with self._condition:
                 self._active.pop(key, None)
+                self._active_jobs.pop(key, None)
                 self._cancelled.discard(key)
                 self._condition.notify_all()
 
@@ -1585,35 +1960,58 @@ class JobRunner:
         with self._condition:
             return self._project_locks.setdefault(project_id, threading.Lock())
 
+    def _acquire_lock_until_cancelled(
+        self,
+        lock: threading.Lock,
+        key: tuple[str, str],
+        *,
+        poll_interval: float = 0.05,
+    ) -> bool:
+        """Acquire ``lock`` unless ``key`` is cancelled first; return whether acquired."""
+        if self._is_cancelled(key):
+            return False
+        while not lock.acquire(timeout=poll_interval):
+            if self._is_cancelled(key):
+                return False
+        return True
+
     def _execute(self, project_id: str, request: AdapterRequest, job: Job,
                  key: tuple[str, str]) -> None:
         project_lock = self._project_lock_for(project_id)
         if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
             # The adapter uses this lock only for its store reads and writes.
             self._execute_job(project_id, request, job, key, project_lock=project_lock)
-        else:
-            with project_lock:
+        elif self._acquire_lock_until_cancelled(project_lock, key):
+            try:
                 self._execute_job(project_id, request, job, key)
+            finally:
+                project_lock.release()
+        else:
+            # Cancelled while waiting on project_lock; _execute_job checks the sticky
+            # cancellation flag before admission, GPU lock acquisition, or adapter work.
+            self._execute_job(project_id, request, job, key)
 
     def _execute_job(self, project_id: str, request: AdapterRequest, job: Job,
                      key: tuple[str, str], *, project_lock: threading.Lock | None = None) -> None:
-        store = self.store_for(project_id)
-        root = store._root
+        store: ProjectStore | None = None
+        root: ProjectRoot | None = None
         try:
+            store = self.store_for(project_id)
+            root = store._root
             queue = _kind_queue(self.queue_for, project_id, request.kind)
             adapter = self.adapters.get(request.kind)
             set_cancel_check = getattr(adapter, "set_cancel_check", None)
             set_project_lock = getattr(adapter, "set_project_lock", None)
             set_finalization_check = getattr(adapter, "set_finalization_check", None)
 
-            def begin_agy_review_finalization() -> bool:
-                # Arbitrate cancellation at the report-persist boundary. Once this
-                # claims _finalizing, cancel() cannot turn an immutable completed
-                # review record into a cancelled job.
+            def begin_finalization() -> bool:
+                # Claim publication under the same lock as cancel(). An immutable
+                # report or package must never belong to a subsequently cancelled job.
                 with self._condition:
-                    cancelled = key in self._cancelled
+                    if key in self._cancelled:
+                        return False
                     self._finalizing.add(key)
-                    return not cancelled
+                    return True
 
             def invoke_if_not_cancelled(active: Job) -> AdapterResult:
                 if self._is_cancelled(key):
@@ -1629,9 +2027,9 @@ class JobRunner:
                         set_cancel_check(lambda: self._is_cancelled(key))
                     if request.kind is AdapterKind.AGY_AUDIO_REVIEW and callable(set_project_lock):
                         set_project_lock(project_lock)
-                    if (request.kind is AdapterKind.AGY_AUDIO_REVIEW
+                    if (request.kind in {AdapterKind.AGY_AUDIO_REVIEW, AdapterKind.EXPORT}
                             and callable(set_finalization_check)):
-                        set_finalization_check(begin_agy_review_finalization)
+                        set_finalization_check(begin_finalization)
                     value = adapter.invoke(request, active, queue=queue)
                     # The result is now ready to publish. Linearize it against cancel,
                     # persist every receipt/ledger entry, then let the queue journal
@@ -1656,14 +2054,26 @@ class JobRunner:
             if self._is_cancelled(key):
                 raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
             if request.kind in _GPU_KINDS:
-                with self._gpu_lock:
+                if not self._acquire_lock_until_cancelled(self._gpu_lock, key):
+                    raise _job_error(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while waiting for GPU execution slot",
+                        job,
+                    )
+                try:
+                    if self._is_cancelled(key):
+                        raise _job_error(
+                            JobErrorKind.CANCELLED,
+                            "job cancelled before adapter start",
+                            job,
+                        )
                     previous_attempt_limit = queue.attempt_limit
-                    if request.kind is AdapterKind.GENERATE_AUDIO or request.kind in _PROP_KINDS:
+                    if request.kind in _SINGLE_ATTEMPT_GPU_KINDS:
                         queue.attempt_limit = 1
                     try:
                         value = queue.run(
                             job, invoke_if_not_cancelled,
-                            startup_allowance_seconds=self._startup_allowance(request.kind, request),
+                            cancel_check=lambda: self._is_cancelled(key),
                             on_success=lambda returned: self._persist_job_success(
                                 store, root, request, job, returned,
                             ),
@@ -1673,6 +2083,8 @@ class JobRunner:
                         )
                     finally:
                         queue.attempt_limit = previous_attempt_limit
+                finally:
+                    self._gpu_lock.release()
             else:
                 queue._transition(job, "queued")
                 preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
@@ -1684,83 +2096,177 @@ class JobRunner:
                 queue._transition(job, "running")
                 value = invoke_if_not_cancelled(job)
                 self._persist_job_success(store, root, request, job, value)
-                queue._transition(job, "completed")
-        except JobError as exc:
-            self._persist_location_build_terminal(store, root, request, job, exc)
-            if request.kind in _AUDIO_REVIEW_KINDS:
-                self._persist_audio_review_terminal(
-                    store, request, job, exc,
-                    project_lock=project_lock if request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
-                )
-            if request.kind is AdapterKind.H3_CANDIDATE:
                 try:
-                    from orchestrator.service.minimax_h3 import persist_h3_terminal
-                    persist_h3_terminal(store, job, request.payload["request"],
-                                        status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed")
-                except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
-                    exc.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
-            # A CPU job can be cancelled after the dispatcher claims it but before
-            # its adapter is invoked. It has no generation run yet; writing a terminal
-            # take receipt here would invent a run for work that never began.
-            if not (exc.kind is JobErrorKind.CANCELLED and job.attempts == 0):
-                self._persist_take_terminal(
-                    store, job, request,
-                    status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc,
-                )
-            if request.kind in _PROP_KINDS:
-                self._persist_prop_terminal(
-                    store, job, request, exc,
-                    status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed",
-                )
-            pending_cascade_refusal = (
-                exc.kind is JobErrorKind.INVALID_MANIFEST
-                and exc.message.startswith("pending cascade plan(s)")
-            )
-            if (exc.kind is not JobErrorKind.CANCELLED
-                    and not pending_cascade_refusal
-                    and _request_moves_shot_lifecycle(request)):
-                lifecycle_error = _fail_shot_after_job_error(store, request)
-                if lifecycle_error is not None:
-                    exc.message = (
-                        f"{exc.message}; also failed to move the Shot from building to "
-                        f"failed: {lifecycle_error}"
+                    queue._transition(job, "completed")
+                except Exception:  # noqa: BLE001 - separate publication from a journal write failure.
+                    if (request.kind is not AdapterKind.EXPORT
+                            or job.result is None or job.state != "completed"):
+                        raise
+                    # The verified package is already immutable. Report the failed
+                    # append and let wait_for_job flush the same completed snapshot.
+                    _LOGGER.exception("could not journal published export job %s", job.job_id)
+                    job.warnings.append(
+                        "Export published, but the first completed job journal write failed."
                     )
-                    exc.args = (exc.message,)
-                    exc.__cause__ = lifecycle_error
-            if job.state not in {"failed", "cancelled"}:
-                try:
-                    queue = _kind_queue(self.queue_for, project_id, request.kind)
-                    queue._transition(job, "cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed", error=exc)
-                except Exception as transition_error:  # noqa: BLE001 - persist a classified transition failure.
-                    _persist_job(root, job, JobError.from_exception(
-                        transition_error, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                        origin="runner",
-                    ), self.settings)
+                    job.result["warnings"] = list(job.warnings)
+                    with self._condition:
+                        self._failed_unpersisted[key] = job.model_copy(deep=True)
+        except JobError as exc:
+            self._finalize_execute_failure(
+                project_id, store, root, request, job, key, exc, project_lock,
+            )
         except Exception as exc:  # noqa: BLE001 - adapter failures are classified at the job boundary.
             error = JobError.from_exception(
                 exc, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, origin="runner"
             )
+            self._finalize_execute_failure(
+                project_id, store, root, request, job, key, error, project_lock,
+            )
+        finally:
+            with self._condition:
+                self._active.pop(key, None)
+                self._active_jobs.pop(key, None)
+                self._cancelled.discard(key)
+                self._finalizing.discard(key)
+                self._condition.notify_all()
+
+    def _finalize_execute_failure(
+        self,
+        project_id: str,
+        store: ProjectStore | None,
+        root: ProjectRoot | None,
+        request: AdapterRequest,
+        job: Job,
+        key: tuple[str, str],
+        error: JobError,
+        project_lock: threading.Lock | None,
+    ) -> None:
+        """Keep a terminal job record even if a terminal failure hook itself breaks."""
+        if store is None or root is None:
+            self._retain_unpersisted_job_failure(key, job, error)
+            return
+        try:
+            self._handle_execute_terminal_failure(
+                project_id=project_id,
+                store=store,
+                root=root,
+                request=request,
+                job=job,
+                key=key,
+                error=error,
+                project_lock=project_lock,
+            )
+            return
+        except Exception as failure_path_error:  # noqa: BLE001 - this is itself a failure to persist.
+            _LOGGER.exception("terminal failure handler raised for job %s", job.job_id)
+            error.message = (
+                f"{error.message}; terminal failure handling also raised "
+                f"{type(failure_path_error).__name__}: {failure_path_error}"
+            )
+            error.args = (error.message,)
+            error.__cause__ = failure_path_error
+            error.origin = error.origin or "runner"
+            job.current_phase = "cancelled" if error.kind is JobErrorKind.CANCELLED else "failed"
+            try:
+                latest = read_job(root, job.job_id)
+            except Exception:  # noqa: BLE001 - attempt the terminal append even if inspection failed.
+                latest = None
+            if latest is not None and latest.get("state") in TERMINAL_STATES:
+                return
+            try:
+                _persist_job(root, job, error, self.settings)
+                return
+            except Exception as final_write_error:  # noqa: BLE001 - retain a failed snapshot for wait/recovery.
+                error.message = (
+                    f"{error.message}; terminal journal write also failed: "
+                    f"{type(final_write_error).__name__}: {final_write_error}"
+                )
+                error.args = (error.message,)
+                error.__cause__ = final_write_error
+                _apply_job_failure(job, error, self.settings)
+                with self._condition:
+                    self._failed_unpersisted[key] = job.model_copy(deep=True)
+
+    def _retain_unpersisted_job_failure(
+        self, key: tuple[str, str], job: Job, error: JobError,
+    ) -> None:
+        """Keep a terminal failure readable when the project root cannot be obtained."""
+        if error.origin is None:
+            error.origin = "runner"
+        _apply_job_failure(job, error, self.settings)
+        with self._condition:
+            self._failed_unpersisted[key] = job.model_copy(deep=True)
+        _LOGGER.error(
+            "could not obtain project storage while finalizing job %s; retained terminal state in memory: %s",
+            job.job_id,
+            error.message,
+        )
+
+    def _handle_execute_terminal_failure(
+        self,
+        *,
+        project_id: str,
+        store: ProjectStore,
+        root: ProjectRoot,
+        request: AdapterRequest,
+        job: Job,
+        key: tuple[str, str],
+        error: JobError,
+        project_lock: threading.Lock | None,
+    ) -> None:
+        """Persist terminal receipts and ensure a terminal failed/cancelled snapshot is always recorded."""
+        terminal_state = "cancelled" if error.kind is JobErrorKind.CANCELLED else "failed"
+        if request.kind is AdapterKind.LOCATION_BUILD and error.retryable:
+            error.message = (
+                f"{error.message}; Location builds are single-attempt, so submit a new build "
+                "with a new run_id to retry"
+            )
+            error.args = (error.message,)
+        try:
             self._persist_location_build_terminal(store, root, request, job, error)
-            if request.kind in _AUDIO_REVIEW_KINDS:
+        except Exception as hook_error:  # noqa: BLE001
+            _LOGGER.exception("location build terminal hook failed for job %s", job.job_id)
+            error.add_note(f"location terminal persistence failed: {type(hook_error).__name__}: {hook_error}")
+        if request.kind in _AUDIO_REVIEW_KINDS:
+            try:
                 self._persist_audio_review_terminal(
                     store, request, job, error,
                     project_lock=project_lock if request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
                 )
-            if request.kind is AdapterKind.H3_CANDIDATE:
-                try:
-                    from orchestrator.service.minimax_h3 import persist_h3_terminal
-                    persist_h3_terminal(store, job, request.payload["request"], status="failed")
-                except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
-                    exc.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
-            self._persist_take_terminal(store, job, request, status="failed", error=exc)
-            if request.kind in _PROP_KINDS:
-                self._persist_prop_terminal(store, job, request, error,
-                                            status="failed")
-            lifecycle_error = (
-                _fail_shot_after_job_error(store, request)
-                if _request_moves_shot_lifecycle(request)
-                else None
-            )
+            except Exception as hook_error:  # noqa: BLE001
+                _LOGGER.exception("audio review terminal hook failed for job %s", job.job_id)
+                error.add_note(f"audio review terminal persistence failed: {type(hook_error).__name__}: {hook_error}")
+        if request.kind is AdapterKind.H3_CANDIDATE:
+            try:
+                from orchestrator.service.minimax_h3 import persist_h3_terminal
+                persist_h3_terminal(store, job, request.payload["request"], status=terminal_state)
+            except Exception as receipt_error:  # noqa: BLE001
+                error.add_note(f"H3 terminal GenerationRun persistence failed: {type(receipt_error).__name__}: {receipt_error}")
+        if not (error.kind is JobErrorKind.CANCELLED and job.attempts == 0):
+            try:
+                self._persist_take_terminal(
+                    store, job, request, status=terminal_state, error=error,
+                )
+            except Exception as hook_error:  # noqa: BLE001
+                error.add_note(f"take terminal persistence failed: {type(hook_error).__name__}: {hook_error}")
+        if request.kind in _PROP_KINDS:
+            try:
+                self._persist_prop_terminal(store, job, request, error, status=terminal_state)
+            except Exception as hook_error:  # noqa: BLE001
+                error.add_note(f"prop terminal persistence failed: {type(hook_error).__name__}: {hook_error}")
+        pending_cascade_refusal = (
+            error.kind is JobErrorKind.INVALID_MANIFEST
+            and error.message.startswith("pending cascade plan(s)")
+        )
+        if (
+            error.kind is not JobErrorKind.CANCELLED
+            and not pending_cascade_refusal
+            and _request_moves_shot_lifecycle(request)
+        ):
+            try:
+                lifecycle_error = _fail_shot_after_job_error(store, request)
+            except Exception as hook_error:  # noqa: BLE001
+                lifecycle_error = hook_error
             if lifecycle_error is not None:
                 error.message = (
                     f"{error.message}; also failed to move the Shot from building to "
@@ -1768,32 +2274,67 @@ class JobRunner:
                 )
                 error.args = (error.message,)
                 error.__cause__ = lifecycle_error
-            job.state, job.error_kind = "failed", error.kind.value
-            _persist_job(root, job, error, self.settings)
-        finally:
-            with self._condition:
-                self._active.pop(key, None)
-                self._cancelled.discard(key)
-                self._finalizing.discard(key)
-                self._condition.notify_all()
-
-    def _startup_allowance(self, kind: AdapterKind,
-                           request: AdapterRequest | None = None) -> float:
-        if kind in {AdapterKind.GENERATE, AdapterKind.PROP_REFERENCE}:
-            from orchestrator.adapters.comfyui.runner import (
-                COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS,
+        # A transition can update the in-memory object before its journal append
+        # raises. Treat that state as terminal only after confirming the journal
+        # contains a terminal snapshot; otherwise retry the write below.
+        persisted = None
+        try:
+            persisted = read_job(root, job.job_id)
+        except Exception as read_error:  # noqa: BLE001 - a read failure must not block terminal persistence.
+            error.add_note(
+                f"could not inspect the latest job journal before terminal persistence: "
+                f"{type(read_error).__name__}: {read_error}"
             )
+        if persisted is not None and persisted.get("state") in TERMINAL_STATES:
+            return
 
-            return COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
-        if kind is AdapterKind.TTS_INDEXTTS2:
-            return self.settings.indextts2.startup_allowance_seconds
-        if kind is AdapterKind.AUDIO_REVIEW:
-            return self.settings.qwen_review.startup_allowance_seconds
-        if kind is AdapterKind.GENERATE_AUDIO:
-            return self.settings.stable_audio.startup_allowance_seconds
-        if kind is AdapterKind.PROP_MESH:
-            return self.settings.trellis.startup_allowance_seconds
-        return self.settings.resources.startup_allowance_seconds
+        job.current_phase = terminal_state
+        try:
+            if job.state in {"failed", "cancelled"}:
+                _persist_job(root, job, error, self.settings)
+            else:
+                queue = _kind_queue(self.queue_for, project_id, request.kind)
+                queue._transition(job, terminal_state, error=error)
+            return
+        except Exception as transition_error:  # noqa: BLE001
+            persist_error = JobError.from_exception(
+                transition_error,
+                job_id=job.job_id,
+                shot_id=job.shot_id,
+                run_id=job.run_id,
+                origin="runner",
+            )
+            persist_error.message = (
+                f"{error.message}; also failed during terminal job transition: "
+                f"{type(transition_error).__name__}: {transition_error}"
+            )
+            persist_error.args = (persist_error.message,)
+            persist_error.__cause__ = error
+            try:
+                _persist_job(root, job, persist_error, self.settings)
+                return
+            except Exception as final_write_error:  # noqa: BLE001
+                _LOGGER.exception(
+                    "failed to persist terminal job snapshot for %s; retaining in-memory failed state",
+                    job.job_id,
+                )
+                job.state = terminal_state
+                stamp_job_state(job, terminal_state)
+                fallback = JobError.from_exception(
+                    final_write_error,
+                    job_id=job.job_id,
+                    shot_id=job.shot_id,
+                    run_id=job.run_id,
+                    origin="runner",
+                )
+                fallback.message = (
+                    f"{persist_error.message}; also failed to write terminal journal: "
+                    f"{type(final_write_error).__name__}: {final_write_error}"
+                )
+                fallback.args = (fallback.message,)
+                _apply_job_failure(job, fallback, self.settings)
+                with self._condition:
+                    self._failed_unpersisted[key] = job.model_copy(deep=True)
 
     @staticmethod
     def _persist_prop_terminal(
@@ -1806,7 +2347,7 @@ class JobRunner:
             from orchestrator.service.props import persist_prop_terminal
 
             persist_prop_terminal(store, job, request, error, status=status)
-        except CommandDeadlineExceeded:
+        except (CommandDeadlineExceeded, AppendDeadlineExceeded):
             raise
         except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
             error.add_note(
@@ -1837,7 +2378,7 @@ class JobRunner:
                         "retryable": error.retryable, "remediation": error.remediation,
                     }],
                 )
-        except CommandDeadlineExceeded:
+        except (CommandDeadlineExceeded, AppendDeadlineExceeded):
             raise
         except Exception as report_error:  # noqa: BLE001 - keep the primary failure and annotate the record.
             message = (
@@ -1864,7 +2405,7 @@ class JobRunner:
         try:
             persist_terminal = _take_persistence(request.kind)[1]
             persist_terminal(store, job, request.payload["request"], status=status)
-        except CommandDeadlineExceeded:
+        except (CommandDeadlineExceeded, AppendDeadlineExceeded):
             raise
         except Exception as receipt_error:  # noqa: BLE001 - a receipt failure annotates the primary job error.
             error.add_note(f"take terminal GenerationRun persistence failed: "
@@ -2297,6 +2838,30 @@ class JobRunner:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"adapter output is missing: {result.artifact_path}",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+        if request.kind is AdapterKind.EXPORT:
+            # The adapter publishes a self-contained package, with no Shot or
+            # Episode output ledger entry. Only its receipt paths belong on the job.
+            package = result.value
+            export_id = package.get("export_id") if isinstance(package, dict) else None
+            if not isinstance(export_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", export_id):
+                raise _job_error(JobErrorKind.CORRUPT_ARTIFACT, "invalid export package identity", job)
+            directory = f"exports/{export_id}"
+            blockers = package.get("publication_blockers")
+            if (package.get("package_path") != f"{directory}/project"
+                    or package.get("output_path") != f"{directory}/project/delivery.mp4"
+                    or package.get("output_path") != result.artifact_path
+                    or package.get("manifest_path") != f"{directory}/manifest.json"
+                    or package.get("receipt_path") != f"{directory}/export.json"
+                    or not root.resolve(package["manifest_path"]).is_file()
+                    or not root.resolve(package["receipt_path"]).is_file()
+                    or not isinstance(blockers, list)
+                    or any(not isinstance(item, str) for item in blockers)):
+                raise _job_error(
+                    JobErrorKind.CORRUPT_ARTIFACT, "export result does not match its published package", job,
+                )
+            job.result = {**package, "warnings": list(job.warnings)}
+            job.progress = 1.0
+            return
         if request.kind is AdapterKind.ASSEMBLE:
             receipt = result.value
             if (not isinstance(receipt, EpisodeOutput)
@@ -2995,7 +3560,7 @@ def _camera_profile_binding(
 
 def _begin_shot_work(store: ProjectStore, request: AdapterRequest, job: Job) -> None:
     """Advance a current Shot into the state required by the submitted stage."""
-    if request.kind is AdapterKind.ASSEMBLE:
+    if request.kind in _EPISODE_KINDS:
         return
     with store.command():
         if request.kind is AdapterKind.DEGRADE:
@@ -3137,7 +3702,7 @@ def _fail_shot_after_job_error(
     request: AdapterRequest,
 ) -> BaseException | None:
     """Move only the bound current version from building to failed."""
-    if request.kind is AdapterKind.ASSEMBLE:
+    if request.kind in _EPISODE_KINDS:
         return None
     try:
         with store.command():
@@ -3518,6 +4083,7 @@ def _apply_job_failure(job: Job, error: JobError, settings: Settings) -> None:
     # two distinct precisely so an operator can tell "I stopped this" from "this broke",
     # and JobQueue's own terminal branch already makes the same distinction.
     job.state = "cancelled" if error.kind is JobErrorKind.CANCELLED else "failed"
+    job.current_phase = job.state
     stamp_job_state(job, job.state)
     job.error_kind = error.kind.value
     details = failure_diagnostics(
@@ -3679,10 +4245,10 @@ def _validate_recovery_binding(job: Job, request: AdapterRequest) -> None:
                 or request.episode_id != job.episode_id):
             raise ValueError("audio-review recovery request does not match the job binding")
         expected_run_id = review_id
-    elif request.kind is AdapterKind.ASSEMBLE:
+    elif request.kind in _EPISODE_KINDS:
         if (request.record_id != job.episode_id or request.episode_id != job.episode_id
-                or request.binding != "shot"):
-            raise ValueError("assembly recovery request does not match the job's Episode binding")
+                or request.binding != "shot" or job.shot_id is not None):
+            raise ValueError("Episode recovery request does not match the job's Episode binding")
         expected_run_id = None
     else:
         if (request.binding != "shot" or request.record_id != job.shot_id
@@ -3714,7 +4280,8 @@ def _job_type_moves_shot_lifecycle(job_type: AdapterKind | str) -> bool:
         return True
     return (
         kind not in _SIDECAR_KINDS
-        and kind not in {AdapterKind.ASSEMBLE, *_AUDIO_REVIEW_KINDS}
+        and kind not in _EPISODE_KINDS
+        and kind not in _AUDIO_REVIEW_KINDS
         and kind not in _PROP_KINDS
     )
 

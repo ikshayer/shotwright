@@ -10,7 +10,6 @@ import os
 import struct
 import subprocess
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -73,7 +72,6 @@ def _bare_trellis_adapter(tmp_path: Path):
     from orchestrator.adapters.comfyui.trellis_runner import TrellisAdapter
 
     adapter = object.__new__(TrellisAdapter)
-    adapter._deadline = time.monotonic() + 60
     adapter._cancel = None
     adapter._queue = None
     adapter._token = None
@@ -934,7 +932,7 @@ def test_project_prop_kinds_use_gpu_queue_and_one_attempt(
             self.attempt_limit = 7
             self.observed_limits: list[int | None] = []
 
-        def run(self, job, invoke, *, startup_allowance_seconds=None, on_success=None,
+        def run(self, job, invoke, *, cancel_check=None, on_success=None,
                 journal_terminal=True):
             self.observed_limits.append(self.attempt_limit)
             return invoke(job)

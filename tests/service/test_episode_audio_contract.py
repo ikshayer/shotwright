@@ -243,7 +243,7 @@ def _encode(store: ProjectStore, root: ProjectRoot, settings: Settings, tracks: 
     )
     return assemble_episode(
         store, encoder, episode_id=EPISODE, timeline=timeline,
-        output_id=output_id, budget_seconds=90,
+        output_id=output_id,
     )
 
 

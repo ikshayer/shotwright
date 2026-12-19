@@ -35,8 +35,6 @@ __all__ = [
 ]
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]+$"
-#: A breath is at most 2 s of filtered noise; anything near this deadline is hung.
-_FFMPEG_TIMEOUT_SECONDS = 120.0
 _POLL_SECONDS = 0.25
 
 
@@ -165,7 +163,7 @@ class PerformanceEditAdapter:
             plan = plan_edit(take, request.take_asset_id, request.edit)
         except PerformanceEditRequestError as exc:
             raise run.error(JobErrorKind.INVALID_MANIFEST, str(exc), exc) from exc
-        identity = self._identity(run)
+        identity = self._identity(run, cancel=cancel)
 
         directory = request.run_directory
         if self.root.resolve(directory).exists():
@@ -270,9 +268,9 @@ class PerformanceEditAdapter:
 
     # -- checks, processes and files ----------------------------------------------------
 
-    def _identity(self, run: _Run) -> str:
+    def _identity(self, run: _Run, *, cancel: Callable[[], bool] | None = None) -> str:
         try:
-            return capture_ffmpeg_identity(self.ffmpeg_exe, self.popen)
+            return capture_ffmpeg_identity(self.ffmpeg_exe, self.popen, cancel=cancel)
         except JobError as exc:
             raise run.error(exc.kind, exc.message, exc) from exc
 
@@ -305,15 +303,13 @@ class PerformanceEditAdapter:
     def _run(self, run: _Run, argv: list[str], cancel: Callable[[], bool] | None = None) -> None:
         """Run one FFmpeg process and append its output to the log.
 
-        The wait polls for cancellation and has a hard deadline (FR-27): a cancelled or hung
-        process is killed and the job fails, instead of blocking the runner indefinitely.
+        The wait polls for cancellation and runs until done or cancelled.
         """
         try:
             proc = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, shell=False, cwd=self.root.path)
         except OSError as exc:
             raise run.error(JobErrorKind.WORKER_UNREACHABLE, f"FFmpeg launch failed: {exc}", exc) from exc
-        deadline = time.monotonic() + _FFMPEG_TIMEOUT_SECONDS
         while True:
             try:
                 stdout, stderr = proc.communicate(timeout=_POLL_SECONDS)
@@ -322,10 +318,6 @@ class PerformanceEditAdapter:
                 if cancel is not None and cancel():
                     _kill(proc)
                     raise run.error(JobErrorKind.CANCELLED, "performance edit cancelled while FFmpeg ran")
-                if time.monotonic() >= deadline:
-                    _kill(proc)
-                    raise run.error(JobErrorKind.BUDGET_EXCEEDED,
-                                    f"FFmpeg did not finish within {_FFMPEG_TIMEOUT_SECONDS:g} s; killed")
         text = (stderr or b"").decode("utf-8", errors="replace")
         run.log.append(f"$ {subprocess.list2cmdline(argv)}\n{text}\n"
                        f"{(stdout or b'').decode('utf-8', errors='replace')}")

@@ -11,11 +11,17 @@ adapter never revises/approves domain records or bypasses their mutation tokens.
 file is that design. Phase 1 cannot exit until it exists, because the finished-shot
 acceptance run is precisely an end-to-end pass through it.
 
+**Current job-lifetime rule (Round 1a):** jobs continue until their worker completes or the
+AI cancels them. Progress, phase, elapsed time and actual GPU use are observations; they do
+not trigger a stop. Admission still refuses genuine RAM, disk or VRAM shortages, and the
+runner still detects an owned process that has exited. The historical watchdog and
+startup-allowance proposals below are superseded wherever they describe runtime policy.
+
 ## The fact that shapes everything here
 
 **There is no asynchronous job execution in this system yet.** `JobQueue.run(job,
 worker_fn)` is synchronous: it performs admission control, takes the GPU lease, supervises
-deadlines and cancellation, and calls `worker_fn` inline. There is no enqueue and no
+the owned process and cancellation, and calls `worker_fn` inline. There is no enqueue and no
 dequeue. Meanwhile `Job.state` defaults to `"queued"`, `Job.progress` exists, and the API
 already exposes `report_jobs` reading persisted job records — so the *intent* is
 asynchronous and only the intent is present.
@@ -146,11 +152,10 @@ Failures keep the existing single error-body shape via `orchestrator/api/errors.
 - Cancellation is the existing taxonomy value the adapters already use; it is not an
   error-free outcome and not a generic failure.
 
-**The throughput floor.** Both existing adapters currently demand
-`throughput_floor_per_second=0` because the stall watchdog cannot tell startup from a
-stall. A startup-aware watchdog is being built in parallel. This layer must not hard-code
-a zero floor to work around it: read the floor from `Settings` and pass it through. If the
-watchdog lands first, the runner inherits a working floor for free.
+**Job lifetime and observations (Round 1a).** Do not read, forward or enforce a throughput
+floor or startup allowance. A healthy worker continues until completion or AI cancellation;
+progress, phase, elapsed time and actual GPU use remain visible for the AI to judge. Keep
+preflight RAM/disk/VRAM checks, the GPU lease, and dead-owned-process detection.
 
 ## Settings
 
@@ -290,10 +295,9 @@ it is an entity-invariant decision, and it is the parent's.
   is injected, so the four operations still answer `501` by default, contradicting
   Amendment 1. The amended status contract is not met until the default app wires a
   runner.
-- **Blender and ComfyUI still reject a positive throughput floor.** Three passes have now
-  routed around this: FR-12 fixed the queue but was barred from the adapters, and this
-  pass was barred too. The partition keeps excluding the fix. Whoever takes it next must
-  be allowed inside the two adapters.
+- **Historical implementation status (superseded by Round 1a):** Blender and ComfyUI
+  rejected positive throughput floors while the old watchdog was present. The floor and
+  watchdog are removed; this note no longer describes current behavior.
 - **FFmpeg degradation has no cancellation hook** in FR-21's signature, so cancellation is
   incomplete for that operation. It needs an adapter change, not a runner workaround.
 - **The `CameraProfile` to `PostProfileSpec` mapping is partial**, and font provenance for
@@ -509,8 +513,8 @@ would be worth less than this failing test.
 
 ## Amendment 6 — scene assembly is CPU-only; render reports frame progress
 
-This amendment supersedes Amendment 3's lease classification and Amendment 5's 74-second
-Blender startup allowance.
+This amendment supersedes Amendment 3's lease classification. Its earlier startup-allowance
+proposal is historical and is no longer an active limit.
 
 - **`AdapterKind.SCENE` assembles a project-local scene plan.** It composes the
   `RenderRequest`, calls `build_scene_plan()`, and writes one JSON artifact containing
@@ -532,13 +536,9 @@ Blender startup allowance.
   plan's `frame_end`.** The adapter updates the job on its monitor loop while Blender is
   running, resolves the frames directory through `ProjectRoot`, and does not parse
   stdout. Progress is monotonic and capped at 1.0; an unavailable plan field or
-  unresolvable/unreadable frames directory fails with a named `JobError`.
-- The startup allowance default is **150 seconds**, a derived watchdog bound rather
-  than a measurement: just over twice the measured ~74-second cold shader/kernel cache
-  cost in PRD §8.4. Progress reporting means this allowance only needs to reach the
-  first frame. Under the `JobRunner`-managed service path, the preview hard deadline is
-  the configured startup allowance plus its existing 10-second render/verification
-  window, so a cold first frame is not killed before the watchdog allowance expires.
+  unresolvable/unreadable frames directory fails with a named `JobError`. Progress is
+  informational and does not impose a render deadline. The measured ~74-second cold
+  shader/kernel-cache cost in PRD §8.4 remains historical context, not a cutoff.
 - Queue-raised failures default to diagnostic origin `job_queue` for every
   `JobErrorKind`. An explicit lower-layer origin remains intact. The vocabulary remains
   the existing `DIAGNOSTIC_ORIGINS` set.

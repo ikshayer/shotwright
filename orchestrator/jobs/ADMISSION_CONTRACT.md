@@ -7,11 +7,11 @@ owned separately and are derived from this document.
 
 `JobQueue.preflight(self, job: Job) -> None` remains the GPU admission method. It keeps
 its existing behavior: inspect NVML foreign-process usage and free VRAM, then check host
-RAM and project-volume disk budgets. This is the backwards-compatible default.
+RAM and project-volume disk availability. This is the backwards-compatible default.
 
 Add `JobQueue.preflight_cpu(self, job: Job) -> None`. Calling this method explicitly is
 the classification decision: the caller has established that this job does not use a
-GPU. It checks host RAM and the same disk budgets as `preflight`, but must not call
+GPU. It checks host RAM and the same disk availability conditions as `preflight`, but must not call
 `nvml.device_memory()`, `nvml.process_usage()`, or inspect lease baseline/worker state.
 It neither acquires/releases a GPU lease nor changes `run()`.
 
@@ -26,9 +26,9 @@ This explicit method choice requires no new settings key or domain field.
 
 Both methods check `host.free_ram_gb()` against `job.required_ram_gb`, then
 `host.free_disk_gb(root.path)` against `job.required_disk_gb +
-settings.budget.min_free_disk_gb`, and retain the existing project-size ceiling check
-against `settings.budget.disk_ceiling_gb`. A refusal remains a correlated `JobError`
-with `job_id`, `shot_id`, and `run_id` copied from the job.
+settings.resources.min_free_disk_gb`. Low free space and large project size are reported
+as job warnings; project size itself does not refuse a job. A refusal remains a correlated
+`JobError` with `job_id`, `shot_id`, and `run_id` copied from the job.
 
 - Insufficient host RAM uses `JobErrorKind.OUT_OF_MEMORY`, retryability from the closed
   taxonomy, and a CPU-specific remediation: free host RAM / close host-memory consumers,
@@ -36,12 +36,12 @@ with `job_id`, `shot_id`, and `run_id` copied from the job.
   remediation hint.
 - Insufficient available disk uses `JobErrorKind.DISK_EXHAUSTED` and its existing
   taxonomy remediation.
-- Exceeding the project disk ceiling uses `JobErrorKind.BUDGET_EXCEEDED` and its
-  existing taxonomy remediation.
+- A project-size or low-space advisory does not refuse admission. Free disk below the
+  configured hard minimum uses `JobErrorKind.DISK_EXHAUSTED`.
 
-Project size remains measured by summing file sizes under `root.path`, exactly as the
-existing GPU preflight does. No project-size probe seam or synthetic size setting is
-added; tests use a real temporary project root and its actual file contents.
+Project size is measured by summing file sizes under `root.path`, exactly as preflight
+does. No project-size probe seam or synthetic size setting is added; tests use a real
+temporary project root and its actual file contents.
 
 To support a resource-specific hint without altering existing GPU errors, `JobError`
 may carry an optional remediation override. When absent, its existing
@@ -51,12 +51,9 @@ the existing `error.remediation` property.
 
 ## Settings
 
-No setting is added. Existing keys used here are `budget.min_free_disk_gb` and
-`budget.disk_ceiling_gb`; these are existing UNMEASURED PLACEHOLDER defaults in
-`orchestrator/platform/settings.py`, not measurements introduced by this work. The
-measured §8.4 storage facts (63 GB free on the measured project volume; measured
-per-project output rates) justify treating disk as a constrained resource but do not
-justify a new default threshold.
+The hard free-space threshold is `resources.min_free_disk_gb`. Older settings files may
+contain the removed `[budget]` keys; the loader ignores those keys and logs one
+deprecation warning. The advisory thresholds do not reject jobs.
 
 ## Required negative and positive cases
 
@@ -67,8 +64,8 @@ justify a new default threshold.
    state.
 3. A CPU RAM refusal carries `OUT_OF_MEMORY`, correct job correlation, retry policy
    from the taxonomy, and a CPU/host-RAM remediation without GPU wording.
-4. CPU disk-availability and project-ceiling refusals remain enforced and carry their
-   corresponding closed taxonomy kind, retryability, and remediation.
+4. CPU disk below the hard free-space minimum refuses with `DISK_EXHAUSTED`; low free
+   space and large project size are attached as warnings rather than refusals.
 5. The existing GPU `preflight` continues to refuse insufficient VRAM when a positive
    amount is declared, and foreign GPU use even when `required_vram_gb == 0`; it also
    continues to enforce RAM/disk checks.
@@ -76,5 +73,4 @@ justify a new default threshold.
    raises or is unavailable. Measurement exceptions propagate; they are not converted
    into successful admission.
 7. `preflight_cpu` is not inferred from zero VRAM or a guessed `Job.type`. No new
-   settings default, resource estimate, lease behavior, cancellation behavior, deadline,
-   token fence, or watchdog behavior is introduced.
+   resource estimate, lease behavior, or cancellation behavior is introduced.

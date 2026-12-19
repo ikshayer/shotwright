@@ -84,7 +84,7 @@ def test_g1_agy_worker_launch_does_not_inherit_credentials(
     runner = AgyRunner(ProjectRoot(tmp_path), settings)
     outcome = runner.backend.run(
         [sys.executable, "-c", "import os, json; print(json.dumps(sorted(os.environ)))"],
-        cwd=tmp_path, stdin_text="x", timeout_sec=60,
+        cwd=tmp_path, stdin_text="x",
     )
     assert outcome.exit_code == 0, outcome.stderr
     names = json.loads(outcome.stdout.strip().splitlines()[-1])

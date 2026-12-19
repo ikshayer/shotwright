@@ -9,7 +9,7 @@ job: add the asset id to the Shot's `audio_refs` with `revise_shot`. The contrac
 | | IndexTTS-2 |
 |---|---|
 | For | diegetic voice (someone the recording caught speaking): prosody is the point |
-| Runs on | GPU, under the lease, budget and watchdog |
+| Runs on | GPU under the shared lease; progress and elapsed time are reported on the job |
 | Operation | `generate_indextts2_speech` |
 | Inputs | a consented `speaker_asset_id` and an `emotion` (`none`, `vector`, `text`, `reference`) |
 | Deterministic | **no**, there is no seed |
@@ -43,8 +43,6 @@ enabled = false
 required_vram_gb = 8.0             # required when enabled; strict finite positive numbers
 required_ram_gb = 12.0
 required_disk_gb = 1.0
-startup_allowance_seconds = 300.0  # model load
-execution_timeout_seconds = 900.0  # generation, counted from the end of the load
 use_fp16 = true
 ```
 
@@ -54,9 +52,10 @@ of physical RAM free and succeeded with 13.6 GB free; model load took 42-53 s. E
 writes `torch.cuda.max_memory_allocated()` / `max_memory_reserved()` into its `report.json`
 and the job's `resource_metrics`, so the first real runs measure it.
 
-IndexTTS-2 jobs run with zero automatic retries. Their hard wall clock is
-`startup_allowance_seconds + execution_timeout_seconds`; the adapter enforces the two
-allowances separately and the lease/watchdog backstops the sum.
+IndexTTS-2 jobs continue until synthesis completes or the AI cancels them. Progress, phase,
+elapsed time and actual GPU lease seconds are reported so the AI can decide whether to wait
+again. Transient errors use the queue's bounded retry-with-backoff policy; terminal failures
+are not retried.
 
 ## Runtime layout
 
@@ -88,8 +87,8 @@ runtime and prints versions without loading a model.
 
 The GPU lease needs a stable worker identity before any process exists, so
 `IndexTTS2WorkerControl` reports this process's pid (as H3 does) and its `terminate()` /
-`unload()` kill the current attempt's process tree. The watchdog deadline, the startup
-allowance, the execution timeout and job cancellation all end the process.
+`unload()` kill the current attempt's process tree. Caller cancellation or a real process or
+resource failure ends the attempt; elapsed time and progress rate do not.
 
 ## Voice consent (FR-16)
 

@@ -179,8 +179,8 @@ transforms, and read-only status inspection.
   `--accept-agy-upload-consent` or `accept_agy_upload_consent = true` in an answers file;
   `--accept-found` and a detected executable never imply consent.
 - **Location build sandbox:** `[location_sandbox]` has `profile_name` (default
-  `Shotwright.LocationBuilds`) and `wall_clock_seconds` (default `900`). There is no
-  memory-limit setting. This optional stage is separate from `blender`, so script-built
+  `Shotwright.LocationBuilds`). Location builds run until completion or cancellation;
+  there is no memory-limit setting. This optional stage is separate from `blender`, so script-built
   Locations can be unavailable without hiding existing unsandboxed Blender operations.
   Setup and `setup_status` do not create or delete an AppContainer profile, change ACLs,
   or ask for per-script consent. On Windows, read-only status checks for AppContainer API
