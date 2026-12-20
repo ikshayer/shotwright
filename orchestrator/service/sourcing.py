@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from collections.abc import Sequence
 
 from orchestrator.adapters.assets import gltf, providers
 from orchestrator.adapters.assets.http import AssetHTTP, sketchfab_token_configured
@@ -201,6 +202,33 @@ def acquire_asset(
     return assets if set_requested else assets[0]
 
 
+#: Common names for Poly Haven's own map names (first one the asset offers wins).
+_POLYHAVEN_MAP_ALIASES: dict[str, tuple[str, ...]] = {
+    "roughness": ("Rough",), "rough": ("Rough",),
+    "normal": ("nor_gl", "nor_dx"), "normalgl": ("nor_gl",), "normal_gl": ("nor_gl",),
+    "normaldx": ("nor_dx",), "normal_dx": ("nor_dx",),
+    "color": ("Diffuse",), "colour": ("Diffuse",), "albedo": ("Diffuse",),
+    "basecolor": ("Diffuse",), "base_color": ("Diffuse",), "diffuse": ("Diffuse",),
+    "metallic": ("Metal",), "metalness": ("Metal",), "metal": ("Metal",),
+    "ambientocclusion": ("AO",), "ambient_occlusion": ("AO",), "ao": ("AO",),
+    "height": ("Displacement",), "displacement": ("Displacement",), "disp": ("Displacement",),
+}
+
+
+def _resolve_polyhaven_map(name: str, available: Sequence[str]) -> str:
+    """Map a requested texture map name onto one the asset offers; unknown names pass through."""
+    if name in available:
+        return name
+    lowered = name.casefold()
+    for candidate in available:
+        if candidate.casefold() == lowered:
+            return candidate
+    for candidate in _POLYHAVEN_MAP_ALIASES.get(lowered, ()):
+        if candidate in available:
+            return candidate
+    return name
+
+
 def _texture_map_asset_id(base_id: str, map_name: str) -> str:
     slug = (re.sub(r"[^A-Za-z0-9_-]+", "_", map_name).strip("_").lower() or "map")[:48].strip("_")
     suffix = f"_{slug}_{hashlib.sha256(map_name.encode('utf-8')).hexdigest()[:6]}"
@@ -357,6 +385,9 @@ def _acquire_polyhaven(store, settings, http, request):
         else list(request.maps) if request.maps is not None
         else [request.map or default_map]
     )
+    requested_maps = list(dict.fromkeys(
+        _resolve_polyhaven_map(map_name, available_maps) for map_name in requested_maps
+    ))
     invalid_maps = [map_name for map_name in requested_maps if map_name not in available_maps]
     if invalid_maps:
         raise JobError(

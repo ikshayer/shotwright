@@ -1071,6 +1071,9 @@ def test_pending_audio_review_journal_failure_does_not_stop_dispatcher(
         def preflight_cpu(self, _job: Job) -> None:
             pass
 
+        def await_admission(self, job: Job, admit, **_kwargs) -> None:
+            admit(job)
+
         def _persist(self, job: Job) -> None:
             append_job(env.root, job)
 

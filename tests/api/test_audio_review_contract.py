@@ -328,9 +328,9 @@ class Env:
         return self.client.get(url, headers=AUTH, params=params or None)
 
     def jobs(self) -> list[dict[str, Any]]:
-        response = self.get(JOBS_URL)
+        response = self.get(f"{JOBS_URL}?limit=100")
         assert response.status_code == 200, response.text
-        return response.json()
+        return response.json()["jobs"]
 
     def job(self, job_id: str) -> dict[str, Any]:
         return next(job for job in self.jobs() if job["job_id"] == job_id)

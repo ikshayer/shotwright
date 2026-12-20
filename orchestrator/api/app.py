@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote, urlsplit
@@ -47,6 +48,7 @@ from orchestrator.adapters.perfedit import PauseDetection
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
     Asset,
+    AssetPlacement,
     AudioPostProfile,
     CameraProfile,
     Episode,
@@ -71,6 +73,7 @@ from orchestrator.jobs.journal import (
     canonical_job_id,
     discover_job_ids,
     elapsed_seconds,
+    parse_utc_iso,
     read_job as read_job_record,
     read_job_records,
 )
@@ -160,6 +163,7 @@ from orchestrator.service.dependencies import (
     create_post_profile,
     create_project,
     install_default_overlay_font,
+    merge_entity_patch,
     draft_script,
     propose_shots,
     resume_invalidations,
@@ -615,7 +619,7 @@ _REFERENCE_OPERATIONS = frozenset({
 _PROP_OPERATIONS = frozenset({
     "generate_prop_reference", "generate_prop_mesh", "render_prop_turntable",
     "register_prop", "generate_surface_maps", "get_prop_reference", "get_prop_turntable",
-    "get_surface_map_preview",
+    "get_surface_map_preview", "create_texture_from_reference",
 })
 
 
@@ -1066,6 +1070,17 @@ class OperationContext:
             _require_path_match(data, "location_id", location.location_id)
             created = create_location(self._store(data["project_id"]), location)
             return _summarize_location_response(created)
+        if operation == "get_location":
+            location, _token = self._store(data["project_id"]).load_with_version(
+                Location, data["location_id"],
+            )
+            payload = _summarize_location_response(
+                location,
+                include_script_source_metadata=True,
+            )
+            if data.get("include_script"):
+                payload["build_script"] = location.build_script
+            return payload
         if operation == "revise_location":
             store = self._store(data["project_id"])
             if data.get("script_patch") is not None:
@@ -1118,6 +1133,39 @@ class OperationContext:
                     store,
                     data["location_id"],
                     changes={"build_script": revised_script},
+                    expected_version=data["expected_version"],
+                )
+                return {
+                    "location": _summarize_location_response(result.location),
+                    "invalidated": list(result),
+                }
+            placement_edits = data.get("placement_edits")
+            placement_additions = data.get("placement_additions")
+            placement_removals = data.get("placement_removals")
+            if any(value is not None for value in (
+                placement_edits, placement_additions, placement_removals,
+            )):
+                head, current_token = store.load_with_version(Location, data["location_id"])
+                if current_token != data["expected_version"]:
+                    raise VersionConflict(
+                        f"locations/{data['location_id']}",
+                        data["expected_version"],
+                        current_token,
+                        head,
+                    )
+                placements = _apply_location_placement_edits(
+                    store,
+                    head,
+                    edits=placement_edits or [],
+                    additions=placement_additions or [],
+                    removals=placement_removals or [],
+                )
+                changes = dict(data.get("changes") or {})
+                changes["placements"] = placements
+                result = revise_location_fields(
+                    store,
+                    data["location_id"],
+                    changes=changes,
                     expected_version=data["expected_version"],
                 )
                 return {
@@ -1828,6 +1876,9 @@ class OperationContext:
                 root=queue.root if queue else None,
                 job_id=data.get("job_id"),
                 state=data.get("state"),
+                limit=int(data.get("limit", 20)),
+                offset=int(data.get("offset", 0)),
+                detail=bool(data.get("detail", False)),
                 include_traceback=bool(data.get("include_traceback", False)),
             )
         if operation == "wait_for_job":
@@ -1836,20 +1887,62 @@ class OperationContext:
                 raise RuntimeError("default JobRunner was not configured")
             timeout_raw = data.get("timeout_sec", 60.0)
             timeout_sec = 60.0 if timeout_raw is None else float(timeout_raw)
+            requested_job_id = data["job_id"]
+            if (
+                8 <= len(requested_job_id) <= 31
+                and re.fullmatch(r"[0-9a-fA-F]+", requested_job_id)
+            ):
+                retained = getattr(self.job_runner, "unpersisted_job_reports", None)
+                retained_records: list[dict[str, Any]] = []
+                if callable(retained):
+                    snapshots = retained(data["project_id"], job_id=None)
+                    retained_records = [item for item in (snapshots or []) if isinstance(item, dict)]
+                retained_ids = [
+                    item["job_id"] for item in retained_records
+                    if isinstance(item.get("job_id"), str)
+                ]
+                exact_retained = any(job_id == requested_job_id for job_id in retained_ids)
+                if exact_retained:
+                    resolved_job_id = requested_job_id
+                else:
+                    try:
+                        disk_job_ids = discover_job_ids(self._project_root(data["project_id"]))
+                    except (OSError, ProjectStorageUnavailable, RecordNotFound):
+                        # Resolve from retained snapshots when possible. If nothing
+                        # matches, let JobRunner's exact-ID fallback report the outcome.
+                        resolved_job_id = (
+                            _resolve_job_id(requested_job_id, retained_ids)
+                            if retained_ids else None
+                        )
+                        if resolved_job_id is None:
+                            resolved_job_id = requested_job_id
+                    else:
+                        known_job_ids = list(dict.fromkeys([*disk_job_ids, *retained_ids]))
+                        resolved_job_id = _resolve_job_id(requested_job_id, known_job_ids)
+                        if resolved_job_id is None:
+                            raise RecordNotFound(
+                                f"job id prefix {requested_job_id!r} does not match a job"
+                            )
+            else:
+                # Full IDs and legacy non-hex exact IDs can be served from the runner's
+                # retained in-memory terminal snapshot even when project storage is down.
+                resolved_job_id = requested_job_id
             record, timed_out = wait_for_job(
                 data["project_id"],
-                data["job_id"],
+                resolved_job_id,
                 timeout_sec=timeout_sec,
             )
             try:
                 project_root = self._project_root(data["project_id"])
-            except (OSError, ProjectStorageUnavailable):
+            except (OSError, ProjectStorageUnavailable, RecordNotFound):
                 project_root = None
             formatted = _format_job_report(
                 record,
                 settings=self.settings,
                 include_traceback=bool(data.get("include_traceback", False)),
                 project_root=project_root,
+                detail=bool(data.get("detail", False)),
+                jobs_ahead=self._jobs_ahead(project_root, record),
             )
             formatted["timed_out"] = timed_out
             formatted["images"] = []
@@ -2133,6 +2226,12 @@ class OperationContext:
         store = self._store(data["project_id"])
         if operation == "get_prop_reference":
             return props.get_prop_reference(store, data["asset_id"])
+        if operation == "create_texture_from_reference":
+            body = props.CreateTextureFromReferenceBody.model_validate({
+                key: data[key] for key in props.CreateTextureFromReferenceBody.model_fields if key in data
+            })
+            asset = props.create_texture_from_reference(store, body=body)
+            return asset.model_dump(mode="json")
         if operation == "get_prop_turntable":
             return props.get_prop_turntable(store, data["turntable_run_id"])
         if operation == "get_surface_map_preview":
@@ -2523,6 +2622,17 @@ class OperationContext:
         return {"job_id": job.job_id, "state": job.state, "run_id": run_id,
                 "asset_id": f"perfedit-{run_id}"}
 
+    @staticmethod
+    def _jobs_ahead(project_root: ProjectRoot | None, record: dict[str, Any]) -> int | None:
+        """Queue depth for a still-queued job; None when it is not queued or storage is down."""
+        if project_root is None or record.get("state") != "queued":
+            return None
+        try:
+            records = read_job_records(project_root, discover_job_ids(project_root))
+        except (OSError, ProjectStorageUnavailable):
+            return None
+        return _jobs_ahead_by_id(records).get(record.get("job_id"))
+
     def _read_job_reports(
         self,
         project_id: str,
@@ -2530,8 +2640,11 @@ class OperationContext:
         root: ProjectRoot | None = None,
         job_id: str | None = None,
         state: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        detail: bool = False,
         include_traceback: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         try:
             project_root = root or self._project_root(project_id)
             records = read_job_records(project_root, discover_job_ids(project_root))
@@ -2539,25 +2652,53 @@ class OperationContext:
             retained = getattr(self.job_runner, "unpersisted_job_reports", None)
             if not callable(retained):
                 raise
-            records = retained(project_id, job_id=job_id)
+            records = retained(project_id, job_id=None)
             if records is None:
                 raise
             project_root = None
         overlay = getattr(self.job_runner, "untracked_self_report_overlay", None)
         if callable(overlay):
             records = [overlay(project_id, record) for record in records]
+        all_records = list(records)
+        if job_id is not None:
+            resolved_job_id = _resolve_job_id(job_id, [
+                str(record.get("job_id")) for record in records
+                if isinstance(record.get("job_id"), str)
+            ])
+            if resolved_job_id is None:
+                records = []
+            else:
+                records = [record for record in records if record.get("job_id") == resolved_job_id]
+        records = [
+            record for record in records
+            if state is None or record.get("state") == state
+        ]
+        ahead = _jobs_ahead_by_id(all_records)
+        records.sort(key=_job_report_order_key, reverse=True)
+        total = len(records)
+        page = records[offset:offset + limit]
         settings = getattr(self, "settings", None)
-        return [
+        jobs = [
             _format_job_report(
                 record,
                 settings=settings,
                 include_traceback=include_traceback,
                 project_root=project_root,
+                detail=detail,
+                jobs_ahead=ahead.get(record.get("job_id")),
             )
-            for record in records
-            if (job_id is None or record.get("job_id") == job_id)
-            and (state is None or record.get("state") == state)
+            for record in page
         ]
+        next_offset = offset + len(jobs)
+        return {
+            "jobs": jobs,
+            "total": total,
+            "returned": len(jobs),
+            "offset": offset,
+            "limit": limit,
+            "omitted": max(0, total - len(jobs)),
+            "next_offset": next_offset if next_offset < total else None,
+        }
 
 
 def _expected_duration_hint(
@@ -2654,12 +2795,212 @@ def _sanitize_job_error_paths(message: str, project_root: ProjectRoot | None) ->
     return _ABSOLUTE_PATH_TEXT.sub(replace_legacy, message)
 
 
+def _resolve_job_id(job_id: str, known_ids: Sequence[str]) -> str | None:
+    """Resolve exact IDs and unambiguous hexadecimal prefixes without guessing."""
+    exact = [candidate for candidate in known_ids if candidate.casefold() == job_id.casefold()]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        matches = sorted(exact)
+        raise StarletteHTTPException(
+            status_code=409,
+            detail=f"job_id {job_id!r} is ambiguous; matches: {', '.join(matches)}",
+        )
+    folded = job_id.casefold()
+    if 8 <= len(folded) <= 31 and re.fullmatch(r"[0-9a-f]+", folded):
+        matches = sorted(
+            candidate for candidate in known_ids
+            if candidate.casefold().startswith(folded)
+        )
+        if len(matches) > 1:
+            raise StarletteHTTPException(
+                status_code=409,
+                detail=f"job_id prefix {job_id!r} is ambiguous; matches: {', '.join(matches)}",
+            )
+        return matches[0] if matches else None
+    # Full UUIDs and legacy exact IDs that are not hexadecimal retain their current
+    # exact-match behavior, including in-memory jobs whose journal is not visible yet.
+    return job_id
+
+
+def _job_report_order_key(record: dict[str, Any]) -> tuple[int, float, str, str]:
+    """Sort valid ISO creation times newest-first; put malformed times last deterministically."""
+    created_at = record.get("created_at")
+    job_id = str(record.get("job_id") or "")
+    if isinstance(created_at, str) and created_at:
+        try:
+            parsed = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return (1, parsed.timestamp(), "", job_id)
+        except (OverflowError, OSError, ValueError):
+            pass
+    fallback = str(created_at) if created_at is not None else ""
+    return (0, 0.0, fallback, job_id)
+
+
+_JOB_WARNING_FRAME = re.compile(r"\b(?:at\s+)?frame\s+(\d+)\b", re.IGNORECASE)
+
+
+def _canonical_warning_message(message: str) -> tuple[str, set[int]]:
+    frames = {int(match.group(1)) for match in _JOB_WARNING_FRAME.finditer(message)}
+    canonical = _JOB_WARNING_FRAME.sub("", message)
+    canonical = re.sub(r"\s+([,.;:])", r"\1", canonical)
+    canonical = re.sub(r"\s+", " ", canonical).strip(" \t\r\n,;:")
+    return canonical or message.strip(), frames
+
+
+def _job_warnings_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Deduplicate warning messages and retain frame counts from detailed reports."""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    message_codes: dict[str, str] = {}
+
+    def add(code: str, message: str, frames: set[int] | None = None) -> None:
+        canonical, embedded_frames = _canonical_warning_message(message)
+        all_frames = set(frames or ()) | embedded_frames
+        key = (code, canonical)
+        entry = groups.setdefault(key, {"frames": set(), "unframed": False})
+        entry["frames"].update(all_frames)
+        if not all_frames:
+            entry["unframed"] = True
+        message_codes.setdefault(canonical, code)
+
+    result = record.get("result")
+    result = result if isinstance(result, dict) else {}
+    details = result.get("warning_details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict) or not isinstance(item.get("message"), str):
+                continue
+            code = item.get("code") if isinstance(item.get("code"), str) else "warning"
+            frame = item.get("frame")
+            frame_set = {frame} if type(frame) is int and frame >= 0 else set()
+            add(code, item["message"], frame_set)
+
+    string_sources: list[Any] = [record.get("warnings"), result.get("warnings")]
+    for source in string_sources:
+        if not isinstance(source, list):
+            continue
+        for message in source:
+            if not isinstance(message, str) or not message.strip():
+                continue
+            canonical, _frames = _canonical_warning_message(message)
+            add(message_codes.get(canonical, "warning"), message)
+
+    items: list[dict[str, Any]] = []
+    for (code, message), entry in groups.items():
+        frames = sorted(entry["frames"])
+        shown_message = message if len(message) <= 500 else message[:497] + "..."
+        item: dict[str, Any] = {"code": code, "message": shown_message}
+        if frames:
+            item["frame_count"] = len(frames)
+            if len(frames) > 1:
+                item["frame_range"] = [frames[0], frames[-1]]
+            else:
+                item["first_frame"] = frames[0]
+        else:
+            item["count"] = 1
+        items.append(item)
+    items.sort(key=lambda item: (
+        item.get("first_frame", item.get("frame_range", [float("inf")])[0]),
+        item["code"],
+        item["message"],
+    ))
+    total = sum(
+        item.get("frame_count", item.get("count", 1)) for item in items
+    )
+    summary: dict[str, Any] = {"total": total, "unique": len(items), "items": items[:50]}
+    if len(items) > 50:
+        summary["omitted"] = len(items) - 50
+    return summary
+
+
+def _compact_job_result(result: Any) -> Any:
+    """Project only small identifiers and paths from a persisted result dict."""
+    if not isinstance(result, dict):
+        return result
+    compact: dict[str, Any] = {}
+    for key, value in result.items():
+        if key == "output_kind":
+            compact[key] = value
+        elif key.endswith(("_id", "_path", "_paths", "_sha256")):
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                compact[key] = value
+            elif key.endswith("_paths") and isinstance(value, list):
+                string_paths = [item for item in value if isinstance(item, str)]
+                compact[key] = (
+                    string_paths if len(string_paths) <= 20 else {
+                        "items": string_paths[:20], "count": len(string_paths),
+                        "omitted": len(string_paths) - 20,
+                    }
+                )
+    for key in ("publication_blockers", "render_settings", "size_bytes"):
+        # A licence protection, the real render parameters and the file size stay visible.
+        if key in result:
+            compact[key] = result[key]
+    for key in ("partial_occlusion", "figure_framing_checks"):
+        checks = result.get(key)
+        if isinstance(checks, list):
+            compact[key] = {"checks": len(checks), "flagged": sum(_check_is_flagged(item) for item in checks)}
+    compact["detail_available"] = True
+    return compact
+
+
+def _check_is_flagged(check: Any) -> bool:
+    """Whether one per-frame geometry check reports a problem (per-frame data stays in detail)."""
+    if not isinstance(check, dict):
+        return False
+    return (
+        check.get("valid") is False
+        or any(check.get(name) is True for name in (
+            "minimum_distance_exceeded", "behind_camera", "projected_height_exceeded",
+        ))
+        or check.get("occluder_intersects_camera_to_figure_ray") is False
+    )
+
+
+def _wait_timings(record: dict[str, Any]) -> dict[str, float]:
+    """Seconds spent queued and since submission; ``elapsed_sec`` counts only the run."""
+    created = parse_utc_iso(record.get("created_at"))
+    if created is None:
+        return {}
+    now = datetime.now(timezone.utc)
+    started = parse_utc_iso(record.get("started_at"))
+    finished = parse_utc_iso(record.get("finished_at"))
+    queued_until = started or finished or now
+    return {
+        "queued_sec": round(max(0.0, (queued_until - created).total_seconds()), 1),
+        "since_submitted_sec": round(max(0.0, ((finished or now) - created).total_seconds()), 1),
+    }
+
+
+def _jobs_ahead_by_id(records: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """For each queued job, how many unfinished jobs were submitted before it.
+
+    Jobs of a project start in submission order (an agy audio review has its own lane), so
+    this is the number that must still run or finish first.
+    """
+    unfinished = sorted(
+        (
+            record for record in records
+            if record.get("state") in {"queued", "running"}
+            and record.get("type") != "agy_audio_review"
+            and isinstance(record.get("job_id"), str)
+        ),
+        key=lambda record: (str(record.get("created_at") or ""), str(record["job_id"])),
+    )
+    return {record["job_id"]: index for index, record in enumerate(unfinished)
+            if record.get("state") == "queued"}
+
+
 def _format_job_report(
     record: dict[str, Any],
     *,
     settings: Settings | None = None,
     include_traceback: bool = False,
     project_root: ProjectRoot | None = None,
+    detail: bool = False,
+    jobs_ahead: int | None = None,
 ) -> dict[str, Any]:
     payload = dict(record)
     payload.setdefault("created_at", None)
@@ -2667,14 +3008,27 @@ def _format_job_report(
     payload.setdefault("finished_at", None)
     payload.setdefault("current_phase", None)
     payload.setdefault("warnings", [])
+    # Always now minus start (or finish), never the last persisted heartbeat.
     payload["elapsed_sec"] = elapsed_seconds(payload)
+    payload.update(_wait_timings(payload))
+    if jobs_ahead is not None and payload.get("state") == "queued":
+        payload["jobs_ahead"] = jobs_ahead
+    phase_started = (payload.get("resource_metrics") or {}).get("phase_started_epoch")
+    if payload.get("state") == "running" and isinstance(phase_started, (int, float)):
+        payload["time_in_phase_sec"] = round(max(0.0, time.time() - phase_started), 1)
+        typical = payload["resource_metrics"].get("typical_phase_sec")
+        if isinstance(typical, (int, float)):
+            payload["typical_phase_sec"] = typical
     hint = _expected_duration_hint(payload.get("type"), settings=settings)
     if hint is not None:
         payload["expected_duration_hint"] = hint
     error_kind = payload.get("error_kind")
     if isinstance(error_kind, str):
         try:
-            payload["retryable"] = JobErrorKind(error_kind).policy.retry is not None
+            payload["retryable"] = (
+                JobErrorKind(error_kind).policy.retry is not None
+                and not payload.get("admission_refused")
+            )
         except ValueError:
             payload["retryable"] = False
     else:
@@ -2714,17 +3068,152 @@ def _format_job_report(
         payload.pop("error_traceback_truncated", None)
         if had_traceback:
             payload["traceback_omitted"] = True
-    return payload
+    warnings_summary = _job_warnings_summary(payload)
+    if detail:
+        payload["warnings_summary"] = warnings_summary
+        payload["detail_available"] = isinstance(payload.get("result"), dict)
+        return payload
+
+    compact_fields = (
+        "job_id", "type", "state", "progress", "current_phase", "elapsed_sec",
+        "created_at", "started_at", "finished_at", "shot_id", "episode_id",
+        "run_id", "target_id", "error_kind", "error_message", "error_cause",
+        "error_origin", "retryable", "traceback_omitted", "expected_duration_hint",
+        "resource_metrics", "gpu_slot_retained", "gpu_slot_recovery", "lease_holder_pid",
+        "log_path", "attempts", "required_vram_gb", "required_ram_gb", "required_disk_gb", "queued_sec", "since_submitted_sec", "waiting_for", "jobs_ahead",
+        "time_in_phase_sec", "typical_phase_sec",
+    )
+    compact = {name: payload[name] for name in compact_fields if name in payload}
+    compact["warnings_summary"] = warnings_summary
+    compact["detail_available"] = isinstance(payload.get("result"), dict)
+    if "result" in payload:
+        compact["result"] = _compact_job_result(payload["result"])
+    if include_traceback and "error_traceback" in payload:
+        compact["error_traceback"] = payload["error_traceback"]
+        if "error_traceback_truncated" in payload:
+            compact["error_traceback_truncated"] = payload["error_traceback_truncated"]
+    return compact
 
 
-def _summarize_location_response(location: Location) -> dict[str, Any]:
+def _summarize_location_response(
+    location: Location,
+    *,
+    include_script_source_metadata: bool = False,
+) -> dict[str, Any]:
     """Return a Location response dict without echoing the full build_script source."""
     payload = location.model_dump(mode="json")
     script = payload.pop("build_script", None)
     if isinstance(script, str):
-        payload["build_script_fingerprint"] = hashlib.sha256(script.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        payload["build_script_fingerprint"] = digest[:12]
         payload["build_script_length"] = len(script)
+        if include_script_source_metadata:
+            payload["build_script_sha256"] = digest
+            payload["build_script_path"] = (
+                f"locations/{location.location_id}/v{location.version:04d}.json#/build_script"
+            )
     return payload
+
+
+def _apply_location_placement_edits(
+    store: ProjectStore,
+    head: Location,
+    *,
+    edits: list[Any],
+    additions: list[Any],
+    removals: list[Any],
+) -> list[dict[str, Any]]:
+    """Apply placement directives against one original head list and return its JSON form."""
+    current = list(head.placements)
+    edited: dict[int, AssetPlacement] = {}
+    for edit_index, edit in enumerate(edits):
+        if hasattr(edit, "model_dump"):
+            edit = edit.model_dump(mode="python")
+        if not isinstance(edit, dict):
+            raise PatchRequestError(f"placement_edits[{edit_index}] must be an object")
+        index = edit.get("index")
+        patch = edit.get("set")
+        if type(index) is not int or index < 0 or index >= len(current):
+            raise PatchRequestError(
+                f"placement_edits[{edit_index}].index must identify an existing placement "
+                f"from 0 through {len(current) - 1}"
+            )
+        if index in edited:
+            raise PatchRequestError(f"placement index {index} is edited more than once")
+        if not isinstance(patch, dict) or not patch:
+            raise PatchRequestError(f"placement_edits[{edit_index}].set must be a non-empty object")
+        new_asset_id = patch.get("asset_id")
+        if (
+            isinstance(new_asset_id, str) and new_asset_id != current[index].asset_id
+            and "dimensions" not in patch
+        ):
+            # A swapped asset takes its registered nominal (else measured) dimensions; one with
+            # neither keeps the old placement's dimensions.
+            try:
+                swapped = store.load(Asset, new_asset_id)
+            except RecordNotFound:
+                swapped = None
+            nominal = None
+            if swapped is not None:
+                nominal = (
+                    swapped.model_frame.nominal_dimensions_m if swapped.model_frame is not None
+                    else swapped.model_geometry.dimensions_m if swapped.model_geometry is not None
+                    else None
+                )
+            if nominal is not None:
+                patch = {**patch, "dimensions": list(nominal)}
+        edited[index] = merge_entity_patch(
+            current[index], patch, entity_label=f"Location placement {index}",
+        )
+
+    removal_indices: set[int] = set()
+    for removal_index, index in enumerate(removals):
+        if type(index) is not int or index < 0 or index >= len(current):
+            raise PatchRequestError(
+                f"placement_removals[{removal_index}] must identify an existing placement "
+                f"from 0 through {len(current) - 1}"
+            )
+        if index in removal_indices:
+            raise PatchRequestError(f"placement index {index} is removed more than once")
+        if index in edited:
+            raise PatchRequestError(f"placement index {index} cannot be edited and removed in one revision")
+        removal_indices.add(index)
+
+    revised = [
+        edited.get(index, placement)
+        for index, placement in enumerate(current)
+        if index not in removal_indices
+    ]
+    for addition_index, addition in enumerate(additions):
+        if hasattr(addition, "model_dump"):
+            addition = addition.model_dump(mode="python")
+        if not isinstance(addition, dict):
+            raise PatchRequestError(f"placement_additions[{addition_index}] must be an object")
+        payload = dict(addition)
+        if "dimensions" not in payload:
+            asset_id = payload.get("asset_id")
+            if not isinstance(asset_id, str) or not asset_id:
+                raise PatchRequestError(
+                    f"placement_additions[{addition_index}] needs asset_id to infer dimensions"
+                )
+            asset = store.load(Asset, asset_id)
+            dimensions = (
+                asset.model_frame.nominal_dimensions_m
+                if asset.model_frame is not None
+                else asset.model_geometry.dimensions_m
+                if asset.model_geometry is not None
+                else None
+            )
+            if dimensions is None:
+                raise PatchRequestError(
+                    f"placement_additions[{addition_index}] needs dimensions; asset {asset_id!r} "
+                    "has no registered nominal or measured model dimensions. Call measure_asset "
+                    "or provide dimensions explicitly."
+                )
+            payload["dimensions"] = list(dimensions)
+        revised.append(AssetPlacement.model_validate(payload))
+
+    return [placement.model_dump(mode="json") for placement in revised]
 
 
 def _require_path_match(data: dict[str, Any], field: str, body_value: str) -> None:
@@ -3289,6 +3778,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                     annotation=Annotated[model_field.annotation, Form()],
                 ))
     elif operation.name in {"health", "doctor", "get_reference", "list_references", "get_style_bible",
+                            "get_location",
                             "get_location_build_report",
                             "search_assets", "asset_browser", "list_asset_categories",
                             "asset_preview", "search_freesound", "inspect_take_pauses", "list_reviews",
@@ -3582,6 +4072,8 @@ class _DefaultRuntime:
                              execution_slot=GpuExecutionSlot(repo_root))
             queue = JobQueue(root, queue_settings, lease, ProjectStore(root), nvml=self._nvml,
                              host=SystemHostResources(), quarantine=ProjectQuarantine(root),
+                             admission_wait_seconds=queue_settings.resources.admission_wait_seconds,
+                             reclaim_idle_workers=lambda: self.reclaim_idle_workers(keep=worker),
                              # Audio reviews write one immutable project report per job ID, and
                              # single-attempt GPU generation / location-build kinds must never
                              # automatically retry.
@@ -3595,6 +4087,27 @@ class _DefaultRuntime:
                              } else None)
             self._queues[key] = queue
             return queue
+
+    def reclaim_idle_workers(self, *, keep: object) -> list[tuple[str, float]]:
+        """Stop Shotwright's own idle resident ComfyUI servers except ``keep``'s.
+
+        The caller holds the shared GPU slot, so no other GPU worker is serving a job;
+        ``OwnedComfyWorker.stop_if_idle`` still refuses any worker with an active epoch or
+        attempt, and only touches the child process Shotwright started.
+        """
+        from orchestrator.adapters.comfyui.runtime import OwnedComfyWorker
+
+        with self._lock:
+            candidates = [(kind, adapter) for (_root, kind), adapter in self._adapters.items()]
+        stopped: list[tuple[str, float]] = []
+        for kind, adapter in candidates:
+            worker = getattr(adapter, "worker", None)
+            if not isinstance(worker, OwnedComfyWorker) or worker is keep:
+                continue
+            freed_gb = worker.stop_if_idle()
+            if freed_gb is not None:
+                stopped.append((f"{kind.value} ComfyUI server", freed_gb))
+        return stopped
 
     def close(self) -> None:
         with self._lock:

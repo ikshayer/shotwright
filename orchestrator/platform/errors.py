@@ -230,6 +230,7 @@ class JobError(Exception):
         cause: BaseException | None = None,
         remediation: str | None = None,
         origin: str | None = None,
+        admission: bool = False,
     ) -> None:
         if not isinstance(kind, JobErrorKind):
             raise TypeError(f"kind must be a JobErrorKind, got {type(kind).__name__}")
@@ -242,10 +243,13 @@ class JobError(Exception):
         self.__cause__ = cause
         self._remediation = remediation
         self.origin = origin
+        #: Refused at admission, before any work ran: retrying cannot help and no worker
+        #: needs tearing down.
+        self.admission = admission
 
     @property
     def retryable(self) -> bool:
-        return self.kind.retryable
+        return not self.admission and self.kind.retryable
 
     @property
     def remediation(self) -> str:

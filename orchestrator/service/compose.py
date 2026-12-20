@@ -182,6 +182,7 @@ def compose_render_request(
         motion_seed=shot.motion_seed,
         motion_model_semver=shot.motion_model_semver,
         camera_motion=shot.camera_motion,
+        focus_distance_m=shot.focus_distance_m,
         duration_sec=shot.duration_sec,
         master_resolution=(
             camera_profile.storage_resolution

@@ -34,7 +34,7 @@ from orchestrator.domain.entities import (
     Project,
     Shot,
 )
-from orchestrator.jobs.journal import append_job
+from orchestrator.jobs.journal import append_job, read_job
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError
 from orchestrator.platform.settings import Settings
@@ -255,7 +255,7 @@ def test_unknown_build_run_still_answers_404(
 # --- 4. report_jobs filters -----------------------------------------------------------
 
 
-def _jobs(client: TestClient, **params: str) -> Any:
+def _jobs(client: TestClient, **params: Any) -> Any:
     response = client.get("/projects/p1/jobs", params=params, headers=_AUTH)
     assert response.status_code == 200, response.text
     return response.json()
@@ -273,15 +273,28 @@ def _job_rows(payload: Any) -> list[dict[str, Any]]:
 @pytest.fixture
 def three_jobs(client: TestClient, settings: Settings) -> None:
     store = _new_store(settings)
-    for job_id, state in (("job-a", "queued"), ("job-b", "running"), ("job-c", "queued")):
-        append_job(store._root, Job(job_id=job_id, type="location_build", state=state))
+    for job_id, state, created_at in (
+        ("job-a", "queued", "2026-12-18T10:00:00Z"),
+        ("job-b", "running", "2026-12-18T11:00:00Z"),
+        ("job-c", "queued", "2026-12-18T12:00:00Z"),
+    ):
+        append_job(store._root, Job(
+            job_id=job_id, type="location_build", state=state, created_at=created_at,
+        ))
 
 
 def test_report_jobs_unfiltered_lists_every_job_sorted(
     client: TestClient, three_jobs: None,
 ) -> None:
-    rows = _job_rows(_jobs(client))
-    assert [row["job_id"] for row in rows] == ["job-a", "job-b", "job-c"]
+    payload = _jobs(client)
+    rows = _job_rows(payload)
+    assert [row["job_id"] for row in rows] == ["job-c", "job-b", "job-a"]
+    assert payload["total"] == 3
+    assert payload["returned"] == 3
+    assert payload["offset"] == 0
+    assert payload["limit"] == 20
+    assert payload["omitted"] == 0
+    assert payload["next_offset"] is None
 
 
 def test_report_jobs_filters_by_job_id(client: TestClient, three_jobs: None) -> None:
@@ -292,7 +305,7 @@ def test_report_jobs_filters_by_job_id(client: TestClient, three_jobs: None) -> 
 
 def test_report_jobs_filters_by_state(client: TestClient, three_jobs: None) -> None:
     rows = _job_rows(_jobs(client, state="queued"))
-    assert [row["job_id"] for row in rows] == ["job-a", "job-c"]
+    assert [row["job_id"] for row in rows] == ["job-c", "job-a"]
     assert _job_rows(_jobs(client, state="failed")) == []
 
 
@@ -317,8 +330,226 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
 def test_report_jobs_tool_exposes_both_filters(app: FastAPI) -> None:
     tools = {t["name"]: t for t in manifest_module.build_manifest(app)["tools"]}
     properties = tools["report_jobs"]["input_schema"]["properties"]
-    assert {"job_id", "state"} <= set(properties)
+    assert {"job_id", "state", "detail", "limit", "offset"} <= set(properties)
     assert tools["report_jobs"]["input_schema"]["required"] == ["project_id"]
+
+
+def test_wait_for_job_tool_exposes_detail_flag(app: FastAPI) -> None:
+    tools = {t["name"]: t for t in manifest_module.build_manifest(app)["tools"]}
+    properties = tools["wait_for_job"]["input_schema"]["properties"]
+    assert "detail" in properties
+
+
+@pytest.mark.parametrize("job_type", ["scene", "render", "export"])
+def test_job_reports_are_compact_by_default_and_full_detail_is_opt_in(
+    client: TestClient, settings: Settings, job_type: str,
+) -> None:
+    store = _new_store(settings)
+    warning_12 = "Camera is inside solid geometry at frame 12"
+    warning_13 = "Camera is inside solid geometry at frame 13"
+    result = {
+        "output_id": "out-123",
+        "output_kind": job_type,
+        "output_path": "renders/out-123/master.mp4",
+        "warnings": [warning_12, warning_13],
+        "warning_details": [
+            {"code": "camera_inside_solid", "message": warning_12, "frame": 12},
+            {"code": "camera_inside_solid", "message": warning_13, "frame": 13},
+        ],
+        "geometry_checks": [
+            {"frame": frame, "nearest_frustum_ray_hits": [{"distance_m": 1.0}] * 9}
+            for frame in range(1, 241)
+        ],
+        "placement_report": [
+            {"object_name": f"Prop{index}", "world_bounds_m": {"min": [0, 0, 0], "max": [1, 1, 1]}}
+            for index in range(80)
+        ],
+    }
+    job_id = "compact-job-record"
+    append_job(store._root, Job(
+        job_id=job_id, type=job_type, state="completed", progress=1.0,
+        current_phase="complete", created_at="2026-12-18T10:00:00Z",
+        started_at="2026-12-18T10:00:01Z", finished_at="2026-12-18T10:00:04Z",
+        warnings=[warning_12, warning_13], result=result,
+    ))
+
+    default_report = client.get("/projects/p1/jobs", headers=_AUTH)
+    assert default_report.status_code == 200, default_report.text
+    row = _job_rows(default_report.json())[0]
+    assert row["state"] == "completed"
+    assert row["progress"] == 1.0
+    assert row["current_phase"] == "complete"
+    assert row["elapsed_sec"] == pytest.approx(3.0, abs=0.01)
+    assert row["result"]["output_id"] == "out-123"
+    assert row["result"]["output_path"] == "renders/out-123/master.mp4"
+    assert "geometry_checks" not in row["result"]
+    assert "placement_report" not in row["result"]
+    summary = row["warnings_summary"]
+    assert summary["total"] == 2
+    assert summary["unique"] == 1
+    warning = summary["items"][0]
+    assert warning["code"] == "camera_inside_solid"
+    assert warning["frame_count"] == 2
+    assert warning["frame_range"] == [12, 13]
+    assert len(default_report.text) < 10_000
+
+    # Compact formatting is a presentation choice: the on-disk journal still owns the
+    # per-frame records, and callers can request the complete result over the API.
+    stored = read_job(store._root, job_id)
+    assert stored is not None
+    assert len(stored["result"]["geometry_checks"]) == 240
+    detail_report = client.get(
+        "/projects/p1/jobs", params={"detail": "true"}, headers=_AUTH,
+    )
+    assert detail_report.status_code == 200, detail_report.text
+    detailed = _job_rows(detail_report.json())[0]
+    assert len(detailed["result"]["geometry_checks"]) == 240
+    assert len(detailed["result"]["placement_report"]) == 80
+
+    default_wait = client.get(f"/projects/p1/jobs/{job_id}/wait", headers=_AUTH)
+    assert default_wait.status_code == 200, default_wait.text
+    assert "geometry_checks" not in default_wait.json()["result"]
+    detailed_wait = client.get(
+        f"/projects/p1/jobs/{job_id}/wait", params={"detail": "true"}, headers=_AUTH,
+    )
+    assert detailed_wait.status_code == 200, detailed_wait.text
+    assert len(detailed_wait.json()["result"]["geometry_checks"]) == 240
+
+
+def test_placement_report_duplicate_warning_counts_once_and_keeps_its_frame(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    detail_message = (
+        "Placement 'desk' intersects 'wall' (measured minimum translation 0.1 m; "
+        "move +X by >= 10.0 cm)"
+    )
+    placement_row_message = (
+        "intersects 'wall' (measured minimum translation 0.1 m; move +X by >= 10.0 cm)"
+    )
+    append_job(store._root, Job(
+        job_id="placement-warning",
+        type="scene",
+        state="completed",
+        progress=1.0,
+        warnings=[detail_message],
+        result={
+            "warnings": [detail_message],
+            "warning_details": [{
+                "code": "placement_intersection",
+                "message": detail_message,
+                "frame": 42,
+                "object_name": "desk",
+            }],
+            "placement_report": [{
+                "object_name": "desk",
+                "frame": 42,
+                "warnings": [placement_row_message],
+            }],
+        },
+    ))
+
+    response = client.get("/projects/p1/jobs", headers=_AUTH)
+    assert response.status_code == 200, response.text
+    row = _job_rows(response.json())[0]
+    summary = row["warnings_summary"]
+    assert summary["total"] == 1
+    assert summary["unique"] == 1
+    assert len(summary["items"]) == 1
+    warning = summary["items"][0]
+    assert warning["code"] == "placement_intersection"
+    assert warning["frame_count"] == 1
+    assert warning["first_frame"] == 42
+
+
+def test_report_jobs_pages_newest_first_and_reports_omitted_count(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    for index in range(23):
+        append_job(store._root, Job(
+            job_id=f"{index:032x}", type="location_build", state="completed",
+            created_at=f"2026-12-18T10:{index:02d}:00Z",
+        ))
+
+    first = _jobs(client)
+    assert first["total"] == 23
+    assert first["returned"] == 20
+    assert first["offset"] == 0
+    assert first["limit"] == 20
+    assert first["omitted"] == 3
+    assert first["next_offset"] == 20
+    first_ids = [row["job_id"] for row in first["jobs"]]
+    assert first_ids == [f"{index:032x}" for index in reversed(range(3, 23))]
+
+    last = _jobs(client, offset=20, limit=20)
+    assert last["total"] == 23
+    assert last["returned"] == 3
+    assert [row["job_id"] for row in last["jobs"]] == [
+        f"{index:032x}" for index in reversed(range(3))
+    ]
+
+
+def test_report_jobs_orders_fractional_iso_timestamps_by_instant_across_offsets(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    stamps = (
+        ("offset-latest", "2026-12-20T10:00:00.500-05:00"),
+        ("utc-middle", "2026-12-20T15:00:00.250Z"),
+        ("utc-oldest", "2026-12-20T14:59:59.750Z"),
+    )
+    for job_id, created_at in stamps:
+        append_job(store._root, Job(
+            job_id=job_id, type="location_build", state="completed", created_at=created_at,
+        ))
+
+    first = _jobs(client, limit=2)
+    assert [row["job_id"] for row in first["jobs"]] == ["offset-latest", "utc-middle"]
+    assert first["total"] == 3
+    assert first["returned"] == 2
+    assert first["next_offset"] == 2
+    last = _jobs(client, limit=2, offset=2)
+    assert [row["job_id"] for row in last["jobs"]] == ["utc-oldest"]
+
+
+def test_report_and_wait_accept_unique_job_id_prefixes(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    exact_id = "12345678" + "0" * 24
+    append_job(store._root, Job(
+        job_id=exact_id, type="location_build", state="completed", progress=1.0,
+    ))
+
+    report = _jobs(client, job_id=exact_id[:8])
+    assert report["total"] == 1
+    assert report["jobs"][0]["job_id"] == exact_id
+    waited = client.get(f"/projects/p1/jobs/{exact_id[:8]}/wait", headers=_AUTH)
+    assert waited.status_code == 200, waited.text
+    assert waited.json()["job_id"] == exact_id
+
+
+def test_ambiguous_job_id_prefix_returns_all_matching_ids(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    first = "abcdef12" + "0" * 24
+    second = "abcdef12" + "1" * 24
+    for job_id in (first, second):
+        append_job(store._root, Job(
+            job_id=job_id, type="location_build", state="completed", progress=1.0,
+        ))
+
+    report = client.get(
+        "/projects/p1/jobs", params={"job_id": "abcdef12"}, headers=_AUTH,
+    )
+    assert report.status_code == 409, report.text
+    assert first in report.text and second in report.text
+
+    waited = client.get("/projects/p1/jobs/abcdef12/wait", headers=_AUTH)
+    assert waited.status_code == 409, waited.text
+    assert first in waited.text and second in waited.text
 
 
 # --- 5. payload-less operations --------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -47,6 +48,9 @@ from orchestrator.jobs.runtime_ownership import record_runtime_owner, remove_con
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+
+#: Typical TRELLIS generation phase length (observed 6-13 min per mesh; ~5 min benchmark).
+TYPICAL_GENERATION_SECONDS = 360.0
 
 MAX_CUSTOM_NODE_COPY_BYTES = 200 * 1024 * 1024
 RUNTIME_REMOVAL_RETRY_SECONDS = 30.0
@@ -302,6 +306,9 @@ class TrellisAdapter:
             self._active_prompt = prompt_id
             job.progress = max(job.progress, 0.1)
             history = self._wait_history(prompt_id, job)
+            for stale in ("phase_started_epoch", "typical_phase_sec"):
+                job.resource_metrics.pop(stale, None)
+            job.current_phase = "checking_mesh"
             self._fence(job)
             out_dir = self.root.resolve(f"{self._runtime_rel}/output")
             outputs = list(out_dir.rglob("*.glb"))
@@ -674,6 +681,12 @@ class TrellisAdapter:
 
     def _wait_history(self, prompt_id: str, job: Job) -> dict[str, Any]:
         guard = HistoryPollGuard(self.transport, self._control)
+        # ComfyUI's history gives no mid-run progress, so report time in this phase against
+        # its typical length and let progress approach (never reach) 0.9 along that curve.
+        phase_started = time.monotonic()
+        job.current_phase = "generating_mesh"
+        job.resource_metrics["phase_started_epoch"] = time.time()
+        job.resource_metrics["typical_phase_sec"] = TYPICAL_GENERATION_SECONDS
         while True:
             self._fence(job)
             response = guard.poll(prompt_id)
@@ -691,7 +704,10 @@ class TrellisAdapter:
                     raise self._error(JobErrorKind.WORKER_UNREACHABLE,
                                       "TRELLIS ComfyUI reports a failed generation", job)
                 return history
-            job.progress = min(0.85, max(job.progress, 0.1) + 0.01)
+            waited = time.monotonic() - phase_started
+            job.progress = max(
+                job.progress, 0.1 + 0.8 * (1.0 - math.exp(-waited / TYPICAL_GENERATION_SECONDS)),
+            )
             time.sleep(0.5)
 
     def _fence(self, job: Job) -> None:

@@ -617,23 +617,38 @@ def _create_camera(bpy, Vector, scene, scene_data, camera_settings, metadata=Non
         )
     scene.collection.objects.link(camera)
     scene.camera = camera
-    if camera_settings["depth_of_field"] is not None:
-        camera_data.dof.use_dof = True
-        camera_data.dof.focus_distance = camera_settings["depth_of_field"]
-        camera_data.dof.aperture_fstop = 5.6
-        if not camera_data.dof.use_dof or not math.isclose(
-            camera_data.dof.focus_distance,
-            float(camera_settings["depth_of_field"]),
-            rel_tol=1e-6,
-            abs_tol=1e-6,
+    _apply_camera_dof(
+        camera_data, camera_settings, math.dist(position, scene_data["camera_target"]), metadata,
+    )
+
+
+def _apply_camera_dof(camera_data, camera_settings, target_distance_m, metadata=None):
+    dof = camera_data.dof
+    aperture = camera_settings["depth_of_field"]
+    distance = camera_settings.get("focus_distance_m")
+    if distance is None:
+        distance = target_distance_m
+    dof.focus_object = None
+    dof.use_dof = aperture is not None
+    dof.focus_distance = distance
+    if aperture is not None:
+        dof.aperture_fstop = aperture
+    if aperture is not None and not dof.use_dof:
+        _emit_warning(
+            metadata, "blender_property_clamped", "Blender could not enable depth of field",
+            property="camera.dof.use_dof", requested=True, actual=bool(dof.use_dof),
+        )
+    for property_name, requested, actual in (
+        ("camera.dof.focus_distance_m", distance, dof.focus_distance),
+        ("camera.dof.aperture_fstop", aperture, dof.aperture_fstop),
+    ):
+        if requested is not None and not math.isclose(
+            actual, requested, rel_tol=1e-6, abs_tol=1e-6,
         ):
             _emit_warning(
                 metadata, "blender_property_clamped",
-                "Blender adjusted the camera depth-of-field settings",
-                property="camera.depth_of_field_m",
-                requested=float(camera_settings["depth_of_field"]),
-                actual=float(camera_data.dof.focus_distance),
-                enabled=bool(camera_data.dof.use_dof),
+                f"Blender adjusted {property_name}",
+                property=property_name, requested=float(requested), actual=float(actual),
             )
 
 
@@ -3587,6 +3602,13 @@ def _run(plan_path: str) -> None:
         if not isinstance(scene_blend, dict):
             _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata)
         else:
+            camera_position = camera_settings.get("camera_position")
+            if camera_position is None:
+                camera_position = plan["scene"].get("camera_location")
+            _apply_camera_dof(
+                scene.camera.data, camera_settings,
+                math.dist(camera_position, plan["scene"]["camera_target"]), metadata,
+            )
             _configure_scene_view(
                 bpy, scene, plan["scene"], camera_settings, plan["mode"], metadata,
             )
@@ -3742,7 +3764,11 @@ def _run(plan_path: str) -> None:
                 "file_format": "PNG" if plan["mode"] in {"preview", "still"} else "OPEN_EXR",
                 "color_depth": "8" if plan["mode"] == "preview" else "16",
                 "exr_codec": "ZIP" if plan["mode"] == "master" else None,
-                "depth_of_field": camera_settings["depth_of_field"],
+                "depth_of_field": (
+                    float(scene.camera.data.dof.aperture_fstop)
+                    if scene.camera.data.dof.use_dof else None
+                ),
+                "focus_distance_m": float(scene.camera.data.dof.focus_distance),
                 "barrel_distortion": camera_settings["barrel_distortion"],
                 "exposure_ev": camera_settings["exposure_ev"],
                 "monochrome_night": camera_settings["monochrome_night"],

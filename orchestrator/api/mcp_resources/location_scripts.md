@@ -15,6 +15,27 @@ Embedded Location blueprints belong to their Script. To use a Location owned by 
 Script or a standalone Location, add an explicit reuse reference; Script derivation never
 revises a reused Location.
 
+## Inspecting and revising a Location
+
+Call `get_location` before editing. Its compact response includes the current version,
+placements, `structure_asset_ids`, material and environment bindings, and the build script
+path and full SHA-256. The script contains the structure and practical-light definitions;
+pass `include_script=true` to return its source text.
+
+For a small prop edit, call `revise_location` with `expected_version` and
+`placement_edits: [{index, set: {...}}]`. Indices refer to the current head placements
+list. A `set` object merges into that placement, so changing only `asset_id` retains its
+existing dimensions and other omitted fields. A new placement can be appended with
+`placement_additions`; omitted dimensions use the registered model's nominal or measured
+dimensions when available. Remove entries with `placement_removals: [index, ...]`. Edits
+and removals use indices from the same original list; additions are appended afterward.
+
+`changes.placements` and `location.placements` replace the full list. Other non-empty
+model objects recursively merge; lists, mappings, scalars, and null replace their values.
+Placement operations may accompany `changes` for other Location fields, but not a full
+`placements` replacement, `location`, or `script_patch`. Every successful revision creates
+the next Location version and invalidates its dependent Shots.
+
 ## What the script builds
 
 A Location can describe any indoor or outdoor place. Use its script to shape the place:
@@ -119,6 +140,17 @@ The sandbox adds a small `shotwright_location` module to Python's import path. `
 returns a filesystem path for an ID in the Location's `structure_asset_ids` and raises for
 undeclared IDs. Use it to load registered texture, HDRI, or model data that the structure
 script needs. Those registered assets are the only project assets staged for the script.
+
+For a rug, poster, label, or handwritten page, inspect a generated prop reference with
+`get_prop_reference`, then call `create_texture_from_reference` to register its image as
+a texture. Supply `physical_size_m: [width, height]` in metres; optionally crop using
+`crop_rect: [left, top, right, bottom]` in normalized 0–1 image coordinates from the
+top-left. Crop edges are rounded to the nearest pixel and must enclose a non-empty area.
+`tiling_intent` can be `single_use` (default), `repeat`, or `seamless` and is
+metadata for planning UV mapping. Use the returned `asset_id` in `structure_asset_ids`,
+load it with `bpy.data.images.load(asset_path(asset_id))`, size the surface and map its UVs,
+and pack the image data. For an existing named structure material, the new texture ID also
+works as a `base_color` map in `material_overrides`.
 
 `declare_interior_region(id, xy_min_m, xy_max_m, floor_z_m, ceiling_z_m)` optionally records
 one axis-aligned interior region in Location coordinates. The XY bounds are `[x, y]` pairs in

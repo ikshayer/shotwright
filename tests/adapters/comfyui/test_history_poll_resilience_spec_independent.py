@@ -165,7 +165,7 @@ def _adapter(transport, worker, cancel=None):
 
 
 def _job():
-    return SimpleNamespace(job_id="j1", run_id="r1", progress=0.0)
+    return SimpleNamespace(job_id="j1", run_id="r1", progress=0.0, resource_metrics={}, current_phase="running")
 
 
 @pytest.fixture

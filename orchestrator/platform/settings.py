@@ -172,11 +172,17 @@ class ResourceSettings(_Section):
     )
     ram_floor_gb: float = Field(4.0, ge=0, description="Free system RAM that must remain after loading a checkpoint.")
     min_free_disk_gb: float = Field(10.0, ge=0, description="Hard threshold below which jobs are refused.")
+    admission_wait_seconds: float | None = Field(
+        None, ge=0,
+        description="Optional limit on how long a job waits, queued, for a RAM, VRAM or disk shortfall to "
+                    "clear before it fails. Unset (default): wait until resources are free or the job is "
+                    "cancelled. A request larger than the machine fails at once.",
+    )
 
-    @field_validator("ram_floor_gb", "min_free_disk_gb")
+    @field_validator("ram_floor_gb", "min_free_disk_gb", "admission_wait_seconds")
     @classmethod
-    def _resource_floor_is_finite(cls, value: float) -> float:
-        if not math.isfinite(value):
+    def _resource_floor_is_finite(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
             raise ValueError("resource floors must be finite")
         return value
 

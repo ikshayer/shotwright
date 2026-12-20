@@ -75,7 +75,7 @@ def test_invalid_map_name_error_lists_every_valid_name_and_registers_nothing(
 
     response = _post(client, app, {
         "provider": "polyhaven", "source_asset_id": "chair-safe", "asset_id": "tex-bad",
-        "asset_type": "texture", "resolution": "1k", "map": "Albedo", "format": "png",
+        "asset_type": "texture", "resolution": "1k", "map": "Sparkle", "format": "png",
         "expected_version": 0,
     })
 

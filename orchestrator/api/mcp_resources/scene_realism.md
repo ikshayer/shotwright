@@ -123,8 +123,17 @@ or `report_jobs`. You decide whether to keep waiting or stop a job with `cancel_
 
 TRELLIS's server takes 0.5–1.5 min to start of that mesh time.
 
-For flat textiles such as rugs and wall carpets, use the reviewed photograph as the texture
-instead of reconstructing the fabric as a mesh.
+For flat textiles such as rugs and wall carpets, as well as a poster, label or handwritten
+page, generate a face-on photograph with `generate_prop_reference` and inspect it with
+`get_prop_reference`. Register the image as a texture with `create_texture_from_reference`.
+Send `reference_asset_id`, `physical_size_m: [width, height]` in metres and, optionally,
+`crop_rect: [left, top, right, bottom]` in normalized 0–1 image coordinates (top-left origin).
+The optional `tiling_intent` (`single_use`, `repeat`, or `seamless`) records the intended use
+without modifying seams. The tool returns a new registered texture `asset_id` and retains
+the image's provenance. Add the ID to the Location's `structure_asset_ids` and load it in
+the build script using `asset_path`, or use it as the `base_color` map of a named
+`material_overrides` texture set. Use geometry dimensions and UV mapping to match the
+recorded physical size.
 
 - A photograph of a real object carries the wear nobody thinks to model: chipped varnish,
   dust in a moulding, a bald walking line in a rug, rust at a thread.

@@ -526,6 +526,16 @@ class Shot(VersionedEntity):
             "Null preserves the CameraProfile's existing default motion."
         ),
     )
+    focus_distance_m: float | None = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description=(
+            "Per-shot focus distance in metres when depth of field is enabled. "
+            "Null follows the CameraProfile's focus distance or camera target."
+        ),
+    )
     beat_id: str | None = None
     narrative_beat: str = ""
     duration_sec: float = Field(gt=0)
@@ -1195,7 +1205,20 @@ class CameraProfile(VersionedEntity):
         ),
     )
     camera_mount: str | None = rebuild_triggering(None)
-    depth_of_field: float | None = rebuild_triggering(None)
+    depth_of_field: float | None = rebuild_triggering(
+        None,
+        description="Lens aperture f-stop (positive); null disables depth of field.",
+    )
+    focus_distance_m: float | None = rebuild_triggering(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description=(
+            "Focus distance in metres. Null focuses on the resolved camera target. "
+            "A Shot's focus_distance_m takes precedence when supplied."
+        ),
+    )
 
     # --- post-only: re-derived from the existing master ---
     codec: str = post_only("libx264")
@@ -1816,6 +1839,53 @@ class ModelGeometry(BaseModel):
         return self
 
 
+class TextureIntent(BaseModel):
+    """Intended size and image framing of a texture surface."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    physical_size_m: tuple[StrictFloat, StrictFloat] = Field(
+        description="Intended surface width and height in metres (both positive).",
+    )
+    crop_rect: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat] | None = Field(
+        default=None,
+        description=(
+            "Normalized crop [left, top, right, bottom] in [0, 1], with the origin at "
+            "the top-left. Null uses the entire source image."
+        ),
+    )
+    tiling_intent: Literal["single_use", "repeat", "seamless"] = Field(
+        default="single_use",
+        description="Intended texture use only; does not change pixels or repair seams.",
+    )
+
+    @field_validator("physical_size_m")
+    @classmethod
+    def valid_size(cls, value: tuple[float, float]) -> tuple[float, float]:
+        if any(not math.isfinite(item) or item <= 0 for item in value):
+            raise ValueError("physical_size_m must contain two finite positive lengths")
+        return value
+
+    @field_validator("crop_rect")
+    @classmethod
+    def valid_crop(
+        cls, value: tuple[float, float, float, float] | None,
+    ) -> tuple[float, float, float, float] | None:
+        if value is not None:
+            left, top, right, bottom = value
+            if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+                raise ValueError("crop_rect must have positive area within normalized image bounds [0, 1]")
+        return value
+
+
+class TextureMetadata(TextureIntent):
+    """Provenance and intended surface scale of a texture derived from a generated image."""
+
+    source_reference_asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    source_reference_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_generation_run_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
 class Asset(Entity):
     asset_id: str
     type: str
@@ -1839,6 +1909,13 @@ class Asset(Entity):
     voice_consent_basis: str | None = None
     model_frame: ModelFrame | None = None
     model_geometry: ModelGeometry | None = None
+    texture_metadata: TextureMetadata | None = None
+
+    @model_validator(mode="after")
+    def _texture_metadata_matches_type(self) -> Asset:
+        if self.texture_metadata is not None and self.type != "texture":
+            raise ValueError("texture_metadata applies only to a texture asset")
+        return self
 
     @model_validator(mode="after")
     def _human_voice_consent_needs_a_basis(self) -> Asset:
@@ -1966,6 +2043,10 @@ class Job(Entity):
     created_at: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
+    #: Why a queued job is not yet running, e.g. "RAM: 10.5 of 11.0 GB free; waiting for it to clear".
+    waiting_for: str | None = None
+    #: The job was refused at admission (no work ran), so a retry cannot help.
+    admission_refused: bool = False
 
 
 class GenerationRun(Entity):
@@ -2230,6 +2311,8 @@ __all__ = [
     "ShotOutputKind",
     "StyleBible",
     "StyleClaim",
+    "TextureIntent",
+    "TextureMetadata",
     "Timeline",
     "TimelineEntry",
 ]

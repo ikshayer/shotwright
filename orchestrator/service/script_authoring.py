@@ -96,8 +96,21 @@ def derive_script_scene_plan(
             })
             for location_id, blueprint in blueprint_entries.items()
         }
+        # A Shot that does not exist yet can only have token 0, so a missing entry for one
+        # means 0. The version fence below still rejects a Shot created in the meantime.
+        expected_shot_versions = dict(expected_shot_versions)
+        for shot_id in shot_ids:
+            if shot_id in expected_shot_versions:
+                continue
+            try:
+                store.load_with_version(Shot, shot_id, episode_id=episode_id)
+            except RecordNotFound:
+                expected_shot_versions[shot_id] = 0
         if set(expected_shot_versions) != set(shot_ids):
-            raise _invalid("expected_shot_versions keys must exactly cover mapped Shot ids")
+            raise _invalid(
+                "expected_shot_versions must cover every mapped Shot id (use the current version "
+                "for existing Shots; new Shots default to 0) and name no other Shot"
+            )
         if set(expected_location_versions) != set(location_ids):
             raise _invalid(
                 "expected_location_versions keys must exactly cover Script-owned Location "

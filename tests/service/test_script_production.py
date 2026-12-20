@@ -95,7 +95,7 @@ def test_stale_script_or_episode_tokens_refuse_before_any_write(script_version, 
 
 
 @pytest.mark.parametrize("shot_versions,location_versions", [
-    ({}, {"room1": 0}), ({"unknown": 0}, {"room1": 0}),
+    ({"unknown": 0}, {"room1": 0}),
     ({"shot1": 0}, {}), ({"shot1": 0}, {"unknown": 0}),
 ])
 def test_inexact_derived_version_keysets_refuse_as_invalid_manifest(shot_versions, location_versions):

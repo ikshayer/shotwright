@@ -29,7 +29,9 @@ from tests.jobs.test_queue import build, make_job
 
 
 def _report(root: ProjectRoot, job_id: str) -> dict[str, Any]:
-    reports = OperationContext._read_job_reports(SimpleNamespace(job_runner=SimpleNamespace()), "project", root=root)
+    reports = OperationContext._read_job_reports(
+        SimpleNamespace(job_runner=SimpleNamespace()), "project", root=root, limit=100
+    )["jobs"]
     matches = [item for item in reports if item.get("job_id") == job_id]
     assert len(matches) == 1, f"expected one report for {job_id}, observed {len(matches)}"
     return matches[0]

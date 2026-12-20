@@ -47,6 +47,7 @@ Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`ch
 - `camera_profile_version` (`int >= 1 | null`, default `null`): pinned `CameraProfile` version from framing approval.
 - `post_profile` (`str | null`, default `null`): optional `PostProfile.name` override (inherits `Project.output_profile` when `null`).
 - `camera_motion` (`"locked" | "handheld" | null`, default `null`): per-shot camera motion (`"locked"` disables drift, `"handheld"` enables it on `non_cctv` profiles and is invalid for fixed-mount `cctv` profiles; `null` follows the `CameraProfile`'s default motion).
+- `focus_distance_m` (`float > 0 | null`, default `null`): per-shot focus distance in metres when the CameraProfile's `depth_of_field` aperture f-stop is set. Null inherits the profile's focus distance, which itself defaults to the camera-to-target distance. This can change focus for an insert without changing the lens or camera aim.
 - `framing` (`str`, default `""`): framing and composition notes.
 
 ### Routing, Assets & Audio

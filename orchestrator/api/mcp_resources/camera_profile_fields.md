@@ -70,7 +70,8 @@ Rebuild-triggering fields affect the Blender render and mark dependent reviewabl
 - `camera_position` (`tuple[float, float, float] | null`, default `null`): `[x, y, z]` in metres in the Location's coordinates (`build_scene` requires `camera_position` to be set explicitly — no default framing).
 - `camera_target` (`tuple[float, float, float] | null`, default `null`): optional `[x, y, z]` aim target in metres (cannot coincide with `camera_position`; when `null`, aims at the centre of the Location's built bounds).
 - `camera_mount` (`str | null`, default `null`): descriptive mount label.
-- `depth_of_field` (`float | null`, default `null`): optional depth-of-field f-stop/aperture parameter.
+- `depth_of_field` (`float > 0 | null`, default `null`): aperture f-stop, e.g. `2.8` for shallow depth of field or `8.0` for more depth. Null disables depth of field.
+- `focus_distance_m` (`float > 0 | null`, default `null`): explicit focus plane distance from the camera in metres. Null focuses on the resolved `camera_target` (distance from the camera to the aim target, including the Location bounds-centre fallback). A Shot's own `focus_distance_m` takes precedence. Changing these fields requires rebuilding the scene and rendering again.
 
 ## Worked Example: Adding a Camcorder Date Stamp to `consumer-2002`
 

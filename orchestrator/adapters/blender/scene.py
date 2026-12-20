@@ -324,6 +324,9 @@ class RenderRequest(_FrozenModel):
     motion_seed: int = Field(default=0, ge=0)
     motion_model_semver: str = CAMERA_MOTION_MODEL_SEMVER
     camera_motion: Literal["locked", "handheld"] | None = None
+    focus_distance_m: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, strict=True,
+    )
     duration_sec: float = Field(
         gt=0,
         allow_inf_nan=False,
@@ -529,8 +532,18 @@ def build_scene_plan(request: RenderRequest, *, assembly_only: bool = False) -> 
         and math.dist(resolved_position, resolved_target) <= 1e-9
     ):
         raise ValueError("camera_position override must not coincide with scene camera target")
-    if math.dist(resolved_position, resolved_target) <= 1e-9:
+    target_distance = math.dist(resolved_position, resolved_target)
+    if target_distance <= 1e-9:
         raise ValueError("camera position and camera target must not coincide")
+    if request.focus_distance_m is not None:
+        camera["focus_distance_m"] = request.focus_distance_m
+    elif camera["focus_distance_m"] is None:
+        if camera["depth_of_field"] is not None:
+            camera["focus_distance_m"] = target_distance
+        else:
+            # Keep the established plan shape for cameras without DOF or an
+            # explicit focus distance.
+            camera.pop("focus_distance_m")
     validate_camera_placement(request, assembly_only=assembly_only)
     selected_engine = request.engine or {
         "master": "eevee", "preview": "workbench", "still": "cycles",
@@ -1828,6 +1841,7 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
         "camera_position",
         "camera_mount",
         "depth_of_field",
+        "focus_distance_m",
     }
     unsupported = set(result) - expected
     if unsupported:
@@ -1841,6 +1855,8 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
             raise ValueError(f"camera rebuild field {name} must be finite")
     if result["depth_of_field"] is not None and result["depth_of_field"] <= 0:
         raise ValueError("depth_of_field must be positive when specified")
+    if result["focus_distance_m"] is not None and result["focus_distance_m"] <= 0:
+        raise ValueError("focus_distance_m must be positive when specified")
     if not 1000 <= result["practical_light_color_k"] <= 40000:
         raise ValueError("practical_light_color_k must be in the supported [1000, 40000] range")
     if not -1 <= result["barrel_distortion"] <= 1:

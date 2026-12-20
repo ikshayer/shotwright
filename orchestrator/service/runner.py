@@ -64,7 +64,7 @@ from orchestrator.jobs.lease import (
     process_identity_status,
     reclaim_stale_gpu_lease,
 )
-from orchestrator.jobs.queue import JobQueue
+from orchestrator.jobs.queue import AdmissionShortage, JobQueue
 from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
 from orchestrator.platform.containment import AppendDeadlineExceeded, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
@@ -418,8 +418,8 @@ class JobRunner:
         self._finalizing: set[tuple[str, str]] = set()
         self._active: dict[tuple[str, str], AdapterRequest] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
-        # Threads are launched per queued job. Tickets preserve FIFO at the actual
-        # execution handoff, since neither threading.Lock nor the GPU lease promises
+        # Threads are launched per queued job. Tickets (per project, across kinds) preserve
+        # FIFO at the actual execution handoff, since neither threading.Lock nor the GPU lease promises
         # fair acquisition after the dispatcher has popped FIFO entries.
         self._kind_start_assigned: dict[str, int] = {}
         self._kind_start_next: dict[str, int] = {}
@@ -1096,12 +1096,17 @@ class JobRunner:
             # Admission refusal is part of submit's synchronous contract. The id is
             # not persisted or returned until preflight succeeds.
             queue = _kind_queue(self.queue_for, project_id, request.kind)
-            if request.kind in _GPU_KINDS:
-                queue.preflight_gpu_capacity(job)
-            elif request.kind in _CPU_KINDS:
-                queue.preflight_cpu(job)
-            else:
-                queue.preflight(job)
+            try:
+                if request.kind in _GPU_KINDS:
+                    queue.preflight_gpu_capacity(job)
+                elif request.kind in _CPU_KINDS:
+                    queue.preflight_cpu(job)
+                else:
+                    queue.preflight(job)
+            except AdmissionShortage:
+                # A live RAM, VRAM or disk shortfall may clear: the job is accepted and
+                # waits in await_admission. A need that can never be met raised before this.
+                pass
             root = store._root
             submission_key = (project_id, job.job_id)
             shutdown_cancelled = False
@@ -1929,7 +1934,13 @@ class JobRunner:
             with self._condition:
                 self._active[key] = request
                 self._active_jobs[key] = job
-                kind = request.kind.value
+                # Every kind but an agy audio review serializes on the project lock, so the
+                # start order is per project, across kinds. Ordering per kind let a later job
+                # of another kind win the unfair lock race against an earlier one.
+                kind = (
+                    request.kind.value if request.kind is AdapterKind.AGY_AUDIO_REVIEW
+                    else f"project:{project_id}"
+                )
                 start_ticket = self._kind_start_assigned.get(kind, 0) + 1
                 self._kind_start_assigned[kind] = start_ticket
                 self._kind_start_next.setdefault(kind, 1)
@@ -2129,6 +2140,7 @@ class JobRunner:
                         JobErrorKind.CANCELLED, "job cancelled before adapter start", active
                     )
                 try:
+                    _warn_ineffective_focus(request, active)
                     if (
                         _request_moves_shot_lifecycle(request)
                         or _is_still_render_request(request)
@@ -2229,7 +2241,7 @@ class JobRunner:
                     if request.kind in _CPU_KINDS or cpu_location_fallback
                     else queue.preflight
                 )
-                preflight(job)
+                queue.await_admission(job, preflight, cancel_check=lambda: self._is_cancelled(key))
                 if self._is_cancelled(key):
                     raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
                 job.attempts += 1
@@ -3839,6 +3851,21 @@ def _payload_value(payload: Any, name: str) -> Any:
     return payload.get(name) if isinstance(payload, dict) else getattr(payload, name, None)
 
 
+def _warn_ineffective_focus(request: AdapterRequest, job: Job) -> None:
+    """A Shot focus distance does nothing while the camera has no depth of field."""
+    body = _payload_body(request.payload)
+    focus = _payload_value(body, "focus_distance_m")
+    profile = _payload_value(body, "camera_profile")
+    if focus is None or profile is None or _payload_value(profile, "depth_of_field") is not None:
+        return
+    message = (
+        f"Shot focus_distance_m={focus} has no visible effect: the camera profile has no "
+        "depth_of_field, so everything renders in focus."
+    )
+    if message not in job.warnings:
+        job.warnings.append(message)
+
+
 def _camera_profile_binding(
     request: AdapterRequest,
     shot: Shot,
@@ -4428,6 +4455,7 @@ def _apply_job_failure(job: Job, error: JobError, settings: Settings) -> None:
     job.current_phase = job.state
     stamp_job_state(job, job.state)
     job.error_kind = error.kind.value
+    job.admission_refused = error.admission
     details = failure_diagnostics(
         error,
         origin=error.origin or ("runner" if error.kind is JobErrorKind.INTERNAL else None),

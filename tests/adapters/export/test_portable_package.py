@@ -140,7 +140,7 @@ class _Fixture:
                 response = client.get(
                     f"/projects/{_PROJECT}/jobs/{job_id}/wait",
                     headers={"X-Loopback-Token": _TOKEN},
-                    params={"timeout_sec": 60},
+                    params={"timeout_sec": 60, "detail": True},
                 )
                 assert response.status_code == 200, response.text
                 assert response.json()["job_id"] == job_id

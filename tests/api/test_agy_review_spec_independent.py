@@ -231,7 +231,7 @@ class Env:
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
-            jobs = self.get(JOBS_URL).json()
+            jobs = self.get(f"{JOBS_URL}?limit=100").json()["jobs"]
             last = next((j for j in jobs if j["job_id"] == job_id), None)
             if last is not None and last["state"] in TERMINAL:
                 return last

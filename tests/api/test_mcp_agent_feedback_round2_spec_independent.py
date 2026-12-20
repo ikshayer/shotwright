@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,16 +25,22 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import ValidationError
 
-from orchestrator.api import mcp
+from orchestrator.api import manifest as manifest_module, mcp
 from orchestrator.api.app import create_app
+from orchestrator.api.errors import ProjectStorageUnavailable
 from orchestrator.api.routes import OPERATIONS
+from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import (
+    Asset,
     CameraProfile,
     Episode,
     GenerationRun,
     Job,
     Location,
+    ModelGeometry,
+    ModelFrame,
     Project,
+    Review,
     Shot,
 )
 from orchestrator.jobs.journal import append_job, read_job
@@ -43,6 +49,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.platform.setup import STAGE_REGISTRY
+from orchestrator.service.approval import approve_shot
 from orchestrator.service.compose import (
     compose_render_request,
     compose_scene_for_location,
@@ -392,6 +399,44 @@ def test_wait_for_job_record_has_the_same_timing_fields(
     assert body["finished_at"] == "2026-12-17T10:00:03Z"
 
 
+@pytest.mark.parametrize("job_id", ["deadbeef", "f" * 32])
+def test_wait_for_job_exact_retained_id_survives_unavailable_storage_lookup(
+    client: TestClient,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    job_id: str,
+) -> None:
+    _new_store(settings)
+    context = client.app.state.context
+    runner = context.job_runner
+    runner._failed_unpersisted[("p1", job_id)] = Job(
+        job_id=job_id,
+        type="scene",
+        state="failed",
+        error_kind=JobErrorKind.INTERNAL.value,
+        error_message="retained unpersisted failure",
+    )
+
+    def unavailable(_project_id: str) -> ProjectStore:
+        raise OSError("project store lookup is unavailable")
+
+    monkeypatch.setattr(runner, "store_for", unavailable)
+    monkeypatch.setattr(
+        context,
+        "_project_root",
+        lambda _project_id: (_ for _ in ()).throw(
+            ProjectStorageUnavailable("project root lookup is unavailable")
+        ),
+    )
+    response = client.get(f"/projects/p1/jobs/{job_id}/wait", headers=_AUTH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["job_id"] == job_id
+    assert body["state"] == "failed"
+    assert body["error_message"] == "retained unpersisted failure"
+
+
 # --- 4. progress -----------------------------------------------------------------------
 
 
@@ -533,6 +578,109 @@ _SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add(size=2)\n# " + "x" * 3000
 
 def _location_body(location_id: str = "hall", script: str = _SCRIPT) -> dict[str, Any]:
     return {"location": {"location_id": location_id, "build_script": script}}
+
+
+def _save_model_asset(
+    store: ProjectStore,
+    asset_id: str,
+    *,
+    nominal_dimensions: tuple[float, float, float] | None = None,
+    model_geometry_dimensions: tuple[float, float, float] | None = None,
+) -> None:
+    relative = f"assets/models/{asset_id}/model.glb"
+    data = f"fake glb bytes for {asset_id}".encode()
+    store._root.write_bytes(relative, data)
+    frame = None
+    if nominal_dimensions is not None:
+        frame = ModelFrame(
+            front_yaw_deg=0,
+            nominal_dimensions_m=nominal_dimensions,
+            turntable_run_id=f"turntable-{asset_id}",
+            sheet_sha256="a" * 64,
+            source_run_id=f"run-{asset_id}",
+            source_reference_asset_id=f"ref-{asset_id}",
+        )
+    geometry = None
+    if model_geometry_dimensions is not None:
+        geometry = ModelGeometry(
+            bounds_min_m=(0.0, 0.0, 0.0),
+            bounds_max_m=model_geometry_dimensions,
+            dimensions_m=model_geometry_dimensions,
+        )
+    store.save(Asset(
+        asset_id=asset_id,
+        type="model",
+        generated=True,
+        license="CC0-1.0",
+        file_path=relative,
+        checksum=hashlib.sha256(data).hexdigest(),
+        model_frame=frame,
+        model_geometry=geometry,
+    ), expected_version=0)
+
+
+def _create_hall(
+    client: TestClient,
+    *,
+    placements: list[dict[str, Any]] | None = None,
+    structure_asset_ids: list[str] | None = None,
+    script: str = _SCRIPT,
+) -> Any:
+    location: dict[str, Any] = {"location_id": "hall", "build_script": script}
+    if placements is not None:
+        location["placements"] = placements
+    if structure_asset_ids is not None:
+        location["structure_asset_ids"] = structure_asset_ids
+    return client.post(
+        "/projects/p1/locations/hall", headers=_AUTH, json={"location": location},
+    )
+
+
+def _approve_shot_in_hall(store: ProjectStore) -> Shot:
+    store.save(Episode(
+        episode_id="hall-episode", project_id="p1", number=1, duration_target_sec=20,
+    ), expected_version=0)
+    shot_id = "hall-shot"
+    shot = Shot(
+        shot_id=shot_id,
+        episode_id="hall-episode",
+        location_id="hall",
+        dependencies=["hall"],
+        camera_profile="dvr-2005",
+        duration_sec=4.0,
+    )
+    store.create(shot)
+    for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
+        changes: dict[str, Any] = {"status": status}
+        if status is ShotStatus.BUILDING:
+            changes["framing_status"] = FramingStatus.APPROVED
+        shot = shot.model_copy(update=changes)
+        store.update(
+            shot,
+            expected_version=store.load_with_version(
+                Shot, shot_id, episode_id="hall-episode",
+            )[1],
+        )
+    shot = store.load(Shot, shot_id, episode_id="hall-episode")
+    store.save(Review(
+        review_id="review-hall-shot",
+        target_id=shot_id,
+        target_version=shot.version,
+        target_kind="shot",
+        episode_id="hall-episode",
+        actor="creator",
+        created_at=datetime.now(UTC),
+        approval_state=ShotStatus.APPROVED,
+    ), expected_version=0)
+    return approve_shot(
+        store,
+        shot_id,
+        episode_id="hall-episode",
+        review_id="review-hall-shot",
+        expected_version=store.load_with_version(
+            Shot, shot_id, episode_id="hall-episode",
+        )[1],
+    )
 
 
 def test_create_location_does_not_echo_the_build_script(
@@ -820,6 +968,180 @@ def test_revise_location_refuses_an_empty_revision(
     response = client.post("/projects/p1/locations/hall/revise", headers=_AUTH,
                            json={"expected_version": 1})
     assert response.status_code == 422
+
+
+def test_get_location_returns_compact_head_and_script_on_request(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    _save_model_asset(store, "structure")
+    script = _SCRIPT + "# LIGHT DEFINITION: stair-bulb\n"
+    placements = [{
+        "asset_id": "structure",
+        "position": [1.0, 2.0, 0.0],
+        "dimensions": [0.4, 0.5, 0.6],
+    }]
+    created = _create_hall(
+        client, placements=placements, structure_asset_ids=["structure"], script=script,
+    )
+    assert created.status_code == 200, created.text
+
+    compact = client.get("/projects/p1/locations/hall", headers=_AUTH)
+    assert compact.status_code == 200, compact.text
+    body = compact.json()
+    assert body["location_id"] == "hall"
+    assert body["version"] == 1
+    assert len(body["placements"]) == 1
+    assert body["placements"][0]["asset_id"] == placements[0]["asset_id"]
+    assert body["placements"][0]["position"] == placements[0]["position"]
+    assert body["placements"][0]["dimensions"] == placements[0]["dimensions"]
+    assert body["structure_asset_ids"] == ["structure"]
+    assert "build_script" not in body
+    assert body["build_script_sha256"] == hashlib.sha256(script.encode()).hexdigest()
+    assert body["build_script_length"] == len(script)
+    source_path, separator, pointer = body["build_script_path"].partition("#")
+    assert separator == "#"
+    assert source_path == "locations/hall/v0001.json"
+    assert pointer == "/build_script"
+    source_record = json.loads(Path(store._root.resolve(source_path)).read_text(encoding="utf-8"))
+    assert source_record["build_script"] == script
+    assert hashlib.sha256(source_record["build_script"].encode()).hexdigest() == body[
+        "build_script_sha256"
+    ]
+
+    detailed = client.get(
+        "/projects/p1/locations/hall", params={"include_script": "true"}, headers=_AUTH,
+    )
+    assert detailed.status_code == 200, detailed.text
+    assert detailed.json()["build_script"] == script
+    assert "LIGHT DEFINITION: stair-bulb" in detailed.text
+    assert hashlib.sha256(store.load(Location, "hall").build_script.encode()).hexdigest() == body[
+        "build_script_sha256"
+    ]
+
+
+def test_revise_location_edits_adds_and_removes_placements_without_resending_the_list(
+    client: TestClient, settings: Settings,
+) -> None:
+    store = _new_store(settings)
+    _save_model_asset(store, "prop-old")
+    _save_model_asset(store, "prop-replacement")
+    _save_model_asset(store, "prop-new", nominal_dimensions=(1.25, 0.75, 0.5))
+    _save_model_asset(
+        store, "prop-new-geometry", model_geometry_dimensions=(0.8, 0.45, 0.6),
+    )
+    original = [
+        {
+            "asset_id": "prop-old", "position": [0, 0, 0],
+            "dimensions": [0.4, 0.5, 0.6], "weathering": {"dust": 0.25},
+        },
+        {
+            "asset_id": "prop-old", "position": [1, 0, 0],
+            "dimensions": [0.7, 0.8, 0.9],
+        },
+    ]
+    created = _create_hall(client, placements=original)
+    assert created.status_code == 200, created.text
+    _approve_shot_in_hall(store)
+
+    revised = client.post("/projects/p1/locations/hall/revise", headers=_AUTH, json={
+        "expected_version": 1,
+        "changes": {"camera_rigs": ["rig-a"]},
+        "placement_edits": [{
+            "index": 0,
+            "set": {"asset_id": "prop-replacement", "position": [2, 3, 4]},
+        }],
+        "placement_removals": [1],
+        "placement_additions": [
+            {"asset_id": "prop-new", "position": [5, 6, 7]},
+            {"asset_id": "prop-new-geometry", "position": [8, 9, 10]},
+        ],
+    })
+
+    assert revised.status_code == 200, revised.text
+    assert revised.json()["invalidated"] == ["hall-shot"]
+    current = store.load(Location, "hall")
+    assert (current.version, current.supersedes) == (2, 1)
+    assert store.load(Shot, "hall-shot", episode_id="hall-episode").status is ShotStatus.STALE
+    assert current.camera_rigs == ["rig-a"]
+    assert len(current.placements) == 3
+    swapped = current.placements[0]
+    assert swapped.asset_id == "prop-replacement"
+    assert swapped.position == (2, 3, 4)
+    assert swapped.dimensions == (0.4, 0.5, 0.6)
+    assert swapped.weathering is not None and swapped.weathering.dust == 0.25
+    added = current.placements[1]
+    assert added.asset_id == "prop-new"
+    assert added.position == (5, 6, 7)
+    assert added.dimensions == (1.25, 0.75, 0.5)
+    added_from_geometry = current.placements[2]
+    assert added_from_geometry.asset_id == "prop-new-geometry"
+    assert added_from_geometry.dimensions == (0.8, 0.45, 0.6)
+
+    # The original full-list replacement remains available through `changes`.
+    replacement_list = [{
+        "asset_id": "prop-old", "position": [9, 8, 7], "dimensions": [0.1, 0.2, 0.3],
+    }]
+    replace = client.post("/projects/p1/locations/hall/revise", headers=_AUTH, json={
+        "expected_version": 2, "changes": {"placements": replacement_list},
+    })
+    assert replace.status_code == 200, replace.text
+    replaced = store.load(Location, "hall")
+    assert (replaced.version, replaced.supersedes) == (3, 2)
+    assert len(replaced.placements) == 1
+    assert replaced.placements[0].asset_id == "prop-old"
+    assert replaced.placements[0].dimensions == (0.1, 0.2, 0.3)
+
+
+@pytest.mark.parametrize("placement_patch", [
+    {
+        "placement_edits": [
+            {"index": 0, "set": {"position": [1, 0, 0]}},
+            {"index": 0, "set": {"position": [2, 0, 0]}},
+        ],
+    },
+    {
+        "placement_edits": [{"index": 0, "set": {"position": [1, 0, 0]}}],
+        "placement_removals": [0],
+    },
+    {"placement_removals": [2]},
+])
+def test_revise_location_rejects_invalid_or_overlapping_placement_indices(
+    client: TestClient, settings: Settings, placement_patch: dict[str, Any],
+) -> None:
+    store = _new_store(settings)
+    _save_model_asset(store, "prop-old")
+    created = _create_hall(client, placements=[{
+        "asset_id": "prop-old", "position": [0, 0, 0], "dimensions": [0.4, 0.5, 0.6],
+    }])
+    assert created.status_code == 200, created.text
+    before = store.load(Location, "hall")
+
+    response = client.post("/projects/p1/locations/hall/revise", headers=_AUTH, json={
+        "expected_version": 1, **placement_patch,
+    })
+
+    assert 400 <= response.status_code < 500 and response.status_code != 409, response.text
+    after = store.load(Location, "hall")
+    assert after == before
+
+
+def test_location_tool_text_explains_read_script_and_placement_patch_semantics() -> None:
+    summaries = {operation.name: operation.summary for operation in OPERATIONS}
+    assert "get_location" in summaries
+    assert "include_script" in summaries["get_location"]
+    revise_text = summaries["revise_location"].casefold()
+    for cue in (
+        "placement_edits", "placement_additions", "placement_removals",
+        "changes.placements", "dimension", "replace", "merge",
+    ):
+        assert cue.casefold() in revise_text, summaries["revise_location"]
+
+
+def test_get_location_mcp_schema_exposes_include_script(app: FastAPI) -> None:
+    tools = {tool["name"]: tool for tool in manifest_module.build_manifest(app)["tools"]}
+    assert "get_location" in tools
+    assert "include_script" in tools["get_location"]["input_schema"]["properties"]
 
 
 # --- 9. install_default_overlay_font ---------------------------------------------------

@@ -7,6 +7,7 @@ import os
 import shutil
 import threading
 import time
+import logging
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -21,12 +22,52 @@ from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnos
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore
 
+_LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
+
+#: The job that currently holds the shared GPU execution slot in this process, so a job
+#: blocked behind it (in any project) can say who it is waiting for.
+_SLOT_HOLDER_LOCK = threading.Lock()
+_SLOT_HOLDER: list[Job] = []
+
+
+def _set_slot_holder(job: Job | None) -> None:
+    with _SLOT_HOLDER_LOCK:
+        _SLOT_HOLDER[:] = [job] if job is not None else []
+
+
+def _clear_slot_holder(job: Job) -> None:
+    with _SLOT_HOLDER_LOCK:
+        if _SLOT_HOLDER and _SLOT_HOLDER[0] is job:
+            _SLOT_HOLDER.clear()
+
+
+def _slot_holder_label(waiter: Job) -> str | None:
+    with _SLOT_HOLDER_LOCK:
+        holder = _SLOT_HOLDER[0] if _SLOT_HOLDER else None
+    if holder is None or holder is waiter:
+        return None
+    reason = f"; it is waiting for {holder.waiting_for}" if holder.waiting_for else ""
+    return f"GPU slot: held by {holder.type} job {holder.job_id[:8]} ({holder.current_phase}){reason}"
 
 
 class HostResources(Protocol):
     def free_ram_gb(self) -> float: ...
     def free_disk_gb(self, path: Path) -> float: ...
+
+
+class AdmissionShortage(JobError):
+    """A RAM, VRAM or disk shortfall that may clear once memory or space is released.
+
+    ``shortage`` is the short human reason shown as the job's ``waiting_for`` while it waits.
+    """
+
+    def __init__(self, kind: JobErrorKind, message: str, *, shortage: str,
+                 resource: str, **fields: object) -> None:
+        super().__init__(kind, message, **fields)  # type: ignore[arg-type]
+        self.shortage = shortage
+        #: "ram", "vram" or "disk".
+        self.resource = resource
 
 
 class Quarantine(Protocol):
@@ -60,6 +101,16 @@ class SystemHostResources:
     def free_disk_gb(self, path: Path) -> float:
         return shutil.disk_usage(path).free / (1024**3)
 
+    def total_ram_gb(self) -> float:
+        try:
+            import psutil
+        except ImportError as exc:
+            raise RuntimeError("psutil is required to measure host RAM") from exc
+        return psutil.virtual_memory().total / (1024**3)
+
+    def total_disk_gb(self, path: Path) -> float:
+        return shutil.disk_usage(path).total / (1024**3)
+
 
 class ProjectQuarantine:
     """Move partial outputs into a project-local quarantine directory."""
@@ -89,13 +140,21 @@ class JobQueue:
     def __init__(self, root: ProjectRoot, settings: Settings, lease: GpuLease, store: ProjectStore, *,
                  nvml: NvmlProbe, host: HostResources, quarantine: Quarantine,
                  clock: Callable[[], float] = time.monotonic,
-                 attempt_limit: int | None = None) -> None:
+                 attempt_limit: int | None = None,
+                 admission_wait_seconds: float | None = 0.0,
+                 reclaim_idle_workers: Callable[[], list[tuple[str, float]]] | None = None) -> None:
         if attempt_limit is not None and (type(attempt_limit) is not int or attempt_limit < 1):
             raise ValueError("attempt_limit must be a positive integer when supplied")
         self.root, self.settings, self.lease, self.store = root, settings, lease, store
         self.nvml, self.host, self.quarantine, self.clock = nvml, host, quarantine, clock
         self.owner_pid, self.owner_create_time = current_process_identity()
         self.attempt_limit = attempt_limit
+        #: How long a RAM, VRAM or disk shortfall may wait to clear: 0 fails at once, None
+        #: waits until resources are there or the job is cancelled.
+        self.admission_wait_seconds = admission_wait_seconds
+        #: Stops Shotwright's own idle resident workers (never one running a job) and returns
+        #: (description, GB of memory returned) for each. Called while a shortage waits.
+        self.reclaim_idle_workers = reclaim_idle_workers
         self._watch_context = threading.local()
         self._recovery_lock = threading.Lock()
         self._recovery_stop = threading.Event()
@@ -111,16 +170,20 @@ class JobQueue:
                    if usage.pid != own_pid and usage.used_mb > foreign_allowance]
         if foreign:
             offender = max(foreign, key=lambda item: item.used_mb)
-            raise JobError(JobErrorKind.OUT_OF_MEMORY,
+            raise AdmissionShortage(JobErrorKind.OUT_OF_MEMORY,
                            f"foreign GPU process {offender.name} (PID {offender.pid}) uses "
                            f"{offender.used_mb:.0f} MiB, above the {foreign_allowance:.0f} MiB allowance",
+                           shortage=f"VRAM: {offender.name} (PID {offender.pid}) holds {offender.used_mb:.0f} MiB",
+                           resource="vram",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
         # Device free already excludes every allocation; do not add foreign use back.
         usable_free_mb = memory.free_mb - max(0.0, memory.used_mb - baseline)
         if usable_free_mb < job.required_vram_gb * 1024:
-            raise JobError(JobErrorKind.OUT_OF_MEMORY,
+            raise AdmissionShortage(JobErrorKind.OUT_OF_MEMORY,
                            f"free VRAM precondition failed: {usable_free_mb / 1024:.2f} GB available, "
                            f"{job.required_vram_gb:.2f} GB required",
+                           shortage=f"VRAM: {usable_free_mb / 1024:.1f} of {job.required_vram_gb:.1f} GB free",
+                           resource="vram",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
         self._preflight_host(job, cpu_only=False)
 
@@ -132,6 +195,7 @@ class JobQueue:
         held by Shotwright's own active work and would incorrectly reject jobs
         that are supposed to wait in the queue.
         """
+        self.check_host_capacity(job)
         try:
             memory = self.nvml.device_memory()
         except Exception as exc:  # noqa: BLE001 - live admission is repeated after lease acquisition.
@@ -163,11 +227,131 @@ class JobQueue:
                 job_id=job.job_id,
                 shot_id=job.shot_id,
                 run_id=job.run_id,
+                admission=True,
             )
 
     def preflight_cpu(self, job: Job) -> None:
         """Admit a job that the caller has classified as not using a GPU."""
+        self.check_host_capacity(job)
         self._preflight_host(job, cpu_only=True)
+
+    def check_host_capacity(self, job: Job) -> None:
+        """Refuse a RAM or disk need larger than the machine itself: waiting cannot help.
+
+        Hosts that cannot report totals (or whose probe fails) are skipped here; live
+        admission still measures free space.
+        """
+        total_ram = getattr(self.host, "total_ram_gb", None)
+        if callable(total_ram):
+            try:
+                total = float(total_ram())
+            except Exception:  # noqa: BLE001 - live admission measures free RAM again.
+                total = math.nan
+            if math.isfinite(total) and total > 0 and job.required_ram_gb > total:
+                raise JobError(
+                    JobErrorKind.OUT_OF_MEMORY,
+                    f"host RAM request is impossible: {job.required_ram_gb:.2f} GB required, "
+                    f"but the machine has {total:.2f} GB total",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, admission=True,
+                )
+        total_disk = getattr(self.host, "total_disk_gb", None)
+        if callable(total_disk):
+            try:
+                total = float(total_disk(self.root.path))
+            except Exception:  # noqa: BLE001 - live admission measures free disk again.
+                total = math.nan
+            needed = job.required_disk_gb + self.settings.resources.min_free_disk_gb
+            if math.isfinite(total) and total > 0 and needed > total:
+                raise JobError(
+                    JobErrorKind.DISK_EXHAUSTED,
+                    f"disk request is impossible: {needed:.2f} GB required (job plus the "
+                    f"free-space floor), but the project volume has {total:.2f} GB total",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, admission=True,
+                )
+
+    def await_admission(
+        self,
+        job: Job,
+        admit: Callable[[Job], None],
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        poll_seconds: float = 1.0,
+    ) -> None:
+        """Run ``admit`` until it passes, waiting while a RAM, VRAM or disk shortfall may clear.
+
+        Only an ``AdmissionShortage`` waits. A request larger than the machine and any other
+        error fail as before. The wait has no deadline unless ``admission_wait_seconds`` is
+        set; it ends when resources are there or the job is cancelled. A shortage never
+        retries or restarts the worker (the error is marked ``admission``). Every poll
+        re-measures the machine, so nothing needs to signal a wake-up; each poll also checks
+        for cancellation and keeps a held GPU lease alive. On a RAM or VRAM shortage the
+        owner's idle resident workers are stopped first. The reason is published as
+        ``job.waiting_for`` and cleared when the job is admitted.
+        """
+        self.check_host_capacity(job)
+        started = time.monotonic()
+        limit = self.admission_wait_seconds
+        persisted_at = 0.0
+        persisted_label: str | None = None
+        last_heartbeat = time.monotonic()
+        reclaimed: list[str] = []
+        try:
+            while True:
+                try:
+                    admit(job)
+                    return
+                except AdmissionShortage as shortage:
+                    waited = time.monotonic() - started
+                    if limit is not None and waited >= limit:
+                        if limit > 0:
+                            shortage.message = f"{shortage.message} (still short after waiting {limit:g} s)"
+                            shortage.args = (shortage.message,)
+                        shortage.admission = True
+                        raise
+                    if (shortage.resource in {"ram", "vram"} and self.reclaim_idle_workers is not None
+                            and self.lease._owned):  # only while this job holds the GPU slot
+                        reclaimed.extend(self._reclaim_idle(job))
+                    note = f"; stopped idle {', '.join(reclaimed)}" if reclaimed else ""
+                    job.waiting_for = f"{shortage.shortage}{note}; waiting for it to clear"
+                    now = time.monotonic()
+                    if shortage.resource != persisted_label or now - persisted_at >= 5.0:
+                        self._persist(job)
+                        persisted_label, persisted_at = shortage.resource, now
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while waiting for resources",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                if self.lease._owned and time.monotonic() - last_heartbeat >= max(1.0, self.lease.ttl_seconds / 3):
+                    try:
+                        self.lease.heartbeat()
+                    except (RuntimeError, OSError) as exc:
+                        self._append_warning(job, f"Lease heartbeat failed while waiting: {type(exc).__name__}: {exc}")
+                        _LOGGER.warning("lease heartbeat failed for job %s: %s", job.job_id, exc)
+                    last_heartbeat = time.monotonic()
+                pause = poll_seconds
+                if limit is not None:
+                    pause = min(pause, max(0.0, limit - (time.monotonic() - started)))
+                time.sleep(pause)
+        finally:
+            job.waiting_for = None
+
+    def _reclaim_idle(self, job: Job) -> list[str]:
+        """Stop idle resident workers; record what stopped and what memory came back."""
+        try:
+            stopped = self.reclaim_idle_workers() if self.reclaim_idle_workers else []
+        except Exception as exc:  # noqa: BLE001 - reclaim is best effort; waiting continues.
+            self._append_warning(job, f"Could not stop idle workers: {type(exc).__name__}: {exc}")
+            _LOGGER.warning("idle worker reclaim failed for job %s: %s", job.job_id, exc)
+            return []
+        labels = []
+        for description, freed_gb in stopped:
+            labels.append(f"{description} (~{freed_gb:.1f} GB)")
+            self._append_warning(
+                job, f"Stopped idle {description} to free about {freed_gb:.1f} GB of memory for this job."
+            )
+        return labels
 
     def _preflight_host(self, job: Job, *, cpu_only: bool) -> None:
         free_ram = self.host.free_ram_gb()
@@ -177,17 +361,21 @@ class JobQueue:
                 "reduce its host-memory requirement."
                 if cpu_only else None
             )
-            raise JobError(JobErrorKind.OUT_OF_MEMORY,
+            raise AdmissionShortage(JobErrorKind.OUT_OF_MEMORY,
                            f"free host RAM precondition failed: {free_ram:.2f} GB available, "
                            f"{job.required_ram_gb:.2f} GB required",
+                           shortage=f"RAM: {free_ram:.1f} of {job.required_ram_gb:.1f} GB free",
+                           resource="ram",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                            remediation=remediation)
         free_disk = self.host.free_disk_gb(self.root.path)
         disk_required = job.required_disk_gb + self.settings.resources.min_free_disk_gb
         if free_disk < disk_required:
-            raise JobError(JobErrorKind.DISK_EXHAUSTED,
+            raise AdmissionShortage(JobErrorKind.DISK_EXHAUSTED,
                            f"free disk precondition failed: {free_disk:.2f} GB available, "
                            f"{disk_required:.2f} GB required",
+                           shortage=f"Disk: {free_disk:.1f} of {disk_required:.1f} GB free",
+                           resource="disk",
                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
         if free_disk < disk_required + 10.0:
             self._append_warning(
@@ -249,7 +437,10 @@ class JobQueue:
                     if cancel_check is None:
                         self.lease.acquire(timeout_seconds=None)
                     else:
-                        self.lease.acquire(timeout_seconds=None, cancel_check=cancel_check)
+                        self.lease.acquire(
+                            timeout_seconds=None,
+                            cancel_check=self._reporting_cancel_check(job, cancel_check),
+                        )
                 except GpuSlotBusy as exc:
                     raise JobError(
                         JobErrorKind.WORKER_UNREACHABLE,
@@ -260,6 +451,8 @@ class JobQueue:
                         cause=exc,
                     ) from exc
                 acquired_here = True
+                _set_slot_holder(job)
+                job.waiting_for = None
                 attempt = self.lease.attempt
                 # Recorded the moment the lease is held, not after preflight: a preflight that
                 # fails while the release then also fails left a terminal record claiming no
@@ -275,7 +468,7 @@ class JobQueue:
                         shot_id=job.shot_id,
                         run_id=job.run_id,
                     )
-                self.preflight(job)
+                self.await_admission(job, self.preflight, cancel_check=cancel_check)
                 job.current_phase = "running"
                 self._transition(job, "running")
                 if on_started is not None:
@@ -292,7 +485,7 @@ class JobQueue:
                 except JobError as error:
                     last_error = JobError.from_exception(error, job_id=job.job_id,
                                                          shot_id=job.shot_id, run_id=job.run_id)
-                    retained_after_cuda_error = (
+                    retained_after_cuda_error = not last_error.admission and (
                         last_error.kind is JobErrorKind.OUT_OF_MEMORY
                         or "cuda error" in last_error.message.lower()
                     )
@@ -362,8 +555,10 @@ class JobQueue:
                     last_error = JobError.from_exception(exc, job_id=job.job_id,
                                                          shot_id=job.shot_id, run_id=job.run_id)
                 retained_after_cuda_error = retained_after_cuda_error or (
-                    last_error.kind is JobErrorKind.OUT_OF_MEMORY
-                    or "cuda error" in last_error.message.lower()
+                    not last_error.admission and (
+                        last_error.kind is JobErrorKind.OUT_OF_MEMORY
+                        or "cuda error" in last_error.message.lower()
+                    )
                 )
                 if (last_error.kind is JobErrorKind.INTERNAL
                         and "watchdog could not confirm worker stopped" in last_error.message):
@@ -419,6 +614,23 @@ class JobQueue:
                 self._transition(job, "failed", error=last_error)
         raise last_error
 
+    def _reporting_cancel_check(self, job: Job, cancel_check: Callable[[], bool]) -> Callable[[], bool]:
+        """Cancel check that also publishes who the job is queued behind while it waits for the slot."""
+        next_report = 0.0
+
+        def check() -> bool:
+            nonlocal next_report
+            now = time.monotonic()
+            if now >= next_report:
+                next_report = now + 2.0
+                label = _slot_holder_label(job)
+                if label != job.waiting_for:
+                    job.waiting_for = label
+                    self._persist(job)
+            return cancel_check()
+
+        return check
+
     def _release_lease(self, job: Job, *, after_cuda_error: bool = False) -> None:
         """Release the lease and clear the pid together, so the field cannot go stale.
 
@@ -430,6 +642,7 @@ class JobQueue:
         If the release raises, the pid is deliberately left in place: a measured release
         failure means the lease is still held, and the record should still say by whom.
         """
+        _clear_slot_holder(job)
         self.lease.release(
             self.settings.resources.vram_floor_mb,
             self.settings.resources.vram_release_timeout_seconds,
@@ -630,6 +843,7 @@ class JobQueue:
         job.state = state
         stamp_job_state(job, state)
         job.error_kind = error.kind.value if error else None
+        job.admission_refused = bool(error and error.admission)
         if error is None:
             job.error_message = None
             job.error_cause = None

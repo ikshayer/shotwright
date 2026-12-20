@@ -666,6 +666,37 @@ class OwnedComfyWorker(ComfyWorkerControl):
             if callback_thread.is_alive(): return False
         return True
 
+    def stop_if_idle(self) -> float | None:
+        """Stop this owned child when it serves no job; return the memory it held, in GB.
+
+        None means nothing was stopped: no live child, a job epoch or attempt is active, or
+        the stop was not confirmed. Only the process tree Shotwright itself started is touched.
+        The idle check and the stop share one hold of the worker lock, which `activate` and
+        `ensure_ready` also take, so a job cannot start on a worker that is being stopped.
+        """
+        with self._lock:
+            child = self._child
+            if child is None or child.poll() is not None:
+                return None
+            if self._epoch is not None or self._accepting:
+                return None
+            if any(t is not None and t.is_alive() for t in (self._attempt_thread, self._callback_thread)):
+                return None
+            held_bytes = 0
+            try:
+                tree = psutil.Process(child.pid)
+                for process in (tree, *tree.children(recursive=True)):
+                    try:
+                        held_bytes += process.memory_info().rss
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+            if not self.terminate(interrupt=False):
+                return None
+            self.confirm_stopped()
+        return held_bytes / 1024**3
+
     def mark_unsafe_stop(self) -> None:
         self._unsafe_stop = True
 

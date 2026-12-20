@@ -257,9 +257,9 @@ def get(client: TestClient, url: str) -> Any:
 
 
 def jobs(client: TestClient) -> list[dict[str, Any]]:
-    response = get(client, JOBS_URL)
+    response = get(client, f"{JOBS_URL}?limit=100")
     assert response.status_code == 200, response.text
-    return response.json()
+    return response.json()["jobs"]
 
 
 def job_files(world: World) -> list[Path]:

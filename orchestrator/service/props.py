@@ -8,7 +8,9 @@ import json
 import math
 import os
 import re
+import uuid
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
@@ -29,7 +31,10 @@ from orchestrator.adapters.comfyui.runner import ImageResult
 from orchestrator.adapters.comfyui.trellis_runner import TrellisMeshRequest, TrellisResult
 from orchestrator.adapters.comfyui.workflow import ModelPin, PropImageRequest
 from orchestrator.adapters.matfuse.runner import MatFuseRequest, MatFuseResult
-from orchestrator.domain.entities import Asset, GenerationRun, Job, ModelFrame, Project, SurfaceDetail
+from orchestrator.domain.entities import (
+    Asset, GenerationRun, Job, ModelFrame, Project, SurfaceDetail, TextureIntent, TextureMetadata,
+)
+from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.service.assets import register_asset_record
@@ -129,6 +134,12 @@ class PropMeshBody(_FrozenModel):
     @classmethod
     def _label(cls, value: str | None) -> str | None:
         return value.strip() if value is not None else None
+
+
+class CreateTextureFromReferenceBody(TextureIntent):
+    reference_asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    asset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    expected_version: StrictInt = Field(default=0, ge=0, le=0)
 
 
 class PropTurntableBody(_FrozenModel):
@@ -642,6 +653,85 @@ def get_prop_reference(store: ProjectStore, asset_id: str) -> dict[str, Any]:
             "data_base64": base64.b64encode(image_data).decode("ascii"),
         }],
     }
+
+
+def create_texture_from_reference(
+    store: ProjectStore, *, body: CreateTextureFromReferenceBody,
+) -> Asset:
+    """Register a verified generated prop reference (or a crop) as a texture asset."""
+    body = _body(CreateTextureFromReferenceBody, body)
+    asset_id = body.asset_id or uuid.uuid4().hex
+    root = store._root
+    with store.command():
+        _require_new_asset(store, asset_id)
+        try:
+            source, generation, _path, data, mime_type = _load_prop_reference_for_read(
+                store, body.reference_asset_id,
+            )
+        except ContainmentError:
+            raise
+        except JobError as exc:
+            if exc.kind is not JobErrorKind.INVALID_MANIFEST:
+                raise
+            raise PropRequestError(exc.message) from exc
+        except (OSError, ValueError) as exc:
+            raise PropRequestError(f"invalid prop reference image: {exc}") from exc
+        if not source.license.strip() or not source.reuse_scope.strip():
+            raise PropRequestError("prop reference requires recorded licence and reuse scope")
+        metadata = TextureMetadata(
+            physical_size_m=body.physical_size_m,
+            crop_rect=body.crop_rect,
+            tiling_intent=body.tiling_intent,
+            source_reference_asset_id=source.asset_id,
+            source_reference_sha256=hashlib.sha256(data).hexdigest(),
+            source_generation_run_id=generation.run_id,
+        )
+        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime_type]
+        if body.crop_rect is not None:
+            with Image.open(BytesIO(data)) as image:
+                left, top, right, bottom = body.crop_rect
+                box = (
+                    round(left * image.width), round(top * image.height),
+                    round(right * image.width), round(bottom * image.height),
+                )
+                if box[0] >= box[2] or box[1] >= box[3]:
+                    raise PropRequestError("crop_rect contains no pixels at the reference image's resolution")
+                with BytesIO() as buffer:
+                    image.crop(box).save(buffer, format="PNG")
+                    data = buffer.getvalue()
+            extension = "png"
+        relative = f"assets/textures/{asset_id}/texture.{extension}"
+        destination = root.resolve(relative)
+        if destination != root.path / relative:
+            raise PropRequestError("texture registration destination must not be a symlink or junction")
+        if destination.exists():
+            raise PropRequestError(f"texture registration destination already exists: {relative}")
+        root.write_bytes(relative, data)
+        try:
+            return register_asset_record(
+                store,
+                file_path=relative,
+                asset_id=asset_id,
+                asset_type="texture",
+                generated=source.generated,
+                source_url=source.source_url,
+                provider=source.provider,
+                license=source.license,
+                model_or_voice_license=source.model_or_voice_license,
+                attribution=source.attribution,
+                attribution_surface_required=source.attribution_surface_required,
+                reuse_scope=source.reuse_scope,
+                expected_version=body.expected_version,
+                expected_checksum=hashlib.sha256(data).hexdigest(),
+                texture_metadata=metadata,
+            )
+        except BaseException:
+            # A failed registration must not leave an unregistered file that blocks this asset_id.
+            try:
+                store.load(Asset, asset_id)
+            except RecordNotFound:
+                root.resolve(relative).unlink(missing_ok=True)
+            raise
 
 
 def get_surface_map_preview(store: ProjectStore, material_asset_id: str) -> dict[str, Any]:
@@ -1837,8 +1927,6 @@ def _reject_symlink(root: Any, relative: str) -> None:
 
 def _inspect_still(data: bytes, *, max_side: int, allowed_modes: set[str]) -> _ImageFacts:
     try:
-        from io import BytesIO
-
         with Image.open(BytesIO(data)) as image:
             image.load()
             if image.format not in {"PNG", "JPEG", "WEBP"}:

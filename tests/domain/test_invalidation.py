@@ -43,6 +43,7 @@ REBUILD_CHANGES = {
     "camera_target": (0.0, 1.0, 1.2),
     "camera_mount": "ceiling-corner",
     "depth_of_field": 0.4,
+    "focus_distance_m": 0.8,
 }
 
 

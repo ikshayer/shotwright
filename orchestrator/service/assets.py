@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from orchestrator.adapters.assets.gltf import GltfError, MAX_GLB_BYTES, inspect_glb
-from orchestrator.domain.entities import Asset, ModelFrame, ModelGeometry, VoiceConsent
+from orchestrator.domain.entities import Asset, ModelFrame, ModelGeometry, TextureMetadata, VoiceConsent
 from orchestrator.platform.containment import (
     MediaKind,
     ProjectRoot,
@@ -154,6 +154,7 @@ def register_asset_record(
     expected_checksum: str | None = None,
     model_frame: ModelFrame | None = None,
     model_geometry: ModelGeometry | None = None,
+    texture_metadata: TextureMetadata | None = None,
     voice_consent: VoiceConsent | None = None,
     voice_consent_basis: str | None = None,
 ) -> Asset:
@@ -198,6 +199,8 @@ def register_asset_record(
         raise AssetRegistrationInvalid("model_frame applies only to a model asset")
     if model_geometry is not None and clean_type != "model":
         raise AssetRegistrationInvalid("model_geometry applies only to a model asset")
+    if texture_metadata is not None and clean_type != "texture":
+        raise AssetRegistrationInvalid("texture_metadata applies only to a texture asset")
     active_roots = getattr(ProjectStore._commands_local, "roots", set())
     if store._root.path.resolve() not in active_roots:
         raise AssetRegistrationInvalid("register_asset_record must run inside store.command()")
@@ -239,6 +242,7 @@ def register_asset_record(
         voice_consent_basis=clean_basis,
         model_frame=model_frame,
         model_geometry=model_geometry,
+        texture_metadata=texture_metadata,
     )
     store.save(record, expected_version=expected_version)
     return record
