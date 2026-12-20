@@ -83,7 +83,10 @@ def test_post_only_field_change_does_not_require_rebuild(name, value):
 @pytest.mark.parametrize("name,value", REBUILD_CHANGES.items())
 def test_rebuild_field_change_requires_rebuild(name, value):
     d = diff_camera_profile(profile(), profile(**{name: value}))
-    assert d.rebuild == (name,)
+    # Legacy render-semantics-v1 profiles keep their 12 mm default lens, so selecting v1
+    # changes the lens as well as the version.
+    expected = (name, "field_of_view_mm") if name == "render_semantics_version" else (name,)
+    assert d.rebuild == expected
     assert d.requires_rebuild
     assert field_invalidation(CameraProfile, name) is Invalidation.REBUILD
 

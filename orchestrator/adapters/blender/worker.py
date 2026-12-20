@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -483,6 +484,7 @@ def _record_asset_bounds(metadata, obj, imported_objects, spec, Vector):
         "object_name": spec["name"], "asset_id": spec["asset_id"],
         "fit_mode": spec.get("fit_mode", "exact"),
         "anchor": spec.get("anchor", "bbox_center"),
+        "fit_scale_factors": [float(value) for value in obj.scale],
         "source_min": list(obj.get("cctv_source_min", ())),
         "source_max": list(obj.get("cctv_source_max", ())),
         "source_dimensions": list(obj.get("cctv_source_dimensions", ())),
@@ -1720,13 +1722,18 @@ def _check_partial_occlusion(bpy, Vector, mesh_entries, plan, camera_position, m
         )
 
 
-def _placement_report(mesh_entries, frame, metadata, Vector, *, max_distance, BVHTree=None):
+def _placement_report(
+    mesh_entries, frame, metadata, Vector, *, max_distance, BVHTree=None, scene=None,
+):
     """Measure final world bounds, support gaps and intersections; it only ever warns."""
     try:
         _measure_placements(
             mesh_entries, frame, metadata, Vector,
             max_distance=max_distance, BVHTree=BVHTree,
         )
+        _placement_scale_warnings(frame, metadata)
+        if scene is not None:
+            _placement_region_warnings(scene, frame, metadata)
     except Exception as exc:  # noqa: BLE001 - the placement report must never fail a build
         _emit_warning(
             metadata, "placement_report_failed",
@@ -1734,6 +1741,289 @@ def _placement_report(mesh_entries, frame, metadata, Vector, *, max_distance, BV
             frame=int(frame), error_type=type(exc).__name__, error=str(exc),
             traceback=traceback.format_exc(),
         )
+
+
+def _placement_scale_warnings(frame, metadata):
+    """Add measured fit-scale advice after the S2a intersection report is complete."""
+    asset_bounds = metadata.get("asset_bounds", [])
+    report_rows = metadata.get("placement_report", [])
+    if not isinstance(asset_bounds, list) or not isinstance(report_rows, list):
+        return
+    rows_by_name = {
+        row.get("object_name"): row for row in report_rows
+        if isinstance(row, dict) and isinstance(row.get("object_name"), str)
+    }
+    axis_names = ("X", "Y", "Z")
+    for item in asset_bounds:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("object_name")
+        row = rows_by_name.get(name) if isinstance(name, str) else None
+        if row is None:
+            continue
+        warnings = row.setdefault("warnings", [])
+        factors = item.get("fit_scale_factors")
+        if isinstance(factors, list) and len(factors) == 3:
+            try:
+                scale_values = [float(value) for value in factors]
+            except (TypeError, ValueError):
+                scale_values = []
+            if len(scale_values) == 3 and all(math.isfinite(value) and value > 0 for value in scale_values):
+                for first in range(3):
+                    for second in range(first + 1, 3):
+                        ratio = max(scale_values[first], scale_values[second]) / min(
+                            scale_values[first], scale_values[second],
+                        )
+                        if ratio <= 1.25:
+                            continue
+                        axes = [axis_names[first], axis_names[second]]
+                        message = (
+                            f"non-uniform fit scale between {axes[0]} and {axes[1]} "
+                            f"(ratio {ratio:.3g}:1; factor {scale_values[first]:.3g} vs "
+                            f"{scale_values[second]:.3g}); check whether the asset's proportions "
+                            "should be preserved"
+                        )
+                        warnings.append(message)
+                        _emit_warning(
+                            metadata, "placement_nonuniform_scale", f"Placement {name!r}: {message}",
+                            frame=int(frame), object_name=name, axes=axes, ratio=ratio,
+                            scale_factors=scale_values,
+                        )
+
+
+def _read_interior_regions(scene):
+    raw = scene.get("shotwright_interior_regions_json")
+    if raw is None:
+        return [], None
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 64 * 1024:
+        raise RuntimeError("Location interior region property must be UTF-8 JSON under 64 KiB")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Location interior region property is not valid JSON") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"schema_version", "regions"}
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != 1
+        or not isinstance(payload.get("regions"), list)
+    ):
+        raise RuntimeError("Location interior region property has an unsupported or malformed schema")
+    regions = []
+    seen_ids = set()
+
+    def finite_number(value, label):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError(f"Location interior region {label} must be a finite number of metres")
+        result = float(value)
+        if not math.isfinite(result):
+            raise RuntimeError(f"Location interior region {label} must be a finite number of metres")
+        return result
+
+    for index, item in enumerate(payload["regions"]):
+        if not isinstance(item, dict) or set(item) != {
+            "id", "xy_min_m", "xy_max_m", "floor_z_m", "ceiling_z_m",
+        }:
+            raise RuntimeError(f"Location interior region {index} has an invalid field set")
+        region_id = item.get("id")
+        if not isinstance(region_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", region_id):
+            raise RuntimeError(f"Location interior region {index} has an invalid id")
+        if region_id in seen_ids:
+            raise RuntimeError(f"Location interior region id {region_id!r} is duplicated")
+        seen_ids.add(region_id)
+
+        def point(value, label):
+            if not isinstance(value, list) or len(value) != 2:
+                raise RuntimeError(f"Location interior region {label} must contain [x, y] in metres")
+            return [finite_number(value[axis], f"{label}[{axis}]") for axis in range(2)]
+
+        low = point(item["xy_min_m"], "xy_min_m")
+        high = point(item["xy_max_m"], "xy_max_m")
+        if any(low[axis] >= high[axis] for axis in range(2)):
+            raise RuntimeError(f"Location interior region {region_id!r} has invalid XY bounds")
+        floor = finite_number(item["floor_z_m"], "floor_z_m")
+        ceiling = finite_number(item["ceiling_z_m"], "ceiling_z_m")
+        if floor >= ceiling:
+            raise RuntimeError(f"Location interior region {region_id!r} must have floor below ceiling")
+        regions.append({
+            "id": region_id,
+            "xy_min_m": low,
+            "xy_max_m": high,
+            "floor_z_m": floor,
+            "ceiling_z_m": ceiling,
+        })
+    regions.sort(key=lambda item: item["id"])
+    canonical = json.dumps(
+        {"schema_version": 1, "regions": regions},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return regions, hashlib.sha256(canonical).hexdigest()
+
+
+def _placement_region_warnings(scene, frame, metadata):
+    regions, regions_sha256 = _read_interior_regions(scene)
+    if not regions:
+        return
+    asset_bounds = metadata.get("asset_bounds", [])
+    report_rows = metadata.get("placement_report", [])
+    if not isinstance(asset_bounds, list) or not isinstance(report_rows, list):
+        return
+    rows_by_name = {
+        row.get("object_name"): row for row in report_rows
+        if isinstance(row, dict) and isinstance(row.get("object_name"), str)
+    }
+    region_area = {
+        region["id"]: (region["xy_max_m"][0] - region["xy_min_m"][0])
+        * (region["xy_max_m"][1] - region["xy_min_m"][1])
+        for region in regions
+    }
+    structure_sha256 = metadata.get("location_structure_sha256")
+    tolerance_m = 0.01
+    for item in asset_bounds:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("object_name")
+        row = rows_by_name.get(name) if isinstance(name, str) else None
+        if row is None:
+            continue
+        bounds = row.get("world_bounds_m")
+        if not isinstance(bounds, dict):
+            continue
+        low, high = bounds.get("min"), bounds.get("max")
+        if not isinstance(low, list) or not isinstance(high, list) or len(low) != 3 or len(high) != 3:
+            continue
+        try:
+            placed_min = [float(value) for value in low]
+            placed_max = [float(value) for value in high]
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(value) for value in (*placed_min, *placed_max)):
+            continue
+        center_x = (placed_min[0] + placed_max[0]) / 2.0
+        center_y = (placed_min[1] + placed_max[1]) / 2.0
+        center_regions = [
+            region for region in regions
+            if region["xy_min_m"][0] - tolerance_m <= center_x <= region["xy_max_m"][0] + tolerance_m
+            and region["xy_min_m"][1] - tolerance_m <= center_y <= region["xy_max_m"][1] + tolerance_m
+        ]
+        asset_height = placed_max[2] - placed_min[2]
+
+        def vertical_rank(candidate):
+            floor_z = candidate["floor_z_m"]
+            ceiling_z = candidate["ceiling_z_m"]
+            overlap = max(
+                0.0,
+                min(placed_max[2], ceiling_z) - max(placed_min[2], floor_z),
+            )
+            gap = max(floor_z - placed_max[2], placed_min[2] - ceiling_z, 0.0)
+            return (-overlap, gap, region_area[candidate["id"]], candidate["id"])
+
+        if center_regions:
+            region = min(center_regions, key=vertical_rank)
+        else:
+            overlapping = []
+            for candidate in regions:
+                overlap_x = max(
+                    0.0,
+                    min(placed_max[0], candidate["xy_max_m"][0])
+                    - max(placed_min[0], candidate["xy_min_m"][0]),
+                )
+                overlap_y = max(
+                    0.0,
+                    min(placed_max[1], candidate["xy_max_m"][1])
+                    - max(placed_min[1], candidate["xy_min_m"][1]),
+                )
+                overlap_area = overlap_x * overlap_y
+                if overlap_area > 0:
+                    overlapping.append((overlap_area, candidate))
+            region = (
+                min(overlapping, key=lambda row: (-row[0], *vertical_rank(row[1])))[1]
+                if overlapping else None
+            )
+        if region is None:
+            continue
+
+        region_id = region["id"]
+        x_low, y_low = region["xy_min_m"]
+        x_high, y_high = region["xy_max_m"]
+        floor = region["floor_z_m"]
+        ceiling = region["ceiling_z_m"]
+        clear_height = ceiling - floor
+        warnings = row.setdefault("warnings", [])
+        region_check = {
+            "region_id": region_id,
+            "region_match": "footprint_center" if center_regions else "largest_xy_overlap",
+            "interior_regions_sha256": regions_sha256,
+            "location_structure_sha256": structure_sha256,
+            "room_footprint_m": {"min": [x_low, y_low], "max": [x_high, y_high]},
+            "floor_z_m": floor,
+            "ceiling_z_m": ceiling,
+            "asset_world_bounds_m": {"min": placed_min, "max": placed_max},
+            "warnings": [],
+        }
+        if asset_height > clear_height + tolerance_m:
+            message = (
+                f"asset height {asset_height:.3g} m exceeds the declared {region_id!r} "
+                f"interior clearance {clear_height:.3g} m"
+            )
+            warnings.append(message)
+            region_check["warnings"].append(message)
+            _emit_warning(
+                metadata, "placement_taller_than_interior_clearance",
+                f"Placement {name!r}: {message}", frame=int(frame), object_name=name,
+                region_id=region_id, asset_height_m=asset_height,
+                interior_clearance_m=clear_height,
+                interior_regions_sha256=regions_sha256,
+                location_structure_sha256=structure_sha256,
+            )
+        if placed_min[2] < floor - tolerance_m or placed_max[2] > ceiling + tolerance_m:
+            outside_vertical = []
+            if placed_min[2] < floor - tolerance_m:
+                outside_vertical.append("below_floor")
+            if placed_max[2] > ceiling + tolerance_m:
+                outside_vertical.append("above_ceiling")
+            message = (
+                f"placement extends {' and '.join(outside_vertical)} of declared interior "
+                f"region {region_id!r}"
+            )
+            warnings.append(message)
+            region_check["warnings"].append(message)
+            _emit_warning(
+                metadata, "placement_outside_interior_clearance",
+                f"Placement {name!r}: {message}", frame=int(frame), object_name=name,
+                region_id=region_id, outside_vertical=outside_vertical,
+                asset_world_bounds_m={"min": placed_min, "max": placed_max},
+                interior_floor_z_m=floor, interior_ceiling_z_m=ceiling,
+                interior_regions_sha256=regions_sha256,
+                location_structure_sha256=structure_sha256,
+            )
+        outside_axes = []
+        overrun_m = {}
+        for axis, axis_name, lower, upper in (
+            (0, "X", x_low, x_high), (1, "Y", y_low, y_high),
+        ):
+            low_overrun = max(0.0, lower - placed_min[axis])
+            high_overrun = max(0.0, placed_max[axis] - upper)
+            if low_overrun > tolerance_m or high_overrun > tolerance_m:
+                outside_axes.append(axis_name)
+                overrun_m[axis_name] = {"min_side": low_overrun, "max_side": high_overrun}
+        if outside_axes:
+            message = (
+                f"placement footprint extends outside declared interior region {region_id!r} "
+                f"on {' and '.join(outside_axes)}"
+            )
+            warnings.append(message)
+            region_check["warnings"].append(message)
+            _emit_warning(
+                metadata, "placement_outside_interior_footprint",
+                f"Placement {name!r}: {message}", frame=int(frame), object_name=name,
+                region_id=region_id, outside_axes=outside_axes, overrun_m=overrun_m,
+                asset_world_bounds_m={"min": placed_min, "max": placed_max},
+                interior_footprint_m={"min": [x_low, y_low], "max": [x_high, y_high]},
+                interior_regions_sha256=regions_sha256,
+                location_structure_sha256=structure_sha256,
+            )
+        row["interior_region_check"] = region_check
 
 
 def _measure_placements(mesh_entries, frame, metadata, Vector, *, max_distance, BVHTree=None):
@@ -2901,6 +3191,7 @@ def _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata):
             _placement_report(
                 mesh_entries, frame, metadata, Vector,
                 max_distance=radius, BVHTree=BVHTree,
+                scene=scene,
             )
 
 
@@ -3034,6 +3325,8 @@ def _run_build_scene(plan, bpy, Euler, Matrix, Vector):
             or not _contained_path(project_root, attempt_dir)
         ):
             raise RuntimeError("build_scene runtime paths are not contained absolute paths")
+        location_structure = plan["location_structure"]
+        metadata["location_structure_sha256"] = location_structure["sha256"]
         shared = plan["shared_base"]
         if shared.get("input") is not None:
             _open_shared_base(bpy, shared, project_root)
@@ -3073,7 +3366,6 @@ def _run_build_scene(plan, bpy, Euler, Matrix, Vector):
         from mathutils.bvhtree import BVHTree
 
         _validate_scene_geometry(bpy, Vector, BVHTree, plan, metadata)
-        location_structure = plan["location_structure"]
         scene["shotwright_location_structure"] = {
             "location_id": location_structure["location_id"],
             "location_version": location_structure["location_version"],

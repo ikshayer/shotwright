@@ -39,8 +39,8 @@ DEFAULT_BOUNDS = ((-3.0, -2.0, 0.0), (3.0, 2.0, 2.7))
 DEFAULT_MATERIALS = ("Plaster", "Floor")
 DEFAULT_RUN_ID = "build-loc-test-v1"
 # Canonical worker-plan digest of ``render_request()`` (primitive scene + the fake
-# structure binding), re-pinned for S2a (24 fps 1920x1080 16:9, render_semantics_version 2, render_settings, per-asset anchor).
-STATIC_PLAN_SHA256 = "7e3016a1a8d6024602969cb639180e5c48972277c84667df3b05879276952bf0"
+# structure binding), re-pinned for S3 (default 35 mm lens; was S2a: 24 fps 1920x1080 16:9, render_semantics_version 2, render_settings, per-asset anchor).
+STATIC_PLAN_SHA256 = "d66169d6dbe0e38be877da6f35f3fd072ba915bceed4e0cb8ce6f04d9fe2f1d2"
 
 
 def _fake_blend_bytes(run_id: str) -> bytes:

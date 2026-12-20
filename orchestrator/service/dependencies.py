@@ -1933,6 +1933,7 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
         camera_id=measured["profile_id"],
         profile_name=measured["profile_id"],
         camera_mode="cctv",
+        field_of_view_mm=12.0,
         codec=measured["encode"]["codec"],
         storage_resolution=tuple(measured["storage_resolution"]),
         display_aspect_ratio=measured["display_aspect_ratio"],
@@ -2023,7 +2024,7 @@ def _unmeasured_low_light_bw_defaults(*, ffmpeg_identity: str) -> tuple[CameraPr
             "inherited and unmeasured for this profile. The font file must be supplied "
             "project-locally. Rebuild-triggering optics and practical lighting inherit "
             "CameraProfile domain defaults and are UNMEASURED PLACEHOLDERS: "
-            "field_of_view_mm=12, barrel_distortion=0, exposure_ev=0, "
+            "field_of_view_mm=12 (CCTV starter lens), barrel_distortion=0, exposure_ev=0, "
             "practical_light_color_k=3200, practical_light_intensity=1.0; the CameraProfile "
             "zero/empty post-only defaults are also UNMEASURED PLACEHOLDERS and do not "
             "override the PostProfile stage chain. No highlight clipping is enabled by default. "
@@ -2035,6 +2036,7 @@ def _unmeasured_low_light_bw_defaults(*, ffmpeg_identity: str) -> tuple[CameraPr
         camera_id=profile_id,
         profile_name=profile_id,
         camera_mode="cctv",
+        field_of_view_mm=12.0,
         monochrome_night=True,
         codec="libx264",
         storage_resolution=storage_resolution,
@@ -2087,7 +2089,7 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
             "analog_artifacts remains empty/off. "
             "The FFmpeg identity is the machine pin measured by spike 01, not a "
             "Consumer-2002 behavior measurement. CameraProfile's rebuild-triggering "
-            "optics and lighting retain unmeasured domain defaults: field_of_view_mm=12, "
+            "optics and lighting retain unmeasured domain defaults: field_of_view_mm=35, "
             "barrel_distortion=0, exposure_ev=0, practical_light_color_k=3200, "
             "practical_light_intensity=1.0, camera_position=None, depth_of_field=None, "
             "and monochrome_night=False. Its post-only bitrate_kbps=None, "

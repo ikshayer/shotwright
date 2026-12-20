@@ -2023,7 +2023,11 @@ class JobRunner:
                 return
             if request.kind is not AdapterKind.AGY_AUDIO_REVIEW:
                 project_locked = self._acquire_lock_until_cancelled(project_lock, key)
-            if request.kind in _GPU_KINDS and project_locked:
+            if (
+                request.kind in _GPU_KINDS
+                and request.kind is not AdapterKind.LOCATION_BUILD
+                and project_locked
+            ):
                 gpu_locked = self._acquire_lock_until_cancelled(self._gpu_lock, key)
             self._execute_job(
                 project_id,
@@ -2164,7 +2168,27 @@ class JobRunner:
 
             if self._is_cancelled(key):
                 raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
-            if request.kind in _GPU_KINDS:
+            cpu_location_fallback = False
+            if request.kind is AdapterKind.LOCATION_BUILD:
+                try:
+                    # Location builds can still author and inspect a structure when the
+                    # discrete GPU is off. Their preview renderer switches to Cycles CPU.
+                    # Other GPU operations continue to fail at their shared admission point.
+                    queue.nvml.device_memory()
+                    queue.nvml.process_usage()
+                except JobError as exc:
+                    if exc.kind is not JobErrorKind.GPU_UNAVAILABLE:
+                        raise
+                    cpu_location_fallback = True
+                    job.resource_metrics["gpu_cpu_fallback"] = 1.0
+                    warning = (
+                        "Location structure previews ran on CPU because GPU admission/measurement was unavailable. "
+                        + exc.message
+                    )
+                    if warning not in job.warnings:
+                        job.warnings.append(warning)
+
+            if request.kind in _GPU_KINDS and not cpu_location_fallback:
                 if not gpu_lock_held and not self._acquire_lock_until_cancelled(self._gpu_lock, key):
                     raise _job_error(
                         JobErrorKind.CANCELLED,
@@ -2200,7 +2224,11 @@ class JobRunner:
                         self._gpu_lock.release()
             else:
                 queue._transition(job, "queued")
-                preflight = queue.preflight_cpu if request.kind in _CPU_KINDS else queue.preflight
+                preflight = (
+                    queue.preflight_cpu
+                    if request.kind in _CPU_KINDS or cpu_location_fallback
+                    else queue.preflight
+                )
                 preflight(job)
                 if self._is_cancelled(key):
                     raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
@@ -3715,6 +3743,8 @@ def get_location_build_report(
         "counts": counts,
         "overall_bounds": report.get("overall_bounds"),
         "content_bounds": report.get("content_bounds"),
+        "interior_regions": report.get("interior_regions", []),
+        "interior_regions_sha256": report.get("interior_regions_sha256"),
     }
     # Keep the existing per-preview metadata after the compact summary; the
     # summary already carries the normalized per-view statistics and image refs.

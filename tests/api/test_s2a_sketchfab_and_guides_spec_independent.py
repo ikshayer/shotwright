@@ -86,7 +86,7 @@ def test_sketchfab_results_without_a_token_say_a_token_is_needed(bare_settings: 
 
     assert result.results, "the fake catalogue returned one downloadable model"
     dumped = json.dumps(result.model_dump(mode="json")).casefold()
-    assert "needs a sketchfab token" in dumped or "needs a token" in dumped
+    assert "sketchfab token is not configured" in dumped
     for item in result.model_dump(mode="json")["results"]:
         assert "token" in json.dumps(item).casefold(), "every result must carry the hint"
 

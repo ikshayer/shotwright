@@ -7,10 +7,12 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import traceback
 
 _GEOMETRY_TYPES = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
+_INTERIOR_REGIONS_PROPERTY = "shotwright_interior_regions_json"
 
 
 def _inside(parent: str, child: str) -> bool:
@@ -37,6 +39,77 @@ def _bounds(obj, Vector):
     if not all(math.isfinite(value) for value in (*low, *high)):
         raise RuntimeError(f"object {obj.name!r} has non-finite world-space bounds")
     return {"min": low, "max": high}
+
+
+def _read_interior_regions(scene):
+    """Read and validate optional axis-aligned interior envelopes from the saved scene."""
+    raw = scene.get(_INTERIOR_REGIONS_PROPERTY)
+    if raw is None:
+        return [], None
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 64 * 1024:
+        raise RuntimeError("Location interior region property must be UTF-8 JSON under 64 KiB")
+    try:
+        declared = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Location interior region property is not valid JSON") from exc
+    if (
+        not isinstance(declared, dict)
+        or set(declared) != {"schema_version", "regions"}
+        or type(declared.get("schema_version")) is not int
+        or declared.get("schema_version") != 1
+        or not isinstance(declared.get("regions"), list)
+    ):
+        raise RuntimeError("Location interior region property has an unsupported or malformed schema")
+
+    regions = []
+    seen_ids = set()
+
+    def finite_number(value, label):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError(f"Location interior region {label} must be a finite number of metres")
+        result = float(value)
+        if not math.isfinite(result):
+            raise RuntimeError(f"Location interior region {label} must be a finite number of metres")
+        return result
+
+    for index, item in enumerate(declared["regions"]):
+        if not isinstance(item, dict) or set(item) != {
+            "id", "xy_min_m", "xy_max_m", "floor_z_m", "ceiling_z_m",
+        }:
+            raise RuntimeError(f"Location interior region {index} has an invalid field set")
+        region_id = item.get("id")
+        if not isinstance(region_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", region_id):
+            raise RuntimeError(f"Location interior region {index} has an invalid id")
+        if region_id in seen_ids:
+            raise RuntimeError(f"Location interior region id {region_id!r} is duplicated")
+        seen_ids.add(region_id)
+
+        def point(value, label):
+            if not isinstance(value, list) or len(value) != 2:
+                raise RuntimeError(f"Location interior region {label} must contain [x, y] in metres")
+            return [finite_number(value[axis], f"{label}[{axis}]") for axis in range(2)]
+
+        low = point(item["xy_min_m"], "xy_min_m")
+        high = point(item["xy_max_m"], "xy_max_m")
+        if any(low[axis] >= high[axis] for axis in range(2)):
+            raise RuntimeError(f"Location interior region {region_id!r} has invalid XY bounds")
+        floor = finite_number(item["floor_z_m"], "floor_z_m")
+        ceiling = finite_number(item["ceiling_z_m"], "ceiling_z_m")
+        if floor >= ceiling:
+            raise RuntimeError(f"Location interior region {region_id!r} must have floor below ceiling")
+        regions.append({
+            "id": region_id,
+            "xy_min_m": low,
+            "xy_max_m": high,
+            "floor_z_m": floor,
+            "ceiling_z_m": ceiling,
+        })
+    regions.sort(key=lambda item: item["id"])
+    canonical = json.dumps(
+        {"schema_version": 1, "regions": regions},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return regions, hashlib.sha256(canonical).hexdigest()
 
 
 def _merge_bounds(bounds):
@@ -216,12 +289,21 @@ def _remove_cutaway(bpy, originals, restore, duplicates):
 
 def _render_previews(
     bpy, Vector, scene, views, preview_paths, flat_plan_path, output_dir, content_bounds,
+    *, cpu_preview=False,
 ):
     if len(views) != len(preview_paths):
         raise RuntimeError("preview view and output path counts do not match")
-    scene.render.engine = "BLENDER_EEVEE"
-    if scene.render.engine != "BLENDER_EEVEE":
-        raise RuntimeError("Blender did not retain the required BLENDER_EEVEE inspection engine")
+    if cpu_preview:
+        scene.render.engine = "CYCLES"
+        if scene.render.engine != "CYCLES":
+            raise RuntimeError("Blender did not retain the required CYCLES CPU inspection engine")
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = 8
+        scene.cycles.use_denoising = False
+    else:
+        scene.render.engine = "BLENDER_EEVEE"
+        if scene.render.engine != "BLENDER_EEVEE":
+            raise RuntimeError("Blender did not retain the required BLENDER_EEVEE inspection engine")
     scene.render.resolution_x = 640
     scene.render.resolution_y = 360
     scene.render.resolution_percentage = 100
@@ -266,6 +348,7 @@ def _render_previews(
                 "width": 640,
                 "height": 360,
                 "engine": scene.render.engine,
+                "device": "CPU" if cpu_preview else "engine_default",
                 "cutaway_height_m": 2.0 if view.get("name") == "plan" else None,
             })
         finally:
@@ -287,19 +370,20 @@ def _render_previews(
         raise RuntimeError("flat-lit plan output is outside the inspection output folder")
     originals, restore, duplicates = _cutaway_objects(bpy, scene, cutoff_z=2.0)
     camera, camera_data = _camera(scene, bpy, Vector, flat_view)
-    scene.render.engine = "BLENDER_WORKBENCH"
-    if scene.render.engine != "BLENDER_WORKBENCH":
-        raise RuntimeError("Blender did not retain the required BLENDER_WORKBENCH plan engine")
-    shading = scene.display.shading
-    shading.type = "SOLID"
-    shading.light = "STUDIO"
-    shading.color_type = "RANDOM"
-    shading.show_object_outline = True
-    shading.show_cavity = True
-    shading.cavity_type = "BOTH"
-    shading.show_shadows = True
-    shading.background_type = "VIEWPORT"
-    shading.background_color = (0.035, 0.035, 0.035)
+    if not cpu_preview:
+        scene.render.engine = "BLENDER_WORKBENCH"
+        if scene.render.engine != "BLENDER_WORKBENCH":
+            raise RuntimeError("Blender did not retain the required BLENDER_WORKBENCH plan engine")
+        shading = scene.display.shading
+        shading.type = "SOLID"
+        shading.light = "STUDIO"
+        shading.color_type = "RANDOM"
+        shading.show_object_outline = True
+        shading.show_cavity = True
+        shading.cavity_type = "BOTH"
+        shading.show_shadows = True
+        shading.background_type = "VIEWPORT"
+        shading.background_color = (0.035, 0.035, 0.035)
     try:
         scene.camera = camera
         scene.render.filepath = flat_plan_path
@@ -313,10 +397,11 @@ def _render_previews(
             "width": 640,
             "height": 360,
             "engine": scene.render.engine,
-            "lighting": "workbench_studio",
-            "color_mode": "random_per_object",
-            "object_outlines": True,
-            "cavity": True,
+            "device": "CPU" if cpu_preview else "engine_default",
+            "lighting": "cycles_cpu_fallback" if cpu_preview else "workbench_studio",
+            "color_mode": "authored_materials" if cpu_preview else "random_per_object",
+            "object_outlines": not cpu_preview,
+            "cavity": not cpu_preview,
             "cutaway_height_m": 2.0,
         })
     finally:
@@ -339,7 +424,10 @@ def _inspect(payload_path: str) -> None:
         "materials": [],
         "overall_bounds": None,
         "content_bounds": None,
+        "interior_regions": [],
+        "interior_regions_sha256": None,
         "previews": [],
+        "warnings": [],
         "rejections": [],
         "author_folder_reparse_policy": (
             "The build is rejected if the author folder contained any reparse point."
@@ -406,6 +494,10 @@ def _inspect(payload_path: str) -> None:
         report["objects"], mesh_bounds, report["overall_bounds"] = _object_rows(bpy, Vector)
         by_name = {obj.name: _bounds(obj, Vector) for obj in scene.objects if obj.type == "MESH"}
         report["content_bounds"] = _focus_bounds(list(scene.objects), by_name, Vector)
+        (
+            report["interior_regions"],
+            report["interior_regions_sha256"],
+        ) = _read_interior_regions(scene)
         report["lights"] = [
             {
                 "name": obj.name,
@@ -421,11 +513,17 @@ def _inspect(payload_path: str) -> None:
             for material in sorted(bpy.data.materials, key=lambda item: item.name)
         ]
         views = payload.get("preview_views") or _default_views(report["content_bounds"])
+        cpu_preview = payload.get("cpu_preview") is True
+        if cpu_preview:
+            report["preview_render_device"] = "CPU"
+            report["warnings"].append(
+                "Location structure previews rendered on CPU because GPU admission/measurement was unavailable."
+            )
         report["failure_phase"] = "inspection_preview_render"
         report["previews"] = _render_previews(
             bpy, Vector, scene, views,
             payload["preview_paths"], payload["flat_plan_path"], inspection_dir,
-            report["content_bounds"],
+            report["content_bounds"], cpu_preview=cpu_preview,
         )
         report["success"] = True
         report["failure_phase"] = None

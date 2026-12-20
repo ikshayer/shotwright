@@ -65,10 +65,19 @@ def search_polyhaven(http, q: str, asset_type: str, limit: int, page: int, categ
             continue
         authors = _ph_authors(info.get("authors"))
         name = _text(info.get("name"), slug)
+        available_maps = None
+        if asset_type == "texture":
+            try:
+                files = http.get_json(f"{PH}/files/{slug}")
+            except JobError:
+                files = None  # map list unknown for this result; keep the result itself
+            if isinstance(files, dict):
+                available_maps = polyhaven_texture_maps(files)
         results.append(ProviderAsset(provider="polyhaven", source_asset_id=slug,
             name=name, asset_type=asset_type, source_url=f"https://polyhaven.com/a/{slug}", license="CC0-1.0",
             attribution=name + (f" - {authors}" if authors else ""), attribution_surface_required=True,
-            thumbnail_url=_safe_thumbnail(info.get("thumbnail_url"), {"cdn.polyhaven.com"})))
+            thumbnail_url=_safe_thumbnail(info.get("thumbnail_url"), {"cdn.polyhaven.com"}),
+            available_maps=available_maps))
     return AssetSearchResult(results=results, provider="polyhaven", credit="Assets from Poly Haven", credit_url=PH_HOME, page=page, has_more=has_more)
 
 
@@ -161,6 +170,25 @@ def list_sketchfab_categories(http) -> list[dict]:
         if len(result) > 1000:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Sketchfab category catalogue exceeds its item limit")
     return result
+
+
+def polyhaven_texture_maps(files: object) -> list[str]:
+    """List provider texture map names with at least one supported JPG/PNG variant."""
+    if not isinstance(files, dict):
+        return []
+    maps: list[str] = []
+    for name, resolutions in files.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            continue
+        if not isinstance(resolutions, dict):
+            continue
+        if any(
+            isinstance(variants, dict)
+            and any(fmt in variants and isinstance(variants[fmt], dict) for fmt in ("jpg", "png"))
+            for variants in resolutions.values()
+        ):
+            maps.append(name)
+    return sorted(maps)
 
 
 def _sketchfab_thumbnail(value) -> str | None:

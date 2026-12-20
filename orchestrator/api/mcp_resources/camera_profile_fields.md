@@ -58,7 +58,7 @@ Neutral values are the listed defaults:
 Rebuild-triggering fields affect the Blender render and mark dependent reviewable Shots `stale`:
 
 - `camera_mode` (`"cctv" | "non_cctv"`, required, no default): `'cctv'` is a fixed-mount camera that never moves; `'non_cctv'` is an operated camera that may move.
-- `field_of_view_mm` (`float > 0`, default `12.0`): focal length in mm.
+- `field_of_view_mm` (`float > 0`, default `35.0`): camera focal length in millimetres (not an angle). Blender uses a 36 mm horizontal sensor, so 35 mm is a normal full-frame-equivalent lens. Legacy render-semantics-v1 profiles keep their 12 mm default.
 - `barrel_distortion` (`float`, default `0.0`): lens distortion coefficient.
 - `exposure_ev` (`float`, default `0.0`): render exposure compensation in EV.
 - `practical_light_color_k` (`int > 0`, default `3200`): practical light colour temperature in K.

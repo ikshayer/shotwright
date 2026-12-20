@@ -1374,6 +1374,7 @@ class LocationBuildAdapter:
             "author_folder_reparse_policy": _AUTHOR_REPARSE_POLICY,
             "author_folder_reparse_found": None,
         }
+        cpu_preview = bool(job.resource_metrics.get("gpu_cpu_fallback", 0.0))
         preview_paths: list[str] = []
         expected_blend_path = f"{run_rel}/structure.blend"
         result: LocationBuildResult | None = None
@@ -1489,6 +1490,7 @@ class LocationBuildAdapter:
                 "preview_paths": staged_preview_paths,
                 "flat_plan_path": flat_plan_path,
                 "preview_views": custom_views,
+                "cpu_preview": cpu_preview,
                 "author_folder_reparse_found": False,
                 "project_root": str(self.root.path),
             }
@@ -1602,6 +1604,15 @@ class LocationBuildAdapter:
             inspector_report = self._read_inspection_report(stage_root, job)
             if inspector_report:
                 report = inspector_report
+            if cpu_preview:
+                warning = "Location structure previews rendered on CPU because GPU admission/measurement was unavailable."
+                report["preview_render_device"] = "CPU"
+                warnings = report.get("warnings")
+                if not isinstance(warnings, list):
+                    warnings = []
+                    report["warnings"] = warnings
+                if warning not in warnings:
+                    warnings.append(warning)
             report["author_folder_reparse_policy"] = _AUTHOR_REPARSE_POLICY
             report.setdefault("author_folder_reparse_found", False)
             report.setdefault("author_folder_reparse_rejected", False)
@@ -1818,6 +1829,7 @@ class LocationBuildAdapter:
     ) -> int:
         del deadline
         attempt = self._control.begin()
+        cpu_preview = bool(job.resource_metrics.get("gpu_cpu_fallback", 0.0))
         process: AppContainerProcess | None = None
         if progress_range is not None:
             start_progress, end_progress = progress_range
@@ -1865,7 +1877,7 @@ class LocationBuildAdapter:
                         stdout_path=stdout_path,
                         stderr_path=stderr_path,
                     ),
-                    lease_owned=lambda: bool(queue.lease._owned),
+                    lease_owned=lambda: cpu_preview or bool(queue.lease._owned),
                     cancelled=lambda: self._cancelled(cancel),
                 )
             except JobError:
@@ -1885,7 +1897,7 @@ class LocationBuildAdapter:
                 if self._cancelled(cancel) or attempt.stopped:
                     self._control.terminate()
                     raise self._error(JobErrorKind.CANCELLED, "Location build cancelled", job)
-                if not queue.lease._owned:
+                if not cpu_preview and not queue.lease._owned:
                     self._control.terminate()
                     raise self._error(JobErrorKind.CANCELLED, "GPU lease was lost during Location build", job)
                 if progress_range is not None:
@@ -2094,13 +2106,62 @@ class LocationBuildAdapter:
     @staticmethod
     def _asset_helper_source(paths: dict[str, str]) -> str:
         return (
-            "# Shotwright supplies only the registered structure assets.\n"
+            "# Shotwright supplies only the registered structure assets and optional room envelopes.\n"
             f"_ASSET_PATHS = {paths!r}\n"
+            "_INTERIOR_REGIONS_PROPERTY = 'shotwright_interior_regions_json'\n"
             "def asset_path(asset_id):\n"
             "    try:\n"
             "        return _ASSET_PATHS[asset_id]\n"
             "    except KeyError as exc:\n"
             "        raise ValueError('asset is not declared in structure_asset_ids: %r' % (asset_id,)) from exc\n"
+            "def declare_interior_region(region_id, xy_min_m, xy_max_m, floor_z_m, ceiling_z_m):\n"
+            "    import bpy, json, math, re\n"
+            "    if not isinstance(region_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', region_id):\n"
+            "        raise ValueError('interior region id must match [A-Za-z0-9_-]{1,64}')\n"
+            "    def number(value, label):\n"
+            "        if isinstance(value, bool) or not isinstance(value, (int, float)):\n"
+            "            raise ValueError(label + ' must be a finite number of metres')\n"
+            "        result = float(value)\n"
+            "        if not math.isfinite(result):\n"
+            "            raise ValueError(label + ' must be a finite number of metres')\n"
+            "        return result\n"
+            "    def point(value, label):\n"
+            "        if not isinstance(value, (tuple, list)) or len(value) != 2:\n"
+            "            raise ValueError(label + ' must contain exactly [x, y] in metres')\n"
+            "        return [number(value[0], label + '[0]'), number(value[1], label + '[1]')]\n"
+            "    low = point(xy_min_m, 'xy_min_m')\n"
+            "    high = point(xy_max_m, 'xy_max_m')\n"
+            "    if any(low[axis] >= high[axis] for axis in range(2)):\n"
+            "        raise ValueError('xy_min_m must be strictly below xy_max_m on both axes')\n"
+            "    floor = number(floor_z_m, 'floor_z_m')\n"
+            "    ceiling = number(ceiling_z_m, 'ceiling_z_m')\n"
+            "    if floor >= ceiling:\n"
+            "        raise ValueError('floor_z_m must be below ceiling_z_m')\n"
+            "    region = {'id': region_id, 'xy_min_m': low, 'xy_max_m': high,\n"
+            "              'floor_z_m': floor, 'ceiling_z_m': ceiling}\n"
+            "    scene = bpy.context.scene\n"
+            "    raw = scene.get(_INTERIOR_REGIONS_PROPERTY)\n"
+            "    if raw is None:\n"
+            "        regions = []\n"
+            "    else:\n"
+            "        try:\n"
+            "            data = json.loads(raw)\n"
+            "        except (TypeError, json.JSONDecodeError) as exc:\n"
+            "            raise ValueError('existing interior region data is malformed') from exc\n"
+            "        if not isinstance(data, dict) or data.get('schema_version') != 1 or not isinstance(data.get('regions'), list):\n"
+            "            raise ValueError('existing interior region data has an unsupported schema')\n"
+            "        regions = data['regions']\n"
+            "    if any(isinstance(item, dict) and item.get('id') == region_id for item in regions):\n"
+            "        raise ValueError('interior region ids must be unique: %r' % region_id)\n"
+            "    regions.append(region)\n"
+            "    regions.sort(key=lambda item: item['id'])\n"
+            "    encoded = json.dumps(\n"
+            "        {'schema_version': 1, 'regions': regions}, sort_keys=True,\n"
+            "        separators=(',', ':'), allow_nan=False)\n"
+            "    if len(encoded.encode('utf-8')) > 64 * 1024:\n"
+            "        raise ValueError('Location interior region JSON exceeds 64 KiB')\n"
+            "    scene[_INTERIOR_REGIONS_PROPERTY] = encoded\n"
+            "    return dict(region)\n"
         )
 
     def _sandbox_environment(
@@ -2285,13 +2346,17 @@ def _bounded(value: str, limit: int) -> str:
 
 
 def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
-    def clip(item: Any, depth: int = 0) -> Any:
+    def clip(item: Any, depth: int = 0, *, preserve_list: bool = False) -> Any:
         if isinstance(item, str):
             return item if len(item) <= 8192 else item[:4096] + "...[truncated]..." + item[-4096:]
         if isinstance(item, list):
-            return [clip(row, depth + 1) for row in item[:200]]
+            rows = item if preserve_list else item[:200]
+            return [clip(row, depth + 1) for row in rows]
         if isinstance(item, dict):
-            return {str(key)[:128]: clip(row, depth + 1) for key, row in list(item.items())[:200]}
+            return {
+                str(key)[:128]: clip(row, depth + 1, preserve_list=key == "interior_regions")
+                for key, row in list(item.items())[:200]
+            }
         if depth > 12:
             return "[truncated]"
         if item is None or isinstance(item, (bool, int, float)):
@@ -2307,7 +2372,8 @@ def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
             "schema_version", "success", "failure_phase", "failure_kind", "error",
             "terminal_error_kind", "terminal_error_message", "location_id",
             "location_version", "run_id", "script_sha256", "input_hashes",
-            "opened_structure", "structure_blend_sha256", "current_at_completion",
+            "opened_structure", "structure_blend_sha256", "interior_regions_sha256",
+            "current_at_completion",
         "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
         "recovered_log_sections", "author_folder_reparse_policy",
             "author_folder_reparse_found", "recovery_diagnostic_note",
@@ -2329,13 +2395,15 @@ def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
         if isinstance(text, str):
             compact[key] = _bounded(text, 4096)
     compact["report_truncated"] = True
+    if isinstance(report.get("interior_regions"), list):
+        compact["interior_regions"] = report["interior_regions"]
     if len(json.dumps(compact, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")) > _TERMINAL_REPORT_LIMIT:
         minimal = {
             key: compact.get(key) for key in (
                 "schema_version", "success", "failure_phase", "failure_kind", "error",
                 "terminal_error_kind", "terminal_error_message", "location_id",
                 "location_version", "run_id", "script_sha256", "opened_structure",
-                "structure_blend_sha256", "current_at_completion",
+                "structure_blend_sha256", "interior_regions_sha256", "current_at_completion",
                 "job_id", "recovered_after_owner_exit", "recovered_inspection_report_available",
                 "recovered_log_sections", "author_folder_reparse_policy",
                 "author_folder_reparse_found", "recovery_diagnostic_note",
@@ -2346,6 +2414,8 @@ def _bounded_location_report(value: dict[str, Any]) -> dict[str, Any]:
         }
         minimal["input_hashes"] = dict(list(report.get("input_hashes", {}).items())[:32])
         minimal["report_truncated"] = True
+        if isinstance(report.get("interior_regions"), list):
+            minimal["interior_regions"] = report["interior_regions"]
         for key in ("rejections", "objects", "lights", "materials", "previews"):
             rows = report.get(key)
             if isinstance(rows, list):

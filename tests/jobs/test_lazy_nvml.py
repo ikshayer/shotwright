@@ -46,7 +46,7 @@ def test_missing_nvml_is_a_typed_job_error_and_is_retried_on_the_next_query() ->
     probe = LazyNvmlProbe(factory)
     with pytest.raises(JobError) as caught:
         probe.device_memory()
-    assert caught.value.kind is JobErrorKind.WORKER_UNREACHABLE
+    assert caught.value.kind is JobErrorKind.GPU_UNAVAILABLE
     assert "NVML" in str(caught.value)
     assert probe.device_memory().used_mb == 100.0
     assert attempts == [1, 1]

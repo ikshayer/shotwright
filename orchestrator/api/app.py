@@ -1645,21 +1645,28 @@ class OperationContext:
                     for record in sorted(assets_dir.glob("*.json")):
                         saved.append(store.load(Asset, record.stem).model_dump(mode="json"))
             if operation == "asset_browser" and not q:
-                return {"project_id": data["project_id"], "provider": data.get("provider", "polyhaven"), "q": "", "asset_type": data.get("asset_type", "model"), "categories": [], "selected_categories": [], "search": None, "assets": saved}
-            fields = ("provider", "q", "asset_type", "limit", "page", "categories")
+                return {"project_id": data["project_id"], "provider": data.get("provider", "polyhaven"), "q": "", "asset_type": data.get("asset_type", "model"), "categories": [], "selected_categories": [], "downloadable_only": data.get("downloadable_only", False), "search": None, "assets": saved}
+            fields = ("provider", "q", "asset_type", "limit", "page", "categories", "downloadable_only")
             query = AssetSearchRequest.model_validate({key: data[key] for key in fields if key in data})
             result = source_search_assets(store, self.settings, query)
             if operation == "asset_browser":
                 category_request = AssetCategoryRequest(provider=query.provider, asset_type=query.asset_type)
                 category_result = source_list_asset_categories(store, self.settings, category_request)
                 categories = category_result.get("categories", [])
-                return {"project_id": data["project_id"], "provider": query.provider, "q": query.q, "asset_type": query.asset_type, "categories": categories, "selected_categories": query.categories, "search": result.model_dump(mode="json"), "assets": saved}
+                return {"project_id": data["project_id"], "provider": query.provider, "q": query.q, "asset_type": query.asset_type, "categories": categories, "selected_categories": query.categories, "downloadable_only": query.downloadable_only, "search": result.model_dump(mode="json"), "assets": saved}
             return result.model_dump(mode="json")
         if operation == "acquire_asset":
             request = AssetAcquireRequest.model_validate({key: value for key, value in data.items() if key != "project_id"})
             acquired = source_acquire_asset(self._store(data["project_id"]), self.settings, request)
             if isinstance(acquired, list):
-                return {"assets": [asset.model_dump(mode="json") for asset in acquired]}
+                return {
+                    "requested_asset_id": request.asset_id,
+                    "asset_id_mappings": [
+                        {"requested_asset_id": request.asset_id, "final_asset_id": asset.asset_id}
+                        for asset in acquired
+                    ],
+                    "assets": [asset.model_dump(mode="json") for asset in acquired],
+                }
             payload = acquired.model_dump(mode="json")
             if acquired.type == "model":
                 if acquired.model_geometry is None:
@@ -2787,7 +2794,15 @@ def _asset_browser_html(data: dict[str, Any]) -> str:
                 local_url = (f'/projects/{project_id}/assets/preview?provider={quote(provider, safe="")}'
                              f'&amp;source_asset_id={quote(asset_id, safe="")}')
                 preview = f'<img src="{local_url}" alt="Preview of {html.escape(str(item.get("name", "asset")), quote=True)}" loading="lazy"> '
-            rows.append(f'<li>{preview}{title} <span class="license">{html.escape(str(item.get("license", "")))}</span> <span class="creator">{html.escape(str(item.get("attribution", "")))}</span></li>')
+            availability = ""
+            if item.get("downloadable") is False:
+                reason = html.escape(str(item.get("download_note") or "This result cannot be acquired with the current provider configuration."))
+                availability = f' <span class="download-note">Not downloadable: {reason}</span>'
+            maps = item.get("available_maps")
+            map_note = ""
+            if isinstance(maps, list):
+                map_note = f' <span class="texture-maps">Maps accepted by acquire_asset: {html.escape(", ".join(str(name) for name in maps))}</span>'
+            rows.append(f'<li>{preview}{title} <span class="license">{html.escape(str(item.get("license", "")))}</span> <span class="creator">{html.escape(str(item.get("attribution", "")))}</span>{availability}{map_note}</li>')
     for item in data.get("assets", []):
         item_provider = item.get("provider")
         provider_credit = ('<a class="provider-credit" href="https://polyhaven.com" rel="noopener">Assets from Poly Haven</a> '
@@ -2819,8 +2834,9 @@ def _asset_browser_html(data: dict[str, Any]) -> str:
             count_text = f' ({int(count)})' if isinstance(count, int) and not isinstance(count, bool) else ""
             options.append(f'<label><input type="checkbox" name="categories" value="{html.escape(slug, quote=True)}"{checked}>{label}{count_text}</label>')
         category_controls = '<fieldset><legend>Categories</legend>' + "".join(options) + "</fieldset>"
+    downloadable_checked = " checked" if data.get("downloadable_only") else ""
     return ('<!doctype html><html><head><meta charset=\"utf-8\"><title>Asset browser</title></head><body>'
-            f'<form method="get" action="{browser_action}"><label>Provider <select name="provider">{provs}</select></label><label>Search <input name="q" value="{html.escape(str(data.get("q", "")), quote=True)}"></label><label>Type <select name="asset_type">{types}</select></label>{category_controls}<button type="submit">Search</button></form><ul>{"".join(rows)}</ul></body></html>')
+            f'<form method="get" action="{browser_action}"><label>Provider <select name="provider">{provs}</select></label><label>Search <input name="q" value="{html.escape(str(data.get("q", "")), quote=True)}"></label><label>Type <select name="asset_type">{types}</select></label>{category_controls}<label><input type="checkbox" name="downloadable_only" value="true"{downloadable_checked}>Only downloadable results</label><button type="submit">Search</button></form><ul>{"".join(rows)}</ul></body></html>')
 
 
 def _safe_asset_href(value: Any) -> bool:

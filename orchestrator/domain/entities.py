@@ -68,6 +68,7 @@ SUPPORTED_CAMERA_MOTIONS = ("locked", "handheld")
 CAMERA_PROFILE_SCHEMA_VERSION = 5
 # Defaults that legacy (render semantics v1) profiles were written under; new profiles differ.
 LEGACY_V1_RENDER_DEFAULTS: dict[str, Any] = {
+    "field_of_view_mm": 12.0,
     "storage_resolution": (640, 480),
     "display_aspect_ratio": "4:3",
     "fps": 12.0,
@@ -1140,7 +1141,15 @@ class CameraProfile(VersionedEntity):
         return value
 
     # --- rebuild-triggering: requires a Blender re-render ---
-    field_of_view_mm: float = rebuild_triggering(12.0, gt=0)
+    field_of_view_mm: float = rebuild_triggering(
+        35.0,
+        gt=0,
+        description=(
+            "Camera focal length in millimetres (not a field-of-view angle). The render uses a "
+            "36 mm horizontal sensor, so 35 mm is the default normal full-frame-equivalent lens. "
+            "Legacy render-semantics-v1 profiles retain their 12 mm default."
+        ),
+    )
     barrel_distortion: float = rebuild_triggering(0.0)
     exposure_ev: float = rebuild_triggering(0.0)
     practical_light_color_k: int = rebuild_triggering(3200, gt=0)

@@ -3384,6 +3384,7 @@ def get_setup_status(
     ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
     stages = [spec.status_fn(settings, ctx).as_dict() for spec in STAGE_REGISTRY]
     stages.append(_sketchfab_status(settings).as_dict())
+    gpu_memory = doctor.gpu_memory_status(settings)
     has_misconfigured = any(row["status"] == "misconfigured" for row in stages)
     required_ready = all(
         row["status"] in {"ready", "unverified"}
@@ -3394,7 +3395,10 @@ def get_setup_status(
     token_configured = bool(token_value) and is_valid_token(token_value)
     if has_misconfigured:
         overall = "misconfigured"
-    elif required_ready and token_configured and settings.project_root.is_dir():
+    elif (
+        required_ready and token_configured and settings.project_root.is_dir()
+        and gpu_memory["status"] == "ok"
+    ):
         overall = "ready"
     else:
         overall = "incomplete"
@@ -3413,6 +3417,7 @@ def get_setup_status(
         "project_root": str(settings.project_root),
         "project_root_exists": settings.project_root.is_dir(),
         "token_configured": token_configured,
+        "gpu_memory": gpu_memory,
         "stages": stages,
         "warnings": warnings,
         **job_session_lifetime_status(),

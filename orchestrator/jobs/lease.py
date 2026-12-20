@@ -26,7 +26,7 @@ from orchestrator.jobs.gpu_slot import (
 )
 from orchestrator.jobs.process_lifetime import process_tree_exited
 from orchestrator.platform.containment import ProjectRoot
-from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.platform.errors import GPU_UNAVAILABLE_GUIDANCE, JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 
 
@@ -111,8 +111,8 @@ class LazyNvmlProbe:
     """Open NVML on first use instead of when a queue is built.
 
     CPU-only stages never query the GPU, so they must keep working on a machine without an
-    NVIDIA driver. A GPU stage there fails as a typed job error naming NVML, not as an
-    unclassified exception. A failed open is not cached: a driver that recovers is used.
+    NVIDIA driver. A GPU stage there fails as a terminal ``gpu_unavailable`` job error,
+    not as an unclassified exception. A failed open is not cached: a driver that recovers is used.
     """
 
     def __init__(self, factory: Callable[[], NvmlProbe] = PynvmlProbe) -> None:
@@ -126,19 +126,42 @@ class LazyNvmlProbe:
                 try:
                     self._probe = self._factory()
                 except Exception as exc:  # noqa: BLE001 - pynvml raises its own error hierarchy.
-                    raise JobError(
-                        JobErrorKind.WORKER_UNREACHABLE,
-                        f"NVML is unavailable, so GPU memory cannot be measured: {type(exc).__name__}: {exc}",
-                        cause=exc,
-                        remediation="Install or repair the NVIDIA driver; GPU stages need NVML.",
-                    ) from exc
+                    raise self._unavailable(exc, opening=True) from exc
             return self._probe
 
     def device_memory(self) -> MemoryReading:
-        return self._opened().device_memory()
+        try:
+            return self._opened().device_memory()
+        except JobError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - driver errors can also occur after NVML opens.
+            raise self._unavailable(exc) from exc
 
     def process_usage(self) -> list[ProcessUsage]:
-        return self._opened().process_usage()
+        try:
+            return self._opened().process_usage()
+        except JobError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - permission/visibility can fail on process queries too.
+            raise self._unavailable(exc) from exc
+
+    @staticmethod
+    def _unavailable(exc: BaseException, *, opening: bool = False) -> JobError:
+        # Only an NVML open/init failure means the card is invisible or powered off;
+        # other read errors keep a neutral message.
+        if opening:
+            return JobError(
+                JobErrorKind.GPU_UNAVAILABLE,
+                "GPU admission is unavailable: " + GPU_UNAVAILABLE_GUIDANCE
+                + f" NVML probe failed: {type(exc).__name__}: {exc}",
+                cause=exc,
+            )
+        return JobError(
+            JobErrorKind.GPU_UNAVAILABLE,
+            f"GPU memory could not be read through NVML: {type(exc).__name__}: {exc}",
+            cause=exc,
+            remediation="Check `nvidia-smi` and the NVIDIA driver; the host must fix this before GPU jobs can run.",
+        )
 
 
 class ComfyWorkerControl:

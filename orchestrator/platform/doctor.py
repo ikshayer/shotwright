@@ -9,8 +9,10 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
+from copy import deepcopy
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ from orchestrator.adapters.comfyui.profiles import (
 from orchestrator.adapters.comfyui.runtime import COMFYUI_VERSION
 from orchestrator.jobs.lease import PynvmlProbe
 from orchestrator.platform.containment import ContainmentError, ensure_root_directory
+from orchestrator.platform.errors import GPU_UNAVAILABLE_GUIDANCE
 from orchestrator.platform.settings import Settings, default_settings_dir
 from orchestrator.platform.runtime_locations import resolve_runtime_directory
 
@@ -38,6 +41,9 @@ _BINARY_TIMEOUT_SECONDS = 8.0
 _BLENDER_TIMEOUT_SECONDS = 90.0
 _BINARY_CACHE_FILENAME = "binary_verification_cache.json"
 _BINARY_CACHE_LOCK = threading.Lock()
+_GPU_MEMORY_CACHE_TTL_SECONDS = 5.0
+_GPU_MEMORY_CACHE_LOCK = threading.Lock()
+_GPU_MEMORY_CACHE: tuple[tuple[float | None, int], float, dict[str, Any]] | None = None
 
 
 def _summarize_check_pins(check: dict[str, Any], *, include_pins: bool) -> dict[str, Any]:
@@ -571,14 +577,51 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
                 path=str(settings.project_root), size_gib=round(project_gib, 3),
             ))
 
+    checks.append(gpu_memory_status(settings))
+
+
+def gpu_memory_status(settings: Settings) -> dict[str, Any]:
+    """Return a short-lived cached NVML visibility/memory check without starting workers."""
+    global _GPU_MEMORY_CACHE
+    allowance = settings.resources.foreign_vram_allowance_mb
+    key = (allowance, id(PynvmlProbe))
+    now = time.monotonic()
+    with _GPU_MEMORY_CACHE_LOCK:
+        cached = _GPU_MEMORY_CACHE
+        if cached is not None and cached[0] == key and cached[1] > now:
+            return deepcopy(cached[2])
+        result = _probe_gpu_memory_status(settings)
+        _GPU_MEMORY_CACHE = (key, now + _GPU_MEMORY_CACHE_TTL_SECONDS, result)
+        return deepcopy(result)
+
+
+def _probe_gpu_memory_status(settings: Settings) -> dict[str, Any]:
     try:
         nvml = PynvmlProbe(device_index=0)
+    except Exception as exc:  # noqa: BLE001 - NVML open/init failure means the card is not usable.
+        return _check(
+            "gpu_memory", "blocked",
+            f"GPU admission is unavailable: {GPU_UNAVAILABLE_GUIDANCE} "
+            f"NVML device 0 query failed: {type(exc).__name__}: {exc}",
+            remediation=GPU_UNAVAILABLE_GUIDANCE,
+            cause_type=type(exc).__name__,
+            cause=str(exc),
+        )
+    try:
         memory = nvml.device_memory()
-    except Exception as exc:  # noqa: BLE001 - NVML failures are diagnostics and must be surfaced.
-        checks.append(_check("gpu_memory", "blocked", f"NVML device 0 query failed: {type(exc).__name__}: {exc}"))
-        return
+    except Exception as exc:  # noqa: BLE001 - a failed read blocks admission.
+        return _check(
+            "gpu_memory", "blocked",
+            f"GPU memory could not be read through NVML: {type(exc).__name__}: {exc}",
+            remediation="Check `nvidia-smi` and the NVIDIA driver; the host must fix this.",
+            cause_type=type(exc).__name__,
+            cause=str(exc),
+        )
     allowance = settings.resources.foreign_vram_allowance_mb
-    baseline_source = "configured foreign-process allowance" if allowance is not None else "current NVML sample; idle was not verified"
+    baseline_source = (
+        "configured foreign-process allowance"
+        if allowance is not None else "current NVML sample; idle was not verified"
+    )
     baseline = float(allowance) if allowance is not None else memory.used_mb
     try:
         processes = [
@@ -586,10 +629,15 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
             for row in nvml.process_usage()
         ]
         process_note = f" NVML attributed {len(processes)} process(es). Attribution may be incomplete on Windows."
-    except Exception as exc:  # noqa: BLE001 - incomplete process access should not hide device memory.
-        processes = []
-        process_note = f" NVML process attribution failed: {type(exc).__name__}: {exc}."
-    checks.append(_check(
+    except Exception as exc:  # noqa: BLE001 - admission requires the same process query as JobQueue.
+        return _check(
+            "gpu_memory", "blocked",
+            f"NVML device 0 process-usage query failed: {type(exc).__name__}: {exc}",
+            remediation="Check `nvidia-smi` and the NVIDIA driver; the host must fix this.",
+            cause_type=type(exc).__name__,
+            cause=str(exc),
+        )
+    return _check(
         "gpu_memory", "ok",
         f"NVML device 0 reports {memory.used_mb:.0f} MiB used, {memory.free_mb:.0f} MiB free, "
         f"{memory.total_mb:.0f} MiB total. The current foreign-process baseline is "
@@ -597,7 +645,7 @@ def _check_resources(checks: list[dict[str, Any]], settings: Settings) -> None:
         used_mib=round(memory.used_mb), free_mib=round(memory.free_mb),
         total_mib=round(memory.total_mb), foreign_process_baseline_mib=round(baseline),
         baseline_source=baseline_source, processes=processes,
-    ))
+    )
 
 
 def check_pinned_image_weights(settings: Settings) -> dict[str, Any]:

@@ -67,8 +67,15 @@ around `+Z` before placement.
 
 `build_scene` returns a placement report with each model's final world bounding box, signed
 gap to the nearest surface below in cm, and measured intersections with structure or other
-placed models. These measurements are warnings to guide placement review, not build
-refusals.
+placed models. It also warns when axis-to-axis fit scaling differs by more than 1.25:1. A
+Location script can declare optional axis-aligned interior envelopes with
+`declare_interior_region`; its hash-verified build report includes every declaration and a
+canonical SHA-256. Build-scene placement checks select an XY region by footprint center or
+largest overlap, then use Z overlap or floor/ceiling distance to distinguish stacked rooms.
+They warn for models over 1 cm taller than the declared clearance, outside the floor/ceiling
+by more than 1 cm, or extending beyond the XY footprint by more than 1 cm. Placements fully
+outside all declared regions are treated as unassigned, since the Location may also contain
+exterior placements. The checks are warnings and do not refuse a build.
 
 ## Weathering downloaded and generated props
 

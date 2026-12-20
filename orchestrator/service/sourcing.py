@@ -45,19 +45,26 @@ def search_assets(
         raise ProviderConfigurationError(request.provider, "Requested page exceeds configured search bound")
     client = http or AssetHTTP(settings)
     if request.provider == "polyhaven":
-        return providers.search_polyhaven(client, request.q, request.asset_type, request.limit, request.page, request.categories)
-    result = providers.search_sketchfab(
-        client, request.q, request.asset_type, request.limit, request.page, settings, request.categories,
-    )
-    if not sketchfab_token_configured(settings):
-        note = (
-            "download needs a Sketchfab token (how to set it): configure [credentials].sketchfab with the name "
-            "of an environment variable that holds the token (for example SKETCHFAB_TOKEN), "
-            "or set asset_providers.sketchfab_token_file to a private text file containing it. "
-            "Do not put the token itself in settings.toml."
+        result = providers.search_polyhaven(
+            client, request.q, request.asset_type, request.limit, request.page, request.categories,
         )
+    else:
+        result = providers.search_sketchfab(
+            client, request.q, request.asset_type, request.limit, request.page, settings, request.categories,
+        )
+        if not sketchfab_token_configured(settings):
+            note = (
+                "Sketchfab token is not configured; set [credentials].sketchfab to the NAME of an "
+                "environment variable holding the token (never the token itself), or "
+                "asset_providers.sketchfab_token_file to a private token file."
+            )
+            result = result.model_copy(update={
+                "results": [item.model_copy(update={"downloadable": False, "download_note": note})
+                            for item in result.results],
+            })
+    if request.downloadable_only:
         result = result.model_copy(update={
-            "results": [item.model_copy(update={"download_note": note}) for item in result.results],
+            "results": [item for item in result.results if item.downloadable],
         })
     return result
 
@@ -338,7 +345,7 @@ def _acquire_polyhaven(store, settings, http, request):
         provenance["source_files"] = [_source_file_record(store, f"hdri.{fmt}", raw, desc)]
         return raw, f"{slug}.{fmt}", kind, source_url, "CC0-1.0", attribution, True, provenance
 
-    available_maps = _polyhaven_texture_maps(group)
+    available_maps = providers.polyhaven_texture_maps(group)
     if not available_maps:
         raise JobError(
             JobErrorKind.PROVIDER_HTTP_4XX,
@@ -392,25 +399,6 @@ def _acquire_polyhaven(store, settings, http, request):
         provenance["source_files"] = [_source_file_record(store, f"{map_name}.{fmt}", raw, desc)]
         acquired.append((raw, f"{slug}-{map_name}.{fmt}", kind, source_url, "CC0-1.0", attribution, True, provenance))
     return acquired if request.maps is not None or request.all_maps else acquired[0]
-
-
-def _polyhaven_texture_maps(files: object) -> list[str]:
-    """List provider map names with at least one supported resolution/format."""
-    if not isinstance(files, dict):
-        return []
-    maps: list[str] = []
-    for name, resolutions in files.items():
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            continue
-        if not isinstance(resolutions, dict):
-            continue
-        if any(
-            isinstance(variants, dict)
-            and any(fmt in variants and isinstance(variants[fmt], dict) for fmt in ("jpg", "png"))
-            for variants in resolutions.values()
-        ):
-            maps.append(name)
-    return sorted(maps)
 
 
 def _acquire_sketchfab(store, settings, http, request):

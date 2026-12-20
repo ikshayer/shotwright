@@ -115,15 +115,41 @@ successful build for the current Location version.
 
 ## Available helper
 
-The sandbox adds a small `shotwright_location` module to Python's import path. Its only
-helper is `asset_path(asset_id)`, which returns a filesystem path for an ID in the
-Location's `structure_asset_ids`. It raises for undeclared IDs. Use it to load registered
-texture, HDRI, or model data that the structure script needs. Those registered assets are
-the only project assets staged for the script.
+The sandbox adds a small `shotwright_location` module to Python's import path. `asset_path(asset_id)`
+returns a filesystem path for an ID in the Location's `structure_asset_ids` and raises for
+undeclared IDs. Use it to load registered texture, HDRI, or model data that the structure
+script needs. Those registered assets are the only project assets staged for the script.
+
+`declare_interior_region(id, xy_min_m, xy_max_m, floor_z_m, ceiling_z_m)` optionally records
+one axis-aligned interior region in Location coordinates. The XY bounds are `[x, y]` pairs in
+metres; floor and ceiling are Z coordinates in metres. IDs use letters, digits, `_`, or `-`,
+must be unique. The helper stores the validated declarations as JSON in the structure scene.
+The hash-verified Location build report returns `interior_regions` and
+`interior_regions_sha256`; the enclosing `structure_blend_sha256` binds the declarations to
+the built structure.
+
+During `build_scene`, each placed model is checked against a declared region containing its
+footprint center; if none contains the center, the worker checks the region with the largest
+XY overlap. When regions share the same XY footprint, it prefers the region with the greatest
+vertical overlap with the placed model, or the nearest floor/ceiling when the model does not
+overlap either room vertically. It warns when the model is over 1 cm taller than the declared
+floor-to-ceiling clearance, extends more than 1 cm below the floor or above the ceiling, or
+its footprint extends more than 1 cm beyond the region. These checks only add placement-report
+warnings. A placement fully outside every declared region is treated as unassigned and gets no
+room-clearance warning, since the Location may also contain exterior placements.
 
 ```python
 import bpy
-from shotwright_location import asset_path
+from shotwright_location import asset_path, declare_interior_region
+
+# Optional interior envelope for placement clearance warnings.
+declare_interior_region(
+    "living-room",
+    xy_min_m=(-2.5, -2.0),
+    xy_max_m=(2.5, 3.0),
+    floor_z_m=0.0,
+    ceiling_z_m=2.45,
+)
 
 # Origin landmark: the center of the north entrance.
 bpy.ops.mesh.primitive_plane_add(size=8.0, location=(0.0, 0.0, 0.0))

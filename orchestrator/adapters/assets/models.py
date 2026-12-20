@@ -21,6 +21,10 @@ class AssetSearchRequest(_Frozen):
     limit: int = Field(default=10, ge=1, le=50)
     page: int = Field(default=1, ge=1, le=3)
     categories: list[str] = Field(default_factory=list, max_length=10)
+    downloadable_only: bool = Field(
+        False,
+        description="Return only results that can be acquired with the current provider configuration.",
+    )
 
     @field_validator("categories")
     @classmethod
@@ -162,7 +166,15 @@ class ProviderAsset(_Frozen):
     license: str
     attribution: str
     attribution_surface_required: bool
+    downloadable: bool = Field(
+        True,
+        description="Whether this result can be acquired with the current provider configuration.",
+    )
     thumbnail_url: str | None = None
+    available_maps: list[str] | None = Field(
+        None,
+        description="Exact Poly Haven texture map names accepted by acquire_asset for this asset, when exposed by the provider.",
+    )
     download_note: str | None = Field(
         None,
         description="Optional acquisition requirement or setup note for this search result.",
