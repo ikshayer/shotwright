@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import socket
@@ -26,6 +27,8 @@ from orchestrator.platform.settings import Settings
 from orchestrator.platform.worker_env import scrub_worker_environment
 
 COMFYUI_VERSION = "0.44.0"
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +104,55 @@ class HttpTransport:
         if not isinstance(body, dict):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI response is not a JSON object")
         return body
+
+
+HISTORY_POLL_TIMEOUT = 30.0
+HISTORY_POLL_BACKOFF = 2.0
+HISTORY_UNKNOWN_LIVENESS_LIMIT = 600.0
+
+
+class HistoryPollGuard:
+    """Tolerate slow or briefly unreachable ComfyUI history polls while the worker lives.
+
+    A busy worker (CPU/GIL-bound post-processing) can miss a short HTTP timeout; that is not
+    a dead worker. Only a worker whose process has exited, or (when liveness is unknowable)
+    ten minutes of uninterrupted failures, fails the job. HTTP answers are never swallowed.
+    """
+
+    def __init__(self, transport: HttpTransport, worker: object, *,
+                 note: Callable[[str], None] | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.transport, self.worker, self._note, self._clock = transport, worker, note, clock
+        self._failing_since: float | None = None
+
+    def poll(self, prompt_id: str) -> dict | None:
+        """Return the history response, or None after a transient failure (caller backs off)."""
+        try:
+            response = self.transport.request("GET", f"/history/{prompt_id}", timeout=HISTORY_POLL_TIMEOUT)
+        except JobError as exc:
+            if exc.kind is not JobErrorKind.WORKER_UNREACHABLE or str(exc).startswith("ComfyUI HTTP"):
+                raise
+            now = self._clock()
+            if self._failing_since is None:
+                self._failing_since = now
+            pid = getattr(self.worker, "child_pid", _UNKNOWN)
+            if pid is None:
+                code = getattr(self.worker, "child_returncode", None)
+                raise JobError(JobErrorKind.WORKER_UNREACHABLE,
+                               f"ComfyUI worker process exited (exit code {code}) while waiting for history: {exc}",
+                               cause=exc) from exc
+            if pid is _UNKNOWN and now - self._failing_since >= HISTORY_UNKNOWN_LIVENESS_LIMIT:
+                raise JobError(JobErrorKind.WORKER_UNREACHABLE,
+                               f"ComfyUI history polls failed continuously for {now - self._failing_since:.0f} s "
+                               f"and worker liveness cannot be determined: {exc}", cause=exc) from exc
+            message = f"history poll failed ({exc}); worker still running, retrying"
+            (self._note or _log.warning)(message)
+            return None
+        self._failing_since = None
+        return response
+
+
+_UNKNOWN = object()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -223,6 +275,11 @@ class OwnedComfyWorker(ComfyWorkerControl):
     def child_pid(self) -> int | None:
         with self._lock:
             return self._child.pid if self._child is not None and self._child.poll() is None else None
+
+    @property
+    def child_returncode(self) -> int | None:
+        with self._lock:
+            return self._child.poll() if self._child is not None else None
 
     @property
     def has_unconfirmed_process_tree(self) -> bool:

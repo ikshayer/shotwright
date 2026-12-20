@@ -31,6 +31,8 @@ from orchestrator.adapters.comfyui.profiles import (
 from orchestrator.adapters.comfyui.runtime import (
     COMFYUI_VERSION,
     ComfyUIProfile,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
     HttpTransport,
     OwnedComfyWorker,
     build_command,
@@ -671,9 +673,13 @@ class TrellisAdapter:
         return name
 
     def _wait_history(self, prompt_id: str, job: Job) -> dict[str, Any]:
+        guard = HistoryPollGuard(self.transport, self._control)
         while True:
             self._fence(job)
-            response = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining(job))
+            response = guard.poll(prompt_id)
+            if response is None:
+                self._backoff(job)
+                continue
             if not isinstance(response, dict):
                 raise self._error(JobErrorKind.CORRUPT_ARTIFACT, "TRELLIS history response is malformed", job)
             history = response.get(prompt_id)
@@ -700,6 +706,12 @@ class TrellisAdapter:
             record = self._queue.lease._record
             if not self._queue.lease._owned or not isinstance(record, dict) or record.get("token") != self._token:
                 raise self._error(JobErrorKind.CANCELLED, "TRELLIS GPU lease was lost", job)
+
+    def _backoff(self, job: Job) -> None:
+        deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+        while time.monotonic() < deadline:
+            self._fence(job)
+            time.sleep(0.25)
 
     def _remaining(self, job: Job) -> float:
         self._fence(job)

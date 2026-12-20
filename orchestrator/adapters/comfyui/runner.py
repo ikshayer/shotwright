@@ -24,6 +24,8 @@ from orchestrator.platform.settings import Settings
 
 from .runtime import (
     COMFYUI_VERSION,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
     HttpTransport,
     OwnedComfyWorker,
     build_command,
@@ -373,9 +375,16 @@ class ComfyAdapter:
             self._active_prompt = prompt_id
             job.progress = max(job.progress, .1)
             history = None
+            guard = HistoryPollGuard(self.transport, self._control)
             while True:
                 self._fence(epoch, queue, token, stop)
-                data = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining())
+                data = guard.poll(prompt_id)
+                if data is None:
+                    deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+                    while time.monotonic() < deadline:
+                        self._fence(epoch, queue, token, stop)
+                        time.sleep(0.25)
+                    continue
                 if not isinstance(data, dict):
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history response is malformed")
                 history = data.get(prompt_id)

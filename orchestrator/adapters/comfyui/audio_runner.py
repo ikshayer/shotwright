@@ -32,7 +32,14 @@ from .audio_workflow import (
     build_audio_workflow,
     maximum_audio_seconds,
 )
-from .runtime import COMFYUI_VERSION, HttpTransport, OwnedComfyWorker, build_command
+from .runtime import (
+    COMFYUI_VERSION,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
+    HttpTransport,
+    OwnedComfyWorker,
+    build_command,
+)
 
 _SAVE_NODE = "8"
 _POLL_SECONDS = 0.2
@@ -507,9 +514,16 @@ class StableAudioAdapter:
 
     def _wait_history(self, prompt_id: str, epoch: int, queue: JobQueue, token: str,
                       stop: threading.Event, job: Job) -> dict:
+        guard = HistoryPollGuard(self.transport, self._control)
         while True:
             self._fence(epoch, queue, token, stop)
-            response = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining())
+            response = guard.poll(prompt_id)
+            if response is None:
+                deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+                while time.monotonic() < deadline:
+                    self._fence(epoch, queue, token, stop)
+                    time.sleep(0.25)
+                continue
             if not isinstance(response, dict):
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history response is malformed")
             history = response.get(prompt_id)
