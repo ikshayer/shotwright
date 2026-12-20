@@ -28,9 +28,11 @@ craft advice; the script remains yours to direct. For props, either:
      `nominal_dimensions_m`, then place the registered model Asset via `AssetPlacement`
      with authoritative `dimensions`.
   4. **`generate_surface_maps`** (MatFuse, optional): generates diffuse, normal,
-     roughness, and specular maps as a material Asset; set `surface_detail` on a model
-     placement to overlay normal and roughness while keeping the GLB's own colour and
-     metallic maps.
+     roughness, and specular maps as a material Asset. After it completes, call
+     **`get_surface_map_preview`** with the returned `material_asset_id` and inspect its
+     256 × 256 diffuse-map swatch before applying it. This is the flat colour map, not a
+     lit material render. Then set `surface_detail` on a model placement to overlay
+     normal and roughness while keeping the GLB's own colour and metallic maps.
 
 For Poly Haven, textures expose provider map names from that asset's file catalog (common
 examples: `Diffuse`, `nor_gl`, `Roughness`, `AO`, `Metal`) and download as JPG or PNG.

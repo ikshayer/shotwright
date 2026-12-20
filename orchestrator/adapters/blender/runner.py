@@ -409,6 +409,10 @@ class BlenderAdapter:
 
             plan_base = build_scene_plan(request, assembly_only=True)
             plan_base["operation"] = "build_scene"
+            # Keep the receipt's project-relative bindings separate from the worker
+            # payload. Asset verification below binds paths to absolute runtime paths
+            # for Blender, but those paths are not the stable scene identity.
+            scene_receipt_plan = deepcopy(plan_base)
             self._verify_plan_assets(plan_base, job=job, bind_paths=True)
             worker_source = Path(__file__).with_name("worker.py").read_bytes()
             safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
@@ -532,7 +536,7 @@ class BlenderAdapter:
             metadata_sha = _file_sha256(self.root.resolve(metadata_rel))
             artifact = {
                 "schema_version": 2,
-                "plan": plan_base,
+                "plan": scene_receipt_plan,
                 "blend_path": blend_rel,
                 "blend_sha256": blend_sha,
                 "location_structure": request.location_structure.model_dump(mode="json"),

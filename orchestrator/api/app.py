@@ -615,6 +615,7 @@ _REFERENCE_OPERATIONS = frozenset({
 _PROP_OPERATIONS = frozenset({
     "generate_prop_reference", "generate_prop_mesh", "render_prop_turntable",
     "register_prop", "generate_surface_maps", "get_prop_reference", "get_prop_turntable",
+    "get_surface_map_preview",
 })
 
 
@@ -2134,6 +2135,8 @@ class OperationContext:
             return props.get_prop_reference(store, data["asset_id"])
         if operation == "get_prop_turntable":
             return props.get_prop_turntable(store, data["turntable_run_id"])
+        if operation == "get_surface_map_preview":
+            return props.get_surface_map_preview(store, data["material_asset_id"])
         if operation == "register_prop":
             body = props.RegisterPropBody.model_validate({
                 key: data[key] for key in props.RegisterPropBody.model_fields if key in data

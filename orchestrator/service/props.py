@@ -644,6 +644,44 @@ def get_prop_reference(store: ProjectStore, asset_id: str) -> dict[str, Any]:
     }
 
 
+def get_surface_map_preview(store: ProjectStore, material_asset_id: str) -> dict[str, Any]:
+    """Return the verified diffuse texture as a flat map swatch for visual inspection."""
+    manifest = load_verified_material_manifest(store, material_asset_id)
+    diffuse = manifest.maps["diffuse"]
+    try:
+        image_data = store._root.read_bytes(diffuse.path)
+    except OSError as exc:
+        raise _invalid(
+            f"surface-map diffuse swatch for Material Asset {material_asset_id!r} could not be read: {exc}",
+            cause=exc,
+        ) from exc
+    if hashlib.sha256(image_data).hexdigest() != diffuse.sha256:
+        raise _invalid(f"surface-map diffuse swatch for Material Asset {material_asset_id!r} changed")
+    try:
+        image = _inspect_still(image_data, max_side=256, allowed_modes={"RGB"})
+    except ValueError as exc:
+        raise _invalid(
+            f"surface-map diffuse swatch for Material Asset {material_asset_id!r} is invalid: {exc}",
+            cause=exc,
+        ) from exc
+    if image.format != "PNG" or image.size != (256, 256):
+        raise _invalid(f"surface-map diffuse swatch for Material Asset {material_asset_id!r} is not a 256 by 256 PNG")
+    return {
+        "material_asset_id": material_asset_id,
+        "preview_kind": "diffuse_map_swatch",
+        "preview_note": "Flat diffuse-map swatch; this is not a lit material render.",
+        "file_path": diffuse.path,
+        "sha256": diffuse.sha256,
+        "width": image.width,
+        "height": image.height,
+        "images": [{
+            "label": f"MatFuse diffuse-map swatch: {material_asset_id}",
+            "mime_type": "image/png",
+            "data_base64": base64.b64encode(image_data).decode("ascii"),
+        }],
+    }
+
+
 def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, Any]:
     _require_safe_id(turntable_run_id, "turntable_run_id")
     try:
