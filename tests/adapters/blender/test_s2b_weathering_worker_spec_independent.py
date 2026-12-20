@@ -42,6 +42,7 @@ _SPECS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "ShaderNodeAmbientOcclusion": (("Color", "Distance", "Normal"), ("Color", "AO")),
     "ShaderNodeMixRGB": (("Fac", "Color1", "Color2"), ("Color",)),
     "ShaderNodeHueSaturation": (("Hue", "Saturation", "Value", "Fac", "Color"), ("Color",)),
+    "ShaderNodeRGBToBW": (("Color",), ("Val",)),
     "ShaderNodeTexImage": (("Vector",), ("Color", "Alpha")),
     "ShaderNodeOutputMaterial": (("Surface",), ()),
 }

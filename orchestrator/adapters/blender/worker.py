@@ -4023,6 +4023,22 @@ def _run_turntable(plan, bpy, Euler, Matrix, Vector) -> None:
         )
         for obj in imported:
             obj.matrix_world = normalization @ original_worlds[obj]
+        # The turntable judges shape, facing and baked colour, not gloss: without the
+        # dielectric specular the area lights glint off varnished tops and wash them grey.
+        # Metals keep their base-colour reflection and transmissive glass keeps its specular.
+        for obj in meshes:
+            for slot in obj.material_slots:
+                tree = slot.material.node_tree if slot.material else None
+                for node in (tree.nodes if tree else ()):
+                    if node.bl_idname == "ShaderNodeBsdfPrincipled":
+                        level = node.inputs.get("Specular IOR Level")
+                        transmission = node.inputs.get("Transmission Weight")
+                        if transmission is not None and (
+                            transmission.is_linked or transmission.default_value > 0
+                        ):
+                            continue  # glass would vanish at IOR 1
+                        if level is not None and not level.is_linked:
+                            level.default_value = 0.0
         root["prop_mesh_run_id"] = str(plan["mesh_run_id"])
         root["prop_mesh_sha256"] = mesh_sha256
         bpy.context.view_layer.update()
@@ -4060,11 +4076,14 @@ def _run_turntable(plan, bpy, Euler, Matrix, Vector) -> None:
                 (target - light.location).to_track_quat("-Z", "Y").to_euler()
             )
 
-        area_light("Prop key", (-2.0, -2.5, 2.5), 300.0, 3.0)
-        area_light("Prop fill", (2.0, -1.0, 1.8), 220.0, 3.0)
-        area_light("Prop rim", (0.0, 2.0, 2.2), 180.0, 2.5)
+        # Energies are about 0.38x the original rig: with the camera looking down, the old
+        # values clipped every up-facing surface to white.
+        area_light("Prop key", (-2.0, -2.5, 2.5), 114.0, 3.0)
+        area_light("Prop fill", (2.0, -1.0, 1.8), 84.0, 3.0)
+        area_light("Prop rim", (0.0, 2.0, 2.2), 68.0, 2.5)
 
-        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "None"
         scene.view_settings.exposure = 0.0
         scene.view_settings.gamma = 1.0
         scene.render.resolution_x = 512
@@ -5068,6 +5087,22 @@ def _weathering_mix_color(nodes, links, name, blend_type, previous, previous_val
     return node.outputs["Color"]
 
 
+def _weathering_luminance_grey(nodes, links, name, color, color_default, scale):
+    """A grey of the colour's luminance times `scale` (at most 1, so it never brightens)."""
+    luminance = nodes.new("ShaderNodeRGBToBW")
+    luminance.name = f"{name} luminance"
+    luminance.label = luminance.name
+    _weathering_connect(links, color, luminance.inputs["Color"], color_default)
+    node = nodes.new("ShaderNodeMixRGB")
+    node.name = name
+    node.label = name
+    node.blend_type = "MULTIPLY"
+    node.inputs["Fac"].default_value = 1.0
+    links.new(luminance.outputs["Val"], node.inputs["Color1"])
+    node.inputs["Color2"].default_value = (scale, scale, scale, 1.0)
+    return node.outputs["Color"]
+
+
 def _weathering_noise(nodes, links, vector, name, scale, detail=2.0, roughness=0.7):
     node = nodes.new("ShaderNodeTexNoise")
     node.name = name
@@ -5108,9 +5143,25 @@ def _weathering_map_range(nodes, links, name, source, from_min, from_max, to_min
 
 
 def _validate_weathering(binding, asset_id):
-    fields = {"dust", "grime", "wear", "rust", "stains", "tint", "saturation", "seed"}
+    fields = {
+        "dust", "grime", "wear", "rust", "stains", "tint", "saturation", "seed",
+        "shading_overrides",
+    }
     if not isinstance(binding, dict) or set(binding) - fields:
         raise RuntimeError(f"Asset {asset_id!r} has malformed weathering settings")
+    overrides = binding.get("shading_overrides")
+    if overrides is not None:
+        if not isinstance(overrides, dict) or set(overrides) - {"metallic", "roughness"}:
+            raise RuntimeError(f"Asset {asset_id!r} has malformed shading_overrides")
+        for name, value in overrides.items():
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not 0 <= value <= 1
+            ):
+                raise RuntimeError(
+                    f"Asset {asset_id!r} material override {name} must be finite and in [0, 1]"
+                )
+        overrides = {name: float(value) for name, value in overrides.items() if value is not None}
     for name in ("dust", "grime", "wear", "rust", "stains"):
         value = binding.get(name, 0.0)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
@@ -5143,7 +5194,20 @@ def _validate_weathering(binding, asset_id):
         "tint": tuple(float(channel) for channel in tint) if tint is not None else None,
         "saturation": float(saturation),
         "seed": seed,
+        "shading_overrides": overrides or None,
     }
+
+
+def _apply_shading_overrides(shaders, overrides):
+    """Force constant metallic/roughness on Principled BSDFs, replacing texture links."""
+    for shader in shaders:
+        for name, value in overrides.items():
+            socket = shader.inputs.get(name.capitalize())
+            if socket is None:
+                continue
+            for link in tuple(socket.links):
+                link.id_data.links.remove(link)
+            socket.default_value = value
 
 
 def _weathering_contains_principled(tree, ancestors=None):
@@ -5340,7 +5404,21 @@ def _weathering_apply_graph_tree(
             current_default = color_default
             suffix = f" {shader_index + 1}" if len(principled_nodes) > 1 else ""
 
-            if settings["saturation"] != 1.0:
+            if settings["saturation"] < 1.0:
+                # Mix toward the colour's own luminance: HSV desaturation keeps the brightest
+                # channel and so brightens dark saturated colours.
+                grey = _weathering_luminance_grey(
+                    nodes, links, f"Shotwright saturation grey{suffix}",
+                    current_color, current_default, 1.0,
+                )
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright saturation{suffix}", "MIX",
+                    current_color, current_default, (0.0, 0.0, 0.0, 1.0),
+                    1.0 - settings["saturation"],
+                )
+                links.new(grey, current_color.node.inputs["Color2"])
+                current_default = None
+            elif settings["saturation"] > 1.0:
                 hue = nodes.new("ShaderNodeHueSaturation")
                 hue.name = f"Shotwright saturation{suffix}"
                 hue.label = hue.name
@@ -5355,32 +5433,44 @@ def _weathering_apply_graph_tree(
                     (*settings["tint"], 1.0), 1.0,
                 )
                 current_default = None
+            # Every colour layer works from the surface's own colour, so dark wood stays dark and
+            # saturated: dust drifts the colour toward a mid dust grey (a small lift on dark
+            # surfaces, a slight dulling of pale ones, never above that grey or the base),
+            # grime and stains multiply it down, and wear desaturates it toward its own
+            # luminance with a slight darkening. None of them can brighten a surface.
             if settings["dust"] > 0:
+                dust_amount = _weathering_math(
+                    nodes, links, f"Shotwright dust drift{suffix}", "MULTIPLY",
+                    dust_factor, 0.5, clamp=True,
+                )
                 current_color = _weathering_mix_color(
-                    nodes, links, f"Shotwright dust albedo{suffix}", "SCREEN",
-                    current_color, current_default,
-                    (0.90, 0.89, 0.84, 1.0), dust_factor,
+                    nodes, links, f"Shotwright dust albedo{suffix}", "MIX",
+                    current_color, current_default, (0.22, 0.22, 0.21, 1.0), dust_amount,
                 )
                 current_default = None
             if settings["grime"] > 0:
                 current_color = _weathering_mix_color(
-                    nodes, links, f"Shotwright grime tint{suffix}", "MIX",
+                    nodes, links, f"Shotwright grime tint{suffix}", "MULTIPLY",
                     current_color, current_default,
-                    (0.28, 0.19, 0.11, 1.0), grime_factor,
+                    (0.55, 0.50, 0.44, 1.0), grime_factor,
                 )
                 current_default = None
             if settings["wear"] > 0:
-                current_color = _weathering_mix_color(
-                    nodes, links, f"Shotwright exposed base tone{suffix}", "MIX",
-                    current_color, current_default,
-                    (0.24, 0.20, 0.16, 1.0), wear_factor,
+                worn_grey = _weathering_luminance_grey(
+                    nodes, links, f"Shotwright worn grey{suffix}",
+                    current_color, current_default, 0.9,
                 )
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright worn desaturation{suffix}", "MIX",
+                    current_color, current_default, (0.0, 0.0, 0.0, 1.0), wear_factor,
+                )
+                links.new(worn_grey, current_color.node.inputs["Color2"])
                 current_default = None
             if settings["stains"] > 0:
                 current_color = _weathering_mix_color(
-                    nodes, links, f"Shotwright water stains{suffix}", "MIX",
+                    nodes, links, f"Shotwright water stains{suffix}", "MULTIPLY",
                     current_color, current_default,
-                    (0.40, 0.27, 0.14, 1.0), stain_factor,
+                    (0.60, 0.52, 0.42, 1.0), stain_factor,
                 )
                 current_default = None
             if settings["rust"] > 0:
@@ -5476,8 +5566,11 @@ def _apply_weathering(
 ):
     """Layer deterministic aging where supported and warn for unsupported slots."""
     settings = _validate_weathering(binding, asset_id)
-    if not any(settings[name] > 0 for name in ("dust", "grime", "wear", "rust", "stains")) \
-            and settings["tint"] is None and settings["saturation"] == 1.0:
+    has_layers = (
+        any(settings[name] > 0 for name in ("dust", "grime", "wear", "rust", "stains"))
+        or settings["tint"] is not None or settings["saturation"] != 1.0
+    )
+    if not has_layers and settings["shading_overrides"] is None:
         return
 
     digest = hashlib.sha256(f"shotwright-weathering:{settings['seed']}".encode("ascii")).digest()
@@ -5518,6 +5611,7 @@ def _apply_weathering(
             if material_pointer in skipped_materials or material_pointer in processed_materials:
                 continue
             processed_materials.add(material_pointer)
+            overrides_applied = False
             try:
                 if not getattr(material, "use_nodes", False):
                     raise RuntimeError("no Principled BSDF reachable")
@@ -5538,12 +5632,18 @@ def _apply_weathering(
                 if not compatible:
                     raise RuntimeError("no Principled BSDF reachable")
                 for owner_tree, shaders in compatible:
-                    _weathering_apply_graph_tree(
-                        owner_tree, shaders, settings, seed_offset, world_z_bounds,
-                        asset_id, getattr(material, "name", "<unnamed>"),
-                    )
+                    if settings["shading_overrides"] is not None:
+                        _apply_shading_overrides(shaders, settings["shading_overrides"])
+                        overrides_applied = True
+                    if has_layers:
+                        _weathering_apply_graph_tree(
+                            owner_tree, shaders, settings, seed_offset, world_z_bounds,
+                            asset_id, getattr(material, "name", "<unnamed>"),
+                        )
             except Exception as exc:
                 reason = str(exc).strip() or type(exc).__name__
+                if overrides_applied:
+                    reason += " (shading_overrides were still applied to this material)"
                 _weathering_skipped(
                     metadata, placement_name or getattr(obj, "name", None), asset_id,
                     getattr(material, "name", "<unnamed>"), reason,

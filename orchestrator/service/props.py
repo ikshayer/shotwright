@@ -24,6 +24,7 @@ from orchestrator.adapters.blender.turntable import (
     TURN_TABLE_YAW_ORDER,
     TurntableRequest,
     TurntableResult,
+    legacy_turntable_camera_settings,
     turntable_camera_settings,
 )
 from orchestrator.adapters.comfyui.profiles import PROFILES
@@ -1458,7 +1459,7 @@ def _load_completed_turntable(
         or sidecar.get("mesh_sha256") != expected_mesh_hash
         or sidecar.get("sheet_sha256") != sheet_hash
         or sidecar.get("yaw_order") != list(TURN_TABLE_YAW_ORDER)
-        or sidecar.get("camera") != turntable_camera_settings()
+        or sidecar.get("camera") not in (turntable_camera_settings(), legacy_turntable_camera_settings())
         or sidecar.get("engine") != "BLENDER_EEVEE"
         or sidecar.get("resolution") != list(TURN_TABLE_SHEET_SIZE)
     ):

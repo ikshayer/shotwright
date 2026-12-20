@@ -44,6 +44,7 @@ from orchestrator.adapters.postprofile.runner import DegradeRequest
 from orchestrator.domain.base import Invalidation, ShotStatus
 from orchestrator.domain.entities import (
     Asset,
+    AssetPlacement,
     CameraProfile,
     Episode,
     GenerationRun,
@@ -53,6 +54,8 @@ from orchestrator.domain.entities import (
     Shot,
     ShotOutput,
     ShotOutputKind,
+    PlacementMaterialBinding,
+    Weathering,
 )
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.domain.state import TransitionContext, check_transition
@@ -991,14 +994,15 @@ def _asset_bindings_for_scene(
             asset_id == figure_asset_id
             or not asset_placements
             or any(
-                placement.surface_detail is None and placement.weathering is None
+                placement.surface_detail is None and _placement_material_binding(placement) is None
                 for _, placement in asset_placements
             )
         )
         if needs_base:
             bindings[asset_id] = base_binding
         for object_name, placement in asset_placements:
-            if placement.surface_detail is None and placement.weathering is None:
+            material_binding = _placement_material_binding(placement)
+            if placement.surface_detail is None and material_binding is None:
                 continue
             surface_detail = None
             if placement.surface_detail is not None:
@@ -1018,9 +1022,23 @@ def _asset_bindings_for_scene(
                     material_asset_id=placement.surface_detail.material_asset_id,
                 )
             bindings[placement_binding_key(asset_id, object_name)] = base_binding.model_copy(
-                update={"surface_detail": surface_detail, "weathering": placement.weathering}
+                update={"surface_detail": surface_detail, "weathering": material_binding}
             )
     return bindings
+
+
+def _placement_material_binding(placement: AssetPlacement) -> Weathering | None:
+    """The worker's per-placement material settings: weathering plus shading overrides.
+
+    Overrides travel inside the weathering binding so they share its plan payload,
+    fingerprint and invalidation.
+    """
+    if placement.shading_overrides is None:
+        return placement.weathering
+    base = placement.weathering or Weathering()
+    return PlacementMaterialBinding(
+        **base.model_dump(), shading_overrides=placement.shading_overrides,
+    )
 
 
 def _asset_binding_identity(binding: AssetBinding) -> tuple[object, ...]:

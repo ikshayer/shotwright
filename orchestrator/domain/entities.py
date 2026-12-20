@@ -858,10 +858,35 @@ class SurfaceDetail(BaseModel):
         return value
 
 
+class ShadingOverrides(BaseModel):
+    """Constant metallic/roughness values forced onto a placed model's Principled BSDFs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    metallic: float | None = Field(default=None, ge=0, le=1)
+    roughness: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("metallic", "roughness", mode="before")
+    @classmethod
+    def finite_override(cls, value: object) -> object:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+        ):
+            raise ValueError("material override values must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def at_least_one_override(self) -> ShadingOverrides:
+        if self.metallic is None and self.roughness is None:
+            raise ValueError("shading_overrides must set metallic or roughness")
+        return self
+
+
 class Weathering(BaseModel):
     """Per-placement procedural wear applied to imported material graphs."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
 
     dust: float = Field(default=0.0, ge=0, le=1)
     grime: float = Field(default=0.0, ge=0, le=1)
@@ -896,6 +921,17 @@ class Weathering(BaseModel):
         ):
             raise ValueError("weathering tint channels must be finite numbers in [0, 2]")
         return value
+
+
+class PlacementMaterialBinding(Weathering):
+    """Internal worker binding: a placement's weathering plus its shading overrides.
+
+    Built by compose from `AssetPlacement.weathering` and `AssetPlacement.shading_overrides`;
+    never accepted from users. `shading_overrides` is left out of the serialised form when
+    unset so existing binding fingerprints do not change.
+    """
+
+    shading_overrides: ShadingOverrides | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class AssetPlacement(BaseModel):
@@ -962,11 +998,23 @@ class AssetPlacement(BaseModel):
         default=None,
         description=(
             "Optional per-placement material weathering; downloaded/generated model files are "
-            "unchanged. dust adds pale roughness to upward-facing areas, grime darkens lower "
-            "parts and concavities, wear chips exposed edges, rust tints metallic areas, and "
-            "stains add broad discoloration. Each amount is 0..1; tint multiplies linear RGB "
-            "channels (0..2), saturation is a 0..2 multiplier, and seed changes the repeatable "
+            "unchanged. Every colour layer works from the model's own colour. dust (upward-facing "
+            "areas) drifts it toward a mid grey film and raises roughness; grime (lower parts "
+            "and concavities) and stains (broad discoloration) darken it; wear (exposed edges) "
+            "desaturates it and reduces gloss; rust tints metallic areas. Each amount is "
+            "0..1; tint multiplies linear RGB channels (0..2), saturation is a 0..2 multiplier "
+            "(below 1 mutes toward the colour's luminance), and seed changes the repeatable "
             "pattern. Downloaded assets look new unless this is set."
+        ),
+    )
+    shading_overrides: ShadingOverrides | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "Optional constant {metallic, roughness} (each 0..1) forced onto this placement's "
+            "model materials. TRELLIS often marks painted bodies as bare metal (metallic about "
+            "0.9, rendering silver); {metallic: 0} makes them paint. Overrides replace any "
+            "texture-driven value for that channel; the model file is unchanged."
         ),
     )
 

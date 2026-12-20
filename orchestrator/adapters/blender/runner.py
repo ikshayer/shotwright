@@ -891,7 +891,7 @@ class BlenderAdapter:
                     "sheet_width": TURN_TABLE_SHEET_SIZE[0],
                     "sheet_height": TURN_TABLE_SHEET_SIZE[1],
                     "yaw_order": ",".join(str(yaw) for yaw in TURN_TABLE_YAW_ORDER),
-                    "camera_convention": "fixed_minus_y_looking_plus_y_slightly_above_center",
+                    "camera_convention": "fixed_minus_y_looking_plus_y_" + str(turntable_camera_settings()["elevation"]),
                     "mesh_run_id": request.mesh_run_id,
                     "mesh_sha256": request.mesh_sha256,
                     "plan_sha256": plan_sha,

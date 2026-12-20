@@ -23,7 +23,9 @@ craft advice; the script remains yours to direct. For props, either:
      `generate_prop_reference` (uploaded or sourced photos must not be sent to TRELLIS).
      Wait with `wait_for_job`, then call **`render_prop_turntable`** and wait with
      `wait_for_job`, then inspect the four-view sheet (yaw 0/90/180/270, camera fixed on
-     `−Y`) with **`get_prop_turntable`** and choose the yaw whose front faces the camera.
+     `−Y`, looking down about 25°) with **`get_prop_turntable`** and choose the yaw whose front
+     faces the camera. The turntable uses soft neutral light and no dielectric specular so you
+     read the baked colour; gloss and metal are judged in the scene.
   3. **`register_prop`**: pass `turntable_run_id`, `front_yaw_deg`, and real-world
      `nominal_dimensions_m`, then place the registered model Asset via `AssetPlacement`
      with authoritative `dimensions`.
@@ -88,12 +90,17 @@ for each placement before applying it; the registered asset file stays unchanged
 patterns use the placement's integer `seed`, so set different seeds on repeated props when
 you want different dust and stain patterns.
 
-- `dust` (`0..1`) settles on upward-facing surfaces, lightens and desaturates their colour,
-  and raises roughness.
-- `grime` (`0..1`) darkens lower areas and concave creases with a subtle brown-yellow cast.
-- `wear` (`0..1`) exposes a darker undercoat around edges and reduces gloss on painted areas.
+- `dust` (`0..1`) settles on upward-facing surfaces and raises roughness. It drifts the
+  surface's own colour toward a mid dust grey: dark wood gets a faint grey film, pale surfaces
+  dull slightly, and nothing goes above that grey or the original colour.
+- `grime` (`0..1`) darkens lower areas and concave creases, multiplying the surface's own
+  colour down with a slight warm cast.
+- `wear` (`0..1`) desaturates the surface's own colour toward its luminance, slightly
+  darkened, around edges and reduces gloss on painted areas. On thin shells the edge mask can
+  cover a whole panel; keep wear low there.
 - `rust` (`0..1`) adds rusty colour where the material is metallic.
-- `stains` (`0..1`) adds broad, low-frequency marks such as water rings and discoloration.
+- `stains` (`0..1`) adds broad, low-frequency marks such as water rings, darkening the
+  surface's own colour.
 - `tint` is an optional RGB colour multiplier; `saturation` multiplies colour saturation
   (`1.0` keeps the source saturation, below `1.0` mutes it).
 - `seed` is an integer used to vary the procedural patterns deterministically.
@@ -103,6 +110,14 @@ saturation: 0.85` for a set abandoned for years; `dust: 0.15, grime: 0.1, wear: 
 rust: 0.0, stains: 0.05, saturation: 0.95` for a lived-in space; and all effect values
 at `0` with `saturation: 1.0` for a new object. These are art-direction starting points,
 not measurements of elapsed time.
+
+Grime, stains and wear never brighten a surface, and dust only drifts it toward a mid grey,
+so dark generated props stay dark under weathering; judge weathering on a still, not on the
+turntable. `saturation` below 1 also mutes toward luminance.
+
+TRELLIS sometimes marks a painted body as bare metal (metallic about 0.9), which renders
+silver. Set `shading_overrides: {"metallic": 0}` (and optionally `roughness`) on that
+`AssetPlacement` to force constant values onto the placed model's materials.
 
 Put dust and grime on an object with `weathering`; do not make a thin alpha-blended film
 plane over a table, sill, appliance or other prop. Those planes read as floating screens in
