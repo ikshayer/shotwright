@@ -234,7 +234,8 @@ def _render_previews(
     scene.render.use_stamp = False
     scene.render.use_compositing = False
     scene.render.use_sequencer = False
-    scene.view_settings.view_transform = "Standard"
+    # Preserve a transform authored by the Location script. Factory startup defaults to
+    # AgX, so a new scene gets the photographic default without overriding explicit picks.
     scene.frame_set(1)
 
     plan_width = max(

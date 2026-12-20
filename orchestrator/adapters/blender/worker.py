@@ -6,6 +6,7 @@ import array
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import sys
@@ -72,6 +73,79 @@ def _emit_warning(metadata, code, message, **measured):
     warnings = metadata.setdefault("warnings", [])
     if message not in warnings:
         warnings.append(message)
+
+
+def _weathering_skipped(metadata, placement_name, asset_id, material_name, reason):
+    placement = placement_name or asset_id or "<unnamed>"
+    material = material_name or "<unnamed>"
+    message = (
+        f"weathering_skipped: placement {placement!r} material {material!r}: {reason}"
+    )
+    if metadata is None:
+        logging.getLogger(__name__).warning(message)
+        return
+    details = metadata.setdefault("warning_details", [])
+    detail = {
+        "code": "weathering_skipped",
+        "message": message,
+        "asset_id": asset_id,
+        "placement": placement,
+        "material": material,
+        "reason": reason,
+    }
+    if detail not in details:
+        details.append(detail)
+    warnings = metadata.setdefault("warnings", [])
+    if message not in warnings:
+        warnings.append(message)
+
+
+def _shared_base_warning_payload(metadata, previous_warning_messages, previous_detail_count):
+    """Select unique warnings emitted while constructing the immutable shared base."""
+    warnings = [
+        item for item in metadata.get("warnings", ())
+        if isinstance(item, str) and item not in previous_warning_messages
+    ]
+    details = []
+    seen_details = set()
+    for item in metadata.get("warning_details", ())[previous_detail_count:]:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = json.dumps(item, sort_keys=True, separators=(",", ":"))
+        if fingerprint in seen_details:
+            continue
+        seen_details.add(fingerprint)
+        details.append(item)
+        message = item.get("message")
+        if isinstance(message, str) and message not in warnings:
+            warnings.append(message)
+    return {"warnings": warnings, "warning_details": details}
+
+
+def _restore_shared_base_warnings(scene, metadata):
+    """Merge warnings embedded in a cached static base into this build's metadata."""
+    raw = scene.get("shotwright_shared_warnings")
+    if raw is None:
+        return
+    try:
+        payload = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("shared base contains malformed warning metadata") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"warnings", "warning_details"}
+        or not isinstance(payload["warnings"], list)
+        or not isinstance(payload["warning_details"], list)
+    ):
+        raise RuntimeError("shared base contains malformed warning metadata")
+    warnings = metadata.setdefault("warnings", [])
+    for message in payload["warnings"]:
+        if isinstance(message, str) and message not in warnings:
+            warnings.append(message)
+    details = metadata.setdefault("warning_details", [])
+    for detail in payload["warning_details"]:
+        if isinstance(detail, dict) and detail not in details:
+            details.append(detail)
 
 
 def _record_figure_framing_checks(metadata, scene_data):
@@ -351,14 +425,14 @@ def _create_materials(bpy, specs):
     return materials
 
 
-def _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, mode):
+def _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, mode, metadata=None):
     kind = spec["kind"]
     if kind not in {"box", "cylinder", "sphere", "cone", "torus"}:
         raise ValueError(f"unsupported object kind {kind!r}")
     imported_objects = []
     if spec.get("asset_id") is not None:
         obj, imported_objects = _import_gltf_asset(
-            bpy, Matrix, Euler, Vector, scene, spec
+            bpy, Matrix, Euler, Vector, scene, spec, metadata=metadata,
         )
     else:
         if kind == "box":
@@ -599,7 +673,6 @@ def _configure_scene_view(bpy, scene, scene_data, camera_settings, mode, metadat
         # untouched scene default is AgX; any authored look/exposure/gamma wins.
         pass
     else:
-        scene.view_settings.view_transform = "Standard"
         # Blender's view exposure is display-referred; apply through compositor so
         # scene-linear EXR masters carry the rebuild-triggering exposure change.
         scene.view_settings.exposure = 0.0
@@ -809,6 +882,8 @@ def _build_shared_base(
     bpy, Matrix, Euler, Vector, shared, camera_settings, metadata, project_root, attempt_dir,
 ):
     static = shared["scene"]
+    previous_warning_messages = set(metadata.get("warnings", ()))
+    previous_detail_count = len(metadata.get("warning_details", ()))
     if shared["input"] is not None:
         action = "reused"
     else:
@@ -828,7 +903,9 @@ def _build_shared_base(
         materials = _create_materials(bpy, static_scene_data["materials"])
         object_names = {}
         for spec in static_scene_data["objects"]:
-            obj, _ = _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, "master")
+            obj, _ = _create_object(
+                bpy, Matrix, Euler, Vector, scene, spec, materials, "master", metadata,
+            )
             object_names[spec["name"]] = obj.name
         light_names = {}
         neutral_camera = {
@@ -852,6 +929,14 @@ def _build_shared_base(
         scene["shotwright_shared_materials"] = {name: material.name for name, material in materials.items()}
         scene["shotwright_shared_objects"] = object_names
         scene["shotwright_shared_lights"] = light_names
+        scene["shotwright_shared_warnings"] = json.dumps(
+            _shared_base_warning_payload(
+                metadata, previous_warning_messages, previous_detail_count,
+            ),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         _rebuild_compositor(bpy, scene)
         scene.render.filepath = _force_output_path(
             os.path.join(attempt_dir, "base-frames", "frame_"), attempt_dir,
@@ -870,6 +955,8 @@ def _build_shared_base(
             raise RuntimeError("could not save the immutable static Location base")
         action = "built"
     scene = bpy.context.scene
+    if action == "reused":
+        _restore_shared_base_warnings(scene, metadata)
     metadata["shared_base"] = {
         "key": shared["key"],
         "action": action,
@@ -899,7 +986,9 @@ def _populate_shot(bpy, Matrix, Euler, Vector, scene, plan, metadata):
             obj = scene.objects[static_objects[spec["name"]]]
             imported_objects = list(obj.children) if spec.get("asset_id") is not None else []
         else:
-            obj, imported_objects = _create_object(bpy, Matrix, Euler, Vector, scene, spec, materials, mode)
+            obj, imported_objects = _create_object(
+                bpy, Matrix, Euler, Vector, scene, spec, materials, mode, metadata,
+            )
         if spec.get("asset_id") is not None:
             _record_asset_bounds(metadata, obj, imported_objects, spec, Vector)
         _animate_object(obj, imported_objects, spec)
@@ -4378,7 +4467,7 @@ def _fingerprint(scene: object) -> str:
     return hashlib.sha256(json.dumps(rows, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
+def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec, metadata=None):
     """Import a glTF hierarchy and fit its world-space bounds to ObjectSpec.dimensions."""
     path = spec.get("asset_path")
     if not isinstance(path, str) or not os.path.isabs(path):
@@ -4418,6 +4507,18 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
                 f"Asset {spec.get('asset_id')!r} has unsupported front_yaw_deg {front_yaw!r}"
             )
     surface_detail = spec.get("surface_detail")
+    weathering = spec.get("weathering")
+    weathering_skipped_objects = set()
+    weathering_skipped_materials = set()
+    if surface_detail is not None or weathering is not None:
+        weathering_skipped_objects, weathering_skipped_materials = _ensure_placement_materials(
+            bpy,
+            imported,
+            spec.get("asset_id"),
+            metadata=metadata,
+            placement_name=spec.get("name"),
+            weathering_tolerant=weathering is not None,
+        )
     if surface_detail is not None:
         _apply_surface_detail(bpy, imported, surface_detail, spec.get("asset_id"))
 
@@ -4489,6 +4590,8 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
             "roughness_sha256": surface_detail["roughness_sha256"],
             "strength": float(surface_detail["strength"]),
         }
+    if weathering is not None:
+        prop_binding["weathering"] = weathering
     if prop_binding:
         root["cctv_prop_binding"] = json.dumps(
             prop_binding, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -4497,7 +4600,636 @@ def _import_gltf_asset(bpy, Matrix, Euler, Vector, scene, spec):
     root.scale = factors
     root.rotation_euler = Euler(tuple(spec.get("rotation", (0, 0, 0))), "XYZ")
     bpy.context.view_layer.update()
+    if weathering is not None:
+        final_corners = [
+            obj.matrix_world @ Vector(corner)
+            for obj in meshes
+            for corner in obj.bound_box
+        ]
+        world_z_bounds = (
+            min(float(point[2]) for point in final_corners),
+            max(float(point[2]) for point in final_corners),
+        )
+        _apply_weathering(
+            bpy,
+            imported,
+            weathering,
+            spec.get("asset_id"),
+            metadata=metadata,
+            placement_name=spec.get("name"),
+            world_z_bounds=world_z_bounds,
+            skipped_objects=weathering_skipped_objects,
+            skipped_materials=weathering_skipped_materials,
+        )
     return root, imported
+
+
+def _ensure_placement_materials(
+    bpy,
+    imported,
+    asset_id,
+    *,
+    metadata=None,
+    placement_name=None,
+    weathering_tolerant=False,
+):
+    """Give one imported placement private mesh/material datablocks to edit."""
+    copied_materials = {}
+    skipped_objects = set()
+    skipped_materials = set()
+    for obj in imported:
+        if obj.type != "MESH":
+            continue
+        try:
+            obj.data = obj.data.copy()
+        except Exception as exc:
+            if weathering_tolerant:
+                skipped_objects.add(obj)
+                material_names = [
+                    getattr(slot.material, "name", "<empty slot>")
+                    for slot in getattr(obj, "material_slots", ())
+                ] or ["<no slot>"]
+                for material_name in material_names:
+                    _weathering_skipped(
+                        metadata, placement_name, asset_id, material_name,
+                        f"mesh data could not be copied for placement-local editing: {exc}",
+                    )
+                continue
+            raise RuntimeError(
+                f"Asset {asset_id!r} mesh data could not be copied for placement-local materials: {exc}"
+            ) from exc
+        if not obj.material_slots:
+            if weathering_tolerant:
+                continue
+            default_material = bpy.data.materials.new(
+                name=f"Shotwright placement material · {asset_id or obj.name}"
+            )
+            default_material.diffuse_color = (0.8, 0.8, 0.8, 1.0)
+            default_material.use_nodes = True
+            obj.data.materials.append(default_material)
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None:
+                if weathering_tolerant:
+                    continue
+                material = bpy.data.materials.new(
+                    name=f"Shotwright placement material · {asset_id or obj.name}"
+                )
+                material.diffuse_color = (0.8, 0.8, 0.8, 1.0)
+                material.use_nodes = True
+                slot.material = material
+                continue
+            pointer = material.as_pointer()
+            if pointer in skipped_materials:
+                continue
+            placement_material = copied_materials.get(pointer)
+            if placement_material is None:
+                try:
+                    placement_material = material.copy()
+                except Exception as exc:
+                    if weathering_tolerant:
+                        skipped_materials.add(pointer)
+                        _weathering_skipped(
+                            metadata, placement_name, asset_id, material.name,
+                            f"material copy failed for placement-local editing: {exc}",
+                        )
+                        continue
+                    raise RuntimeError(
+                        f"Asset {asset_id!r} material {material.name!r} could not be copied "
+                        f"for placement-local edits: {exc}"
+                    ) from exc
+                placement_material.name = f"{material.name} · placement"
+                copied_materials[pointer] = placement_material
+            slot.material = placement_material
+    return skipped_objects, skipped_materials
+
+
+def _weathering_input_source(links, socket):
+    """Detach and return an input socket's former source and scalar/color value."""
+    default_value = socket.default_value
+    old_links = list(socket.links)
+    source = old_links[0].from_socket if old_links else None
+    for link in old_links:
+        links.remove(link)
+    return source, default_value
+
+
+def _weathering_connect(links, source, target, default_value=None):
+    if source is not None:
+        links.new(source, target)
+    elif default_value is not None:
+        target.default_value = default_value
+
+
+def _weathering_math(nodes, links, name, operation, *values, clamp=False):
+    node = nodes.new("ShaderNodeMath")
+    node.name = name
+    node.label = name
+    node.operation = operation
+    node.use_clamp = clamp
+    for index, value in enumerate(values):
+        _weathering_connect(links, value if getattr(value, "is_output", False) else None,
+                            node.inputs[index], None if getattr(value, "is_output", False) else value)
+    return node.outputs[0]
+
+
+def _weathering_mix_color(nodes, links, name, blend_type, previous, previous_value,
+                          color, factor):
+    node = nodes.new("ShaderNodeMixRGB")
+    node.name = name
+    node.label = name
+    node.blend_type = blend_type
+    node.inputs["Color2"].default_value = color
+    _weathering_connect(links, previous, node.inputs["Color1"], previous_value)
+    _weathering_connect(
+        links,
+        factor if getattr(factor, "is_output", False) else None,
+        node.inputs["Fac"],
+        None if getattr(factor, "is_output", False) else factor,
+    )
+    return node.outputs["Color"]
+
+
+def _weathering_noise(nodes, links, vector, name, scale, detail=2.0, roughness=0.7):
+    node = nodes.new("ShaderNodeTexNoise")
+    node.name = name
+    node.label = name
+    _weathering_connect(links, vector, node.inputs["Vector"])
+    node.inputs["Scale"].default_value = scale
+    if node.inputs.get("Detail") is not None:
+        node.inputs["Detail"].default_value = detail
+    if node.inputs.get("Roughness") is not None:
+        node.inputs["Roughness"].default_value = roughness
+    return node.outputs["Fac"]
+
+
+def _weathering_ramp(nodes, links, name, source, black_at, white_at):
+    node = nodes.new("ShaderNodeValToRGB")
+    node.name = name
+    node.label = name
+    ramp = node.color_ramp
+    ramp.elements[0].position = black_at
+    ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.elements[1].position = white_at
+    ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    _weathering_connect(links, source, node.inputs["Fac"])
+    return node.outputs["Color"]
+
+
+def _weathering_map_range(nodes, links, name, source, from_min, from_max, to_min, to_max):
+    node = nodes.new("ShaderNodeMapRange")
+    node.name = name
+    node.label = name
+    node.clamp = True
+    node.inputs["From Min"].default_value = from_min
+    node.inputs["From Max"].default_value = from_max
+    node.inputs["To Min"].default_value = to_min
+    node.inputs["To Max"].default_value = to_max
+    _weathering_connect(links, source, node.inputs["Value"])
+    return node.outputs["Result"]
+
+
+def _validate_weathering(binding, asset_id):
+    fields = {"dust", "grime", "wear", "rust", "stains", "tint", "saturation", "seed"}
+    if not isinstance(binding, dict) or set(binding) - fields:
+        raise RuntimeError(f"Asset {asset_id!r} has malformed weathering settings")
+    for name in ("dust", "grime", "wear", "rust", "stains"):
+        value = binding.get(name, 0.0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise RuntimeError(f"Asset {asset_id!r} weathering {name} must be finite and in [0, 1]")
+    saturation = binding.get("saturation", 1.0)
+    if (
+        isinstance(saturation, bool) or not isinstance(saturation, (int, float))
+        or not math.isfinite(saturation) or not 0 <= saturation <= 2
+    ):
+        raise RuntimeError(f"Asset {asset_id!r} weathering saturation must be finite and in [0, 2]")
+    tint = binding.get("tint")
+    if tint is not None and (
+        not isinstance(tint, (list, tuple)) or len(tint) != 3
+        or any(
+            isinstance(channel, bool) or not isinstance(channel, (int, float))
+            or not math.isfinite(channel) or not 0 <= channel <= 2
+            for channel in tint
+        )
+    ):
+        raise RuntimeError(f"Asset {asset_id!r} weathering tint must contain three finite [0, 2] values")
+    seed = binding.get("seed", 0)
+    if type(seed) is not int:
+        raise RuntimeError(f"Asset {asset_id!r} weathering seed must be an integer")
+    return {
+        "dust": float(binding.get("dust", 0.0)),
+        "grime": float(binding.get("grime", 0.0)),
+        "wear": float(binding.get("wear", 0.0)),
+        "rust": float(binding.get("rust", 0.0)),
+        "stains": float(binding.get("stains", 0.0)),
+        "tint": tuple(float(channel) for channel in tint) if tint is not None else None,
+        "saturation": float(saturation),
+        "seed": seed,
+    }
+
+
+def _weathering_contains_principled(tree, ancestors=None):
+    """Check group trees without changing their shared node-group datablocks."""
+    if tree is None:
+        return False
+    ancestors = set() if ancestors is None else set(ancestors)
+    tree_id = id(tree)
+    if tree_id in ancestors:
+        return False
+    ancestors.add(tree_id)
+    for node in tuple(tree.nodes):
+        if getattr(node, "type", None) == "BSDF_PRINCIPLED":
+            return True
+        child = getattr(node, "node_tree", None)
+        if child is not None and _weathering_contains_principled(child, ancestors):
+            return True
+    return False
+
+
+def _weathering_principled_targets(tree):
+    """Return Principled nodes by tree, privatizing reachable node groups first."""
+    targets = []
+    target_rows = {}
+
+    def visit(current, ancestors):
+        current_id = id(current)
+        if current_id in ancestors:
+            return
+        path = set(ancestors)
+        path.add(current_id)
+        for node in tuple(current.nodes):
+            if getattr(node, "type", None) == "BSDF_PRINCIPLED":
+                key = id(current)
+                if key not in target_rows:
+                    row = [current, []]
+                    target_rows[key] = row
+                    targets.append(row)
+                target_rows[key][1].append(node)
+                continue
+            child = getattr(node, "node_tree", None)
+            if child is None or not _weathering_contains_principled(child, path):
+                continue
+            private_child = child.copy()
+            node.node_tree = private_child
+            visit(private_child, path)
+
+    visit(tree, set())
+    return targets
+
+
+def _weathering_apply_graph_tree(
+    tree, principled_nodes, settings, seed_offset, world_z_bounds, asset_id, material_name,
+):
+    nodes, links = tree.nodes, tree.links
+    initial_nodes = tuple(nodes)
+    old_links = [
+        (link.from_socket, link.to_socket) for link in tuple(links)
+    ]
+    saved_defaults = []
+    for shader in principled_nodes:
+        for socket_name in ("Base Color", "Roughness", "Metallic"):
+            socket = shader.inputs.get(socket_name)
+            if socket is None:
+                continue
+            value = socket.default_value
+            try:
+                value = tuple(value)
+            except TypeError:
+                pass
+            saved_defaults.append((socket, value))
+    try:
+        coordinates = nodes.new("ShaderNodeTexCoord")
+        coordinates.name = f"Shotwright weathering coordinates {settings['seed']}"
+        coordinates.label = coordinates.name
+        coordinate_source = coordinates.outputs.get("Generated") or coordinates.outputs.get("Object")
+        if coordinate_source is None:
+            raise RuntimeError(f"Asset {asset_id!r} material {material_name!r} has no weathering coordinates")
+        offset = nodes.new("ShaderNodeVectorMath")
+        offset.name = f"Shotwright weathering seed offset {settings['seed']}"
+        offset.label = offset.name
+        offset.operation = "ADD"
+        links.new(coordinate_source, offset.inputs[0])
+        offset.inputs[1].default_value = seed_offset
+        vector = offset.outputs[0]
+
+        broad_noise = _weathering_noise(nodes, links, vector, "Shotwright broad weather", 2.2, 2.0)
+        medium_noise = _weathering_noise(nodes, links, vector, "Shotwright mottled weather", 7.0, 2.0)
+        fine_noise = _weathering_noise(nodes, links, vector, "Shotwright chipped weather", 24.0, 2.0)
+        broad_mask = _weathering_ramp(
+            nodes, links, "Shotwright stain mask", broad_noise, 0.37, 0.68,
+        )
+        medium_mask = _weathering_ramp(
+            nodes, links, "Shotwright grime mask", medium_noise, 0.35, 0.72,
+        )
+        fine_mask = _weathering_ramp(
+            nodes, links, "Shotwright wear mask", fine_noise, 0.42, 0.68,
+        )
+
+        geometry = nodes.new("ShaderNodeNewGeometry")
+        normal_xyz = nodes.new("ShaderNodeSeparateXYZ")
+        links.new(geometry.outputs["Normal"], normal_xyz.inputs["Vector"])
+        upward = _weathering_map_range(
+            nodes, links, "Shotwright upward-facing mask", normal_xyz.outputs["Z"],
+            0.2, 0.9, 0.0, 1.0,
+        )
+        dust_mask = _weathering_math(
+            nodes, links, "Shotwright dust coverage", "MULTIPLY", upward,
+            _weathering_math(
+                nodes, links, "Shotwright dust variation", "ADD", 0.55,
+                _weathering_math(
+                    nodes, links, "Shotwright dust flecks", "MULTIPLY", fine_mask, 0.45,
+                ),
+            ),
+        )
+
+        grime_ao = nodes.new("ShaderNodeAmbientOcclusion")
+        grime_ao.name = "Shotwright concave grime AO"
+        grime_ao.label = grime_ao.name
+        grime_ao.inputs["Distance"].default_value = 0.28
+        cavity = _weathering_math(
+            nodes, links, "Shotwright concave cavities", "SUBTRACT", 1.0,
+            grime_ao.outputs["AO"],
+        )
+        world_position_xyz = nodes.new("ShaderNodeSeparateXYZ")
+        links.new(geometry.outputs["Position"], world_position_xyz.inputs["Vector"])
+        minimum_z, maximum_z = world_z_bounds
+        if maximum_z - minimum_z <= 1e-8:
+            maximum_z = minimum_z + 1e-8
+        lower = _weathering_map_range(
+            nodes, links, "Shotwright lower-area grime mask", world_position_xyz.outputs["Z"],
+            minimum_z, maximum_z, 1.0, 0.0,
+        )
+        grime_spread = _weathering_math(
+            nodes, links, "Shotwright mottled grime", "MULTIPLY", medium_mask, 0.4,
+        )
+        grime_spread = _weathering_math(
+            nodes, links, "Shotwright grime coverage variation", "ADD", 0.6, grime_spread,
+        )
+        grime_mask = _weathering_math(
+            nodes, links, "Shotwright grime coverage", "MAXIMUM", cavity, lower,
+        )
+        grime_mask = _weathering_math(
+            nodes, links, "Shotwright grime mottling", "MULTIPLY", grime_mask, grime_spread,
+        )
+
+        edge_ao = nodes.new("ShaderNodeAmbientOcclusion")
+        edge_ao.name = "Shotwright convex edge AO"
+        edge_ao.label = edge_ao.name
+        edge_ao.inputs["Distance"].default_value = 0.14
+        if hasattr(edge_ao, "inside"):
+            edge_ao.inside = True
+        edge_mask = _weathering_math(
+            nodes, links, "Shotwright exposed edge wear", "SUBTRACT", 1.0,
+            edge_ao.outputs["AO"],
+        )
+        edge_mask = _weathering_math(
+            nodes, links, "Shotwright chipped edge variation", "MULTIPLY", edge_mask,
+            _weathering_math(
+                nodes, links, "Shotwright edge chip variation", "ADD", 0.45,
+                _weathering_math(
+                    nodes, links, "Shotwright edge chip noise", "MULTIPLY", fine_mask, 0.55,
+                ),
+            ),
+        )
+
+        stain_factor = _weathering_math(
+            nodes, links, "Shotwright stain amount", "MULTIPLY", broad_mask,
+            settings["stains"] * 1.2, clamp=True,
+        )
+        dust_factor = _weathering_math(
+            nodes, links, "Shotwright dust amount", "MULTIPLY", dust_mask,
+            settings["dust"] * 1.15, clamp=True,
+        )
+        grime_factor = _weathering_math(
+            nodes, links, "Shotwright grime amount", "MULTIPLY", grime_mask,
+            settings["grime"], clamp=True,
+        )
+        wear_factor = _weathering_math(
+            nodes, links, "Shotwright wear amount", "MULTIPLY", edge_mask,
+            settings["wear"] * 1.7, clamp=True,
+        )
+
+        for shader_index, shader in enumerate(principled_nodes):
+            color_socket = shader.inputs.get("Base Color")
+            roughness_socket = shader.inputs.get("Roughness")
+            metallic_socket = shader.inputs.get("Metallic")
+            if color_socket is None or roughness_socket is None or metallic_socket is None:
+                raise RuntimeError(
+                    f"Asset {asset_id!r} material {material_name!r} has an incomplete Principled BSDF"
+                )
+            color_source, color_default = _weathering_input_source(links, color_socket)
+            current_color = color_source
+            current_default = color_default
+            suffix = f" {shader_index + 1}" if len(principled_nodes) > 1 else ""
+
+            if settings["saturation"] != 1.0:
+                hue = nodes.new("ShaderNodeHueSaturation")
+                hue.name = f"Shotwright saturation{suffix}"
+                hue.label = hue.name
+                _weathering_connect(links, current_color, hue.inputs["Color"], current_default)
+                hue.inputs["Saturation"].default_value = settings["saturation"]
+                hue.inputs["Value"].default_value = 1.0
+                current_color, current_default = hue.outputs["Color"], None
+            if settings["tint"] is not None:
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright tint{suffix}", "MULTIPLY",
+                    current_color, current_default,
+                    (*settings["tint"], 1.0), 1.0,
+                )
+                current_default = None
+            if settings["dust"] > 0:
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright dust albedo{suffix}", "SCREEN",
+                    current_color, current_default,
+                    (0.90, 0.89, 0.84, 1.0), dust_factor,
+                )
+                current_default = None
+            if settings["grime"] > 0:
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright grime tint{suffix}", "MIX",
+                    current_color, current_default,
+                    (0.28, 0.19, 0.11, 1.0), grime_factor,
+                )
+                current_default = None
+            if settings["wear"] > 0:
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright exposed base tone{suffix}", "MIX",
+                    current_color, current_default,
+                    (0.24, 0.20, 0.16, 1.0), wear_factor,
+                )
+                current_default = None
+            if settings["stains"] > 0:
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright water stains{suffix}", "MIX",
+                    current_color, current_default,
+                    (0.40, 0.27, 0.14, 1.0), stain_factor,
+                )
+                current_default = None
+            if settings["rust"] > 0:
+                metal_source, metal_default = _weathering_input_source(links, metallic_socket)
+                rust_pattern = _weathering_math(
+                    nodes, links, f"Shotwright rust variation{suffix}", "MULTIPLY",
+                    medium_mask, settings["rust"] * 0.85,
+                )
+                rust_factor = _weathering_math(
+                    nodes, links, f"Shotwright metallic rust mask{suffix}", "MULTIPLY",
+                    rust_pattern, metal_source if metal_source is not None else metal_default,
+                )
+                current_color = _weathering_mix_color(
+                    nodes, links, f"Shotwright rust tint{suffix}", "MIX",
+                    current_color, current_default,
+                    (0.47, 0.15, 0.035, 1.0), rust_factor,
+                )
+                current_default = None
+                non_rust = _weathering_math(
+                    nodes, links, f"Shotwright non-rust metal{suffix}", "SUBTRACT", 1.0, rust_factor,
+                )
+                remaining_metal = _weathering_math(
+                    nodes, links, f"Shotwright metal below rust{suffix}", "MULTIPLY",
+                    metal_source if metal_source is not None else metal_default, non_rust,
+                )
+                links.new(remaining_metal, metallic_socket)
+            links.new(current_color, color_socket)
+
+            rough_source, rough_default = _weathering_input_source(links, roughness_socket)
+            rough_delta = 0.0
+            if settings["dust"] > 0:
+                rough_delta = _weathering_math(
+                    nodes, links, f"Shotwright dust roughness{suffix}", "ADD", rough_delta,
+                    _weathering_math(nodes, links, f"Shotwright dust roughness mask{suffix}",
+                                     "MULTIPLY", dust_mask, settings["dust"] * 0.48),
+                )
+            if settings["grime"] > 0:
+                rough_delta = _weathering_math(
+                    nodes, links, f"Shotwright grime roughness{suffix}", "ADD", rough_delta,
+                    _weathering_math(nodes, links, f"Shotwright grime roughness mask{suffix}",
+                                     "MULTIPLY", grime_mask, settings["grime"] * 0.18),
+                )
+            if settings["wear"] > 0:
+                rough_delta = _weathering_math(
+                    nodes, links, f"Shotwright wear roughness{suffix}", "ADD", rough_delta,
+                    _weathering_math(nodes, links, f"Shotwright wear roughness mask{suffix}",
+                                     "MULTIPLY", edge_mask, settings["wear"] * 0.34),
+                )
+            if settings["stains"] > 0:
+                rough_delta = _weathering_math(
+                    nodes, links, f"Shotwright stain roughness{suffix}", "ADD", rough_delta,
+                    _weathering_math(nodes, links, f"Shotwright stain roughness mask{suffix}",
+                                     "MULTIPLY", broad_mask, settings["stains"] * 0.12),
+                )
+            if settings["rust"] > 0:
+                rough_delta = _weathering_math(
+                    nodes, links, f"Shotwright rust roughness{suffix}", "ADD", rough_delta,
+                    _weathering_math(nodes, links, f"Shotwright rust roughness mask{suffix}",
+                                     "MULTIPLY", rust_factor, 0.42),
+                )
+            roughened = _weathering_math(
+                nodes, links, f"Shotwright weathered roughness{suffix}", "ADD",
+                rough_source if rough_source is not None else rough_default,
+                rough_delta, clamp=True,
+            )
+            links.new(roughened, roughness_socket)
+    except Exception:
+        for node in tuple(nodes):
+            if node not in initial_nodes:
+                nodes.remove(node)
+        for source, target in old_links:
+            if not any(
+                link.from_socket == source and link.to_socket == target
+                for link in tuple(links)
+            ):
+                links.new(source, target)
+        for socket, value in saved_defaults:
+            socket.default_value = value
+        raise
+
+
+def _apply_weathering(
+    bpy,
+    imported,
+    binding,
+    asset_id,
+    *,
+    metadata=None,
+    placement_name=None,
+    world_z_bounds=(0.0, 1.0),
+    skipped_objects=(),
+    skipped_materials=(),
+):
+    """Layer deterministic aging where supported and warn for unsupported slots."""
+    settings = _validate_weathering(binding, asset_id)
+    if not any(settings[name] > 0 for name in ("dust", "grime", "wear", "rust", "stains")) \
+            and settings["tint"] is None and settings["saturation"] == 1.0:
+        return
+
+    digest = hashlib.sha256(f"shotwright-weathering:{settings['seed']}".encode("ascii")).digest()
+    seed_offset = tuple(
+        int.from_bytes(digest[index:index + 4], "big") / 0xFFFFFFFF
+        for index in (0, 4, 8)
+    )
+    skipped_object_ids = {id(obj) for obj in skipped_objects}
+    skipped_materials = set(skipped_materials)
+    processed_materials = set()
+    for obj in imported:
+        if obj.type != "MESH" or id(obj) in skipped_object_ids:
+            continue
+        slots = tuple(getattr(obj, "material_slots", ()))
+        if not slots:
+            _weathering_skipped(
+                metadata, placement_name or getattr(obj, "name", None), asset_id,
+                "<no slot>", "placement has no usable material slots",
+            )
+            continue
+        for slot in slots:
+            material = getattr(slot, "material", None)
+            if material is None:
+                _weathering_skipped(
+                    metadata, placement_name or getattr(obj, "name", None), asset_id,
+                    "<empty slot>", "material slot is empty",
+                )
+                continue
+            try:
+                material_pointer = material.as_pointer()
+            except Exception as exc:
+                _weathering_skipped(
+                    metadata, placement_name or getattr(obj, "name", None), asset_id,
+                    getattr(material, "name", "<unnamed>"),
+                    f"material identity is unavailable: {exc}",
+                )
+                continue
+            if material_pointer in skipped_materials or material_pointer in processed_materials:
+                continue
+            processed_materials.add(material_pointer)
+            try:
+                if not getattr(material, "use_nodes", False):
+                    raise RuntimeError("no Principled BSDF reachable")
+                tree = getattr(material, "node_tree", None)
+                if tree is None:
+                    raise RuntimeError("no Principled BSDF reachable")
+                targets = _weathering_principled_targets(tree)
+                compatible = [
+                    (owner_tree, [
+                        shader for shader in shaders
+                        if shader.inputs.get("Base Color") is not None
+                        and shader.inputs.get("Roughness") is not None
+                        and shader.inputs.get("Metallic") is not None
+                    ])
+                    for owner_tree, shaders in targets
+                ]
+                compatible = [(owner_tree, shaders) for owner_tree, shaders in compatible if shaders]
+                if not compatible:
+                    raise RuntimeError("no Principled BSDF reachable")
+                for owner_tree, shaders in compatible:
+                    _weathering_apply_graph_tree(
+                        owner_tree, shaders, settings, seed_offset, world_z_bounds,
+                        asset_id, getattr(material, "name", "<unnamed>"),
+                    )
+            except Exception as exc:
+                reason = str(exc).strip() or type(exc).__name__
+                _weathering_skipped(
+                    metadata, placement_name or getattr(obj, "name", None), asset_id,
+                    getattr(material, "name", "<unnamed>"), reason,
+                )
 
 
 def _apply_surface_detail(bpy, imported, binding, asset_id):

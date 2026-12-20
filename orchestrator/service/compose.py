@@ -695,12 +695,12 @@ def _load_scene_spec(
                 raise TypeError("scene plan objects must be a list")
             def remember_binding(
                 asset_id, checksum, file_path, front_yaw_deg=None, surface_detail=None,
-                binding_key=None,
+                weathering=None, binding_key=None,
             ):
                 if not isinstance(asset_id, str) or not isinstance(checksum, str) or not isinstance(file_path, str):
                     raise TypeError("scene plan asset reference is missing its checksum or file path")
                 identity = _asset_binding_identity_values(
-                    checksum, file_path, front_yaw_deg, surface_detail,
+                    checksum, file_path, front_yaw_deg, surface_detail, weathering,
                 )
                 binding_key = binding_key or asset_id
                 if binding_key in saved_asset_bindings and saved_asset_bindings[binding_key] != identity:
@@ -712,9 +712,10 @@ def _load_scene_spec(
                     remember_binding(
                         item["asset_id"], item.get("asset_checksum"),
                         item.get("asset_file_path"), item.get("front_yaw_deg"),
-                        item.get("surface_detail"),
+                        item.get("surface_detail"), item.get("weathering"),
                         placement_binding_key(item["asset_id"], item.get("name", ""))
-                        if item.get("surface_detail") is not None else item["asset_id"],
+                        if item.get("surface_detail") is not None or item.get("weathering") is not None
+                        else item["asset_id"],
                     )
             material_payloads = scene_payload.get("materials", [])
             if not isinstance(material_payloads, list):
@@ -784,7 +785,7 @@ def _load_scene_spec(
                     key: value for key, value in item.items()
                     if key not in {
                         "asset_checksum", "asset_file_path", "asset_path",
-                        "front_yaw_deg", "surface_detail",
+                        "front_yaw_deg", "surface_detail", "weathering",
                     }
                 }
                 if isinstance(item, dict) else item
@@ -988,30 +989,35 @@ def _asset_bindings_for_scene(
         needs_base = (
             asset_id == figure_asset_id
             or not asset_placements
-            or any(placement.surface_detail is None for _, placement in asset_placements)
+            or any(
+                placement.surface_detail is None and placement.weathering is None
+                for _, placement in asset_placements
+            )
         )
         if needs_base:
             bindings[asset_id] = base_binding
         for object_name, placement in asset_placements:
-            if placement.surface_detail is None:
+            if placement.surface_detail is None and placement.weathering is None:
                 continue
-            from orchestrator.service.props import load_verified_material_manifest
+            surface_detail = None
+            if placement.surface_detail is not None:
+                from orchestrator.service.props import load_verified_material_manifest
 
-            manifest = load_verified_material_manifest(
-                store, placement.surface_detail.material_asset_id,
-            )
-            normal = manifest.maps["normal"]
-            roughness = manifest.maps["roughness"]
-            surface_detail = SurfaceDetailBinding(
-                normal_path=normal.path,
-                normal_sha256=normal.sha256,
-                roughness_path=roughness.path,
-                roughness_sha256=roughness.sha256,
-                strength=placement.surface_detail.normal_strength,
-                material_asset_id=placement.surface_detail.material_asset_id,
-            )
+                manifest = load_verified_material_manifest(
+                    store, placement.surface_detail.material_asset_id,
+                )
+                normal = manifest.maps["normal"]
+                roughness = manifest.maps["roughness"]
+                surface_detail = SurfaceDetailBinding(
+                    normal_path=normal.path,
+                    normal_sha256=normal.sha256,
+                    roughness_path=roughness.path,
+                    roughness_sha256=roughness.sha256,
+                    strength=placement.surface_detail.normal_strength,
+                    material_asset_id=placement.surface_detail.material_asset_id,
+                )
             bindings[placement_binding_key(asset_id, object_name)] = base_binding.model_copy(
-                update={"surface_detail": surface_detail}
+                update={"surface_detail": surface_detail, "weathering": placement.weathering}
             )
     return bindings
 
@@ -1021,24 +1027,34 @@ def _asset_binding_identity(binding: AssetBinding) -> tuple[object, ...]:
         binding.surface_detail.model_dump(mode="json")
         if binding.surface_detail is not None else None
     )
+    weathering = (
+        binding.weathering.model_dump(mode="json")
+        if binding.weathering is not None else None
+    )
     return _asset_binding_identity_values(
-        binding.checksum, binding.file_path, binding.front_yaw_deg, surface_detail,
+        binding.checksum, binding.file_path, binding.front_yaw_deg, surface_detail, weathering,
     )
 
 
 def _asset_binding_identity_values(
     checksum: str, file_path: str, front_yaw_deg: object = None,
-    surface_detail: object = None,
+    surface_detail: object = None, weathering: object = None,
 ) -> tuple[object, ...]:
     # Keep the historical two-item identity for scenes without generated props so old
     # scene receipts compare byte-for-byte. New facing/map data joins the fingerprint.
-    if front_yaw_deg is None and surface_detail is None:
+    if front_yaw_deg is None and surface_detail is None and weathering is None:
         return checksum, file_path
     detail_json = (
         json.dumps(surface_detail, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if surface_detail is not None else None
     )
-    return checksum, file_path, front_yaw_deg, detail_json
+    identity = (checksum, file_path, front_yaw_deg, detail_json)
+    if weathering is None:
+        return identity
+    weathering_json = json.dumps(
+        weathering, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+    return (*identity, weathering_json)
 
 
 def validate_authored_postprofile(identity: PostProfile) -> None:

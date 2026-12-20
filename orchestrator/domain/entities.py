@@ -847,6 +847,46 @@ class SurfaceDetail(BaseModel):
         return value
 
 
+class Weathering(BaseModel):
+    """Per-placement procedural wear applied to imported material graphs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    dust: float = Field(default=0.0, ge=0, le=1)
+    grime: float = Field(default=0.0, ge=0, le=1)
+    wear: float = Field(default=0.0, ge=0, le=1)
+    rust: float = Field(default=0.0, ge=0, le=1)
+    stains: float = Field(default=0.0, ge=0, le=1)
+    tint: tuple[float, float, float] | None = Field(
+        default=None,
+        description="Optional linear RGB multiply tint; each channel is 0..2.",
+    )
+    saturation: float = Field(default=1.0, ge=0, le=2)
+    seed: StrictInt = 0
+
+    @field_validator("dust", "grime", "wear", "rust", "stains", "saturation", mode="before")
+    @classmethod
+    def finite_weathering_amount(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("weathering amounts must be finite numbers")
+        return value
+
+    @field_validator("tint", mode="before")
+    @classmethod
+    def valid_weathering_tint(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, (tuple, list)) or len(value) != 3:
+            raise ValueError("weathering tint must have three RGB channels")
+        if any(
+            isinstance(channel, bool) or not isinstance(channel, (int, float))
+            or not math.isfinite(channel) or not 0 <= channel <= 2
+            for channel in value
+        ):
+            raise ValueError("weathering tint channels must be finite numbers in [0, 2]")
+        return value
+
+
 class AssetPlacement(BaseModel):
     """A registered geometry asset's declared metre envelope and Location transform."""
 
@@ -907,6 +947,17 @@ class AssetPlacement(BaseModel):
         ),
     )
     surface_detail: SurfaceDetail | None = None
+    weathering: Weathering | None = Field(
+        default=None,
+        description=(
+            "Optional per-placement material weathering; downloaded/generated model files are "
+            "unchanged. dust adds pale roughness to upward-facing areas, grime darkens lower "
+            "parts and concavities, wear chips exposed edges, rust tints metallic areas, and "
+            "stains add broad discoloration. Each amount is 0..1; tint multiplies linear RGB "
+            "channels (0..2), saturation is a 0..2 multiplier, and seed changes the repeatable "
+            "pattern. Downloaded assets look new unless this is set."
+        ),
+    )
 
     @field_validator("asset_id")
     @classmethod

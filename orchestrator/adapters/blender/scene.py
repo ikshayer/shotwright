@@ -32,6 +32,7 @@ from orchestrator.domain.entities import (
     CameraProfile,
     EnvironmentBinding,
     PBRTextureSet,
+    Weathering,
     normalize_display_aspect_ratio,
 )
 from orchestrator.domain.seeds import INT32_MAX, derive_seed, jitter
@@ -281,6 +282,7 @@ class AssetBinding(_FrozenModel):
     checksum: str
     front_yaw_deg: Literal[0, 90, 180, 270] | None = None
     surface_detail: SurfaceDetailBinding | None = None
+    weathering: Weathering | None = None
 
     @field_validator("asset_id", "file_path")
     @classmethod
@@ -665,6 +667,8 @@ def build_scene_plan(request: RenderRequest, *, assembly_only: bool = False) -> 
             item["front_yaw_deg"] = binding.front_yaw_deg
         if binding.surface_detail is not None:
             item["surface_detail"] = binding.surface_detail.model_dump(mode="json")
+        if binding.weathering is not None:
+            item["weathering"] = binding.weathering.model_dump(mode="json")
     for material in plan["scene"]["materials"]:
         textures = material.get("textures")
         if textures is None:

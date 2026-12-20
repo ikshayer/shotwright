@@ -119,7 +119,7 @@ def test_location_and_scene_references_explain_preview_rendering_and_light_value
     scene = (folder / "scene_realism.md").read_text(encoding="utf-8").casefold()
 
     for guide_name, guide in (("location_scripts", location), ("scene_realism", scene)):
-        for cue in ("blender_eevee", "640", "samples", "standard"):
+        for cue in ("blender_eevee", "640", "samples", "view transform"):
             assert cue in guide, f"{guide_name} guide omitted preview setting {cue!r}"
     lighting_cues = (
         "visible_shadow", "transmission", "sun", "sky", "hdri", "window",

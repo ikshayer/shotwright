@@ -401,11 +401,13 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 after_payload = migrate_camera_profile_payload(after_payload)
             before = store.validate_entity_payload(cls.model_validate(before_payload))
             after = store.validate_entity_payload(cls.model_validate(after_payload))
-            if entity_type == "CameraProfile":
-                # Normalize only the in-memory plan. The durable journal stays byte-for-byte
-                # untouched, while history comparisons use the same schema as loaded records.
-                plan["before"] = before.model_dump(mode="json")
-                plan["after"] = after.model_dump(mode="json")
+            # Normalize only the in-memory plan. Older journals can omit fields that
+            # were added with defaults (including nested AssetPlacement.weathering);
+            # comparisons must use the same current-schema payload as retained history.
+            # `store.cascades()` returns freshly decoded dicts, so the durable journal
+            # remains byte-for-byte untouched.
+            plan["before"] = before.model_dump(mode="json")
+            plan["after"] = after.model_dump(mode="json")
             check_revision(before, after)
             record_id = _record_id(before)
             episode_id = getattr(before, "episode_id", None)

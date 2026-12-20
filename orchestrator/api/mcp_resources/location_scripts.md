@@ -30,9 +30,35 @@ placed props, then
 ## Preview renderer and lighting
 
 The Location inspector renders with Blender `BLENDER_EEVEE`, 640×360 PNG at 100%, and
-the `Standard` view transform. It does not override `taa_render_samples` or exposure:
-both come from the saved scene. If the script leaves samples untouched, Blender uses its
-default. The inspector adds no automatic fill light.
+the saved scene's view transform (AgX for a new scene unless the script explicitly chooses
+another transform). It does not override `taa_render_samples` or exposure: both come from
+the saved scene. If the script leaves samples untouched, Blender uses its default. The
+inspector adds no automatic fill light.
+
+## Window glass and exterior views
+
+Use one material recipe for both Cycles and EEVEE. Start a Principled BSDF window pane at
+Transmission Weight `1.0`, IOR `1.45-1.52` (about `1.48`), and roughness `0.0-0.1`. In
+Blender 5.2 the input names are `Transmission Weight`, `IOR`, and `Roughness`. Keep the
+pane visible to camera rays. For Blender 5.2 EEVEE, enable Raytraced Transmission with
+`pane_material.use_raytrace_refraction = True` and turn on scene ray tracing with
+`scene.eevee.use_raytracing = True`; these settings let the transmissive pane show the
+backdrop plane beyond the window. Set `pane_object.visible_shadow = False` if the pane is
+blocking the window's shadow rays into the room. Do not use alpha-blend material settings
+as a substitute for transmission; that can look acceptable in one engine and fail in the
+other.
+
+For a thin dirt film, mix the glass shader with a second Principled shader that has
+Transmission Weight `0`, a neutral dusty colour, and roughness around `0.5-0.7`. Drive the
+Mix Shader factor with a sparse Noise Texture/ColorRamp mask and keep the film coverage
+subtle (start around `0.02-0.08`). This creates lightly rough, diffuse dirt patches while
+leaving the main pane transmissive.
+
+For an image exterior, place a plane outside the window and connect its image texture to an
+Emission shader. For a broad environment view and reflections, connect an Environment
+Texture to the World Background. Both approaches work in Cycles and EEVEE and do not depend
+on EEVEE-only alpha or backdrop settings. Keep a real exterior light or environment for
+illumination; an emissive image plane is primarily a visible view.
 
 For interiors, add practical lights when no light reaches the room from outside. Begin
 with AgX, exposure 0 EV, and gamma 1.0. For a small room, try a Sun at 15-30 W/m^2 in a
@@ -44,9 +70,12 @@ World `Strength` is a unitless multiplier, not a physical light measurement. Sta
 neutral sky/HDRI around 0.1-0.3 and adjust for the image's brightness. In EEVEE, world
 illumination reaches the room indirectly through Light Probes; place and update a probe.
 For a window opening about 2.4 x 1.1 m, a rectangular area light near 20 W can light a
-grey room about 2 m away. In Cycles, place area-light portals at windows and door openings
-to guide environment-light sampling and reduce noise. Portals do not replace the world or
-a light source. EEVEE interiors need ray tracing and denoising for clean indirect light.
+grey room about 2 m away. In Cycles, place a rectangular area light marked as a **Portal**
+just over each window or door opening, spanning the opening and facing into the room. A
+portal guides environment-light sampling through that opening and can reduce noise; it is
+not a light source and does not replace the world or exterior illumination. Portals are a
+Cycles tool; EEVEE uses its ray tracing and light probes instead. EEVEE interiors need ray
+tracing and denoising for clean indirect light.
 
 For a point practical about 2.2 m from the lit surface, start near 10 W for a 40 W
 incandescent equivalent, 25 W for 60 W, or 50 W for 100 W. These are Blender radiometric
@@ -56,10 +85,9 @@ measured a 0.41-0.45 sRGB card from a 15-20 W/m^2 sun, about 0.92 sRGB from a 10
 sun, and 0.46 sRGB from a 20 W window area light at the dimensions and distance above. A
 white world at strength 0.2 measured about 0.38 sRGB. EEVEE uses the same scene-scale
 starting values, but its indirect-light approximation and probes affect the final result.
-Transmission glass can block EEVEE shadow rays and make a room go black. For a window
-pane, set `pane.visible_shadow = False` while leaving it visible to camera rays. Start
-scene exposure at 0 EV; +1 EV doubles the image exposure and -1 EV halves it. Tune the
-saved scene exposure after checking the preview, not the strength of every lamp at once.
+Start scene exposure at 0 EV; +1 EV doubles the image exposure and -1 EV halves it. Tune
+the saved scene exposure after checking the preview, not the strength of every lamp at
+once.
 
 Face orientation matters for camera and figure placement checks. On a ray from a point
 to its first surface hit, a **front face** has a normal pointing back toward the ray

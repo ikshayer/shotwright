@@ -1523,11 +1523,33 @@ class OperationContext:
                 raise OutputInspectionInvalid(str(exc)) from exc
         if operation == "measure_asset":
             try:
-                return measure_project_asset(
+                result = measure_project_asset(
                     self._store(data["project_id"]),
                     asset_id=data["asset_id"],
                     ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
                 )
+                geometry = result.get("model_geometry")
+                if isinstance(geometry, dict):
+                    front_axis = geometry.get("front_axis")
+                    if isinstance(front_axis, str):
+                        result["measurement_note"] = (
+                            f"model_geometry.front_axis identifies the semantic front as {front_axis} "
+                            "in Shotwright Location axes."
+                        )
+                    else:
+                        convention = geometry.get("forward_axis_convention")
+                        mapping = (
+                            f"{convention}. " if isinstance(convention, str) and convention else ""
+                        )
+                        result["measurement_note"] = (
+                            "Native GLB bounds do not establish the semantic front; it is unknown "
+                            "unless the provider/source supplies reliable front metadata. "
+                            + mapping
+                            + "The glTF-to-Location forward-axis mapping is a coordinate convention, "
+                            "not a claim about which side of this model faces forward. Inspect the "
+                            "provider source or preview to choose a facing."
+                        )
+                return result
             except PerceptionInvalid as exc:
                 raise OutputInspectionInvalid(str(exc)) from exc
         if operation == "get_audio_review":
@@ -1642,13 +1664,28 @@ class OperationContext:
             if acquired.type == "model":
                 if acquired.model_geometry is None:
                     payload["measurement_note"] = (
-                        "Native model bounds were not available from GLB accessor min/max metadata. "
-                        "Call measure_asset for this Asset to inspect its GLB geometry."
+                        "Native model bounds were not available from GLB accessor metadata. "
+                        "Call measure_asset to inspect the GLB geometry. Geometry measurements "
+                        "do not establish its semantic front; leave front unknown unless reliable "
+                        "provider/source metadata identifies it."
                     )
                 else:
+                    front_axis = acquired.model_geometry.front_axis
+                    if front_axis is not None:
+                        front_note = (
+                            f"The measured semantic front is {front_axis} in Location axes. "
+                        )
+                    else:
+                        front_note = (
+                            "No reliable semantic-front metadata is present in the acquired geometry; "
+                            "the semantic front is unknown. "
+                        )
                     payload["measurement_note"] = (
-                        "model_geometry gives the native bounds in Shotwright Location metres. "
-                        "Semantic front is unknown; inspect the model or use a turntable before choosing facing."
+                        "model_geometry gives native bounds in Shotwright Location metres. "
+                        + front_note
+                        + "The glTF +Z to Location -Y mapping is only a forward-axis coordinate "
+                        "convention, not a semantic front. Inspect the provider source or preview "
+                        "before choosing facing."
                     )
             return payload
         if operation == "search_freesound":

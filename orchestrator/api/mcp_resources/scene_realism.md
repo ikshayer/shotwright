@@ -70,6 +70,36 @@ gap to the nearest surface below in cm, and measured intersections with structur
 placed models. These measurements are warnings to guide placement review, not build
 refusals.
 
+## Weathering downloaded and generated props
+
+Downloaded and generated models arrive with the materials in their source file, so a
+downloaded asset looks new by default. Give each `AssetPlacement` an optional `weathering`
+block to age that placement in the scene. Shotwright duplicates the imported material data
+for each placement before applying it; the registered asset file stays unchanged. Procedural
+patterns use the placement's integer `seed`, so set different seeds on repeated props when
+you want different dust and stain patterns.
+
+- `dust` (`0..1`) settles on upward-facing surfaces, lightens and desaturates their colour,
+  and raises roughness.
+- `grime` (`0..1`) darkens lower areas and concave creases with a subtle brown-yellow cast.
+- `wear` (`0..1`) exposes a darker undercoat around edges and reduces gloss on painted areas.
+- `rust` (`0..1`) adds rusty colour where the material is metallic.
+- `stains` (`0..1`) adds broad, low-frequency marks such as water rings and discoloration.
+- `tint` is an optional RGB colour multiplier; `saturation` multiplies colour saturation
+  (`1.0` keeps the source saturation, below `1.0` mutes it).
+- `seed` is an integer used to vary the procedural patterns deterministically.
+
+Useful starting values are `dust: 0.65, grime: 0.65, wear: 0.5, rust: 0.35, stains: 0.4,
+saturation: 0.85` for a set abandoned for years; `dust: 0.15, grime: 0.1, wear: 0.1,
+rust: 0.0, stains: 0.05, saturation: 0.95` for a lived-in space; and all effect values
+at `0` with `saturation: 1.0` for a new object. These are art-direction starting points,
+not measurements of elapsed time.
+
+Put dust and grime on an object with `weathering`; do not make a thin alpha-blended film
+plane over a table, sill, appliance or other prop. Those planes read as floating screens in
+Cycles and often look detached in either engine. Use a separate decal mesh for a paper,
+rug or spill, and make it opaque or give it a proper transmission material.
+
 **Jobs run until complete or cancelled.** Monitor `elapsed_sec`, `progress`, and
 `current_phase` with `wait_for_job` (up to 300 s per call; call again while work continues)
 or `report_jobs`. You decide whether to keep waiting or stop a job with `cancel_job`.
@@ -149,10 +179,11 @@ instead of reconstructing the fabric as a mesh.
 
 ## 5. Lighting carries the mood
 
-- Location previews use Blender `BLENDER_EEVEE`, 640x360 PNG at 100%, and the `Standard`
-  view transform. The inspector does not override saved-scene samples or exposure. Previews
-  show the built structure and lights, not placed props; build the Shot scene to see the
-  dressed set.
+- Location previews use Blender `BLENDER_EEVEE`, 640x360 PNG at 100%, and preserve the
+  saved scene's view transform: AgX for a new scene unless the script explicitly chooses
+  another transform. The inspector does not override saved-scene samples or exposure.
+  Previews show the built structure and lights, not placed props; build the Shot scene to
+  see the dressed set.
 - Start with AgX, exposure **0 EV**, and gamma **1.0**. The values below are renderer-scale
   starting points for a small, roughly 4 m room; they are not household electrical watts.
   Light distance, colour, surface reflectance, window size, and HDRI pixel values all change
@@ -175,9 +206,10 @@ instead of reconstructing the fabric as a mesh.
 - For a point practical about **2.2 m** from the lit surface, start around **10 W** for a
   40 W incandescent equivalent, **25 W** for 60 W, and **50 W** for 100 W. These Blender
   radiometric values are scene-scale approximations, not a conversion from bulb wall power.
-  Use a warm colour near **2700-3000 K**. Transmission glass can block EEVEE shadow rays;
-  for a window pane set `visible_shadow=False` so daylight reaches the room. Keep a bulb
-  below an opaque shade's disc, or it shadows the entire room.
+  Use a warm colour near **2700-3000 K**. For window glass and an engine-independent
+  exterior recipe, see the `location-scripts` glass section. In EEVEE, a transmissive pane
+  can block shadow rays; set `visible_shadow=False` when that prevents daylight reaching
+  the room. Keep a bulb below an opaque shade's disc, or it shadows the entire room.
 - In a Blender 5.2 CPU Cycles probe with a 96 x 96 render, an 18% rough grey card, AgX,
   0 EV, and a black world, a **15-20 W/m^2** sun rendered the card at about **0.41-0.45
   sRGB**. A **1000 W/m^2** sun rendered it at about **0.92 sRGB**. A **20 W** window area

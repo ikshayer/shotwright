@@ -237,6 +237,12 @@ class _MeshData:
         self.polygons: list[Any] = []
         self.uv_layers: list[object] = []
 
+    def copy(self) -> "_MeshData":
+        copied = _MeshData(self.materials)
+        copied.polygons = list(self.polygons)
+        copied.uv_layers = list(self.uv_layers)
+        return copied
+
 
 class _Object:
     def __init__(self, name: str, *, mesh: bool = False, materials: list[_Material] | None = None) -> None:
