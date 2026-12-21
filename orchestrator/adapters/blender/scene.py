@@ -32,6 +32,7 @@ from orchestrator.domain.entities import (
     CameraProfile,
     EnvironmentBinding,
     PBRTextureSet,
+    PlacementMaterialBinding,
     Weathering,
     normalize_display_aspect_ratio,
 )
@@ -282,7 +283,17 @@ class AssetBinding(_FrozenModel):
     checksum: str
     front_yaw_deg: Literal[0, 90, 180, 270] | None = None
     surface_detail: SurfaceDetailBinding | None = None
-    weathering: Weathering | None = None
+    # Typed as the subclass so the placement's shading overrides survive the
+    # RenderRequest dump/validate round trip every runner performs; a plain Weathering
+    # field would silently drop them there (build then disagrees with render identity).
+    weathering: PlacementMaterialBinding | None = None
+
+    @field_validator("weathering", mode="before")
+    @classmethod
+    def weathering_as_material_binding(cls, value: object) -> object:
+        if isinstance(value, Weathering) and not isinstance(value, PlacementMaterialBinding):
+            return PlacementMaterialBinding(**value.model_dump())
+        return value
 
     @field_validator("asset_id", "file_path")
     @classmethod

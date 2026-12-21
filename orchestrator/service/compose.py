@@ -158,7 +158,9 @@ def compose_render_request(
             raise JobError(
                 JobErrorKind.INVALID_MANIFEST,
                 f"built scene for Shot {shot.shot_id!r} has asset identities, facing, or surface maps "
-                "that no longer match the project registry; rebuild the scene",
+                "that no longer match the project registry; rebuild the scene. "
+                + _asset_binding_mismatch_detail(saved_asset_bindings, current_asset_bindings),
+                shot_id=shot.shot_id,
             )
     structure_binding = LocationStructureBinding(
         blend_path=_structure_blend_path(structure_run),
@@ -1053,6 +1055,36 @@ def _asset_binding_identity(binding: AssetBinding) -> tuple[object, ...]:
     return _asset_binding_identity_values(
         binding.checksum, binding.file_path, binding.front_yaw_deg, surface_detail, weathering,
     )
+
+
+_IDENTITY_FIELDS = ("checksum", "file_path", "front_yaw_deg", "surface_detail", "weathering")
+_MISMATCH_LIMIT = 3
+
+
+def _asset_binding_mismatch_detail(
+    saved: Mapping[str, tuple[object, ...]], current: Mapping[str, tuple[object, ...]],
+) -> str:
+    """Name each differing binding's key, field, and saved/current values (briefly)."""
+    def clip(value: object) -> str:
+        text = str(value)
+        return text if len(text) <= 160 else text[:157] + "..."
+
+    found: list[str] = []
+    for key in sorted(set(saved) | set(current)):
+        before, after = saved.get(key), current.get(key)
+        if before == after:
+            continue
+        if before is None or after is None:
+            found.append(f"{key}: present only in the {'registry' if before is None else 'built scene'}")
+            continue
+        for index, name in enumerate(_IDENTITY_FIELDS):
+            old = before[index] if index < len(before) else None
+            new = after[index] if index < len(after) else None
+            if old != new:
+                found.append(f"{key}: {name} saved={clip(old)} current={clip(new)}")
+    shown = "; ".join(found[:_MISMATCH_LIMIT])
+    extra = len(found) - _MISMATCH_LIMIT
+    return f"Mismatch: {shown}" + (f"; +{extra} more" if extra > 0 else "")
 
 
 def _asset_binding_identity_values(
