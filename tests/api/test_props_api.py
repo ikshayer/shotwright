@@ -136,7 +136,7 @@ def test_reference_submission_is_a_project_job_bound_to_its_asset_id(props_api) 
     # §5 / Amendment 2: reservations match generate_media, which reserves the profile's
     # VRAM and no RAM or disk unless the caller supplies them.
     assert request.required_vram_gb > 0
-    assert request.required_ram_gb == 0.0 and request.required_disk_gb == 0.0
+    assert request.required_ram_gb == 3.0 and request.required_disk_gb == 0.0
     composed = request.payload["request"].image_request
     assert composed.asset_id == "pan-reference" and composed.seed == 47
     assert "documentary product photograph" in composed.prompt.lower()

@@ -51,10 +51,10 @@ LORA_PIN = PinSpec(
 
 EXPECTED = {
     "z_image": dict(family="z_image", steps=25, lora_strength=None, required_vram_gb=7.5,
-                    required_ram_gb=0.0,
+                    required_ram_gb=3.0,
                     pins=Z_PINS),
     "z_image_realgen": dict(family="z_image", steps=25, lora_strength=0.6, required_vram_gb=7.5,
-                            required_ram_gb=0.0,
+                            required_ram_gb=3.0,
                             pins={**Z_PINS, "lora": LORA_PIN}),
 }
 

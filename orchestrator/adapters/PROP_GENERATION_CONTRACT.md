@@ -120,13 +120,9 @@ settings never hard-code them.
 - **Measured:** 96.8 s queue-to-history at 768×768, peak 11,691 of 12,227 MiB.
 - **Pitfall:** the 512 MiB VRAM margin trips at model load. Run one image per fresh worker and
   retry; never relax the guard.
-- **Host RAM reservation:** the profile owns both resource defaults. Its current
-  `required_ram_gb = 0.0` is deliberately the lowest defensible value: the retained
-  `prop_reference` job records include VRAM metrics but no host-RAM samples, and the
-  pinned ComfyUI 0.44.0 logs only report pinned-memory capacity (about 12.7 GB) and
-  DynamicVRAM, not the job's RAM peak or minimum available RAM. Model file sizes and
-  pinned-memory capacity are not job RAM measurements. A positive value would risk
-  blocking successful jobs at an unrecorded free-memory level.
+- **Host RAM reservation:** the profile owns both resource defaults. `required_ram_gb = 3.0`
+  is the largest fall in free RAM measured on 2026-12-22 (cold worker 3.0 GB, warm 0.8 GB);
+  the ComfyUI contract has the figures. Model file sizes are not RAM measurements.
 
 ### Recorded component licences and access
 
