@@ -23,9 +23,11 @@ Location. Revising a Location invalidates dependent Shots across Episodes.
 
 ## Structure build
 
-`build_location` asynchronously builds the current Location version in a capability-free
-Windows AppContainer, using Blender background mode, factory startup, and auto-execution
-disabled. It requires the Blender and Location sandbox readiness stages. The persistent
+`build_location` asynchronously builds the Location version current when accepted in a
+capability-free Windows AppContainer, using Blender background mode, factory startup, and
+auto-execution disabled. Later revisions do not change that request; the receipt records
+whether its version was current at completion. It requires the Blender and Location
+sandbox readiness stages. The persistent
 profile retains NVIDIA caches; the default wall-time limit is 900 seconds and there is no
 memory limit. The author process can write only to its staging work/config/temp area. After
 it exits, the host checks the author folder for reparse points, opens `structure.blend`
@@ -55,7 +57,7 @@ hashes in the versioned `GenerationRun` receipt.
 ## Shot build
 
 `build_scene` requires a successful hash-verified structure build for the current Location
-version. It opens that structure, applies placements, material overrides, and environment,
+version when accepted. It opens that pinned structure, applies placements, material overrides, and environment,
 then adds shot-specific content and camera through the shared-base path. Blender checks
 structure visibility and camera/figure/anomaly geometry against evaluated meshes. For
 each connected mesh component, camera and figure containment uses a deterministic set of
@@ -69,8 +71,15 @@ This lets a camera occupy the traversable side of an inward-facing room shell wh
 rejecting a camera embedded in a thick outward-facing wall or column. Analytic checks
 remain for placed-asset envelopes and figure framing. Transparent or transmissive
 placed-object faces are recorded as visible but do not block structure-visibility rays.
-Shot renders reopen the saved, hash-verified shot scene with auto-execution disabled.
+A later Location revision does not invalidate an accepted build request: the result stays
+bound to its original Shot and Location versions, and the existing dependency invalidation
+keeps the current Shot stale. Shot renders reopen the saved, hash-verified shot scene with auto-execution disabled.
 Shot-scene builds and renders are not AppContainer-sandboxed.
+
+A scene is current when its Location version and structure SHA-256 match the current build;
+completion, invalidation and render composition all apply this one rule. A rebuild that
+produces identical bytes leaves scenes valid and renderable. The build run id is provenance:
+a render pins the structure files of the run its scene was built from.
 
 `setup_status` checks platform APIs and Blender-directory read/execute access without
 creating profiles or changing ACLs. A first build creates the persistent profile. If the

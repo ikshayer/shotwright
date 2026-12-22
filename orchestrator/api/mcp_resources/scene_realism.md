@@ -26,6 +26,9 @@ craft advice; the script remains yours to direct. For props, either:
      `−Y`, looking down about 25°) with **`get_prop_turntable`** and choose the yaw whose front
      faces the camera. The turntable uses soft neutral light and no dielectric specular so you
      read the baked colour; gloss and metal are judged in the scene.
+     Submit the turntable as soon as its mesh completes: queued turntables are scheduled
+     before queued production jobs, while sharing the GPU lane and never interrupting work
+     that has already started.
   3. **`register_prop`**: pass `turntable_run_id`, `front_yaw_deg`, and real-world
      `nominal_dimensions_m`, then place the registered model Asset via `AssetPlacement`
      with authoritative `dimensions`.

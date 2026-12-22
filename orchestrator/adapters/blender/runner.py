@@ -33,7 +33,12 @@ from orchestrator.platform.settings import Settings
 from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
-from .scene import LocationStructureBinding, RenderRequest, build_scene_plan
+from .scene import (
+    LocationStructureBinding,
+    RenderRequest,
+    build_scene_plan,
+    structure_is_current,
+)
 from .shared_base import SharedBase
 from .turntable import (
     TURN_TABLE_ENGINE,
@@ -508,23 +513,31 @@ class BlenderAdapter:
             blend_sha = _file_sha256(self.root.resolve(blend_rel))
             shared_receipt = shared_base.verify(self.root, metadata.get("shared_base"))
             scene_store = ProjectStore(self.root)
-            current_location = scene_store.load(Location, request.location_structure.location_id)
-            location_current = current_location.version == request.location_structure.location_version
-            if not location_current:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    "rebuild the scene: the Location structure changed",
-                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                )
-            from orchestrator.service.compose import load_current_location_build, _structure_blend_sha256
+            try:
+                current_location = scene_store.load(Location, request.location_structure.location_id)
+            except RecordNotFound:
+                location_current = False
+            else:
+                location_current = current_location.version == request.location_structure.location_version
+                if location_current:
+                    # A Location can have multiple successful builds at one content
+                    # version, so a late first scene is compared with the selected build.
+                    from orchestrator.service.compose import (
+                        _structure_blend_sha256,
+                        load_current_location_build,
+                    )
 
-            current_structure_run = load_current_location_build(scene_store, current_location)
-            if _structure_blend_sha256(current_structure_run) != request.location_structure.sha256:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    "rebuild the scene: the Location structure changed",
-                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                )
+                    try:
+                        current_build = load_current_location_build(scene_store, current_location)
+                    except JobError:
+                        location_current = False
+                    else:
+                        location_current = structure_is_current(
+                            request.location_structure.model_dump(),
+                            location_id=current_location.location_id,
+                            location_version=current_location.version,
+                            sha256=_structure_blend_sha256(current_build),
+                        )
             shared_evidence = shared_base.publish(self.root, shared_receipt)
             metadata.update({
                 "location_current_at_completion": location_current,
@@ -1073,6 +1086,8 @@ class BlenderAdapter:
             request.scene_blend_path,
             request.scene_blend_sha256,
             request.location_structure,
+            expected_receipt_path=request.scene_receipt_path,
+            expected_receipt_sha256=request.scene_receipt_sha256,
             job=job,
         )
         plan_base["build_report"] = build_report
@@ -1375,20 +1390,9 @@ class BlenderAdapter:
                     }
                     assembly_outputs.extend((master_path, assembly_log_path))
                 raise_if_stopped()
-                if request.location_structure is not None:
-                    current_location = ProjectStore(self.root).load(
-                        Location, request.location_structure.location_id,
-                    )
-                    from orchestrator.service.compose import load_current_location_build, _structure_blend_sha256
-
-                    current_build = load_current_location_build(ProjectStore(self.root), current_location)
-                    if _structure_blend_sha256(current_build) != request.location_structure.sha256:
-                        raise JobError(
-                            JobErrorKind.INVALID_MANIFEST,
-                            "rebuild the scene: the Location structure changed",
-                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                        )
-                scene_sidecar = request.scene_blend_path.rsplit("/", 1)[0] + "/scene.json"
+                scene_sidecar = request.scene_receipt_path or (
+                    request.scene_blend_path.rsplit("/", 1)[0] + "/scene.json"
+                )
                 input_paths = [script_rel, plan_path_rel, request.scene_blend_path, scene_sidecar]
                 elapsed = time.monotonic() - start_time
                 metadata["elapsed_seconds"] = elapsed
@@ -1497,8 +1501,7 @@ class BlenderAdapter:
                 "scene asset references must be stored in object/material lists",
                 job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
             )
-        store = ProjectStore(self.root)
-        verified: dict[tuple[str, str], object] = {}
+        verified: dict[tuple[str, str, str, str], Path] = {}
 
         def verify_identity(asset_id: object, checksum: object, file_path: object, *, context: str,
                             texture: bool = False, usage: str | None = None):
@@ -1510,23 +1513,23 @@ class BlenderAdapter:
                 )
             try:
                 resolved_usage = usage or ("texture" if texture else "geometry")
-                cache_key = (asset_id, resolved_usage)
-                asset = verified.get(cache_key)
-                if asset is None:
-                    asset = store.verify_asset(asset_id, usage=resolved_usage)
-                    verified[cache_key] = asset
-            except (JobError, RecordNotFound) as exc:
+                cache_key = (asset_id, resolved_usage, file_path, checksum)
+                asset_path = verified.get(cache_key)
+                if asset_path is None:
+                    asset_path = self.root.resolve(file_path)
+                    if not asset_path.is_file():
+                        raise FileNotFoundError(f"pinned asset file {file_path!r} is missing")
+                    if _file_sha256(asset_path) != checksum:
+                        raise ValueError(
+                            f"pinned asset file {file_path!r} does not match its submission SHA-256"
+                        )
+                    verified[cache_key] = asset_path
+            except (OSError, ValueError) as exc:
                 raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"{context} Asset {asset_id!r} could not be verified before Blender use: {exc}",
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"{context} Asset {asset_id!r} pinned file {file_path!r} could not be verified before Blender use: {exc}",
                     job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
                 ) from exc
-            if asset.file_path != file_path or asset.checksum != checksum:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"{context} Asset {asset_id!r} registry path or checksum no longer matches the scene plan",
-                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                )
             if resolved_usage == "geometry" and bind_paths:
                 from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
 
@@ -1536,7 +1539,7 @@ class BlenderAdapter:
                     # do not import the mesh; validating there rejects legacy records
                     # before they reach the actual import boundary.
                     inspect_glb(
-                        self.root.resolve(asset.file_path),
+                        asset_path,
                         require_mesh_texture=False,
                         # Registered generic models may embed data: URIs.
                         allow_data_uris=True,
@@ -1549,17 +1552,22 @@ class BlenderAdapter:
                         cause=exc,
                     ) from exc
             if texture:
-                extension = asset.file_path.rsplit(".", 1)[-1].lower() if asset.file_path and "." in asset.file_path else ""
-                if asset.type != "texture" or extension not in {"png", "jpg", "jpeg", "webp"}:
+                extension = Path(file_path).suffix.lower()
+                if extension not in {".png", ".jpg", ".jpeg", ".webp"}:
                     raise JobError(
                         JobErrorKind.INVALID_MANIFEST,
-                        f"{context} Asset {asset_id!r} must be a texture with a .png/.jpg/.jpeg/.webp file",
+                        f"{context} Asset {asset_id!r} pinned file {file_path!r} must use .png/.jpg/.jpeg/.webp",
                         job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                     )
-                self._verify_texture_file(asset_id, asset.file_path, context=context, job=job)
+                self._verify_texture_file(asset_id, file_path, context=context, job=job)
+            if resolved_usage == "environment" and Path(file_path).suffix.lower() not in {".hdr", ".exr"}:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"{context} Asset {asset_id!r} pinned file {file_path!r} must use .hdr or .exr",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
             if bind_paths:
-                assert asset.file_path is not None
-                return _forward(self.root.resolve(asset.file_path))
+                return _forward(asset_path)
             return None
 
         geometry_asset_ids = {
@@ -2051,21 +2059,50 @@ def _verify_scene_receipt(
     expected_sha256: str,
     structure: LocationStructureBinding | None,
     *,
+    expected_receipt_path: str | None = None,
+    expected_receipt_sha256: str | None = None,
     job: Job,
 ) -> tuple[Path, dict[str, object]]:
-    """Verify the saved scene sidecar, Location binding and bytes before rendering."""
+    """Verify the pinned scene, Location build and receipt bytes before rendering."""
     if structure is None or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
             "saved scene request has no valid Location structure identity or blend hash",
             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
         )
+    if (expected_receipt_path is None) != (expected_receipt_sha256 is None):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            "saved scene request has an incomplete scene receipt identity",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
     try:
+        structure_path = root.resolve(structure.blend_path)
+        if not structure_path.is_file():
+            raise FileNotFoundError(
+                f"pinned Location structure file {structure.blend_path!r} is missing"
+            )
+        if _file_sha256(structure_path) != structure.sha256:
+            raise ValueError(
+                f"pinned Location structure file {structure.blend_path!r} does not match its submission SHA-256"
+            )
         blend_path = _validate_scene_blend(
             root, blend_relative, job, expected_sha256=expected_sha256,
         )
         sidecar_relative = blend_relative.rsplit("/", 1)[0] + "/scene.json"
-        artifact = json.loads(root.read_text(sidecar_relative, encoding="utf-8"))
+        if expected_receipt_path is not None and expected_receipt_path != sidecar_relative:
+            raise ValueError(
+                f"pinned scene receipt path {expected_receipt_path!r} does not match {sidecar_relative!r}"
+            )
+        receipt_bytes = root.read_bytes(sidecar_relative)
+        if (
+            expected_receipt_sha256 is not None
+            and hashlib.sha256(receipt_bytes).hexdigest() != expected_receipt_sha256
+        ):
+            raise ValueError(
+                f"pinned scene receipt file {sidecar_relative!r} does not match its submission SHA-256"
+            )
+        artifact = json.loads(receipt_bytes.decode("utf-8"))
         if not isinstance(artifact, dict):
             raise ValueError("scene receipt root must be an object")
         plan = artifact.get("plan")
@@ -2082,11 +2119,13 @@ def _verify_scene_receipt(
             return {
                 "location_id": value.get("location_id"),
                 "location_version": value.get("location_version"),
+                "build_run_id": value.get("build_run_id"),
                 "sha256": value.get("sha256"),
             }
+        expected_identity["build_run_id"] = structure.build_run_id
         if (
             artifact.get("schema_version") != 2
-            or artifact.get("location_current_at_completion") is not True
+            or not isinstance(artifact.get("location_current_at_completion"), bool)
             or artifact.get("blend_path") != blend_relative
             or artifact.get("blend_sha256") != expected_sha256
             or not isinstance(plan, dict)
@@ -2102,8 +2141,14 @@ def _verify_scene_receipt(
         ):
             raise ValueError("scene receipt has no valid build metadata identity")
         metadata_path = root.resolve(metadata_relative)
-        if not metadata_path.is_file() or _file_sha256(metadata_path) != metadata_sha256:
-            raise ValueError("scene build metadata is missing or its SHA-256 does not match")
+        if not metadata_path.is_file():
+            raise ValueError(
+                f"pinned scene build metadata file {metadata_relative!r} is missing"
+            )
+        if _file_sha256(metadata_path) != metadata_sha256:
+            raise ValueError(
+                f"pinned scene build metadata file {metadata_relative!r} does not match its submission SHA-256"
+            )
         build_metadata = json.loads(root.read_text(metadata_relative, encoding="utf-8"))
         if (
             not isinstance(build_metadata, dict)
@@ -2130,7 +2175,7 @@ def _verify_scene_receipt(
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
-            f"saved shot scene {blend_relative!r} has no valid current scene receipt: {exc}",
+            f"saved shot scene {blend_relative!r} has no valid pinned scene receipt: {exc}",
             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
         ) from exc
 

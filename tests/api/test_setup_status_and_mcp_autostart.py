@@ -892,10 +892,12 @@ def test_mcp_main_places_autostart_log_in_selected_settings_dir_without_sockets(
     class _FakeChild:
         stdout = None
         stderr = None
-        _alive = True
 
         def __init__(self) -> None:
             self.stdin = _FakeStdin(self)
+            # On Windows this Popen handle belongs to the short-lived bootstrap;
+            # the fake server's readiness is reported independently by fake_probe.
+            self._alive = False
 
         def poll(self) -> int | None:
             return None if self._alive else 0
@@ -917,7 +919,8 @@ def test_mcp_main_places_autostart_log_in_selected_settings_dir_without_sockets(
         return mcp._ProbeState("ready", instance_id="fixed-nonce")
 
     def fake_popen(*_args: Any, **kwargs: Any) -> _FakeChild:
-        out_handle = kwargs["stdout"]
+        # On Windows stdout is the bootstrap's private control pipe; stderr is the log.
+        out_handle = kwargs["stderr" if kwargs["stdout"] == subprocess.PIPE else "stdout"]
         out_handle.write(b"fake serve log line\n")
         out_handle.flush()
         spawned_log_paths.append(Path(out_handle.name))
@@ -1011,7 +1014,10 @@ def test_mcp_autostart_starts_when_down_and_the_server_outlives_the_adapter_hand
 
     owned = mcp._ensure_server_running(f"http://127.0.0.1:{port}", TOKEN, settings_path=cfg, startup_timeout=5.0)
     assert owned is not None
-    assert owned.poll() is None
+    if os.name == "nt":
+        assert owned.poll() == 0, "the Windows bootstrap should exit after starting the server"
+    else:
+        assert owned.poll() is None
     assert owned.stdin is None, "the server must not hang its lifetime on an adapter-owned stdin pipe"
     assert (cfg.parent / "shotwright-serve.log").is_file()
 
@@ -1025,7 +1031,10 @@ def test_mcp_autostart_starts_when_down_and_the_server_outlives_the_adapter_hand
         # The adapter letting go of its handle must not stop the server (jobs outlive the session).
         mcp._release_process(owned)
         time.sleep(0.5)
-        assert owned.poll() is None
+        if os.name == "nt":
+            assert owned.poll() == 0
+        else:
+            assert owned.poll() is None
         again = mcp.LoopbackTransport(f"http://127.0.0.1:{port}", TOKEN, timeout=2.0).request("GET", "/health")
         assert again.status == 200
     finally:
@@ -1085,7 +1094,12 @@ def test_mcp_main_autostarts_proxies_stdio_and_leaves_the_owned_server_running_o
     ]
     assert len(started) == 1
     try:
-        assert started[0].poll() is None, "the MCP session ending must not stop the server"
+        if os.name == "nt":
+            assert started[0].poll() == 0, "the Windows bootstrap should exit after starting the server"
+        else:
+            assert started[0].poll() is None
+        live = mcp.LoopbackTransport(f"http://127.0.0.1:{port}", TOKEN, timeout=2.0).request("GET", "/health")
+        assert live.status == 200, "the MCP session ending must not stop the server"
     finally:
         mcp._force_kill_process_tree(started[0])
 

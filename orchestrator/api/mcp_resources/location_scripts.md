@@ -9,7 +9,10 @@ for completion with `pipeline_wait_for_job` (up to 300 s per call; re-call while
 or check `pipeline_report_jobs` for `elapsed_sec` and `current_phase`, or cancel via
 `pipeline_cancel_job`), then call `pipeline_get_location_build_report`
 with the job's `run_id` to read the verified report and preview images. Build the Location
-before its Shot scene.
+before its Shot scene. The accepted request stays bound to that Location version if you
+revise the Location while the build is queued or running; the report says whether it was
+still current at completion. A build for an older version remains available as history and
+does not replace the newer version's build.
 
 Embedded Location blueprints belong to their Script. To use a Location owned by another
 Script or a standalone Location, add an explicit reuse reference; Script derivation never

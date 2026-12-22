@@ -12,6 +12,7 @@ import argparse
 import base64
 import binascii
 import errno
+import functools
 import http.client
 import importlib.metadata
 import importlib.resources
@@ -38,9 +39,12 @@ import psutil
 
 from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.jobs.process_lifetime import (
+    AI_SESSION_ID_ENV,
     JOBS_OUTLIVE_AI_SESSION_ENV,
     ChildProcessJob,
     is_popen_process,
+    process_in_any_job,
+    read_available_pipe,
 )
 from orchestrator.platform.containment import ContainmentError, ensure_root_directory
 from orchestrator.platform.loopback_token import (
@@ -204,20 +208,58 @@ def _ambiguous_mutation_read_tool(operation_name: str | None, *, asynchronous: b
 _PROBE_MAX_BYTES = 2 * 1024 * 1024
 _PROBE_CHUNK_BYTES = 16 * 1024
 _LOG_TAIL_MAX_BYTES = 64 * 1024
+# Control messages ("started <pid> <create time>", "exited <code>") go to the bootstrap's
+# own stdout, a pipe private to this launch. The server writes to stderr, the shared log.
 _WINDOWS_AUTOSTART_BOOTSTRAP = (
-    "import datetime, subprocess, sys\n"
-    "if sys.stdin.buffer.read(1) != b'\\x01': raise SystemExit(125)\n"
+    "import ctypes, msvcrt, os, subprocess, sys, time\n"
+    "from ctypes import wintypes\n"
+    "gate = sys.stdin.buffer.read(2)\n"
+    "if len(gate) != 2 or gate[0] != 1: raise SystemExit(125)\n"
+    "def report(line):\n"
+    "    try:\n"
+    "        sys.stdout.buffer.write((line + '\\n').encode('ascii'))\n"
+    "        sys.stdout.buffer.flush()\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "env = os.environ.copy()\n"
+    f"env[{JOBS_OUTLIVE_AI_SESSION_ENV!r}] = 'true' if gate[1] == 1 else 'false'\n"
     "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
-    "child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=sys.stdout.buffer, "
-    "stderr=subprocess.STDOUT, creationflags=flags)\n"
-    "code = child.wait()\n"
-    "ts = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
-    "try:\n"
-    "    sys.stdout.buffer.write(f'[bootstrap] {ts} server child pid={child.pid} exited with code={code}\\n'.encode('utf-8'))\n"
-    "    sys.stdout.buffer.flush()\n"
-    "except OSError:\n"
-    "    pass\n"
-    "raise SystemExit(code)\n"
+    "child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=sys.stderr.buffer, "
+    "stderr=subprocess.STDOUT, creationflags=flags, env=env)\n"
+    "kernel = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+    "class FILETIME(ctypes.Structure): _fields_ = [('low', wintypes.DWORD), ('high', wintypes.DWORD)]\n"
+    "created_time, exited_time, kernel_time, user_time = FILETIME(), FILETIME(), FILETIME(), FILETIME()\n"
+    "get_times = kernel.GetProcessTimes\n"
+    "get_times.argtypes = [wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)]\n"
+    "get_times.restype = wintypes.BOOL\n"
+    "if not get_times(wintypes.HANDLE(int(child._handle)), ctypes.byref(created_time), ctypes.byref(exited_time), ctypes.byref(kernel_time), ctypes.byref(user_time)): raise OSError(ctypes.get_last_error(), 'GetProcessTimes failed')\n"
+    "created = ((int(created_time.high) << 32) | int(created_time.low)) / 10000000.0 - 11644473600.0\n"
+    "report(f'started {child.pid} {created:.9f}')\n"
+    "peek = kernel.PeekNamedPipe\n"
+    "peek.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]\n"
+    "peek.restype = ctypes.c_int\n"
+    "stdin_handle = msvcrt.get_osfhandle(sys.stdin.fileno())\n"
+    "while True:\n"
+    "    exit_code = child.poll()\n"
+    "    if exit_code is not None:\n"
+    "        report(f'exited {exit_code}')\n"
+    "        raise SystemExit(126)\n"
+    "    available = ctypes.c_ulong()\n"
+    "    if not peek(stdin_handle, None, 0, None, ctypes.byref(available), None):\n"
+    "        try: child.terminate()\n"
+    "        except OSError: pass\n"
+    "        try: child.wait(timeout=2)\n"
+    "        except subprocess.TimeoutExpired: child.kill(); child.wait()\n"
+    "        raise SystemExit(125)\n"
+    "    if available.value:\n"
+    "        release = sys.stdin.buffer.read(1)\n"
+    "        if release == b'\\x02': break\n"
+    "        try: child.terminate()\n"
+    "        except OSError: pass\n"
+    "        try: child.wait(timeout=2)\n"
+    "        except subprocess.TimeoutExpired: child.kill(); child.wait()\n"
+    "        raise SystemExit(125)\n"
+    "    time.sleep(0.025)\n"
 )
 _ASYNC_SUFFIX = (
     " Asynchronous: answers 202 with a job record. Jobs continue until completed or cancelled. "
@@ -1577,6 +1619,50 @@ def _read_log_tail(
     return "\n".join(text.splitlines()[-max_lines:])
 
 
+class _BootstrapChannel:
+    """The Windows bootstrap's private control pipe: the server it started and its early exit."""
+
+    def __init__(self) -> None:
+        self._pending = b""
+        self.server: tuple[int, float] | None = None
+        self.exit_code: int | None = None
+
+    def read(self, stream: Any) -> None:
+        try:
+            data = read_available_pipe(stream.fileno())
+        except (OSError, ValueError) as error:
+            _LOGGER.warning("could not read the startup bootstrap control pipe: %s", error)
+            return
+        *lines, self._pending = (self._pending + data).split(b"\n")
+        for line in lines:
+            fields = line.split()
+            if fields[:1] == [b"started"]:
+                self.server = int(fields[1]), float(fields[2])
+            elif fields[:1] == [b"exited"]:
+                self.exit_code = int(fields[1])
+
+
+def _server_process_exit(
+    process: psutil.Process, expected_create_time: float,
+) -> tuple[bool, int | None]:
+    """Check the captured process identity and retain its exit code when available."""
+    try:
+        if abs(process.create_time() - expected_create_time) > 0.00001:
+            return True, None
+        if process.is_running():
+            return False, None
+    except psutil.NoSuchProcess:
+        pass
+    except psutil.AccessDenied:
+        return False, None
+    try:
+        return True, process.wait(timeout=0)
+    except psutil.TimeoutExpired:
+        return False, None
+    except psutil.Error:
+        return True, None
+
+
 def _release_process(process: subprocess.Popen[bytes]) -> None:
     for stream in (process.stdin, process.stdout, process.stderr):
         if stream is not None:
@@ -1740,6 +1826,42 @@ def _resolve_autostart_log_dir(settings_path: Path | None, log_dir: Path | None)
     return default_settings_dir()
 
 
+def _settle_early_exit(
+    process: subprocess.Popen[bytes],
+    known_descendants: list[psutil.Process],
+    *,
+    base_url: str,
+    token: str,
+    instance_id: str,
+    deadline: float,
+    failure: str,
+    log_path: Path,
+    start_offset: int,
+) -> subprocess.Popen[bytes] | None:
+    """Our launch ended early. Use a healthy server if one answers, else stop ours and raise.
+
+    A concurrent launch may have won the port, so an early exit alone is not a failure.
+    """
+    probe_error: _AutoStartError | None = None
+    state = None
+    try:
+        state = _probe_server_state(
+            base_url, token,
+            timeout=max(deadline - time.monotonic(), _HEALTH_PROBE_TIMEOUT_SECONDS),
+        )
+    except _AutoStartError as error:
+        probe_error = error
+    if state == "ready" and getattr(state, "instance_id", None) == instance_id:
+        return process
+    tail = _read_log_tail(log_path, start_offset, token)
+    _stop_owned_server(process, known_descendants=known_descendants)
+    if state == "ready":
+        return None
+    if probe_error is not None:
+        failure = f"{failure}\n{probe_error}"
+    raise _AutoStartError(f"{failure}\nLog: {log_path}\nLast output:\n{tail}") from probe_error
+
+
 def _ensure_server_running(
     base_url: str,
     token: str,
@@ -1777,7 +1899,11 @@ def _ensure_server_running(
     )
     env[TOKEN_ENV] = token
     env[INSTANCE_ID_ENV] = instance_id
-    env[JOBS_OUTLIVE_AI_SESSION_ENV] = "true"
+    env.pop(JOBS_OUTLIVE_AI_SESSION_ENV, None)
+    if os.name != "nt":
+        # Popen's start_new_session creates a new session before the server runs.
+        # The server compares its own SID with this measured client SID at startup.
+        env[AI_SESSION_ID_ENV] = str(os.getsid(0))
     # Unbuffered output so a crash's last log lines (and uvicorn's stdout access log) reach shotwright-serve.log.
     env["PYTHONUNBUFFERED"] = "1"
     popen_kwargs: dict[str, Any] = {}
@@ -1798,18 +1924,20 @@ def _ensure_server_running(
     else:
         popen_kwargs["start_new_session"] = True
         launch_command = command
-    # The Windows bootstrap waits on stdin until it has been assigned to its temporary
-    # Job Object. The server itself remains free to outlive this adapter on success.
+    # The Windows bootstrap stays behind a second gate until the adapter captures the
+    # real server PID/create time and sees it healthy. It then exits, so parent-PID tree
+    # cleanup cannot find the detached server through a live bootstrap descendant.
     with config_root.open_append_binary("shotwright-serve.log") as log_handle:
         bootstrap_job: ChildProcessJob | None = None
+        known_descendants: list[psutil.Process] = []
         try:
             try:
                 process = subprocess.Popen(
                     launch_command,
                     env=env,
                     stdin=subprocess.PIPE if os.name == "nt" else subprocess.DEVNULL,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
+                    stdout=subprocess.PIPE if os.name == "nt" else log_handle,
+                    stderr=log_handle if os.name == "nt" else subprocess.STDOUT,
                     **popen_kwargs,
                 )
             except PermissionError:
@@ -1821,7 +1949,6 @@ def _ensure_server_running(
                     "the hosting Job Object denied CREATE_BREAKAWAY_FROM_JOB; the "
                     "Shotwright server may not outlive this MCP host/session"
                 )
-                env[JOBS_OUTLIVE_AI_SESSION_ENV] = "false"
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                     subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                 )
@@ -1829,8 +1956,8 @@ def _ensure_server_running(
                     launch_command,
                     env=env,
                     stdin=subprocess.PIPE,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
+                    stdout=subprocess.PIPE,
+                    stderr=log_handle,
                     **popen_kwargs,
                 )
         except Exception:
@@ -1838,8 +1965,14 @@ def _ensure_server_running(
                 bootstrap_job.close()
             raise
 
-        known_descendants: list[psutil.Process] = []
         if os.name == "nt" and is_popen_process(process):
+            # Measured before the bootstrap joins any Shotwright job: a job it is in now was
+            # inherited from the client's host, and its kill policy cannot be established.
+            try:
+                detached = not process_in_any_job(int(process._handle))  # type: ignore[attr-defined]
+            except OSError as error:
+                _LOGGER.warning("could not check the startup bootstrap's Job Objects: %s", error)
+                detached = False
             try:
                 bootstrap_job = ChildProcessJob(kill_on_close=False)
                 bootstrap_job.assign(int(process._handle))  # type: ignore[attr-defined]
@@ -1860,7 +1993,7 @@ def _ensure_server_running(
                 _stop_owned_server(process, known_descendants=known_descendants)
                 raise _AutoStartError("Windows startup bootstrap did not expose its gate pipe")
             try:
-                gate.write(bytes((1,)))
+                gate.write(bytes((1, int(detached))))
                 gate.flush()
             except (OSError, ValueError) as error:
                 try:
@@ -1871,37 +2004,68 @@ def _ensure_server_running(
                 _capture_process_descendants(process, known_descendants)
                 _stop_owned_server(process, known_descendants=known_descendants)
                 raise _AutoStartError("Could not release the Windows startup bootstrap gate") from error
-            try:
-                gate.close()
-            except OSError:
-                pass
-            process.stdin = None
 
+    windows_bootstrap = os.name == "nt" and is_popen_process(process)
+    if os.name != "nt" and is_popen_process(process):
+        try:
+            server_process: psutil.Process | None = psutil.Process(process.pid)
+            server_create_time: float | None = server_process.create_time()
+        except psutil.Error:
+            server_process = None
+            server_create_time = None
+    else:
+        server_process = None
+        server_create_time = None
+    bootstrap_released = False
+    channel = _BootstrapChannel()
+    settle = functools.partial(
+        _settle_early_exit, process, known_descendants,
+        base_url=base_url, token=token, instance_id=instance_id, deadline=deadline,
+        log_path=log_path, start_offset=start_offset,
+    )
     _capture_process_descendants(process, known_descendants)
     while True:
         _capture_process_descendants(process, known_descendants)
         exit_code = process.poll()
-        if exit_code is not None:
-            # Another session may have won the bind race and be serving right now.
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
+        if windows_bootstrap and process.stdout is not None:
+            # Read after poll, so an exited bootstrap's last message is not missed.
+            channel.read(process.stdout)
+        if channel.server is not None:
+            server_pid, created = channel.server
+            if channel.exit_code is not None:
+                return settle(failure=(
+                    f"auto-started Shotwright server PID {server_pid} (create time {created:.6f}) "
+                    f"exited during startup with exit code {channel.exit_code}."
+                ))
+            if server_process is None:
                 try:
-                    race_probe = _probe_server_state(base_url, token, timeout=remaining)
-                except _AutoStartError as error:
-                    _stop_owned_server(process, known_descendants=known_descendants)
-                    tail = _read_log_tail(log_path, start_offset, token)
-                    raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
-                if race_probe == "ready":
-                    if getattr(race_probe, "instance_id", None) == instance_id:
-                        return process
-                    _stop_owned_server(process, known_descendants=known_descendants)
-                    return None
-            _stop_owned_server(process, known_descendants=known_descendants)
-            tail = _read_log_tail(log_path, start_offset, token)
-            raise _AutoStartError(
-                f"shotwright-serve exited with code {exit_code} before becoming healthy.\n"
-                f"Log: {log_path}\nLast output:\n{tail}"
-            )
+                    candidate = psutil.Process(server_pid)
+                    if abs(candidate.create_time() - created) <= 0.00001:
+                        server_process = candidate
+                        server_create_time = created
+                except psutil.Error:
+                    pass  # already gone: the bootstrap reports its exit code next
+        # Until the handoff the Windows bootstrap watches the server and reports its exit.
+        watching = not windows_bootstrap or bootstrap_released
+        if watching and server_process is not None and server_create_time is not None:
+            exited, server_exit_code = _server_process_exit(server_process, server_create_time)
+            if exited:
+                exit_text = (
+                    f"exit code {server_exit_code}"
+                    if server_exit_code is not None else "an unavailable exit code"
+                )
+                return settle(failure=(
+                    f"auto-started Shotwright server PID {server_process.pid} "
+                    f"(create time {server_create_time:.6f}) exited during startup with {exit_text}."
+                ))
+        if exit_code is not None and windows_bootstrap and not bootstrap_released:
+            return settle(failure=(
+                f"Shotwright startup bootstrap exited with code {exit_code} before the server became healthy."
+            ))
+        if exit_code is not None and os.name != "nt":
+            return settle(failure=(
+                f"shotwright-serve exited with code {exit_code} before the server became healthy."
+            ))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _stop_owned_server(process, known_descendants=known_descendants)
@@ -1919,6 +2083,30 @@ def _ensure_server_running(
         if probe == "ready":
             reported_id = getattr(probe, "instance_id", None)
             if reported_id == instance_id:
+                if windows_bootstrap and not bootstrap_released:
+                    if server_process is None or process.stdin is None:
+                        time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, remaining))
+                        continue
+                    try:
+                        process.stdin.write(b"\x02")
+                        process.stdin.flush()
+                        process.stdin.close()
+                    except (OSError, ValueError) as error:
+                        _stop_owned_server(process, known_descendants=known_descendants)
+                        raise _AutoStartError(
+                            "Could not detach the healthy Windows Shotwright server from its startup bootstrap"
+                        ) from error
+                    process.stdin = None
+                    bootstrap_released = True
+                    time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, remaining))
+                    continue
+                if windows_bootstrap and process.poll() is None:
+                    # Wait until the acknowledged bootstrap has exited before returning.
+                    time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, remaining))
+                    continue
+                if windows_bootstrap and process.stdout is not None:
+                    process.stdout.close()  # the bootstrap has exited; its channel is done
+                    process.stdout = None
                 return process
             # A healthy Shotwright answered with a different (or no) instance id, or our
             # child has already exited: connect as non-owner and stop our own child.

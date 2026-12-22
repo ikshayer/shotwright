@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from fractions import Fraction
 from typing import Literal
 
@@ -327,6 +328,23 @@ class LocationStructureBinding(_FrozenModel):
     build_run_id: str = Field(min_length=1)
 
 
+def structure_is_current(
+    bound: object, *, location_id: str, location_version: int, sha256: str,
+) -> bool:
+    """The one rule for a current scene: same Location version and structure bytes.
+
+    The build run id is provenance and locates the pinned files, so an identical rebuild
+    keeps a scene current.
+    """
+    return (
+        isinstance(bound, Mapping)
+        and bound.get("location_id") == location_id
+        and type(bound.get("location_version")) is int
+        and bound.get("location_version") == location_version
+        and bound.get("sha256") == sha256
+    )
+
+
 class RenderRequest(_FrozenModel):
     shot_id: str
     shot_version: int = Field(ge=1)
@@ -373,6 +391,8 @@ class RenderRequest(_FrozenModel):
     location_material_overrides: dict[str, PBRTextureSet] = Field(default_factory=dict)
     scene_blend_path: str | None = None
     scene_blend_sha256: str | None = None
+    scene_receipt_path: str | None = None
+    scene_receipt_sha256: str | None = None
     asset_bindings: dict[str, AssetBinding] = Field(default_factory=dict)
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None

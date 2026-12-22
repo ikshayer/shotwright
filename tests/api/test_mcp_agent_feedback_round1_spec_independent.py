@@ -320,11 +320,12 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
     assert "job_id" in description
     assert "state" in description
     assert "202" in description
-    assert "priority" in description.casefold()
-    assert "fifo" in description.casefold() or "submission order" in description.casefold()
-    status_text = _operation("wait_for_job").summary.casefold()
-    assert "priority" in status_text
-    assert "fifo" in status_text or "submission order" in status_text
+    # S8: queued turntables go first; submission order holds within each class.
+    assert "prop_turntable inspection jobs go before" in description
+    assert "submission order holds within each class" in description
+    status_text = _operation("wait_for_job").summary
+    assert "prop_turntable inspection jobs go before" in status_text
+    assert "submission order holds within each class" in status_text
 
 
 def test_report_jobs_tool_exposes_both_filters(app: FastAPI) -> None:

@@ -28,6 +28,7 @@ from orchestrator.adapters.blender.scene import (
     SurfaceDetailBinding,
     placement_binding_key,
     validate_camera_placement,
+    structure_is_current,
 )
 from orchestrator.adapters.postprofile.profile import (
     EncodeSpec,
@@ -117,13 +118,21 @@ def compose_render_request(
         )
     scene_blend_path = None
     scene_blend_sha256 = None
+    scene_receipt_path = None
+    scene_receipt_sha256 = None
     if require_built_scene:
         loaded_scene = _load_scene_spec(store, shot)
         # Retain compatibility with callers and test doubles written before the
         # persisted scene artifact began carrying asset bindings.
         scene, anomaly_precomposed = loaded_scene[:2]
         saved_asset_bindings = loaded_scene[2] if len(loaded_scene) > 2 else {}
-        scene_blend_path, scene_blend_sha256 = _load_scene_blend_binding(
+        structure_run = _scene_build_run(store, shot, structure_run)
+        (
+            scene_blend_path,
+            scene_blend_sha256,
+            scene_receipt_path,
+            scene_receipt_sha256,
+        ) = _load_scene_blend_binding(
             store, shot, expected_structure=LocationStructureBinding(
                 blend_path=_structure_blend_path(structure_run),
                 sha256=_structure_blend_sha256(structure_run),
@@ -200,6 +209,8 @@ def compose_render_request(
         asset_bindings=asset_bindings,
         scene_blend_path=scene_blend_path,
         scene_blend_sha256=scene_blend_sha256,
+        scene_receipt_path=scene_receipt_path,
+        scene_receipt_sha256=scene_receipt_sha256,
         event_sec=shot.event_sec,
         anomaly=shot.anomaly,
         anomaly_precomposed=anomaly_precomposed,
@@ -827,12 +838,42 @@ def selected_scene_output(store: ProjectStore, shot: Shot) -> ShotOutput | None:
     return outputs[-1] if outputs else None
 
 
+def _scene_build_run(store: ProjectStore, shot: Shot, current: GenerationRun) -> GenerationRun:
+    """The build whose files a render of this Shot's scene pins.
+
+    A current scene keeps the run it was built from, even after an identical rebuild. Any
+    other scene gets ``current``, which the binding check then rejects.
+    """
+    output = selected_scene_output(store, shot)
+    if output is None:
+        return current
+    try:
+        artifact = json.loads(store._root.read_text(output.relative_path, encoding="utf-8"))
+        bound = artifact.get("location_structure") or artifact["plan"]["location_structure"]
+        if not structure_is_current(
+            bound, location_id=current.target_id, location_version=current.target_version,
+            sha256=_structure_blend_sha256(current),
+        ):
+            return current
+        built = store.load(GenerationRun, bound["build_run_id"])
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, RecordNotFound):
+        return current  # the binding check reports what is wrong with the receipt
+    if (
+        built.target_kind != "location" or built.target_id != current.target_id
+        or built.target_version != current.target_version or built.status != "completed"
+        or _structure_blend_sha256(built) != _structure_blend_sha256(current)
+    ):
+        return current
+    _verified_generation_output(store, built, _structure_blend_path(built))
+    return built
+
+
 def _load_scene_blend_binding(
     store: ProjectStore,
     shot: Shot,
     *,
     expected_structure: LocationStructureBinding,
-) -> tuple[str, str]:
+) -> tuple[str, str, str, str]:
     output = selected_scene_output(store, shot)
     if output is None:
         raise JobError(
@@ -840,7 +881,15 @@ def _load_scene_blend_binding(
             f"Shot {shot.shot_id!r} version {shot.version} has no built scene; run build_scene first",
         )
     try:
-        artifact = json.loads(store._root.read_text(output.relative_path, encoding="utf-8"))
+        receipt_bytes = store._root.read_bytes(output.relative_path)
+        receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+        if output.content_sha256 != receipt_sha256:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"scene receipt file {output.relative_path!r} does not match its recorded SHA-256",
+                shot_id=shot.shot_id,
+            )
+        artifact = json.loads(receipt_bytes.decode("utf-8"))
         if not isinstance(artifact, dict):
             raise TypeError("scene artifact root must be an object")
         plan = artifact.get("plan")
@@ -852,11 +901,13 @@ def _load_scene_blend_binding(
         identity = {
             "location_id": structure.get("location_id"),
             "location_version": structure.get("location_version"),
+            "build_run_id": structure.get("build_run_id"),
             "sha256": structure.get("sha256"),
         }
         expected = {
             "location_id": expected_structure.location_id,
             "location_version": expected_structure.location_version,
+            "build_run_id": expected_structure.build_run_id,
             "sha256": expected_structure.sha256,
         }
         if identity != expected:
@@ -891,7 +942,7 @@ def _load_scene_blend_binding(
             f"shot scene .blend {blend_path!r} does not match its SHA-256 receipt",
             shot_id=shot.shot_id,
         )
-    return blend_path, blend_sha256
+    return blend_path, blend_sha256, output.relative_path, receipt_sha256
 
 
 def _asset_bindings_for_scene(

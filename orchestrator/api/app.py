@@ -2191,11 +2191,15 @@ class OperationContext:
             if not isinstance(resources, dict):
                 raise AdapterRequestInvalid("resources must be an object")
             has_vram_override = "required_vram_gb" in data or "required_vram_gb" in resources
+            has_ram_override = "required_ram_gb" in data or "required_ram_gb" in resources
             if operation == "generate_media" and composed_profile is not None and not has_vram_override:
                 required_vram = composed_profile.required_vram_gb
             else:
                 required_vram = data.get("required_vram_gb", resources.get("required_vram_gb", 0.0))
-            required_ram = data.get("required_ram_gb", resources.get("required_ram_gb", 0.0))
+            if operation == "generate_media" and composed_profile is not None and not has_ram_override:
+                required_ram = composed_profile.required_ram_gb
+            else:
+                required_ram = data.get("required_ram_gb", resources.get("required_ram_gb", 0.0))
             required_disk = data.get("required_disk_gb", resources.get("required_disk_gb", 0.0))
             for field_name, value in (
                 ("required_vram_gb", required_vram),
@@ -2975,10 +2979,11 @@ def _wait_timings(record: dict[str, Any]) -> dict[str, float]:
 
 
 def _jobs_ahead_by_id(records: Sequence[dict[str, Any]]) -> dict[str, int]:
-    """For each queued job, how many unfinished jobs were submitted before it.
+    """For each queued job, count unfinished jobs scheduled before it.
 
-    Jobs of a project start in submission order (an agy audio review has its own lane), so
-    this is the number that must still run or finish first.
+    Running work is never interrupted. Among queued work, prop turntables run before
+    other job kinds; submission order is preserved within both classes. An agy audio
+    review has its own lane and does not affect this project's queue count.
     """
     unfinished = sorted(
         (
@@ -2989,8 +2994,25 @@ def _jobs_ahead_by_id(records: Sequence[dict[str, Any]]) -> dict[str, int]:
         ),
         key=lambda record: (str(record.get("created_at") or ""), str(record["job_id"])),
     )
-    return {record["job_id"]: index for index, record in enumerate(unfinished)
-            if record.get("state") == "queued"}
+    # agy audio reviews use their own runner lane; their project-log presence does
+    # not delay this serialized project queue.
+    project_work = [
+        record for record in unfinished
+        if record.get("type") != AdapterKind.AGY_AUDIO_REVIEW.value
+    ]
+    running = [record for record in project_work if record.get("state") == "running"]
+    queued = [record for record in project_work if record.get("state") == "queued"]
+    queued.sort(key=lambda record: (
+        record.get("type") != "prop_turntable",
+        str(record.get("created_at") or ""),
+        str(record["job_id"]),
+    ))
+    ahead = len(running)
+    result: dict[str, int] = {}
+    for record in queued:
+        result[record["job_id"]] = ahead
+        ahead += 1
+    return result
 
 
 def _format_job_report(

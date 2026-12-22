@@ -5,6 +5,25 @@ This is the adjudication authority for SVC-01..03, subordinate to PRD 10.0,
 writer. Cross-process locking and physical power-loss guarantees are outside this
 pass; deterministic write failures and reopen/recovery are in scope.
 
+## Queue scheduling
+
+For a project, queued `prop_turntable` work is the inspection class and every other
+non-AGY job is the production class. A turntable is selected before queued production
+work, but never interrupts a job that has entered `running` and always uses the same
+serialized GPU lane. Submission order is preserved within each class; per-class start
+tickets, not lock acquisition order, decide who starts next. A production job that has
+not started its first attempt and is still waiting for the GPU slot or queued in RAM,
+VRAM or disk admission yields its project turn and runner GPU lock to pending turntables,
+releases any GPU lease it holds, then resumes with the same request and job record. Once
+the first attempt starts, a retry keeps the project turn and does not yield, because its
+start ticket has already been retired. Location builds use the same tracked GPU-lock
+ownership and release path as other GPU jobs. A Location build that runs on CPU because
+the GPU is unavailable holds neither the runner GPU lock nor a GPU lease while it waits or
+runs, and does not take them back after a yield.
+Cancellation, failed thread starts and runner shutdown advance or retire every ticket.
+`jobs_ahead` counts already running work first, then queued turntables in submission
+order, then queued production work in submission order.
+
 ## Ownership and invariants
 
 Domain owns approval, impact selection and dependency-freshness rules. Service

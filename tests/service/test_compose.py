@@ -155,6 +155,7 @@ def test_render_composition_uses_shot_values_and_content_version(
         "orchestrator.service.compose._load_scene_blend_binding",
         lambda *_args, **_kwargs: (
             "scenes/shot-1/v0002/scene-run/scene.blend", "d" * 64,
+            "scenes/shot-1/v0002/scene-run/scene.json", "e" * 64,
         ),
     )
 

@@ -398,14 +398,18 @@ def compose_prop_reference_adapter_request(
     *,
     body: PropReferenceBody,
     run_id: str,
-    required_ram_gb: float = 0.0,
+    required_ram_gb: float | None = None,
     required_disk_gb: float = 0.0,
 ) -> AdapterRequest:
     from orchestrator.service.runner import AdapterKind, AdapterRequest
 
     body = _body(PropReferenceBody, body)
     payload = compose_prop_reference_request(store, settings, body=body, run_id=run_id)
-    _validate_resource(required_ram_gb, "required_ram_gb")
+    ram_reservation = (
+        float(PROFILES[body.profile].required_ram_gb)
+        if required_ram_gb is None else required_ram_gb
+    )
+    _validate_resource(ram_reservation, "required_ram_gb")
     _validate_resource(required_disk_gb, "required_disk_gb")
     return AdapterRequest(
         kind=AdapterKind.PROP_REFERENCE,
@@ -413,7 +417,7 @@ def compose_prop_reference_adapter_request(
         record_id=body.asset_id,
         record_version=body.expected_version,
         required_vram_gb=float(PROFILES[body.profile].required_vram_gb),
-        required_ram_gb=float(required_ram_gb),
+        required_ram_gb=float(ram_reservation),
         required_disk_gb=float(required_disk_gb),
         binding="project",
     )
@@ -503,7 +507,7 @@ def submit_prop_reference(
     *,
     body: PropReferenceBody,
     run_id: str,
-    required_ram_gb: float = 0.0,
+    required_ram_gb: float | None = None,
     required_disk_gb: float = 0.0,
 ) -> tuple[Job, PropReferenceRequest]:
     request = compose_prop_reference_adapter_request(

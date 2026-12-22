@@ -6,8 +6,9 @@
 does not import `bpy` or perform filesystem I/O. `SceneSpec` describes shot props,
 lights, materials, camera direction and animation. A `RenderRequest` is bound to a
 hash-verified `LocationStructureBinding` and, for rendering, to the saved shot-scene
-blend and its SHA-256. Placed asset and texture bindings carry their registered asset
-identity and project-relative path.
+blend and its SHA-256 plus the scene receipt path and checksum. Placed asset and texture
+bindings carry their registered asset identity, project-relative path and checksum as
+captured when the job is accepted.
 
 `build_scene_plan()` refuses a request without a successful structure build. Analytic
 camera checks apply only to authored placement envelopes. Blender evaluates structure
@@ -39,13 +40,17 @@ external libraries and unpacked file-backed images fail the build.
 `SharedBase` to create or reuse the immutable Location static base. The base includes
 Location placements, material overrides and environment. Its key includes Location
 version, structure receipt, static asset identities and Blender/worker identities; it
-does not include shot camera or episode identity. A version recheck occurs immediately
-before publishing the base receipt.
+does not include shot camera or episode identity. Execution uses those accepted bindings
+and checks their pinned files against their recorded hashes; it does not re-resolve the
+current Location or asset heads.
 
 The worker adds shot anomaly, figure and camera, runs BVH-based geometry checks for each
 rendered camera pose, then saves a hash-verified shot `.blend` and a sidecar receipt.
 Preview and master rendering reopen that saved scene with auto-execution disabled.
-Rendering a missing, stale or hash-mismatched scene receipt fails before Blender starts.
+Rendering a missing or hash-mismatched pinned scene receipt or input file fails before
+Blender starts and names the file. A queued request can finish against its retained Shot,
+Location, build and asset versions after later revisions; the existing dependency
+invalidation leaves the current Shot stale when those inputs no longer apply.
 Shot-scene builds and renders are not AppContainer-sandboxed in this change.
 
 ## Process and artifact rules

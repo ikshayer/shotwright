@@ -276,7 +276,8 @@ class JobQueue:
         *,
         cancel_check: Callable[[], bool] | None = None,
         poll_seconds: float = 1.0,
-    ) -> None:
+        yield_if_priority: Callable[[], bool] | None = None,
+    ) -> bool:
         """Run ``admit`` until it passes, waiting while a RAM, VRAM or disk shortfall may clear.
 
         Only an ``AdmissionShortage`` waits. A request larger than the machine and any other
@@ -299,8 +300,13 @@ class JobQueue:
             while True:
                 try:
                     admit(job)
-                    return
+                    return True
                 except AdmissionShortage as shortage:
+                    # A runner may let a short inspection job use the serialized
+                    # execution lane while this job is still queued for resources.
+                    # The caller releases the lease before resuming this admission.
+                    if yield_if_priority is not None and yield_if_priority():
+                        return False
                     waited = time.monotonic() - started
                     if limit is not None and waited >= limit:
                         if limit > 0:
@@ -415,6 +421,8 @@ class JobQueue:
             startup_allowance_seconds: float | None = None,
             on_success: Callable[[T], None] | None = None,
             on_started: Callable[[], None] | None = None,
+            yield_if_priority: Callable[[], bool] | None = None,
+            on_priority_yield: Callable[[], None] | None = None,
             cancel_check: Callable[[], bool] | None = None,
             journal_terminal: bool = True) -> T:
         del startup_allowance_seconds  # Deprecated: jobs run until done or cancelled.
@@ -468,7 +476,18 @@ class JobQueue:
                         shot_id=job.shot_id,
                         run_id=job.run_id,
                     )
-                self.await_admission(job, self.preflight, cancel_check=cancel_check)
+                admitted = self.await_admission(
+                    job, self.preflight, cancel_check=cancel_check,
+                    yield_if_priority=yield_if_priority,
+                )
+                if not admitted:
+                    self._release_lease(job)
+                    acquired_here = False
+                    job.attempts = max(0, job.attempts - 1)
+                    self._persist(job)
+                    if on_priority_yield is not None:
+                        on_priority_yield()
+                    continue
                 job.current_phase = "running"
                 self._transition(job, "running")
                 if on_started is not None:

@@ -37,6 +37,7 @@ class ModelProfile(_Frozen):
     steps: int
     lora_strength: float | None
     required_vram_gb: float
+    required_ram_gb: float
     summary: str
 
 
@@ -452,6 +453,7 @@ PROFILES: Mapping[ProfileName, ModelProfile] = MappingProxyType({
         steps=25,
         lora_strength=None,
         required_vram_gb=7.5,
+        required_ram_gb=0.0,
         summary="Z-Image Base, 25 steps.",
         pins=_Z_IMAGE_PINS,
     ),
@@ -461,6 +463,7 @@ PROFILES: Mapping[ProfileName, ModelProfile] = MappingProxyType({
         steps=25,
         lora_strength=0.6,
         required_vram_gb=7.5,
+        required_ram_gb=0.0,
         summary="Z-Image Base + RealGen V2 at 0.6, 25 steps.",
         pins=_Z_IMAGE_PINS + (
             PinSpec(

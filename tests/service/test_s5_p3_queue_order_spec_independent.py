@@ -1,4 +1,4 @@
-"""S5 patch 3 item 2: jobs of different kinds in one project start in submission order.
+"""Jobs serialize by class, with queued turntable inspections ahead of production work.
 
 Written from the patch spec only. The real JobRunner and JobQueue run against fake workers
 that block on events, so start order is deterministic.
@@ -71,7 +71,7 @@ def workers(env) -> _MixedWorkers:
     return mixed
 
 
-def test_jobs_of_different_kinds_start_in_submission_order(env, workers) -> None:
+def test_queued_turntable_starts_before_earlier_queued_mesh(env, workers) -> None:
     _shot(env.store)
     first = env.runner.submit("p1", env.request())  # render
     assert workers.first_entered.wait(5)
@@ -82,7 +82,7 @@ def test_jobs_of_different_kinds_start_in_submission_order(env, workers) -> None
     workers.gate.set()
     _drain(env)
 
-    assert workers.started == [first.job_id, second.job_id, third.job_id]
+    assert workers.started == [first.job_id, third.job_id, second.job_id]
 
 
 def test_a_later_mesh_does_not_overtake_earlier_still_and_turntable(env, workers) -> None:

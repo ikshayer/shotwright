@@ -418,12 +418,13 @@ class JobRunner:
         self._finalizing: set[tuple[str, str]] = set()
         self._active: dict[tuple[str, str], AdapterRequest] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
-        # Threads are launched per queued job. Tickets (per project, across kinds) preserve
-        # FIFO at the actual execution handoff, since neither threading.Lock nor the GPU lease promises
-        # fair acquisition after the dispatcher has popped FIFO entries.
+        # Threads are launched per queued job. Separate per-project class tickets preserve
+        # submission order within production and inspection work. The project owner gate
+        # gives queued turntables priority without relying on unfair lock acquisition.
         self._kind_start_assigned: dict[str, int] = {}
         self._kind_start_next: dict[str, int] = {}
         self._kind_start_skipped: dict[str, set[int]] = {}
+        self._project_owner: dict[str, tuple[str, str]] = {}
         # Terminal snapshots retained after a journal failure, including exports
         # whose package rename succeeded before the completed append failed.
         self._failed_unpersisted: dict[tuple[str, str], Job] = {}
@@ -1857,6 +1858,56 @@ class JobRunner:
             self._condition.notify_all()
         self._worker.join(timeout=join_timeout)
 
+    @staticmethod
+    def _start_lane_for(project_id: str, request: AdapterRequest) -> str:
+        if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
+            return request.kind.value
+        lane = "inspection" if request.kind is AdapterKind.PROP_TURNTABLE else "production"
+        return f"project:{project_id}:{lane}"
+
+    def _has_pending_inspection_locked(
+        self,
+        project_id: str,
+        *,
+        excluding: tuple[str, str] | None = None,
+    ) -> bool:
+        """Whether a non-cancelled turntable is queued or owned by a worker thread."""
+        for queued_project, request, job in self._pending:
+            key = (queued_project, job.job_id)
+            if (queued_project == project_id and key != excluding
+                    and key not in self._cancelled
+                    and request.kind is AdapterKind.PROP_TURNTABLE):
+                return True
+        for key, request in self._active.items():
+            if (key[0] == project_id and key != excluding and key not in self._cancelled
+                    and request.kind is AdapterKind.PROP_TURNTABLE):
+                return True
+        return False
+
+    def _claim_project_start(self, project_id: str, key: tuple[str, str], lane: str, ticket: int) -> bool:
+        """Take the project execution turn in class order, giving queued inspections priority."""
+        inspection_lane = lane.endswith(":inspection")
+        with self._condition:
+            while True:
+                if key in self._cancelled:
+                    return False
+                ticket_ready = self._kind_start_next.get(lane, 1) == ticket
+                project_free = project_id not in self._project_owner
+                inspection_waiting = (
+                    not inspection_lane
+                    and self._has_pending_inspection_locked(project_id, excluding=key)
+                )
+                if ticket_ready and project_free and not inspection_waiting:
+                    self._project_owner[project_id] = key
+                    return True
+                self._condition.wait()
+
+    def _release_project_start(self, project_id: str, key: tuple[str, str]) -> None:
+        with self._condition:
+            if self._project_owner.get(project_id) == key:
+                self._project_owner.pop(project_id, None)
+            self._condition.notify_all()
+
     def _dispatch(self) -> None:
         while True:
             with self._condition:
@@ -1934,13 +1985,7 @@ class JobRunner:
             with self._condition:
                 self._active[key] = request
                 self._active_jobs[key] = job
-                # Every kind but an agy audio review serializes on the project lock, so the
-                # start order is per project, across kinds. Ordering per kind let a later job
-                # of another kind win the unfair lock race against an earlier one.
-                kind = (
-                    request.kind.value if request.kind is AdapterKind.AGY_AUDIO_REVIEW
-                    else f"project:{project_id}"
-                )
+                kind = self._start_lane_for(project_id, request)
                 start_ticket = self._kind_start_assigned.get(kind, 0) + 1
                 self._kind_start_assigned[kind] = start_ticket
                 self._kind_start_next.setdefault(kind, 1)
@@ -2002,18 +2047,15 @@ class JobRunner:
         kind: str,
         ticket: int,
     ) -> None:
-        """Acquire the real start permit in same-kind submission order."""
-        with self._condition:
-            while (
-                self._kind_start_next.get(kind, 1) != ticket
-                and key not in self._cancelled
-            ):
-                self._condition.wait()
-            cancelled_before_start = key in self._cancelled
+        """Run in class order; let queued turntables pass only unstarted work."""
+        is_audio_review = request.kind is AdapterKind.AGY_AUDIO_REVIEW
+        is_inspection = request.kind is AdapterKind.PROP_TURNTABLE
         project_lock = self._project_lock_for(project_id)
         project_locked = False
         gpu_locked = False
+        project_claimed = False
         ticket_advanced = False
+        cpu_fallback: str | None = None
 
         def mark_started() -> None:
             nonlocal ticket_advanced
@@ -2021,41 +2063,159 @@ class JobRunner:
                 self._advance_start_ticket(kind, ticket)
                 ticket_advanced = True
 
-        try:
-            if cancelled_before_start:
-                self._execute_job(
-                    project_id,
-                    request,
+        def yield_if_priority() -> bool:
+            # A start ticket is retired once the adapter starts. A retry already owns
+            # its project turn and may not yield it and then try to reclaim that ticket.
+            if ticket_advanced or is_audio_review or is_inspection:
+                return False
+            with self._condition:
+                return self._has_pending_inspection_locked(project_id, excluding=key)
+
+        def yield_project_turn() -> bool:
+            nonlocal project_locked, gpu_locked, project_claimed
+            # JobQueue releases its GPU lease before this hook. Drop the runner
+            # locks and project turn, then let all queued turntables finish.
+            if gpu_locked:
+                self._gpu_lock.release()
+                gpu_locked = False
+            if project_locked:
+                project_lock.release()
+                project_locked = False
+            if project_claimed:
+                self._release_project_start(project_id, key)
+                project_claimed = False
+            with self._condition:
+                while self._has_pending_inspection_locked(project_id, excluding=key):
+                    if key in self._cancelled:
+                        return False
+                    self._condition.wait()
+            if not self._claim_project_start(project_id, key, kind, ticket):
+                return False
+            project_claimed = True
+            if not self._acquire_lock_until_cancelled(project_lock, key):
+                self._release_project_start(project_id, key)
+                project_claimed = False
+                return False
+            project_locked = True
+            return True
+
+        def acquire_gpu_with_priority() -> bool:
+            nonlocal gpu_locked
+            while True:
+                if self._is_cancelled(key):
+                    return False
+                if yield_if_priority():
+                    if not yield_project_turn():
+                        return False
+                    continue
+                if self._gpu_lock.acquire(timeout=0.05):
+                    gpu_locked = True
+                    return True
+
+        def on_priority_yield() -> None:
+            if not yield_project_turn():
+                raise _job_error(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled while yielding to a turntable inspection",
                     job,
-                    key,
-                    project_lock=None,
-                    gpu_lock_held=False,
                 )
-                return
-            if request.kind is not AdapterKind.AGY_AUDIO_REVIEW:
-                project_locked = self._acquire_lock_until_cancelled(project_lock, key)
             if (
                 request.kind in _GPU_KINDS
-                and request.kind is not AdapterKind.LOCATION_BUILD
+                and cpu_fallback is None
+                and not acquire_gpu_with_priority()
+            ):
+                raise _job_error(
+                    JobErrorKind.CANCELLED,
+                    "job cancelled while reacquiring the GPU execution slot",
+                    job,
+                )
+
+        try:
+            if is_audio_review:
+                with self._condition:
+                    while (
+                        self._kind_start_next.get(kind, 1) != ticket
+                        and key not in self._cancelled
+                    ):
+                        self._condition.wait()
+                    cancelled_before_start = key in self._cancelled
+            else:
+                project_claimed = self._claim_project_start(project_id, key, kind, ticket)
+                cancelled_before_start = not project_claimed
+            if not cancelled_before_start and not is_audio_review:
+                project_locked = self._acquire_lock_until_cancelled(project_lock, key)
+                if not project_locked:
+                    # Let _execute_job persist the cancellation through the same
+                    # terminal path as cancellation before its first wait.
+                    cancelled_before_start = True
+            if (
+                not cancelled_before_start
+                and request.kind in _GPU_KINDS
                 and project_locked
             ):
-                gpu_locked = self._acquire_lock_until_cancelled(self._gpu_lock, key)
+                # A build that will run on CPU never touches the GPU slot.
+                cpu_fallback = self._location_cpu_fallback(project_id, request)
+                if cpu_fallback is None:
+                    if not acquire_gpu_with_priority():
+                        # The worker has not entered adapter execution. Route the
+                        # cancellation through _execute_job so it is journalled and
+                        # removed from active tracking on every path.
+                        cancelled_before_start = True
+                    else:
+                        # The GPU may have gone while this job waited for the slot.
+                        cpu_fallback = self._location_cpu_fallback(project_id, request)
+                        if cpu_fallback is not None:
+                            self._gpu_lock.release()
+                            gpu_locked = False
             self._execute_job(
                 project_id,
                 request,
                 job,
                 key,
-                project_lock=project_lock if project_locked or request.kind is AdapterKind.AGY_AUDIO_REVIEW else None,
+                project_lock=(
+                    project_lock
+                    if project_locked or request.kind is AdapterKind.AGY_AUDIO_REVIEW
+                    else None
+                ),
                 gpu_lock_held=gpu_locked,
+                cpu_fallback=cpu_fallback,
                 on_started=mark_started,
+                yield_if_priority=yield_if_priority,
+                on_priority_yield=on_priority_yield,
+            )
+        except Exception as exc:  # noqa: BLE001 - the ordered owner must terminalize pre-start failures too.
+            error = JobError.from_exception(
+                exc, job_id=job.job_id, shot_id=job.shot_id,
+                run_id=job.run_id, origin="runner",
+            )
+            try:
+                store = self.store_for(project_id)
+                root = store._root
+            except Exception:  # noqa: BLE001 - retain terminal state if storage itself is unavailable.
+                store = None
+                root = None
+            self._finalize_execute_failure(
+                project_id, store, root, request, job, key, error,
+                project_lock=project_lock if project_locked else None,
             )
         finally:
             if gpu_locked:
                 self._gpu_lock.release()
             if project_locked:
                 project_lock.release()
+            if project_claimed:
+                self._release_project_start(project_id, key)
             if not ticket_advanced:
                 self._advance_start_ticket(kind, ticket)
+            # _execute_ordered owns worker tracking as well as the project turn,
+            # GPU lock and start ticket. This also covers cancellation while a
+            # worker is waiting for either lock, before _execute_job can start.
+            with self._condition:
+                self._active.pop(key, None)
+                self._active_jobs.pop(key, None)
+                self._cancelled.discard(key)
+                self._finalizing.discard(key)
+                self._condition.notify_all()
 
     def _finish_cancelled_pending_agy_review(
         self, project_id: str, request: AdapterRequest, job: Job, key: tuple[str, str],
@@ -2110,10 +2270,35 @@ class JobRunner:
                 return False
         return True
 
+    def _location_cpu_fallback(self, project_id: str, request: AdapterRequest) -> str | None:
+        """Why a Location build must run on CPU, or None when it takes the GPU.
+
+        Location builds can still author and inspect a structure when the discrete GPU is
+        off: their preview renderer switches to Cycles CPU. Other GPU operations continue
+        to fail at their shared admission point.
+        """
+        if request.kind is not AdapterKind.LOCATION_BUILD:
+            return None
+        nvml = _kind_queue(self.queue_for, project_id, request.kind).nvml
+        try:
+            nvml.device_memory()
+            nvml.process_usage()
+        except JobError as exc:
+            if exc.kind is not JobErrorKind.GPU_UNAVAILABLE:
+                raise
+            return (
+                "Location structure previews ran on CPU because GPU admission/measurement was unavailable. "
+                + exc.message
+            )
+        return None
+
     def _execute_job(self, project_id: str, request: AdapterRequest, job: Job,
                      key: tuple[str, str], *, project_lock: threading.Lock | None = None,
                      gpu_lock_held: bool = False,
-                     on_started: Callable[[], None] | None = None) -> None:
+                     cpu_fallback: str | None = None,
+                     on_started: Callable[[], None] | None = None,
+                     yield_if_priority: Callable[[], bool] | None = None,
+                     on_priority_yield: Callable[[], None] | None = None) -> None:
         store: ProjectStore | None = None
         root: ProjectRoot | None = None
         try:
@@ -2180,27 +2365,12 @@ class JobRunner:
 
             if self._is_cancelled(key):
                 raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
-            cpu_location_fallback = False
-            if request.kind is AdapterKind.LOCATION_BUILD:
-                try:
-                    # Location builds can still author and inspect a structure when the
-                    # discrete GPU is off. Their preview renderer switches to Cycles CPU.
-                    # Other GPU operations continue to fail at their shared admission point.
-                    queue.nvml.device_memory()
-                    queue.nvml.process_usage()
-                except JobError as exc:
-                    if exc.kind is not JobErrorKind.GPU_UNAVAILABLE:
-                        raise
-                    cpu_location_fallback = True
-                    job.resource_metrics["gpu_cpu_fallback"] = 1.0
-                    warning = (
-                        "Location structure previews ran on CPU because GPU admission/measurement was unavailable. "
-                        + exc.message
-                    )
-                    if warning not in job.warnings:
-                        job.warnings.append(warning)
+            if cpu_fallback is not None:
+                job.resource_metrics["gpu_cpu_fallback"] = 1.0
+                if cpu_fallback not in job.warnings:
+                    job.warnings.append(cpu_fallback)
 
-            if request.kind in _GPU_KINDS and not cpu_location_fallback:
+            if request.kind in _GPU_KINDS and cpu_fallback is None:
                 if not gpu_lock_held and not self._acquire_lock_until_cancelled(self._gpu_lock, key):
                     raise _job_error(
                         JobErrorKind.CANCELLED,
@@ -2222,6 +2392,8 @@ class JobRunner:
                             job, invoke_if_not_cancelled,
                             cancel_check=lambda: self._is_cancelled(key),
                             on_started=on_started,
+                            yield_if_priority=yield_if_priority,
+                            on_priority_yield=on_priority_yield,
                             on_success=lambda returned: self._persist_job_success(
                                 store, root, request, job, returned,
                             ),
@@ -2238,10 +2410,18 @@ class JobRunner:
                 queue._transition(job, "queued")
                 preflight = (
                     queue.preflight_cpu
-                    if request.kind in _CPU_KINDS or cpu_location_fallback
+                    if request.kind in _CPU_KINDS or cpu_fallback is not None
                     else queue.preflight
                 )
-                queue.await_admission(job, preflight, cancel_check=lambda: self._is_cancelled(key))
+                while queue.await_admission(
+                    job,
+                    preflight,
+                    cancel_check=lambda: self._is_cancelled(key),
+                    yield_if_priority=yield_if_priority,
+                ) is False:
+                    if on_priority_yield is None:
+                        raise RuntimeError("priority admission yield has no runner handoff")
+                    on_priority_yield()
                 if self._is_cancelled(key):
                     raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
                 job.attempts += 1
@@ -2277,13 +2457,6 @@ class JobRunner:
             self._finalize_execute_failure(
                 project_id, store, root, request, job, key, error, project_lock,
             )
-        finally:
-            with self._condition:
-                self._active.pop(key, None)
-                self._active_jobs.pop(key, None)
-                self._cancelled.discard(key)
-                self._finalizing.discard(key)
-                self._condition.notify_all()
 
     def _finalize_execute_failure(
         self,
@@ -3050,24 +3223,6 @@ class JobRunner:
                                  "bound Shot was deleted before recording; restore the Shot history", job,
                                  cause=exc) from exc
             kind = _output_kind(request.kind, request.payload)
-            if request.kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
-                render_request = RenderRequest.model_validate(_payload_body(request.payload))
-                structure = render_request.location_structure
-                if structure is not None:
-                    current_location = store.load(Location, structure.location_id)
-                    from orchestrator.service.compose import (
-                        LOCATION_STRUCTURE_CHANGED_MESSAGE,
-                        _structure_blend_sha256,
-                        load_current_location_build,
-                    )
-
-                    current_build = load_current_location_build(store, current_location)
-                    if _structure_blend_sha256(current_build) != structure.sha256:
-                        raise _job_error(
-                            JobErrorKind.INVALID_MANIFEST,
-                            LOCATION_STRUCTURE_CHANGED_MESSAGE,
-                            job,
-                        )
             provenance = _provenance(kind, result.value)
             if kind is ShotOutputKind.DEGRADED:
                 frame_count = provenance.get("frame_count")
@@ -3152,11 +3307,22 @@ class JobRunner:
                     if isinstance(item, dict)
                 ],
             }
+            render_identity: dict[str, object] = {}
+            if request.kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
+                render_request = RenderRequest.model_validate(_payload_body(request.payload))
+                structure = render_request.location_structure
+                render_identity = {
+                    "shot_id": render_request.shot_id,
+                    "shot_version": render_request.shot_version,
+                    "location_id": structure.location_id if structure is not None else None,
+                    "location_version": structure.location_version if structure is not None else None,
+                }
             if request.kind is AdapterKind.SCENE:
                 job.result = {
                     "output_id": output.output_id,
                     "output_kind": kind.value,
                     "output_path": output.relative_path,
+                    **render_identity,
                     **report_fields,
                 }
             if request.kind is AdapterKind.RENDER:
@@ -3169,6 +3335,7 @@ class JobRunner:
                         if kind in {ShotOutputKind.PREVIEW, ShotOutputKind.STILL}
                         else None
                     ),
+                    **render_identity,
                     "render_settings": output.render_settings,
                     **report_fields,
                 }
@@ -3238,6 +3405,48 @@ class JobRunner:
                         )
                     except TransitionError as exc:
                         raise _lifecycle_job_error(exc, job) from exc
+
+            if (
+                request.kind is AdapterKind.SCENE
+                and render_request.location_structure is not None
+            ):
+                # A same-version Location rebuild may finish before this accepted
+                # scene. Its build completion could not see a scene receipt yet, so
+                # run the existing structure cascade after appending this late output.
+                from orchestrator.adapters.blender.scene import structure_is_current
+                from orchestrator.service.compose import (
+                    _structure_blend_path,
+                    _structure_blend_sha256,
+                    load_current_location_build,
+                )
+                from orchestrator.service.dependencies import stale_scenes_for_location_structure
+
+                pinned_structure = render_request.location_structure
+                try:
+                    current_location = store.load(Location, pinned_structure.location_id)
+                except RecordNotFound:
+                    current_location = None
+                if current_location is not None and current_location.version == pinned_structure.location_version:
+                    try:
+                        current_build = load_current_location_build(store, current_location)
+                    except JobError as exc:
+                        if exc.kind is not JobErrorKind.INVALID_MANIFEST:
+                            raise
+                    else:
+                        if not structure_is_current(
+                            pinned_structure.model_dump(),
+                            location_id=current_location.location_id,
+                            location_version=current_location.version,
+                            sha256=_structure_blend_sha256(current_build),
+                        ):
+                            stale_scenes_for_location_structure(
+                                store,
+                                location_id=current_location.location_id,
+                                location_version=current_location.version,
+                                build_run_id=current_build.run_id,
+                                structure_blend_path=_structure_blend_path(current_build),
+                                structure_sha256=_structure_blend_sha256(current_build),
+                            )
 
     def _is_cancelled(self, key: tuple[str, str]) -> bool:
         with self._condition:
@@ -3924,6 +4133,11 @@ def _begin_shot_work(store: ProjectStore, request: AdapterRequest, job: Job) -> 
             ) from exc
         if shot.version != request.record_version:
             # Historical jobs retain their own outputs but cannot drive today's lifecycle.
+            return
+        if shot.status is ShotStatus.STALE and request.kind in {AdapterKind.SCENE, AdapterKind.RENDER}:
+            # An upstream Location/profile revision can stale the current Shot while
+            # this version-bound render is queued. Preserve that state and let the
+            # accepted request finish against its pinned artifacts.
             return
 
         if request.kind is AdapterKind.RENDER:

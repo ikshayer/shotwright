@@ -160,27 +160,38 @@ def main(argv: Sequence[str] | None = None) -> int: ...
     (`403`/`500`/`302`/etc.), or non-Shotwright / oversized responses, `main` writes a
     clear diagnostic to stderr and returns `2` without starting a second server.
   - If nothing answers, `main` generates a fresh random `SHOTWRIGHT_INSTANCE_ID`
-    (`secrets.token_hex(16)`) and starts `shotwright-serve`
-    (`python -m orchestrator.api.launch --exit-on-stdin-eof` with the same resolved
-    `--settings` if any, `stdin=PIPE`, stdout/stderr redirected through the contained
-    configuration root of the resolved settings file's directory — falling back to
-    `default_settings_dir()` only when built-in defaults are in use — to
-    `shotwright-serve.log`, token and `SHOTWRIGHT_INSTANCE_ID` passed only via the
-    inherited environment, on Windows placed in a per-child kill-on-close Job Object with
-    `CREATE_NO_WINDOW` + hidden console window, and on POSIX in `start_new_session=True`),
-    waits up to a bounded wall-clock timeout for health, and owns that child process only
-    if the ready probe's `GET /health` reports its own `instance_id` (and the child is
-    still running). If a healthy Shotwright server answers with a different or absent
-    `instance_id`, `main` stops its own child if it is still running and connects as
-    non-owner without touching the other server. On startup failure or timeout (including
-    its own child exiting before any healthy answer), `main` stops any child it started,
-    reports the log path and redacted tail lines from the end of the log bounded below by
-    the launch offset to stderr, and returns `2`. On session end, `main` stops the owned
-    child cooperatively by closing its `stdin` pipe so `shotwright-serve` triggers
-    uvicorn's normal graceful shutdown, waits bounded, and falls back to forced tree
-    termination (terminating and closing the per-child Windows Job Object or signalling
-    the POSIX process group with `SIGKILL`), while keeping the parent-death Job Object
-    backstop.
+    (`secrets.token_hex(16)`) and starts `shotwright-serve` with the same resolved
+    `--settings` if any, stdout/stderr redirected through the contained configuration
+    root of the resolved settings file's directory (falling back to `default_settings_dir()`
+    only when built-in defaults are in use) to `shotwright-serve.log`, and token and
+    `SHOTWRIGHT_INSTANCE_ID` passed only via the inherited environment. On Windows, a
+    gated bootstrap starts the server only after it is assigned to a per-child Job Object.
+    The bootstrap stays alive until the adapter has the server PID and creation time and
+    sees its health probe succeed, then exits to detach the server from parent-PID tree
+    cleanup. It reports the server PID, creation time and any early exit code on its stdout,
+    a pipe private to that launch; the token never travels on it, and the shared log carries
+    no control messages. Server lifetime is measured before any Shotwright job is added:
+    the adapter checks whether the gated bootstrap is in any Job Object. If it is not,
+    `jobs_outlive_ai_session` is true. If it is, the job was inherited from the client's
+    host, its ancestors cannot be queried, and `/health` returns false with a warning that
+    says the lifetime is unknown. A server started without this verdict measures itself:
+    true outside any job; false with the job-close warning when its innermost job has
+    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; otherwise, in a job, false and unknown. On POSIX,
+    the server compares its session ID with the MCP client's recorded session ID and
+    reports true when the server is confirmed in the separate session created by
+    `start_new_session=True`.
+    `main` waits up to a bounded wall-clock timeout for health and owns its child job only
+    if the ready probe's `GET /health` reports its own `instance_id`. If a healthy
+    Shotwright server answers with a different or absent `instance_id`, `main` stops its
+    own child if it is still running and connects as non-owner without touching the other
+    server. If its own server or bootstrap exits early, `main` probes once more first and
+    connects to a healthy answering server (a concurrent launch may have won the port).
+    On startup failure or timeout, `main` stops any child it started, reports the log path and redacted
+    tail lines from the launch offset to stderr, and returns `2`. On session end, `main`
+    closes its owned process handles without stopping the server; idle shutdown and
+    `shotwright stop` remain the server's shutdown paths. Explicit cleanup during failed
+    startup or restart still terminates the owned Windows Job Object or POSIX process
+    group.
 - With `--no-auto-start`, `main` does not contact the server at startup; reachability is
   reported per request (B5).
 
@@ -370,8 +381,10 @@ would replace the attribute.)
   and calls `serve(settings, token, ...)` (passing `instance_id=...` when set, and
   `exit_on_stdin_eof=True` when `--exit-on-stdin-eof` is passed) from
   `orchestrator.api.app`, imported at module level as `serve` so a test can replace
-  `launch.serve`. `GET /health` (unauthenticated) returns
-  `{"status": "ok", "instance_id": <id-or-null>}`. When `exit_on_stdin_eof` is enabled,
+  `launch.serve`. `GET /health` (unauthenticated) returns `status`, `instance_id`, and
+  `jobs_outlive_ai_session`; when the latter is false it also returns `lifetime_warning`,
+  which distinguishes a known Windows kill-on-close policy from a lifetime that
+  could not be determined (including any Job Object inherited from the client's host). When `exit_on_stdin_eof` is enabled,
   a daemon thread watches stdin for EOF and triggers uvicorn's normal graceful shutdown
   (`server.should_exit = True`, running lifespan shutdown and `JobRunner.shutdown()`);
   without the flag, `serve` behaviour is unchanged.

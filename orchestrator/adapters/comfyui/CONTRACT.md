@@ -323,7 +323,7 @@ DEFAULT_PROFILE: ProfileName = "z_image_realgen"
 ```
 
 A frozen `ModelProfile(name, family, pins: tuple[PinSpec, ...], steps, lora_strength,
-required_vram_gb, summary)`; `PinSpec(role, category, file_name, sha256, source,
+required_vram_gb, required_ram_gb, summary)`; `PinSpec(role, category, file_name, sha256, source,
 license_id)` where `category` is the ComfyUI folder (`diffusion_models`,
 `text_encoders`, `vae`, `loras`). `PROFILES: Mapping[ProfileName, ModelProfile]`
 (read-only), exactly:
@@ -334,11 +334,21 @@ license_id)` where `category` is the ComfyUI folder (`diffusion_models`,
   - diffusion `z_image_int8_convrot.safetensors` `eb2b470694fbd9778f15efd309000ea0091312c018c10a352c120b1da9bf4279`, https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/diffusion_models/z_image_int8_convrot.safetensors
   - text_encoder `qwen_3_4b.safetensors` `6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a`, https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/text_encoders/qwen_3_4b.safetensors
   - vae `ae.safetensors` `afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38`, https://huggingface.co/Comfy-Org/Z-Image/blob/eaf9ea44e47ed9778f02d8c92efdc398b6cccea3/split_files/vae/ae.safetensors
+- Both profiles have `required_ram_gb = 0.0`. This is the lowest defensible reservation,
+  not a measured memory need: the 19 reference jobs in the 2026-12-21 live-test project
+  recorded no host-RAM metrics (15 completed, 4 failed; `resource_metrics` contains only
+  VRAM and project size). Their successful runtimes were 76.4–269.1 s. The existing
+  ComfyUI 0.44.0 startup log records about 12.7 GB of pinned-host-memory capacity and
+  DynamicVRAM, but not per-job RAM consumption. Its UNETLoader, CLIPLoader and VAELoader
+  load the diffusion model, text encoder and VAE, with the LoRA in the model path; those
+  pinned weights and dynamic offload make file sizes an invalid RAM reservation. No
+  positive value can be shown to preserve every recorded successful run, so admission
+  adds no RAM threshold until a real host-RAM measurement is recorded.
 - **z_image_realgen**: the z_image pins plus lora `realgen_v2.safetensors`
   `c50a3437f85592512f92a2f956d699c6fc524e2b05cc77a05dc47a3057133973`,
   https://huggingface.co/nynxz/RealGen-V2/blob/ebf1c59d130a438153a675fb4a7125b2b06e7dcf/realgen_v2.safetensors,
   `Apache-2.0`; lora_strength **0.6** (spike 30's selected strength, used for all 79
-  retained apartment images); steps 25; required_vram_gb 7.5.
+  retained apartment images); steps 25; required_vram_gb 7.5; required_ram_gb 0.0.
 
 `compose_image_request(*, profile: ProfileName, weights_dir: Path, shot_id: str,
 shot_version: int, degrade_seed: int, run_id: str, prompt: str, width: int | None = None,

@@ -51,8 +51,10 @@ LORA_PIN = PinSpec(
 
 EXPECTED = {
     "z_image": dict(family="z_image", steps=25, lora_strength=None, required_vram_gb=7.5,
+                    required_ram_gb=0.0,
                     pins=Z_PINS),
     "z_image_realgen": dict(family="z_image", steps=25, lora_strength=0.6, required_vram_gb=7.5,
+                            required_ram_gb=0.0,
                             pins={**Z_PINS, "lora": LORA_PIN}),
 }
 
@@ -82,6 +84,7 @@ def test_profile_contents_are_exactly_a45(name: str) -> None:
     assert profile.steps == expected["steps"]
     assert profile.lora_strength == expected["lora_strength"]
     assert profile.required_vram_gb == expected["required_vram_gb"]
+    assert profile.required_ram_gb == expected["required_ram_gb"]
     assert isinstance(profile.summary, str) and profile.summary.strip()
     actual = pins_by_role(profile)
     assert set(actual) == set(expected["pins"])

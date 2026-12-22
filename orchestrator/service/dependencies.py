@@ -1347,6 +1347,7 @@ def prepare_location_structure_invalidation(
     episode_ids: set[str] = set()
     prior_hashes: set[str] = set()
     root = store._root
+    from orchestrator.adapters.blender.scene import structure_is_current
     from orchestrator.service.compose import selected_scene_output
 
     for episode_id in store.episode_ids():
@@ -1370,18 +1371,14 @@ def prepare_location_structure_invalidation(
                 plan = artifact.get("plan")
                 binding = plan.get("location_structure") if isinstance(plan, dict) else None
             bound_hash = binding.get("sha256") if isinstance(binding, dict) else None
-            bound_location = binding.get("location_id") if isinstance(binding, dict) else None
-            bound_version = binding.get("location_version") if isinstance(binding, dict) else None
             if not isinstance(bound_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", bound_hash):
                 raise JobError(
                     JobErrorKind.CORRUPT_ARTIFACT,
                     f"selected scene output {output.relative_path!r} has no valid Location structure hash",
                 )
-            if (
-                bound_location != location_id
-                or type(bound_version) is not int
-                or bound_version != location_version
-                or bound_hash != structure_sha256
+            if not structure_is_current(
+                binding, location_id=location_id, location_version=location_version,
+                sha256=structure_sha256,
             ):
                 affected.append({
                     "episode_id": episode_id,
