@@ -252,8 +252,9 @@ def test_health_carries_the_identity_that_shotwright_stop_checks(client: TestCli
 
 
 class _FakeServer:
-    def __init__(self, health: dict[str, Any]) -> None:
+    def __init__(self, health: dict[str, Any], close_after: float = 0.0) -> None:
         self.health = health
+        self.closing = threading.Event()
         self.shutdown_tokens: list[str | None] = []
         self.port = _free_port()
         owner = self
@@ -275,6 +276,8 @@ class _FakeServer:
                     owner.shutdown_tokens.append(self.headers.get("X-Loopback-Token"))
                     self._send({"shutting_down": True, "unfinished_jobs": [],
                                 "unconfirmed_job_ids": []})
+                    # Like the real server: the reply goes out before the port closes.
+                    threading.Timer(close_after, owner.close).start()
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -290,6 +293,10 @@ class _FakeServer:
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.closing.set()  # Before the port closes, so whoever sees it closed sees this too.
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -309,6 +316,26 @@ def test_stop_sends_the_authenticated_shutdown_to_a_genuine_server(
         assert result.exit_code == 0, result.output
         assert server.shutdown_tokens == [TOKEN]
         assert "Stopped" in result.output
+
+
+def test_stop_returns_only_after_the_server_has_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Until the port closes, the old server would still carry out a change."""
+    with _FakeServer(client.get("/health", headers=_AUTH).json(), close_after=1.0) as server:
+        result = _run_stop(server.port, monkeypatch)
+        assert result.exit_code == 0, result.output
+        assert server.closing.is_set(), "stop returned while the server still answered"
+        assert "Stopped" in result.output
+
+
+def test_stop_does_not_claim_success_for_a_server_that_never_closes(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli_module, "_STOP_CLOSE_LIMIT_SECONDS", 0.3)
+    with _FakeServer(client.get("/health", headers=_AUTH).json(), close_after=8.0) as server:
+        result = _run_stop(server.port, monkeypatch)
+        assert "still closing" in result.output and "Stopped" not in result.output, result.output
 
 
 @pytest.mark.parametrize("health", [{"status": "ok"}, {"service": "other", "status": "ok"}, {}])

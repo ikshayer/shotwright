@@ -379,7 +379,10 @@ def test_a_running_job_reports_growing_elapsed_seconds(
         created_at=stamp, started_at=stamp,
     ))
     first = _rows(client.get("/projects/p1/jobs", headers=_AUTH).json())[0]["elapsed_sec"]
-    time.sleep(0.6)
+    # Wait on the clock the elapsed time is measured with: a CI machine can adjust it.
+    read_at, limit = datetime.utcnow(), time.monotonic() + 30
+    while (datetime.utcnow() - read_at).total_seconds() < 0.6 and time.monotonic() < limit:
+        time.sleep(0.05)
     second = _rows(client.get("/projects/p1/jobs", headers=_AUTH).json())[0]["elapsed_sec"]
     assert _slim_job_list_row({"elapsed_sec": 0.74})["elapsed_sec"] == 0.74
     assert second > first >= 0

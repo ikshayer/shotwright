@@ -42,7 +42,7 @@ def test_t1_defaults_stay_valid_and_report_no_path_issues(tmp_path: Path) -> Non
     settings = Settings(project_root=tmp_path)
     assert settings.models.model_roots == []
     assert settings.models.extra_model_paths_file is None
-    assert not [i for i in check_paths_exist(settings) if i.field.startswith("models")]
+    assert not [i for i in check_paths_exist(settings) if i.key.startswith("models")]
 
 
 # --- T2: never overwrite a user's existing file at an explicit path ---------------------

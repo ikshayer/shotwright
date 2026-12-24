@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
 import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
@@ -486,6 +487,34 @@ def _start_command(json_output: bool) -> None:
         )
 
 
+#: How long ``stop`` waits for the server it stopped to give up its port. The last check may
+#: run past this: cutting it short would misread a port that has just closed as still open.
+_STOP_CLOSE_LIMIT_SECONDS = 10.0
+
+
+def _wait_until_closed(opener: Any, base_url: str, instance_id: Any) -> bool:
+    """Wait until the stopped server no longer answers, or another one has replaced it.
+
+    The server accepts the shutdown request a moment before it closes its port, and until
+    then it would still carry out a change.
+    """
+    deadline = time.monotonic() + _STOP_CLOSE_LIMIT_SECONDS
+    while True:
+        try:
+            # Windows needs about two seconds to report a closed local port as refused.
+            with opener.open(f"{base_url}/health", timeout=5.0) as resp:
+                health = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (OSError, ValueError) as exc:
+            if not isinstance(getattr(exc, "reason", exc), TimeoutError):
+                return True
+            health = {"instance_id": instance_id}  # Accepted but busy: not closed yet.
+        if not isinstance(health, dict) or health.get("instance_id") != instance_id:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 def _stop_command(json_output: bool, port: int | None) -> None:
     """Explicitly shut down a running Shotwright API server cleanly."""
     import urllib.error
@@ -590,13 +619,21 @@ def _stop_command(json_output: bool, port: int | None) -> None:
         server_identity.get("project_root") if server_identity is not None else None
     )
     payload["server_identity_status"] = identity_status
+    closed = _wait_until_closed(opener, base_url, health_body.get("instance_id"))
+    payload["server_closed"] = closed
     if json_output:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default))
         return
     unfinished = payload.get("unfinished_jobs") if isinstance(payload, dict) else []
     unconfirmed = payload.get("unconfirmed_job_ids") if isinstance(payload, dict) else []
     shutdown_error = payload.get("shutdown_error") if isinstance(payload, dict) else None
-    click.echo(f"Stopped Shotwright server at {base_url}.")
+    if closed:
+        click.echo(f"Stopped Shotwright server at {base_url}.")
+    else:
+        click.echo(
+            f"The Shotwright server at {base_url} accepted the stop request but is still "
+            "closing. Check again shortly before starting another."
+        )
     if server_identity is not None:
         settings_display = (
             str(server_identity["settings_file"])

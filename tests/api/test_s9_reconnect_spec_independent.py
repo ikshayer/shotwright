@@ -11,6 +11,7 @@ import base64
 import os
 import re
 import subprocess
+import sysconfig
 import threading
 import time
 from pathlib import Path
@@ -396,7 +397,8 @@ def test_the_settings_changed_warning_is_in_one_result_per_server(tmp_path: Path
 
 # --- 7. the printed commands ----------------------------------------------------------------
 
-_SCRIPTS = Path(_PYTHON).parent
+# Beside python.exe in a virtual environment, in Scripts\ otherwise (as on the CI runner).
+_SCRIPTS = Path(sysconfig.get_path("scripts"))
 
 
 def _paste(rig: Rig, shell: str, line: str) -> subprocess.CompletedProcess:
