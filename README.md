@@ -116,6 +116,11 @@ shotwright setup-status
 
 ## Connect your AI
 
+For jobs to keep running after the AI app closes, ask the user to run `shotwright start` in
+their own terminal before starting the AI app. It starts a persistent server and returns;
+use `shotwright stop` when you want to shut it down. The server and the MCP entry below must
+use the same settings file and project root, or the adapter refuses the server.
+
 Register the MCP adapter in your project `.mcp.json` (printed at the end of
 `shotwright setup`). It references `SHOTWRIGHT_TOKEN` by environment-variable expansion
 and never embeds the secret. On startup, `shotwright-mcp` checks if the orchestrator server
@@ -133,15 +138,36 @@ settings if not (pass `--no-auto-start` to disable auto-start):
 }
 ```
 
-Manual fallback (if you prefer managing the token, `settings.toml`, and server yourself):
-store a token in your user environment without displaying it (open a new terminal afterwards),
-then start `shotwright-serve --settings settings.toml --project-root <dir>` before connecting:
+Manual setup (if you prefer managing the token and `settings.toml` yourself): store a token
+in your user environment without displaying it:
 
 ```powershell
 $token = python -c "import secrets; print(secrets.token_hex(32))"
 if ([string]::IsNullOrWhiteSpace($token)) { throw "Failed to generate SHOTWRIGHT_TOKEN" }
 [Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
 Remove-Variable token
+```
+
+Then open a new terminal, so that it has the token, and start the persistent server before
+connecting:
+
+```powershell
+shotwright --settings "<dir>/settings.toml" --project-root "<projects>" start
+```
+
+Then give the MCP entry the same two values, as absolute paths (the AI app may start the
+adapter from another folder):
+
+```json
+{
+  "mcpServers": {
+    "shotwright": {
+      "command": "<repo>/.venv/Scripts/shotwright-mcp",
+      "args": ["--settings", "<dir>/settings.toml", "--project-root", "<projects>"],
+      "env": { "SHOTWRIGHT_TOKEN": "${SHOTWRIGHT_TOKEN}" }
+    }
+  }
+}
 ```
 
 Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The craft guidance

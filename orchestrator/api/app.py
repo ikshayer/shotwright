@@ -16,6 +16,7 @@ import ntpath
 import os
 import posixpath
 import re
+import secrets
 import signal
 import threading
 import time
@@ -393,6 +394,8 @@ def _read_spawns_processes(request: Request) -> bool:
     if request.url.path == "/tool-manifest":
         # Even the plain discovery route can run probes when its readiness cache expires.
         return True
+    if request.url.path == "/server-info":
+        return True
     if request.url.path == "/health" and "detailed" in request.query_params:
         return True
     return any(
@@ -400,6 +403,33 @@ def _read_spawns_processes(request: Request) -> bool:
         and operation.name in TOKEN_GATED_READS
         and _path_template_matches(operation.path, request.url.path)
         for operation in OPERATIONS
+    )
+
+
+def _settings_file_signature(path: Path | None) -> str | None:
+    """Return an in-memory digest to detect settings changes without exposing contents."""
+    if path is None:
+        return None
+    try:
+        contents = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(contents).hexdigest()
+
+
+def _decode_identity_path(value: str) -> Path | None:
+    """Decode the ASCII URL-encoded path carried by the authenticated MCP client."""
+    decoded = unquote(value)
+    if decoded == "<built-in-defaults>":
+        return None
+    return Path(decoded).expanduser().resolve(strict=False)
+
+
+def _same_resolved_path(left: Path | None, right: Path | None) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return os.path.normcase(os.path.normpath(str(left.resolve(strict=False)))) == os.path.normcase(
+        os.path.normpath(str(right.resolve(strict=False)))
     )
 
 
@@ -3427,6 +3457,8 @@ def create_app(
     job_queues: dict[str, JobQueue] | None = None,
     job_runner: JobRunner | None = None,
     instance_id: str | None = None,
+    settings_path: Path | None = None,
+    idle_shutdown: bool = False,
     setup_status_provider: Callable[[Settings], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Create an app; invalid/non-loopback settings fail immediately at startup."""
@@ -3475,6 +3507,17 @@ def create_app(
     )
     activity = _ServerActivity()
     app.state.settings = configured
+    app.state.settings_path = (
+        settings_path.expanduser().resolve(strict=False) if settings_path is not None else None
+    )
+    app.state.settings_file_signature = _settings_file_signature(app.state.settings_path)
+    app.state.idle_shutdown_enabled = bool(idle_shutdown)
+    app.state.boot_id = secrets.token_hex(8)
+
+    def _settings_changed() -> bool:
+        path = app.state.settings_path
+        return path is not None and _settings_file_signature(path) != app.state.settings_file_signature
+
     app.state.loopback_token = token
     app.state.instance_id = instance_id
     app.state.context = context
@@ -3553,7 +3596,10 @@ def create_app(
         # after the framework has already read and parsed the body, so an unauthenticated
         # request with a malformed body answered 422 instead of 401, and an
         # unauthenticated multipart request got its parts spooled to disk first.
-        if request.method in _MUTATING_METHODS or _read_spawns_processes(request):
+        expected_settings = request.headers.get("X-Shotwright-Expected-Settings-File")
+        expected_project_root = request.headers.get("X-Shotwright-Expected-Project-Root")
+        has_expected_identity = expected_settings is not None or expected_project_root is not None
+        if request.method in _MUTATING_METHODS or _read_spawns_processes(request) or has_expected_identity:
             supplied = request.headers.get("X-Loopback-Token", "")
             # Compared as bytes: compare_digest rejects a str containing non-ASCII,
             # which a client controls, and that would be a 500 instead of a 401.
@@ -3562,14 +3608,35 @@ def create_app(
             )
             cookie_valid = (
                 _valid_asset_browser_cookie(request, str(app.state.loopback_token))
-                if not header_valid else False
+                if not header_valid and not has_expected_identity else False
             )
             if not header_valid and not cookie_valid:
                 return _error(401, "unauthorized", "a valid loopback token is required")
             request.state.loopback_token_authenticated = header_valid
+        if has_expected_identity:
+            if expected_settings is None or expected_project_root is None:
+                return _error(
+                    400,
+                    "server_identity_invalid",
+                    "both expected settings file and project root are required",
+                )
+            expected_settings_path = _decode_identity_path(expected_settings)
+            expected_root_path = _decode_identity_path(expected_project_root)
+            actual_settings_path = app.state.settings_path
+            actual_root_path = root.path
+            if (
+                not _same_resolved_path(expected_settings_path, actual_settings_path)
+                or not _same_resolved_path(expected_root_path, actual_root_path)
+            ):
+                return _error(
+                    409, "server_identity_mismatch", "this server uses different files",
+                )
         activity.begin_request()
         try:
-            return await call_next(request)
+            response = await call_next(request)
+            if has_expected_identity and _settings_changed():
+                response.headers["X-Shotwright-Settings-Changed"] = app.state.boot_id
+            return response
         finally:
             activity.end_request()
 
@@ -3593,6 +3660,18 @@ def create_app(
 
     for operation in OPERATIONS:
         _register_operation(app, operation, context)
+
+    @app.get("/server-info", include_in_schema=False)
+    def server_info() -> dict[str, Any]:
+        settings_path_value: Path | None = app.state.settings_path
+        return {
+            "service": "shotwright",
+            "settings_file": str(settings_path_value) if settings_path_value is not None else None,
+            "project_root": str(root.path),
+            "settings_changed": _settings_changed(),
+            "idle_shutdown_enabled": app.state.idle_shutdown_enabled,
+        }
+
     @app.post("/shutdown", include_in_schema=False)
     async def shutdown_server() -> dict[str, Any]:
         unfinished_fn = getattr(runner, "unfinished_job_snapshots", None)
@@ -4159,6 +4238,7 @@ def serve(
     *,
     job_queues: dict[str, JobQueue] | None = None,
     instance_id: str | None = None,
+    settings_path: Path | None = None,
     exit_on_stdin_eof: bool = False,
     idle_shutdown: bool = False,
     idle_shutdown_seconds: float | None = None,
@@ -4181,7 +4261,14 @@ def serve(
     if not math.isfinite(idle_timeout) or idle_timeout <= 0:
         raise ValueError("idle_shutdown_seconds must be a positive finite number")
 
-    app = create_app(settings, token, job_queues=job_queues, instance_id=instance_id)
+    app = create_app(
+        settings,
+        token,
+        job_queues=job_queues,
+        instance_id=instance_id,
+        settings_path=settings_path,
+        idle_shutdown=idle_shutdown,
+    )
     if not exit_on_stdin_eof and not idle_shutdown:
         app.state.shutdown_signal = lambda: signal.raise_signal(signal.SIGINT)
         uvicorn.run(

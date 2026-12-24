@@ -119,10 +119,10 @@ def _lifetime_server(path: Path, token: str) -> Path:
     """The existing fake server, reporting lifetime the way the real /health does."""
     _write_fake_server_script(path, expected_token=token)
     code = path.read_text(encoding="utf-8")
-    old = '{"status": "ok", "instance_id": INSTANCE_ID}'
+    old = '{"service": "shotwright", "status": "ok", "instance_id": INSTANCE_ID, "jobs_outlive_ai_session": True}'
     assert old in code
     code = code.replace(old, (
-        '{"status": "ok", "instance_id": INSTANCE_ID, "pid": os.getpid(), '
+        '{"service": "shotwright", "status": "ok", "instance_id": INSTANCE_ID, "pid": os.getpid(), '
         "**job_session_lifetime_status()}"
     ))
     header = (

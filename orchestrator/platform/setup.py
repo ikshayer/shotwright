@@ -4154,6 +4154,15 @@ def run_setup(
     exit_code = SETUP_EXIT_INCOMPLETE if required_incomplete else SETUP_EXIT_COMPLETE
     overall_status = "incomplete" if required_incomplete else "complete"
 
+    # Imported here because the adapter imports this package's modules.
+    from orchestrator.api.mcp import _lifecycle_command
+
+    # Same test as the MCP entry: it names the settings file only when it is not the default.
+    named = "args" in mcp_snippet["mcpServers"]["shotwright"]
+    start_command = _lifecycle_command(
+        Path(os.path.abspath(target_path.expanduser())) if named else None, None, "start",
+    )
+
     summary: dict[str, Any] = {
         "status": overall_status,
         "exit_code": exit_code,
@@ -4174,6 +4183,10 @@ def run_setup(
         ],
         "doctor": doctor_report,
         "mcp_config": mcp_snippet,
+        "server_lifetime_hint": (
+            "For jobs to keep running across AI sessions, ask the user to run this in their own "
+            f"terminal before starting the AI app: {start_command}"
+        ),
     }
 
     if not json_output:
@@ -4188,6 +4201,10 @@ def run_setup(
         echo(f"\nDoctor status: {doctor_report['status']}")
         echo("\nRegister Shotwright in .mcp.json:")
         echo(json.dumps(mcp_snippet, indent=2))
+        echo(
+            "\nFor jobs to keep running across AI sessions, run this in your own terminal "
+            f"before starting the AI app:\n{start_command}"
+        )
         if token_outcome.profile_line:
             echo(f"\nShell profile token export:\n  {token_outcome.profile_line}")
 

@@ -85,6 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         serve_kwargs["exit_on_stdin_eof"] = True
     if args.idle_shutdown:
         serve_kwargs["idle_shutdown"] = True
+    serve_kwargs["settings_path"] = resolved.path
     serve(settings, token, **serve_kwargs)  # type: ignore[arg-type]
     return 0
 

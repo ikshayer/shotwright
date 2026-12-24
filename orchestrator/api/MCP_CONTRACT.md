@@ -155,7 +155,18 @@ def main(argv: Sequence[str] | None = None) -> int: ...
   `GET /tool-manifest`, and token verification via `POST /health`, expecting HTTP `405`
   with `{"error": "http_error"}`), enforcing one overall wall-clock deadline across connect,
   status line, headers, chunk framing, and bounded response body size:
-  - If a healthy Shotwright server accepts the token, `main` connects without owning it.
+  - A token-authenticated `GET /server-info` reports the resolved settings file (or `null`
+    for built-in defaults), resolved project root, whether that file changed since startup,
+    and whether idle shutdown is enabled. Public `GET /health` never returns paths.
+  - If a healthy Shotwright server accepts the token and both paths resolve to the same
+    files as the client expects (case-insensitive on Windows and following links), `main`
+    connects without owning it. A settings file changed in place is still usable and the
+    adapter warns that the server has the older loaded settings and needs a restart.
+  - A different settings file or project root is never used and is never stopped by MCP.
+    The error names both identities, gives the complete `stop` (with `--port`) and `start`
+    commands, the `"args"` that would point the AI app at the running server instead, and
+    the different-port alternative. A server without `/server-info` is treated as an older
+    version and is refused until it is stopped.
   - If the port answers with a rejected token (`401`), another rejecting/unexpected status
     (`403`/`500`/`302`/etc.), or non-Shotwright / oversized responses, `main` writes a
     clear diagnostic to stderr and returns `2` without starting a second server.
@@ -192,8 +203,24 @@ def main(argv: Sequence[str] | None = None) -> int: ...
     `shotwright stop` remain the server's shutdown paths. Explicit cleanup during failed
     startup or restart still terminates the owned Windows Job Object or POSIX process
     group.
-- With `--no-auto-start`, `main` does not contact the server at startup; reachability is
-  reported per request (B5).
+- With `--no-auto-start`, `main` still probes and checks the identity of any server already
+  present, but never launches one. If none is present, reachability is reported per request
+  (B5).
+- `LoopbackTransport` sends the expected settings file and project root with every request;
+  server middleware refuses a mismatch (409) before dispatch, so there is no gap between check
+  and use. A server too old to read the headers is caught by a separate identity check before
+  the first request and after any failed one (including a 409), which has the startup timeout.
+  A server that accepts the connection but answers late is reported as busy, not lost, and
+  nothing is sent. A check that fails is never an unknown outcome.
+- When that check finds a mismatch or no server, the settings are read again and checked once
+  more if they changed. The automatic restart also reads them again, and a refused connection
+  is retried once when they now name another address.
+- A change is never sent to a project root the AI has not been told about. The first change
+  after the root moved returns "nothing was sent" with both roots; the next one goes through.
+  Reads continue and their result names the new root.
+- When the settings file changed after the server started, the server marks its responses
+  with `X-Shotwright-Settings-Changed`, and the adapter adds the warning to one tool result per
+  server instance.
 
 ### B3. `LoopbackTransport` — the token must reach only the orchestrator
 
@@ -201,6 +228,9 @@ def main(argv: Sequence[str] | None = None) -> int: ...
   would send the token to a third party. Build the opener with `ProxyHandler({})`.
 - **No redirects.** urllib forwards custom headers across a redirect. A 3xx is returned
   to the caller as an `HttpResponse`, never followed.
+- Every request carries the resolved expected settings file and project root in URL-encoded
+  headers; the server checks them before routing. `/server-info` and the refusal are available
+  only to callers with the loopback token.
 - `X-Loopback-Token` is sent on every request. `Accept: application/json`. A JSON body is
   sent as UTF-8 with `Content-Type: application/json`. No `Origin` header is sent.
 - Connection refused, DNS/socket failure or timeout raise `TransportError` whose message
@@ -344,7 +374,16 @@ any element of `argv` (says it must not be passed on the command line, and names
 
 `orchestrator/api/mcp.py` uses it and keeps no copy of these rules: `mcp.TOKEN_ENV`
 remains importable (it is the same object), `LoopbackTransport` validates with
-`is_valid_token`, and `mcp.main` behaviour in B2 is unchanged.
+`is_valid_token`, and `mcp.main` uses the same token source for startup and requests.
+
+The `shotwright start` CLI command uses the same gated launcher as MCP, with idle shutdown
+disabled. It returns after health and identity checks and reports the URL, settings file,
+project root, stop command, and measured `jobs_outlive_ai_session` result. A failed launch
+stops its child and prints the redacted log tail. An already-running server is never replaced;
+an idle-shutdown server is identified with the two commands that replace it. `shotwright stop`
+accepts `--port` to name the server's address when the settings file does not. Starting it inside
+an AI app may still inherit that app's Job Object, so its
+lifetime warning tells the user to run it in their own terminal before opening the app.
 
 ### C2. `orchestrator/api/launch.py` — `shotwright-serve`
 
@@ -379,7 +418,9 @@ would replace the attribute.)
   have it logged. Tracebacks propagating from `serve` are not redacted either.
 - Then it reads `SHOTWRIGHT_INSTANCE_ID` from the environment (if present and non-empty)
   and calls `serve(settings, token, ...)` (passing `instance_id=...` when set, and
-  `exit_on_stdin_eof=True` when `--exit-on-stdin-eof` is passed) from
+  `settings_path` plus the `idle_shutdown` launch mode, so the authenticated server identity
+  reflects the loaded files and lifecycle, and `exit_on_stdin_eof=True` when
+  `--exit-on-stdin-eof` is passed) from
   `orchestrator.api.app`, imported at module level as `serve` so a test can replace
   `launch.serve`. `GET /health` (unauthenticated) returns `status`, `instance_id`, and
   `jobs_outlive_ai_session`; when the latter is false it also returns `lifetime_warning`,
@@ -388,6 +429,9 @@ would replace the attribute.)
   a daemon thread watches stdin for EOF and triggers uvicorn's normal graceful shutdown
   (`server.should_exit = True`, running lifespan shutdown and `JobRunner.shutdown()`);
   without the flag, `serve` behaviour is unchanged.
+  `GET /server-info` is token-gated and returns the resolved `settings_file` (or `null` for
+  built-in defaults), resolved `project_root`, `settings_changed`, and
+  `idle_shutdown_enabled`. No paths are added to public `GET /health`.
 - `SettingsError` and `ContainmentError` (a missing project root) raised before serving
   starts print to stderr and return `2`. Nothing else is caught: a failure while serving
   is a real failure and propagates.

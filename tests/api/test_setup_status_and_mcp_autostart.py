@@ -58,7 +58,20 @@ import time
 from pathlib import Path
 
 PORT = int(sys.argv[1])
-EXIT_ON_STDIN_EOF = "--exit-on-stdin-eof" in sys.argv[2:]
+CLI_ARGS = sys.argv[2:]
+EXIT_ON_STDIN_EOF = "--exit-on-stdin-eof" in CLI_ARGS
+IDLE_SHUTDOWN = "--idle-shutdown" in CLI_ARGS
+
+def _option(name):
+    try:
+        return CLI_ARGS[CLI_ARGS.index(name) + 1]
+    except (ValueError, IndexError):
+        return None
+
+SETTINGS_ARG = _option("--settings")
+PROJECT_ROOT_ARG = _option("--project-root")
+SETTINGS_FILE = str(Path(SETTINGS_ARG).expanduser().resolve()) if SETTINGS_ARG else None
+PROJECT_ROOT = str(Path(PROJECT_ROOT_ARG).expanduser().resolve()) if PROJECT_ROOT_ARG else str((Path.cwd() / "projects").resolve())
 EXPECTED_TOKEN = {expected_token!r}
 SHOTWRIGHT = {shotwright!r}
 FAIL_SECRET = {fail_with_secret!r}
@@ -196,9 +209,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except OSError:
                         break
                 return
-            payload = {{"status": "ok", "instance_id": INSTANCE_ID}} if SHOTWRIGHT else {{"hello": "other"}}
+            payload = {{"service": "shotwright", "status": "ok", "instance_id": INSTANCE_ID, "jobs_outlive_ai_session": True}} if SHOTWRIGHT else {{"hello": "other"}}
             body = json.dumps(payload).encode()
             self.send_response(200 if SHOTWRIGHT else 503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/server-info":
+            if not SHOTWRIGHT:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.headers.get("X-Loopback-Token") != EXPECTED_TOKEN:
+                self.send_response(401)
+                body = json.dumps({{"error": "unauthorized"}}).encode()
+            else:
+                self.send_response(200)
+                body = json.dumps({{
+                    "service": "shotwright",
+                    "settings_file": SETTINGS_FILE,
+                    "project_root": PROJECT_ROOT,
+                    "settings_changed": False,
+                    "idle_shutdown_enabled": IDLE_SHUTDOWN,
+                }}).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -372,6 +408,7 @@ def test_setup_status_http_cli_mcp_and_read_only(
     blender.write_bytes(b"")
     settings = Settings(
         project_root=project_root,
+        server={"host": "127.0.0.1", "port": 18765},
         binaries={
             "blender_exe": blender,
             "ffmpeg_exe": tmp_path / "missing-ffmpeg.exe",
@@ -399,7 +436,7 @@ def test_setup_status_http_cli_mcp_and_read_only(
     )
 
     before_entries = sorted(p.name for p in project_root.iterdir())
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    with TestClient(app, base_url="http://127.0.0.1:18765") as client:
         # Setup status can run probes, so it needs the token (A3)
         resp = client.get("/setup-status", headers={TOKEN_HEADER: TOKEN})
         assert resp.status_code == 200, resp.text
@@ -509,14 +546,14 @@ def test_mcp_probe_rejects_403_500_302_on_auth_check_without_sockets(
     for bad_status in (403, 500, 302):
         def fake_probe_http(method: str, url: str, **_kw: Any) -> mcp.HttpResponse:
             if method == "GET" and url.endswith("/health"):
-                return mcp.HttpResponse(200, "application/json", b'{"status":"ok"}')
+                return mcp.HttpResponse(200, "application/json", b'{"service":"shotwright","status":"ok"}')
             if method == "GET" and url.endswith("/tool-manifest"):
                 return mcp.HttpResponse(200, "application/json", b'{"tools":[]}')
             return mcp.HttpResponse(bad_status, "application/json", b'{"error":"rejected"}')
 
         monkeypatch.setattr(mcp, "_probe_http", fake_probe_http)
         with pytest.raises(mcp._AutoStartError) as caught:
-            mcp._probe_server_state("http://127.0.0.1:8765", TOKEN)
+            mcp._probe_server_state("http://127.0.0.1:18765", TOKEN)
         assert str(bad_status) in str(caught.value)
 
 
@@ -556,7 +593,7 @@ def test_mcp_probe_enforces_wall_clock_deadline_and_body_size_limit(
     with pytest.raises(mcp.TransportError):
         mcp._probe_http(
             "GET",
-            "http://127.0.0.1:8765/health",
+            "http://127.0.0.1:18765/health",
             timeout=0.15,
             connection_factory=lambda _h, _p, _d: _FakeConn(),
         )
@@ -581,7 +618,7 @@ def test_mcp_probe_enforces_wall_clock_deadline_and_body_size_limit(
     with pytest.raises(mcp.TransportError):
         mcp._probe_http(
             "GET",
-            "http://127.0.0.1:8765/health",
+            "http://127.0.0.1:18765/health",
             timeout=0.1,
             connection_factory=lambda _h, _p, _d: _SlowHeaderConn(),
         )
@@ -612,7 +649,7 @@ def test_mcp_probe_enforces_wall_clock_deadline_and_body_size_limit(
 
     monkeypatch.setattr(mcp, "_DeadlineHTTPConnection", lambda h, p, deadline: _HugeConn())
     with pytest.raises(mcp._AutoStartError) as caught:
-        mcp._probe_server_state("http://127.0.0.1:8765", TOKEN, timeout=1.0)
+        mcp._probe_server_state("http://127.0.0.1:18765", TOKEN, timeout=1.0)
     assert "limit" in str(caught.value).lower()
 
 
@@ -638,7 +675,7 @@ def test_deadline_http_connection_retains_socket_for_connection_close_abort(
         self.sock = fake_sock  # type: ignore[assignment]
 
     monkeypatch.setattr(mcp.http.client.HTTPConnection, "connect", fake_super_connect)
-    conn = mcp._DeadlineHTTPConnection("127.0.0.1", 8765, deadline=time.monotonic() + 5.0)
+    conn = mcp._DeadlineHTTPConnection("127.0.0.1", 18765, deadline=time.monotonic() + 5.0)
     conn.connect()
     # Simulate http.client.HTTPConnection.getresponse() clearing conn.sock on Connection: close.
     conn.sock = None
@@ -680,7 +717,7 @@ def test_deadline_http_connection_retains_socket_for_connection_close_abort(
     with pytest.raises(mcp.TransportError) as chunk_err:
         mcp._probe_http(
             "GET",
-            "http://127.0.0.1:8765/health",
+            "http://127.0.0.1:18765/health",
             timeout=0.05,
             connection_factory=lambda _h, _p, _d: _CloseChunkConn(),
         )
@@ -700,7 +737,7 @@ def test_wait_ready_passes_bounded_remaining_budget_and_reports_last_error(
         return "ready"
 
     monkeypatch.setattr(mcp, "_probe_server_state", slow_then_ready)
-    _wait_ready(8765, TOKEN, timeout=3.0)
+    _wait_ready(18765, TOKEN, timeout=3.0)
     assert seen_timeouts and seen_timeouts[0] > 1.0
 
     def always_failing(_url: str, _tok: str, *, timeout: float = 2.0) -> str:
@@ -708,7 +745,7 @@ def test_wait_ready_passes_bounded_remaining_budget_and_reports_last_error(
 
     monkeypatch.setattr(mcp, "_probe_server_state", always_failing)
     with pytest.raises(AssertionError) as caught:
-        _wait_ready(8765, TOKEN, timeout=0.12)
+        _wait_ready(18765, TOKEN, timeout=0.12)
     assert "manifest timeout detail" in str(caught.value)
 
 
@@ -752,7 +789,7 @@ def test_mcp_autostart_race_exited_child_with_ready_probe_not_owned(
 
     calls = 0
 
-    def fake_probe(_url: str, _tok: str, *, timeout: float = 2.0) -> str:
+    def fake_probe(_url: str, _tok: str, *, timeout: float = 2.0, **_identity: Any) -> str:
         nonlocal calls
         calls += 1
         return "absent" if calls == 1 else "ready"
@@ -811,7 +848,9 @@ def test_mcp_autostart_live_child_with_mismatched_or_missing_instance_id_not_own
 
         calls = 0
 
-        def fake_probe(_url: str, _tok: str, *, timeout: float = 2.0) -> mcp._ProbeState:
+        def fake_probe(
+            _url: str, _tok: str, *, timeout: float = 2.0, **_identity: Any,
+        ) -> mcp._ProbeState:
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -837,30 +876,42 @@ def test_mcp_probe_parses_and_validates_instance_id_without_sockets(
 ) -> None:
     """Finding F (socketless): _probe_server_state extracts instance_id or rejects bad types."""
     for raw_health, expected_id in (
-        (b'{"status":"ok","instance_id":"abc123"}', "abc123"),
-        (b'{"status":"ok","instance_id":null}', None),
-        (b'{"status":"ok"}', None),
+        (b'{"service":"shotwright","status":"ok","instance_id":"abc123"}', "abc123"),
+        (b'{"service":"shotwright","status":"ok","instance_id":null}', None),
+        (b'{"service":"shotwright","status":"ok"}', None),
     ):
         def fake_probe_http(method: str, url: str, **_kw: Any) -> mcp.HttpResponse:
             if method == "GET" and url.endswith("/health"):
                 return mcp.HttpResponse(200, "application/json", raw_health)
             if method == "GET" and url.endswith("/tool-manifest"):
                 return mcp.HttpResponse(200, "application/json", b'{"tools":[]}')
+            if method == "GET" and url.endswith("/server-info"):
+                return mcp.HttpResponse(
+                    200,
+                    "application/json",
+                    json.dumps({
+                        "service": "shotwright",
+                        "settings_file": None,
+                        "project_root": str(Path.cwd()),
+                        "settings_changed": False,
+                        "idle_shutdown_enabled": False,
+                    }).encode(),
+                )
             return mcp.HttpResponse(405, "application/json", b'{"error":"http_error"}')
 
         monkeypatch.setattr(mcp, "_probe_http", fake_probe_http)
-        state = mcp._probe_server_state("http://127.0.0.1:8765", TOKEN)
+        state = mcp._probe_server_state("http://127.0.0.1:18765", TOKEN)
         assert state == "ready"
         assert state.instance_id == expected_id
 
     def bad_id_probe(method: str, url: str, **_kw: Any) -> mcp.HttpResponse:
         if method == "GET" and url.endswith("/health"):
-            return mcp.HttpResponse(200, "application/json", b'{"status":"ok","instance_id":123}')
+            return mcp.HttpResponse(200, "application/json", b'{"service":"shotwright","status":"ok","instance_id":123}')
         return mcp.HttpResponse(404, "application/json", b"{}")
 
     monkeypatch.setattr(mcp, "_probe_http", bad_id_probe)
     with pytest.raises(mcp._AutoStartError):
-        mcp._probe_server_state("http://127.0.0.1:8765", TOKEN)
+        mcp._probe_server_state("http://127.0.0.1:18765", TOKEN)
 
 
 def test_mcp_main_places_autostart_log_in_selected_settings_dir_without_sockets(
@@ -911,7 +962,7 @@ def test_mcp_main_places_autostart_log_in_selected_settings_dir_without_sockets(
     spawned_log_paths: list[Path] = []
     probe_calls = 0
 
-    def fake_probe(_url: str, _tok: str, *, timeout: float = 2.0) -> mcp._ProbeState:
+    def fake_probe(_url: str, _tok: str, *, timeout: float = 2.0, **_identity: Any) -> mcp._ProbeState:
         nonlocal probe_calls
         probe_calls += 1
         if probe_calls == 1:
@@ -1009,7 +1060,10 @@ def test_mcp_autostart_starts_when_down_and_the_server_outlives_the_adapter_hand
     monkeypatch.setattr(
         mcp,
         "_launch_server_command",
-        lambda _path: [sys.executable, str(server_script), str(port), "--idle-shutdown"],
+        lambda _path: [
+            sys.executable, str(server_script), str(port), "--idle-shutdown",
+            "--settings", str(_path),
+        ],
     )
 
     owned = mcp._ensure_server_running(f"http://127.0.0.1:{port}", TOKEN, settings_path=cfg, startup_timeout=5.0)
@@ -1058,7 +1112,10 @@ def test_mcp_main_autostarts_proxies_stdio_and_leaves_the_owned_server_running_o
     monkeypatch.setattr(
         mcp,
         "_launch_server_command",
-        lambda _path: [sys.executable, str(server_script), str(port), "--idle-shutdown"],
+        lambda _path: [
+            sys.executable, str(server_script), str(port), "--idle-shutdown",
+            "--settings", str(_path),
+        ],
     )
 
     started: list[subprocess.Popen[bytes]] = []
@@ -1111,7 +1168,7 @@ def test_mcp_autostart_connects_without_owning_when_already_up(
     cfg = _write_port_settings(tmp_path, port)
     server_script = _write_fake_server_script(tmp_path / "fake_server.py")
     external = subprocess.Popen(
-        [sys.executable, str(server_script), str(port)],
+        [sys.executable, str(server_script), str(port), "--settings", str(cfg)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1187,7 +1244,9 @@ def test_mcp_autostart_failure_and_timeout_report_log_path_and_redacted_tail(
     # Case 1: Child exits immediately with token in stderr
     fail_script = _write_fake_server_script(tmp_path / "fail_server.py", fail_with_secret=TOKEN)
     monkeypatch.setattr(
-        mcp, "_launch_server_command", lambda _p: [sys.executable, str(fail_script), str(port)]
+        mcp,
+        "_launch_server_command",
+        lambda _p: [sys.executable, str(fail_script), str(port), "--settings", str(cfg)],
     )
     with pytest.raises(mcp._AutoStartError) as caught:
         mcp._ensure_server_running(f"http://127.0.0.1:{port}", TOKEN, settings_path=cfg, startup_timeout=2.0)
@@ -1203,20 +1262,24 @@ def test_mcp_autostart_failure_and_timeout_report_log_path_and_redacted_tail(
         tmp_path / "stall_server.py", stall=True, stall_ready_file=ready_marker
     )
     monkeypatch.setattr(
-        mcp, "_launch_server_command", lambda _p: [sys.executable, str(stall_script), str(port)]
+        mcp,
+        "_launch_server_command",
+        lambda _p: [sys.executable, str(stall_script), str(port), "--settings", str(cfg)],
     )
     real_probe = mcp._probe_server_state
     probe_calls = 0
 
-    def sync_probe(base_url: str, token: str, *, timeout: float = 2.0) -> str:
+    def sync_probe(
+        base_url: str, token: str, *, timeout: float = 2.0, **identity: Any,
+    ) -> str:
         nonlocal probe_calls
         probe_calls += 1
         if probe_calls >= 2:
             wait_deadline = time.monotonic() + 5.0
             while not ready_marker.exists() and time.monotonic() < wait_deadline:
                 time.sleep(0.01)
-            return real_probe(base_url, token, timeout=min(timeout, 0.2))
-        return real_probe(base_url, token, timeout=timeout)
+            return real_probe(base_url, token, timeout=min(timeout, 0.2), **identity)
+        return real_probe(base_url, token, timeout=timeout, **identity)
 
     monkeypatch.setattr(mcp, "_probe_server_state", sync_probe)
     with pytest.raises(mcp._AutoStartError) as caught_timeout:
@@ -1237,7 +1300,7 @@ def test_mcp_autostart_race_child_exits_while_external_server_answers(
     server_script = _write_fake_server_script(tmp_path / "winner_server.py")
     loser_script = _write_fake_server_script(tmp_path / "loser_child.py", exit_immediately_code=1)
     external = subprocess.Popen(
-        [sys.executable, str(server_script), str(port)],
+        [sys.executable, str(server_script), str(port), "--settings", str(cfg)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1247,12 +1310,14 @@ def test_mcp_autostart_race_child_exits_while_external_server_answers(
         real_probe = mcp._probe_server_state
         probe_calls = 0
 
-        def race_probe(base_url: str, token: str, *, timeout: float = 2.0) -> str:
+        def race_probe(
+            base_url: str, token: str, *, timeout: float = 2.0, **identity: Any,
+        ) -> str:
             nonlocal probe_calls
             probe_calls += 1
             if probe_calls == 1:
                 return "absent"
-            return real_probe(base_url, token, timeout=timeout)
+            return real_probe(base_url, token, timeout=timeout, **identity)
 
         monkeypatch.setattr(mcp, "_probe_server_state", race_probe)
         monkeypatch.setattr(
@@ -1294,7 +1359,7 @@ def test_mcp_autostart_race_live_loser_child_stopped_when_external_server_answer
     winner_env = os.environ.copy()
     winner_env["SHOTWRIGHT_INSTANCE_ID"] = "winner-instance-nonce"
     external = subprocess.Popen(
-        [sys.executable, str(server_script), str(port)],
+        [sys.executable, str(server_script), str(port), "--settings", str(cfg)],
         env=winner_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -1313,7 +1378,9 @@ def test_mcp_autostart_race_live_loser_child_stopped_when_external_server_answer
         real_probe = mcp._probe_server_state
         probe_calls = 0
 
-        def race_probe(base_url: str, token: str, *, timeout: float = 2.0) -> mcp._ProbeState | str:
+        def race_probe(
+            base_url: str, token: str, *, timeout: float = 2.0, **identity: Any,
+        ) -> mcp._ProbeState | str:
             nonlocal probe_calls
             probe_calls += 1
             if probe_calls == 1:
@@ -1324,7 +1391,7 @@ def test_mcp_autostart_race_live_loser_child_stopped_when_external_server_answer
                 if time.monotonic() >= deadline:
                     raise AssertionError("loser stdin-EOF watcher did not become ready in time")
                 time.sleep(0.01)
-            return real_probe(base_url, token, timeout=timeout)
+            return real_probe(base_url, token, timeout=timeout, **identity)
 
         monkeypatch.setattr(mcp, "_probe_server_state", race_probe)
         monkeypatch.setattr(mcp.subprocess, "Popen", spy_popen)
@@ -1354,8 +1421,10 @@ def test_mcp_autostart_race_live_loser_child_stopped_when_external_server_answer
         resp = mcp.LoopbackTransport(f"http://127.0.0.1:{port}", TOKEN, timeout=2.0).request("GET", "/health")
         assert resp.status == 200
         assert json.loads(resp.body.decode("utf-8")) == {
+            "service": "shotwright",
             "status": "ok",
             "instance_id": "winner-instance-nonce",
+            "jobs_outlive_ai_session": True,
         }
     finally:
         external.terminate()
@@ -1404,9 +1473,10 @@ def test_mcp_probe_rejects_live_403_500_302_and_trickle(tmp_path: Path) -> None:
             assert time.monotonic() - t0 < 0.6
 
             t1 = time.monotonic()
-            state = mcp._probe_server_state(f"http://127.0.0.1:{t_port}", TOKEN, timeout=0.15)
+            # Something accepted the connection, so it is busy, not absent.
+            with pytest.raises(mcp._AutoStartError, match="Nothing was started or replaced"):
+                mcp._probe_server_state(f"http://127.0.0.1:{t_port}", TOKEN, timeout=0.15)
             elapsed = time.monotonic() - t1
-            assert state == "absent"
             assert elapsed < 0.6
         finally:
             t_proc.terminate()

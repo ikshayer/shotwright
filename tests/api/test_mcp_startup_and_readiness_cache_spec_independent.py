@@ -19,6 +19,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -73,7 +74,23 @@ class _FakeShotwright:
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/health"):
-                    self._send(200, {"status": "ok", "instance_id": "fake-instance"})
+                    self._send(200, {
+                        "service": "shotwright",
+                        "status": "ok",
+                        "instance_id": "fake-instance",
+                        "jobs_outlive_ai_session": True,
+                    })
+                elif self.path.startswith("/server-info"):
+                    if not self._authed():
+                        self._send(401, {"error": "unauthorized"})
+                        return
+                    self._send(200, {
+                        "service": "shotwright",
+                        "settings_file": None,
+                        "project_root": str(Path.cwd() / "projects"),
+                        "settings_changed": False,
+                        "idle_shutdown_enabled": False,
+                    })
                 elif self.path.startswith("/tool-manifest"):
                     if outer.stop.wait(outer.manifest_delay):
                         return

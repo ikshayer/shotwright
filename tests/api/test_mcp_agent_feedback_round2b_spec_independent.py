@@ -572,7 +572,9 @@ def test_the_adapter_warns_when_the_host_refuses_breakaway(
 
     states = iter([mcp._ProbeState("absent")])
 
-    def fake_probe(_url: str, _token: str, *, timeout: float = 2.0) -> mcp._ProbeState:
+    def fake_probe(
+        _url: str, _token: str, *, timeout: float = 2.0, **_identity: Any,
+    ) -> mcp._ProbeState:
         return next(states, mcp._ProbeState("ready", instance_id="fixed-nonce"))
 
     monkeypatch.setattr(mcp, "_probe_server_state", fake_probe)

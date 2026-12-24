@@ -120,7 +120,7 @@ def test_a_process_inside_a_non_killing_inner_job_does_not_claim_to_outlive(jobs
 # --- shared helpers for in-process starts --------------------------------------------------
 
 _BIND = 'httpd = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)'
-_HEALTH_PAYLOAD = '{"status": "ok", "instance_id": INSTANCE_ID}'
+_HEALTH_PAYLOAD = '{"service": "shotwright", "status": "ok", "instance_id": INSTANCE_ID, "jobs_outlive_ai_session": True}'
 # uvicorn fails when the port is taken; http.server on Windows would silently share it.
 _EXCLUSIVE_BIND = """
 class _Exclusive(http.server.ThreadingHTTPServer):
@@ -144,7 +144,7 @@ def _server(folder: Path, token: str, *, before_bind: str) -> Path:
     code = path.read_text(encoding="utf-8")
     assert _BIND in code and _HEALTH_PAYLOAD in code
     code = code.replace(_HEALTH_PAYLOAD,
-                        '{"status": "ok", "instance_id": INSTANCE_ID, "pid": os.getpid()}')
+                        '{"service": "shotwright", "status": "ok", "instance_id": INSTANCE_ID, "pid": os.getpid(), "jobs_outlive_ai_session": True}')
     path.write_text(code.replace(_BIND, before_bind + _EXCLUSIVE_BIND), encoding="utf-8")
     return path
 

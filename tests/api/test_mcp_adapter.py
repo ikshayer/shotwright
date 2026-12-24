@@ -1111,12 +1111,12 @@ def test_main_uses_settings_loopback_address_timeout_and_does_not_contact_server
     captured: dict[str, Any] = {"requests": 0}
 
     class CaptureTransport:
-        def __init__(self, base_url: str, token: str, *, timeout: float) -> None:
+        def __init__(self, base_url: str, token: str, *, timeout: float, **_identity: Any) -> None:
             captured.update(base_url=base_url, token=token, timeout=timeout)
 
         def request(self, *args: Any, **kwargs: Any) -> mcp.HttpResponse:
             captured["requests"] += 1
-            raise AssertionError("main must not contact the server at startup")
+            raise AssertionError("main must not send a request at startup")
 
     class Stream:
         def __init__(self) -> None:
@@ -1128,6 +1128,8 @@ def test_main_uses_settings_loopback_address_timeout_and_does_not_contact_server
     monkeypatch.setattr(sys, "stdout", output_stream)
 
     monkeypatch.setattr(mcp, "LoopbackTransport", CaptureTransport)
+    # --no-auto-start still checks the identity of a server; never reach a real one here.
+    monkeypatch.setattr(mcp, "_probe_server_state", lambda *_a, **_kw: "absent")
     monkeypatch.setattr(
         mcp,
         "serve_stdio",
@@ -1155,13 +1157,15 @@ def test_main_brackets_ipv6_settings_host_and_honours_timeout(
     captured: dict[str, Any] = {}
 
     class CaptureTransport:
-        def __init__(self, base_url: str, token: str, *, timeout: float) -> None:
+        def __init__(self, base_url: str, token: str, *, timeout: float, **_identity: Any) -> None:
             captured.update(base_url=base_url, token=token, timeout=timeout)
 
         def request(self, *args: Any, **kwargs: Any) -> mcp.HttpResponse:
             raise AssertionError("empty stdin must not issue an HTTP request")
 
     monkeypatch.setattr(mcp, "LoopbackTransport", CaptureTransport)
+    # --no-auto-start still checks the identity of a server; never reach a real one here.
+    monkeypatch.setattr(mcp, "_probe_server_state", lambda *_a, **_kw: "absent")
     monkeypatch.setattr(mcp, "serve_stdio", lambda server, stdin, stdout: None)
     assert mcp.main(["--settings", str(settings_path), "--timeout", "3.5", "--no-auto-start"]) == 0
     assert captured == {"base_url": "http://[::1]:8765", "token": TOKEN, "timeout": 3.5}

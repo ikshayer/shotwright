@@ -41,7 +41,7 @@ _OPERATION_EXCLUDE_UNSET = frozenset(
     operation.name for operation in OPERATIONS if operation.exclude_unset
 )
 
-CLI_ONLY_COMMANDS = {"freesound-login", "setup", "stop"}
+CLI_ONLY_COMMANDS = {"freesound-login", "setup", "start", "stop"}
 _DIAGNOSTIC_OPERATIONS = frozenset({"health", "doctor", "setup_status"})
 
 
@@ -340,21 +340,153 @@ def _configure_cli(context: click.Context, project_root: Path | None, settings_f
             context.obj = existing
             return
         resolved = resolve_settings(settings_file, verify_paths=False)
+        existing["resolved_settings_path"] = resolved.path
         configured = resolved.settings
         if project_root is not None:
             configured = configured.model_copy(update={"project_root": project_root})
         verify_paths = context.invoked_subcommand not in {
-            "doctor", "freesound-login", "setup", "setup-status", "setup_status", "stop",
+            "doctor", "freesound-login", "setup", "setup-status", "setup_status", "start", "stop",
         }
         if resolved.path is not None and verify_paths:
             issues = check_paths_exist(configured)
             if issues:
                 raise SettingsError(str(resolved.path), issues)
         existing["settings"] = configured
+    else:
+        existing.setdefault("resolved_settings_path", None)
     context.obj = existing
 
 
-def _stop_command(json_output: bool) -> None:
+def _start_command(json_output: bool) -> None:
+    """Start a persistent server through the MCP adapter's gated launcher."""
+    from . import mcp
+
+    context = click.get_current_context()
+    obj = context.obj if isinstance(context.obj, dict) else {}
+    configured: Settings = obj.get("settings") or Settings()
+    settings_path = obj.get("resolved_settings_path")
+    resolved_settings_path = (
+        settings_path.expanduser().resolve(strict=False)
+        if isinstance(settings_path, Path)
+        else None
+    )
+    project_root = configured.project_root.expanduser().resolve(strict=False)
+    base_url = mcp._base_url(configured)
+    try:
+        token = read_token([])
+    except TokenError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    owned_server: Any = None
+    try:
+        owned_server = mcp._ensure_server_running(
+            base_url,
+            token,
+            settings_path=resolved_settings_path,
+            project_root=project_root,
+            launch_project_root=project_root,
+            sensitive_names=tuple(configured.credentials.values()),
+            log_dir=(resolved_settings_path.parent if resolved_settings_path is not None else None),
+            idle_shutdown=False,
+        )
+        state = mcp._probe_server_state(
+            base_url,
+            token,
+            expected_settings_path=resolved_settings_path,
+            expected_project_root=project_root,
+        )
+        if state != "ready":
+            raise mcp._AutoStartError(
+                f"the server at {base_url} was not healthy after startup"
+            )
+    except mcp._AutoStartError as exc:
+        if owned_server is not None:
+            mcp._stop_owned_server(owned_server)
+        message = mcp._redact_diagnostic(
+            str(exc), token, tuple(configured.credentials.values()),
+        )
+        if json_output:
+            click.echo(
+                json.dumps(error_body("server_start_failed", message), ensure_ascii=False),
+                err=True,
+            )
+            raise click.exceptions.Exit(2) from exc
+        raise click.ClickException(message) from exc
+    except Exception as exc:
+        if owned_server is not None:
+            mcp._stop_owned_server(owned_server)
+        message = mcp._redact_diagnostic(
+            f"Could not start Shotwright: {type(exc).__name__}: {exc}",
+            token,
+            tuple(configured.credentials.values()),
+        )
+        if json_output:
+            click.echo(
+                json.dumps(error_body("server_start_failed", message), ensure_ascii=False),
+                err=True,
+            )
+            raise click.exceptions.Exit(2) from exc
+        raise click.ClickException(message) from exc
+
+    already_running = owned_server is None
+    stop_command = mcp._lifecycle_command(resolved_settings_path, project_root, "stop")
+    start_command = mcp._lifecycle_command(resolved_settings_path, project_root, "start")
+    settings_warning = (
+        mcp._settings_changed_warning(
+            base_url, resolved_settings_path, project_root, start_root=project_root,
+        )
+        if state.settings_changed else None
+    )
+    idle_shutdown_warning = (
+        "This server is in idle-shutdown mode, as used by MCP auto-start; it may stop when idle "
+        "or when the AI session ends."
+        if state.idle_shutdown_enabled
+        else None
+    )
+    result = {
+        "state": "already_running" if already_running else "started",
+        "url": base_url,
+        "settings_file": state.server_info.get("settings_file"),
+        "project_root": state.server_info.get("project_root"),
+        "start_command": start_command,
+        "stop_command": stop_command,
+        "jobs_outlive_ai_session": state.jobs_outlive_ai_session,
+        "lifetime_warning": state.lifetime_warning,
+        "settings_changed": state.settings_changed,
+        "settings_warning": settings_warning,
+        "idle_shutdown_enabled": state.idle_shutdown_enabled,
+        "idle_shutdown_warning": idle_shutdown_warning,
+    }
+    if json_output:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    state_text = "already running" if already_running else "started"
+    click.echo(f"Shotwright server {state_text} at {base_url}.")
+    click.echo(
+        "Settings file: "
+        + (str(result["settings_file"]) if result["settings_file"] else "built-in defaults (no settings file)")
+    )
+    click.echo(f"Project root: {result['project_root']}")
+    click.echo(f"Stop it with: {result['stop_command']}")
+    if state.jobs_outlive_ai_session is True:
+        click.echo("Measured lifetime: jobs_outlive_ai_session=true.")
+    elif state.jobs_outlive_ai_session is False:
+        click.echo("Measured lifetime: jobs_outlive_ai_session=false.")
+    else:
+        click.echo("Measured lifetime: jobs_outlive_ai_session is unavailable.")
+    if state.lifetime_warning:
+        click.echo(f"Lifetime warning: {state.lifetime_warning}")
+    if settings_warning:
+        click.echo(settings_warning)
+    if idle_shutdown_warning:
+        click.echo(
+            f"{idle_shutdown_warning} To replace it, run these two commands in your own terminal "
+            f"before starting the AI app:\n{stop_command}\n{start_command}"
+        )
+
+
+def _stop_command(json_output: bool, port: int | None) -> None:
     """Explicitly shut down a running Shotwright API server cleanly."""
     import urllib.error
     import urllib.request
@@ -380,16 +512,17 @@ def _stop_command(json_output: bool) -> None:
     except TokenError as exc:
         raise click.ClickException(str(exc)) from exc
     host = configured.server.host
-    port = configured.server.port
+    port = port or configured.server.port
     bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
     base_url = f"http://{bracketed}:{port}"
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), RejectRedirects,
     )
     try:
+        # No token until the service has said that it is Shotwright; --port can be mistyped.
         health_req = urllib.request.Request(
             f"{base_url}/health",
-            headers={"Accept": "application/json", "X-Loopback-Token": token},
+            headers={"Accept": "application/json"},
             method="GET",
         )
         with opener.open(health_req, timeout=5.0) as resp:
@@ -402,6 +535,33 @@ def _stop_command(json_output: bool) -> None:
         raise click.ClickException(
             f"Refusing to stop non-Shotwright service at {base_url}"
         )
+    server_identity: dict[str, Any] | None = None
+    identity_status: str | None = None
+    identity_req = urllib.request.Request(
+        f"{base_url}/server-info",
+        headers={"Accept": "application/json", "X-Loopback-Token": token},
+        method="GET",
+    )
+    try:
+        with opener.open(identity_req, timeout=5.0) as resp:
+            identity_status = str(resp.status)
+            candidate = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        identity_status = str(exc.code)
+        try:
+            candidate = json.loads(exc.read().decode("utf-8", errors="replace"))
+        except (ValueError, OSError):
+            candidate = None
+    except (OSError, ValueError):
+        candidate = None
+        identity_status = "unavailable"
+    if (
+        isinstance(candidate, dict)
+        and candidate.get("service") == "shotwright"
+        and isinstance(candidate.get("project_root"), str)
+        and (candidate.get("settings_file") is None or isinstance(candidate.get("settings_file"), str))
+    ):
+        server_identity = candidate
     shutdown_req = urllib.request.Request(
         f"{base_url}/shutdown",
         data=b"",
@@ -420,6 +580,16 @@ def _stop_command(json_output: bool) -> None:
         raise click.ClickException(
             redact(f"Failed to stop server at {base_url}: {exc}", token)
         ) from exc
+    if not isinstance(payload, dict):
+        raise click.ClickException(f"Server at {base_url} returned a non-object shutdown response")
+    payload["server_url"] = base_url
+    payload["server_settings_file"] = (
+        server_identity.get("settings_file") if server_identity is not None else None
+    )
+    payload["server_project_root"] = (
+        server_identity.get("project_root") if server_identity is not None else None
+    )
+    payload["server_identity_status"] = identity_status
     if json_output:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default))
         return
@@ -427,6 +597,18 @@ def _stop_command(json_output: bool) -> None:
     unconfirmed = payload.get("unconfirmed_job_ids") if isinstance(payload, dict) else []
     shutdown_error = payload.get("shutdown_error") if isinstance(payload, dict) else None
     click.echo(f"Stopped Shotwright server at {base_url}.")
+    if server_identity is not None:
+        settings_display = (
+            str(server_identity["settings_file"])
+            if server_identity.get("settings_file")
+            else "built-in defaults (no settings file)"
+        )
+        click.echo(f"Server settings file: {settings_display}")
+        click.echo(f"Server project root: {server_identity['project_root']}")
+    elif identity_status == "404":
+        click.echo("Server identity unavailable: this server is from an older version.")
+    else:
+        click.echo(f"Server identity unavailable (HTTP {identity_status}).")
     if unfinished:
         click.echo(f"Cancelled unfinished jobs ({len(unfinished)}): {unfinished}")
     if unconfirmed:
@@ -492,8 +674,20 @@ app.add_command(click.Command(
     callback=_stop_command,
     params=[
         click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable JSON response."),
+        click.Option(
+            ["--port"], type=click.IntRange(1, 65535),
+            help="Stop the server on this port instead of the configured one.",
+        ),
     ],
     help="Shut down a running local Shotwright server cleanly and cancel unfinished jobs.",
+))
+app.add_command(click.Command(
+    name="start",
+    callback=_start_command,
+    params=[
+        click.Option(["--json", "json_output"], is_flag=True, help="Print machine-readable server facts."),
+    ],
+    help="Start a persistent local Shotwright server in the background.",
 ))
 
 
@@ -523,6 +717,13 @@ def main(argv: Sequence[str] | None = None, *, settings: Settings | None = None)
     except click.ClickException as exc:
         exc.show()  # Click writes usage and parameter errors to stderr.
         return exc.exit_code
+    except SettingsError as exc:
+        token = os.environ.get(TOKEN_ENV, "")
+        click.echo(
+            json.dumps(error_body("settings_invalid", redact(str(exc), token)), ensure_ascii=False),
+            err=True,
+        )
+        return 2
     except click.Abort:
         click.echo("Aborted!", err=True)
         return 1

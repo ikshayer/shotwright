@@ -26,17 +26,21 @@ _IS_WINDOWS = os.name == "nt"
 JOBS_OUTLIVE_AI_SESSION_ENV = "SHOTWRIGHT_JOBS_OUTLIVE_AI_SESSION"
 AI_SESSION_ID_ENV = "SHOTWRIGHT_AI_SESSION_ID"
 _AI_SESSION_LIFETIME_WARNING = (
-    "Could not determine whether this server will outlive the AI session; running and queued jobs may stop when the session ends."
+    "Could not determine whether this server will outlive the AI session; running and queued jobs may stop when the session ends. "
+    "Ask the user to run `shotwright start` in their own terminal before starting the AI app."
 )
 _AI_SESSION_JOB_CLOSE_WARNING = (
-    "This server will be terminated when its containing Windows Job Object is closed; running and queued jobs will stop with the AI session."
+    "This server will be terminated when its containing Windows Job Object is closed; running and queued jobs will stop with the AI session. "
+    "Ask the user to run `shotwright start` in their own terminal before starting the AI app."
 )
 _AI_SESSION_INHERITED_JOB_WARNING = (
     "Unknown whether this server will outlive the AI session: it is inside a Windows Job Object "
-    "inherited from the AI client or its host, which may stop running and queued jobs when the session ends."
+    "inherited from the AI client or its host, which may stop running and queued jobs when the session ends. "
+    "Ask the user to run `shotwright start` in their own terminal before starting the AI app."
 )
 _AI_SESSION_SAME_POSIX_SESSION_WARNING = (
-    "This server shares the AI client's POSIX session; its survival after the AI session ends could not be confirmed."
+    "This server shares the AI client's POSIX session; its survival after the AI session ends could not be confirmed. "
+    "Ask the user to run `shotwright start` in their own terminal before starting the AI app."
 )
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800

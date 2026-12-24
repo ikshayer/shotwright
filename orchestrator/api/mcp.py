@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -62,6 +63,9 @@ from orchestrator.platform.worker_env import scrub_worker_environment
 TOOL_PREFIX = "pipeline_"
 _FRESH_SETUP_STATUS_HEADER = "X-Shotwright-Fresh-Readiness"
 _REFRESH_SETUP_OPERATION_HEADER = "X-Shotwright-Refresh-Operation"
+_EXPECTED_SETTINGS_HEADER = "X-Shotwright-Expected-Settings-File"
+_EXPECTED_PROJECT_ROOT_HEADER = "X-Shotwright-Expected-Project-Root"
+_SETTINGS_CHANGED_HEADER = "X-Shotwright-Settings-Changed"
 #: Newest first; the first entry is what a client asking for an unknown version gets.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05",
@@ -286,6 +290,8 @@ class HttpResponse:
     status: int
     content_type: str  # the Content-Type header, "" if absent
     body: bytes
+    #: Identifies a server whose settings file changed since it started.
+    settings_changed_instance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -405,6 +411,9 @@ def _read_reference_tool() -> dict[str, Any]:
 class TransportError(Exception):
     """The server could not be reached or did not answer in time."""
 
+    #: True when the failure happened before the request was sent.
+    not_sent = False
+
 
 class ConnectionLostError(TransportError):
     """The server connection was refused or reset because the server process stopped."""
@@ -437,18 +446,137 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class LoopbackTransport:
-    """HTTP to the orchestrator; the token only ever reaches ``base_url``."""
+@dataclass(frozen=True)
+class _Target:
+    """The server address and files that the current settings ask for."""
 
-    def __init__(self, base_url: str, token: str, *, timeout: float) -> None:
+    base_url: str
+    settings_path: Path | None
+    project_root: Path
+    sensitive_names: tuple[str, ...] = ()
+    #: ``--project-root``; None when the root comes from the settings file.
+    root_override: Path | None = None
+
+
+class LoopbackTransport:
+    """HTTP to the orchestrator; the token only ever reaches ``base_url``.
+
+    With a ``target``, every request names the files it expects, and the server refuses
+    others in that same request. Servers too old to do so are caught by a separate
+    identity check before the first request and after any failed one.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        timeout: float,
+        target: _Target | None = None,
+        load_target: Callable[[], _Target] | None = None,
+        verified: bool = False,
+    ) -> None:
         if not is_valid_token(token):
             raise ValueError(INVALID_TOKEN_MESSAGE)
         self._base_url = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout
+        self._target = target
+        self._load_target = load_target
+        self._verified = verified
+        self._reported_root = target.project_root if target is not None else None
+        self._warned_instances: set[str] = set()
+        self._notices: list[str] = []
         # ProxyHandler({}) because urllib otherwise honours HTTP_PROXY and, on Windows,
         # the registry proxy, either of which would hand the token to a third party.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+    def take_notices(self) -> list[str]:
+        """Return, once, what the AI should be told about the server it is using."""
+        notices, self._notices = self._notices, []
+        return notices
+
+    def reload(self) -> _Target:
+        """Re-read the settings; the server they name is checked before its next use."""
+        self._use(self._read_target())
+        assert self._target is not None
+        return self._target
+
+    def _read_target(self) -> _Target:
+        assert self._load_target is not None
+        try:
+            return self._load_target()
+        except SettingsError as error:
+            failure = TransportError(_redact_diagnostic(
+                f"cannot re-read the settings: {error}", self._token,
+            ))
+            failure.not_sent = True
+            raise failure from error
+
+    def _use(self, target: _Target) -> None:
+        self._target = target
+        self._base_url = target.base_url
+        self._verified = False
+
+    def _follow_new_address(self, error: TransportError) -> bool:
+        """After a refused connection, switch to the address the settings name now."""
+        if self._load_target is None or not _is_connection_refused_before_dispatch(error):
+            return False
+        latest = self._read_target()
+        if latest.base_url == self._base_url:
+            return False
+        self._use(latest)
+        return True
+
+    def _check(self, target: _Target) -> None:
+        try:
+            _probe_server_identity(
+                target.base_url,
+                self._token,
+                expected_settings_path=target.settings_path,
+                expected_project_root=target.project_root,
+                timeout=min(self._timeout, _STARTUP_TIMEOUT_SECONDS),
+            )
+        except _ProbeTooLargeError as error:
+            raise _ServerIdentityError(
+                f"The service at {target.base_url} returned an oversized identity response."
+            ) from error
+        except (_ServerIdentityError, ConnectionLostError):
+            raise
+        except TransportError as error:
+            raise TransportError(
+                f"The Shotwright server at {target.base_url} did not answer in time; it is "
+                f"probably busy. Nothing was sent, so retry shortly. ({error})"
+            ) from error
+
+    def _verify(self) -> None:
+        """Check the server before use, re-reading the settings if it does not match."""
+        target = self._target
+        if target is None or self._verified:
+            return
+        try:
+            try:
+                self._check(target)
+            except (_ServerIdentityError, ConnectionLostError):
+                if self._load_target is None:
+                    raise
+                latest = self._read_target()
+                if latest == target:
+                    raise
+                target = latest
+                self._check(target)
+        except TransportError as error:
+            error.not_sent = True
+            raise
+        self._use(target)
+        self._verified = True
+
+    def _root_moved(self) -> bool:
+        """Whether the project root differs from the one the AI was last told about."""
+        return self._target is not None and (
+            _identity_path_key(self._target.project_root)
+            != _identity_path_key(self._reported_root)
+        )
 
     def request(
         self,
@@ -458,7 +586,58 @@ class LoopbackTransport:
         query: list[tuple[str, str]] | None = None,
         json_body: Any = None,
     ) -> HttpResponse:
+        for attempt in range(2):
+            self._verify()
+            if method.upper() != "GET" and self._root_moved():
+                assert self._target is not None
+                previous, self._reported_root = self._reported_root, self._target.project_root
+                error = TransportError(
+                    "Nothing was sent. The Shotwright settings changed, and the project root "
+                    f"moved from {previous} to {self._reported_root}. If {self._reported_root} "
+                    "is the right one, call this again."
+                )
+                error.not_sent = True
+                raise error
+            try:
+                response = self._send(method, path, query=query, json_body=json_body)
+            except TransportError as error:
+                self._verified = False
+                if attempt or not self._follow_new_address(error):
+                    raise
+                continue
+            if self._target is None or attempt or not _is_identity_refusal(response):
+                break
+            # Refused before it ran: find out who answers now, then send it again.
+            self._verified = False
+        # The manifest is read on the adapter's own account, so it tells the AI nothing.
+        if method.upper() == "GET" and path != "/tool-manifest" and self._root_moved():
+            assert self._target is not None
+            self._reported_root = self._target.project_root
+            self._notices.append(
+                "Note: the Shotwright settings changed. You are now working in the project "
+                f"root {self._reported_root}."
+            )
+        instance = response.settings_changed_instance
+        if instance and self._target is not None and instance not in self._warned_instances:
+            self._warned_instances.add(instance)
+            self._notices.append(_settings_changed_warning(
+                self._base_url, self._target.settings_path, self._target.project_root,
+                start_root=self._target.root_override,
+            ))
+        return response
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: list[tuple[str, str]] | None,
+        json_body: Any,
+    ) -> HttpResponse:
         headers = {"X-Loopback-Token": self._token, "Accept": "application/json"}
+        if self._target is not None:
+            headers[_EXPECTED_SETTINGS_HEADER] = _identity_path_header(self._target.settings_path)
+            headers[_EXPECTED_PROJECT_ROOT_HEADER] = _identity_path_header(self._target.project_root)
         remaining_query = query
         if path == "/tool-manifest" and query:
             remaining_query = []
@@ -502,13 +681,15 @@ class LoopbackTransport:
             try:
                 with self._opener.open(request, timeout=request_timeout) as response:
                     return HttpResponse(
-                        response.status, response.headers.get("Content-Type", ""), response.read()
+                        response.status, response.headers.get("Content-Type", ""), response.read(),
+                        response.headers.get(_SETTINGS_CHANGED_HEADER),
                     )
             except urllib.error.HTTPError as error:
                 # Every non-2xx, 3xx included, is a completed exchange rather than a failure.
                 with error:
                     return HttpResponse(
-                        error.code, error.headers.get("Content-Type", ""), error.read()
+                        error.code, error.headers.get("Content-Type", ""), error.read(),
+                        error.headers.get(_SETTINGS_CHANGED_HEADER),
                     )
         except (OSError, http.client.HTTPException) as error:
             # URLError, refused connections and timeouts are all OSError. The token is
@@ -826,12 +1007,14 @@ class McpServer:
                     "make room) until the resource is free or you cancel it. "
                     "Tools for stages that are not ready are hidden; call "
                     "pipeline_setup_status to see their status and how to enable them. "
-                    "An auto-started Shotwright server may stop when this AI session ends, and "
-                    "queued and running jobs then fail. Before ending a session with unfinished "
-                    "jobs, call pipeline_health: if jobs_outlive_ai_session is false, wait for them "
-                    "or tell the user. The server shuts down automatically after being "
-                    "idle with no queued/running jobs or requests (use `shotwright stop` "
-                    "for explicit shutdown)."
+                    "An auto-started Shotwright server shuts itself down only when it has no "
+                    "queued or running jobs and no requests, so that never interrupts work. "
+                    "Separately, it may be terminated when the AI app closes, and queued and "
+                    "running jobs then fail. Before ending a session with unfinished jobs, call "
+                    "pipeline_health: if jobs_outlive_ai_session is false, wait for them or tell "
+                    "the user. To avoid this, ask the user to run `shotwright start` in their own "
+                    "terminal before starting the AI app. `shotwright stop` shuts the server down "
+                    "and cancels unfinished jobs."
                 ),
             }
         if method == "ping":
@@ -975,10 +1158,13 @@ class McpServer:
         restarted_notice: str | None = None
 
         def finish(result: dict[str, Any]) -> dict[str, Any]:
+            take_notices = getattr(self._transport, "take_notices", None)
+            notices = take_notices() if callable(take_notices) else []
             if restarted_notice is not None:
-                content = result.get("content")
-                if isinstance(content, list):
-                    content.append({"type": "text", "text": restarted_notice})
+                notices.insert(0, restarted_notice)
+            content = result.get("content")
+            if isinstance(content, list):
+                content.extend({"type": "text", "text": notice} for notice in notices)
             return result
 
         for attempt in range(2):
@@ -1047,6 +1233,7 @@ class McpServer:
                 # only a GET or a refused connection is safe to send again.
                 ambiguous_mutation = (
                     request_dispatched
+                    and not error.not_sent
                     and (method is None or method.upper() != "GET")
                     and not _is_connection_refused_before_dispatch(error)
                 )
@@ -1095,10 +1282,15 @@ class McpServer:
                 return finish(_tool_error(
                     f"{error}. The server exited again immediately after automatic restart."
                 ))
+            except _ServerIdentityError as error:
+                return finish(_tool_error(str(error)))
             except TransportError as error:
                 # Timeouts and incomplete responses can also follow a committed
                 # mutation, even when the transport does not request a restart.
-                if request_dispatched and method is not None and method.upper() != "GET":
+                if (
+                    request_dispatched and not error.not_sent
+                    and method is not None and method.upper() != "GET"
+                ):
                     read_tool = _ambiguous_mutation_read_tool(
                         operation_name, asynchronous=bool(tool and tool.get("asynchronous")),
                     )
@@ -1283,6 +1475,10 @@ class _AutoStartError(Exception):
     """An existing service or auto-started server failed startup verification."""
 
 
+class _ServerIdentityError(TransportError):
+    """The server at the configured address does not use the requested files."""
+
+
 class _ProbeTooLargeError(Exception):
     """A startup probe response exceeded the bounded byte limit."""
 
@@ -1307,6 +1503,7 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         self._abort_lock = threading.Lock()
         self._tracked_sock: socket.socket | None = None
         self.aborted = False
+        self.connected = False
 
     def connect(self) -> None:
         remaining = self._deadline - time.monotonic()
@@ -1318,6 +1515,7 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         # Leave time for launching a child; a listening socket gets the full HTTP deadline.
         self.timeout = min(remaining, _LOOPBACK_CONNECT_TIMEOUT_SECONDS)
         super().connect()
+        self.connected = True
         with self._abort_lock:
             self._tracked_sock = self.sock
             if self.aborted and self.sock is not None:
@@ -1438,11 +1636,19 @@ def _probe_http(
             content_type = response.headers.get("Content-Type", "")
         return HttpResponse(response.status, content_type, body)
     except (OSError, http.client.HTTPException, ValueError) as error:
-        if getattr(conn, "aborted", False) or time.monotonic() >= effective_deadline:
+        # A listening loopback socket accepts at once, however busy its server is, so only
+        # a failed connect or a dropped connection means that the server is gone.
+        connected = getattr(conn, "connected", True)
+        if connected and (getattr(conn, "aborted", False) or time.monotonic() >= effective_deadline):
             raise TransportError(
                 f"cannot reach {url} (TimeoutError: probe deadline exceeded)"
             ) from error
-        raise TransportError(f"cannot reach {url} ({type(error).__name__}: {error})") from error
+        kind = (
+            ConnectionLostError
+            if not connected or _is_connection_lost_error(error)
+            else TransportError
+        )
+        raise kind(f"cannot reach {url} ({type(error).__name__}: {error})") from error
     finally:
         abort_timer.cancel()
         release = getattr(conn, "release_tracked_socket", None)
@@ -1462,18 +1668,293 @@ def _probe_http(
 
 
 class _ProbeState(str):
-    """Startup probe result carrying the answering server's ``instance_id`` when ready."""
+    """Startup probe result carrying public lifetime and authenticated server identity."""
 
     instance_id: str | None
+    jobs_outlive_ai_session: bool | None
+    lifetime_warning: str | None
+    settings_changed: bool
+    idle_shutdown_enabled: bool
+    server_info: dict[str, Any]
 
-    def __new__(cls, state: str, *, instance_id: str | None = None) -> _ProbeState:
+    def __new__(
+        cls,
+        state: str,
+        *,
+        instance_id: str | None = None,
+        jobs_outlive_ai_session: bool | None = None,
+        lifetime_warning: str | None = None,
+        settings_changed: bool = False,
+        idle_shutdown_enabled: bool = False,
+        server_info: dict[str, Any] | None = None,
+    ) -> _ProbeState:
         obj = super().__new__(cls, state)
         obj.instance_id = instance_id
+        obj.jobs_outlive_ai_session = jobs_outlive_ai_session
+        obj.lifetime_warning = lifetime_warning
+        obj.settings_changed = settings_changed
+        obj.idle_shutdown_enabled = idle_shutdown_enabled
+        obj.server_info = {} if server_info is None else server_info
         return obj
 
 
-def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_TIMEOUT_SECONDS) -> _ProbeState:
-    """Return ``'absent'``, ``'ready'`` (with optional ``instance_id``), or raise ``_AutoStartError``."""
+def _resolved_identity_path(path: Path | None) -> Path | None:
+    return path.expanduser().resolve(strict=False) if path is not None else None
+
+
+def _identity_path_header(path: Path | None) -> str:
+    rendered = "<built-in-defaults>" if path is None else str(_resolved_identity_path(path))
+    return quote(rendered, safe="")
+
+
+def _identity_path_key(path: Path | None) -> str | None:
+    resolved = _resolved_identity_path(path)
+    if resolved is None:
+        return None
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _identity_path_label(path: Path | None) -> str:
+    resolved = _resolved_identity_path(path)
+    return str(resolved) if resolved is not None else "<built-in defaults; no settings file>"
+
+
+def _lifecycle_command(
+    settings_path: Path | None,
+    project_root: Path | None,
+    action: str,
+    *,
+    port: int | None = None,
+) -> str:
+    """A ``shotwright`` command line that works in PowerShell, cmd and POSIX shells."""
+    def quote_argument(value: str) -> str:
+        if os.name != "nt":
+            return shlex.quote(value)
+        # A trailing backslash (a drive root) would otherwise escape the closing quote.
+        return f'"{value}\\"' if value.endswith("\\") else f'"{value}"'
+
+    parts = ["shotwright"]
+    if settings_path is not None:
+        parts.extend(("--settings", quote_argument(str(settings_path))))
+    if project_root is not None:
+        parts.extend(("--project-root", quote_argument(str(project_root))))
+    parts.append(action)
+    if port is not None:
+        parts.extend(("--port", str(port)))
+    return " ".join(parts)
+
+
+def _stop_instruction(base_url: str, settings_path: Path | None, project_root: Path | None) -> str:
+    command = _lifecycle_command(
+        settings_path, project_root, "stop", port=urlsplit(base_url).port,
+    )
+    return (
+        f"To stop the server at {base_url} (which cancels its unfinished jobs), use this complete "
+        f"command, because a bare `shotwright stop` may reach a different server:\n{command}\n"
+    )
+
+
+def _identity_mismatch_message(
+    base_url: str,
+    expected_settings_path: Path | None,
+    expected_project_root: Path,
+    server_info: dict[str, Any],
+) -> str:
+    actual_settings = server_info.get("settings_file")
+    actual_root = server_info.get("project_root")
+    server_settings_path = Path(actual_settings) if isinstance(actual_settings, str) else None
+    server_project_root = Path(actual_root) if isinstance(actual_root, str) else Path("<unknown>")
+    message = (
+        f"The Shotwright server at {base_url} uses different files. "
+        f"Configured settings file: {_identity_path_label(expected_settings_path)}; "
+        f"project root: {_identity_path_label(expected_project_root)}. "
+        f"Server settings file: {_identity_path_label(server_settings_path)}; "
+        f"project root: {_identity_path_label(server_project_root)}.\n"
+        + _stop_instruction(base_url, expected_settings_path, server_project_root)
+        + "Then start the intended server:\n"
+        + _lifecycle_command(expected_settings_path, expected_project_root, "start")
+    )
+    # No argument can ask for "no settings file", so such a server can only be matched
+    # by a client that has none either.
+    if server_settings_path is not None or expected_settings_path is None:
+        arguments = [] if server_settings_path is None else ["--settings", str(server_settings_path)]
+        arguments += ["--project-root", str(server_project_root)]
+        message += (
+            "\nOr, to use the running server instead, put this in the Shotwright entry of the AI "
+            f'app\'s MCP configuration and restart the AI app: "args": {json.dumps(arguments)}'
+        )
+    return message + "\nOr configure a different port for the intended server."
+
+
+def _is_identity_refusal(response: HttpResponse) -> bool:
+    if response.status != 409:
+        return False
+    try:
+        value = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(value, dict) and value.get("error") == "server_identity_mismatch"
+
+
+def _decode_server_info(
+    response: HttpResponse,
+    base_url: str,
+    expected_settings_path: Path | None,
+    expected_project_root: Path | None,
+) -> dict[str, Any]:
+    if response.status in {404, 405}:
+        raise _ServerIdentityError(
+            f"The Shotwright server at {base_url} is from an older version and does not report "
+            "its settings file and project root.\n"
+            + _stop_instruction(base_url, expected_settings_path, expected_project_root)
+            + "Then start the intended server."
+        )
+    if response.status == 401:
+        raise _ServerIdentityError(
+            f"The Shotwright server at {base_url} rejected the configured loopback token; "
+            f"check {TOKEN_ENV} without printing its value."
+        )
+    if response.status != 200:
+        raise _ServerIdentityError(
+            f"The Shotwright server at {base_url} did not provide authenticated server identity "
+            f"(HTTP {response.status})."
+        )
+    try:
+        value = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise _ServerIdentityError(
+            f"The Shotwright server at {base_url} returned invalid server identity JSON."
+        ) from error
+    if (
+        not isinstance(value, dict)
+        or value.get("service") != "shotwright"
+        or not (value.get("settings_file") is None or isinstance(value.get("settings_file"), str))
+        or not isinstance(value.get("project_root"), str)
+        or not isinstance(value.get("settings_changed"), bool)
+        or not isinstance(value.get("idle_shutdown_enabled"), bool)
+    ):
+        raise _ServerIdentityError(
+            f"The server at {base_url} returned an invalid identity response and cannot be used."
+        )
+    try:
+        Path(value["project_root"]).expanduser().resolve(strict=False)
+        if value["settings_file"] is not None:
+            Path(value["settings_file"]).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise _ServerIdentityError(
+            f"The server at {base_url} returned invalid settings or project paths."
+        ) from error
+    return value
+
+
+def _settings_changed_warning(
+    base_url: str,
+    settings_path: Path | None,
+    project_root: Path,
+    *,
+    start_root: Path | None,
+) -> str:
+    """``start_root`` is None when a restart must take the project root from the settings."""
+    return (
+        f"Warning: settings at {_identity_path_label(settings_path)} changed after this server "
+        "started; it still uses the older loaded settings. To pick up the change, restart it.\n"
+        + _stop_instruction(base_url, settings_path, project_root)
+        + "Then start it again:\n"
+        + _lifecycle_command(settings_path, start_root, "start")
+    )
+
+
+def _check_identity_paths(
+    base_url: str,
+    server_info: dict[str, Any],
+    *,
+    expected_settings_path: Path | None,
+    expected_project_root: Path | None,
+) -> None:
+    if expected_project_root is None:
+        return
+    actual_settings = server_info.get("settings_file")
+    actual_settings_path = Path(actual_settings) if isinstance(actual_settings, str) else None
+    actual_project_root = Path(str(server_info["project_root"]))
+    if (
+        _identity_path_key(expected_settings_path) != _identity_path_key(actual_settings_path)
+        or _identity_path_key(expected_project_root) != _identity_path_key(actual_project_root)
+    ):
+        raise _ServerIdentityError(
+            _identity_mismatch_message(
+                base_url,
+                expected_settings_path,
+                expected_project_root,
+                server_info,
+            )
+        )
+
+
+def _probe_server_identity(
+    base_url: str,
+    token: str,
+    *,
+    expected_settings_path: Path | None,
+    expected_project_root: Path | None,
+    timeout: float,
+) -> _ProbeState:
+    """Verify that the server at ``base_url`` is Shotwright and uses the expected files."""
+    deadline = time.monotonic() + timeout
+    health_response = _probe_http("GET", base_url + "/health", timeout=timeout, deadline=deadline)
+    if health_response.status != 200:
+        raise _ServerIdentityError(
+            f"The service at {base_url} is not a healthy Shotwright server "
+            f"(GET /health returned HTTP {health_response.status})."
+        )
+    try:
+        health = json.loads(health_response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise _ServerIdentityError(
+            f"The service at {base_url} returned invalid public /health JSON."
+        ) from error
+    if not isinstance(health, dict) or health.get("service") != "shotwright":
+        raise _ServerIdentityError(f"The service at {base_url} is not Shotwright.")
+    response = _probe_http(
+        "GET",
+        base_url + "/server-info",
+        headers={"X-Loopback-Token": token, "Accept": "application/json"},
+        timeout=timeout,
+        deadline=deadline,
+    )
+    server_info = _decode_server_info(
+        response, base_url, expected_settings_path, expected_project_root,
+    )
+    _check_identity_paths(
+        base_url,
+        server_info,
+        expected_settings_path=expected_settings_path,
+        expected_project_root=expected_project_root,
+    )
+    outlives = health.get("jobs_outlive_ai_session")
+    return _ProbeState(
+        "ready",
+        instance_id=health.get("instance_id") if isinstance(health.get("instance_id"), str) else None,
+        jobs_outlive_ai_session=outlives if isinstance(outlives, bool) else None,
+        lifetime_warning=(
+            health.get("lifetime_warning")
+            if isinstance(health.get("lifetime_warning"), str)
+            else None
+        ),
+        settings_changed=server_info["settings_changed"],
+        idle_shutdown_enabled=server_info["idle_shutdown_enabled"],
+        server_info=server_info,
+    )
+
+
+def _probe_server_state(
+    base_url: str,
+    token: str,
+    *,
+    timeout: float = _STARTUP_TIMEOUT_SECONDS,
+    expected_settings_path: Path | None = None,
+    expected_project_root: Path | None = None,
+) -> _ProbeState:
+    """Return ``'absent'`` or a verified ready server; reject unknown identities."""
     probe_deadline = time.monotonic() + timeout
 
     def request(
@@ -1487,11 +1968,16 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_
         )
 
     try:
-        health = request("GET", "/health", _HEALTH_PROBE_TIMEOUT_SECONDS)
+        health = request("GET", "/health", timeout)
     except _ProbeTooLargeError as exc:
         raise _AutoStartError(str(exc)) from exc
-    except TransportError:
+    except ConnectionLostError:
         return _ProbeState("absent")
+    except TransportError as exc:
+        raise _AutoStartError(
+            f"the server at {base_url} did not answer in time; it is probably busy. Nothing was "
+            f"started or replaced, so retry shortly. ({exc})"
+        ) from exc
     if health.status != 200:
         raise _AutoStartError(
             f"port at {base_url} answered /health with HTTP {health.status}; service is not Shotwright"
@@ -1502,12 +1988,15 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_
         raise _AutoStartError(
             f"service at {base_url} returned non-JSON /health; it is not Shotwright ({exc})"
         ) from exc
-    if not isinstance(health_json, dict) or not isinstance(health_json.get("status"), str):
+    if (
+        not isinstance(health_json, dict)
+        or not isinstance(health_json.get("status"), str)
+        or health_json.get("service") != "shotwright"
+    ):
         raise _AutoStartError(f"service at {base_url} /health response is not Shotwright")
     raw_instance_id = health_json.get("instance_id")
     if raw_instance_id is not None and not isinstance(raw_instance_id, str):
         raise _AutoStartError(f"service at {base_url} /health response is not Shotwright")
-    instance_id = raw_instance_id or None
 
     try:
         manifest = request(
@@ -1546,7 +2035,7 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_
         auth_probe = request(
             "POST",
             "/health",
-            _HEALTH_PROBE_TIMEOUT_SECONDS,
+            timeout,
             headers={"X-Loopback-Token": token, "Accept": "application/json"},
         )
     except _ProbeTooLargeError as exc:
@@ -1572,7 +2061,21 @@ def _probe_server_state(base_url: str, token: str, *, timeout: float = _STARTUP_
         raise _AutoStartError(
             f"service at {base_url} returned unexpected auth probe response; it is not Shotwright"
         )
-    return _ProbeState("ready", instance_id=instance_id)
+    remaining = probe_deadline - time.monotonic()
+    if remaining <= 0:
+        raise _AutoStartError(f"timed out after {timeout:g}s verifying server identity at {base_url}")
+    try:
+        return _probe_server_identity(
+            base_url,
+            token,
+            expected_settings_path=expected_settings_path,
+            expected_project_root=expected_project_root,
+            timeout=remaining,
+        )
+    except _ProbeTooLargeError as error:
+        raise _AutoStartError(str(error)) from error
+    except TransportError as error:
+        raise _AutoStartError(str(error)) from error
 
 
 _CHILD_JOBS_LOCK = threading.Lock()
@@ -1589,10 +2092,19 @@ def _pop_child_job(process: subprocess.Popen[bytes]) -> ChildProcessJob | None:
         return _CHILD_JOBS.pop(id(process), None)
 
 
-def _launch_server_command(settings_path: Path | None) -> list[str]:
-    command = [sys.executable, "-m", "orchestrator.api.launch", "--idle-shutdown"]
+def _launch_server_command(
+    settings_path: Path | None,
+    project_root: Path | None = None,
+    *,
+    idle_shutdown: bool = True,
+) -> list[str]:
+    command = [sys.executable, "-m", "orchestrator.api.launch"]
+    if idle_shutdown:
+        command.append("--idle-shutdown")
     if settings_path is not None:
         command.extend(["--settings", str(settings_path)])
+    if project_root is not None:
+        command.extend(["--project-root", str(project_root)])
     return command
 
 
@@ -1601,6 +2113,7 @@ def _read_log_tail(
     start_offset: int,
     token: str,
     *,
+    sensitive_names: Sequence[str] = (),
     max_lines: int = 20,
     max_bytes: int = _LOG_TAIL_MAX_BYTES,
 ) -> str:
@@ -1616,10 +2129,28 @@ def _read_log_tail(
             raw = handle.read(file_size - read_from)
     except OSError:
         return "(log file unreadable)"
-    text = redact(raw.decode("utf-8", errors="replace"), token).strip()
+    text = _redact_diagnostic(raw.decode("utf-8", errors="replace"), token, sensitive_names).strip()
     if not text:
         return "(no server output recorded)"
     return "\n".join(text.splitlines()[-max_lines:])
+
+
+_SECRET_ENV_NAME = re.compile(
+    r"(?:^|_)(?:TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|CREDENTIALS?|ACCESS_KEY|KEY)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _redact_diagnostic(text: str, token: str, sensitive_names: Sequence[str] = ()) -> str:
+    """Remove the loopback token and values of known secret environment variables."""
+    values = {token} if token else set()
+    wanted_names = {TOKEN_ENV, "HF_TOKEN", *(name.upper() for name in sensitive_names)}
+    for name, value in os.environ.items():
+        if value and (name.upper() in wanted_names or _SECRET_ENV_NAME.search(name)):
+            values.add(value)
+    for value in sorted(values, key=len, reverse=True):
+        text = redact(text, value)
+    return text
 
 
 class _BootstrapChannel:
@@ -1835,6 +2366,9 @@ def _settle_early_exit(
     *,
     base_url: str,
     token: str,
+    settings_path: Path | None,
+    project_root: Path | None,
+    sensitive_names: Sequence[str],
     instance_id: str,
     deadline: float,
     failure: str,
@@ -1851,12 +2385,14 @@ def _settle_early_exit(
         state = _probe_server_state(
             base_url, token,
             timeout=max(deadline - time.monotonic(), _HEALTH_PROBE_TIMEOUT_SECONDS),
+            expected_settings_path=settings_path,
+            expected_project_root=project_root,
         )
     except _AutoStartError as error:
         probe_error = error
     if state == "ready" and getattr(state, "instance_id", None) == instance_id:
         return process
-    tail = _read_log_tail(log_path, start_offset, token)
+    tail = _read_log_tail(log_path, start_offset, token, sensitive_names=sensitive_names)
     _stop_owned_server(process, known_descendants=known_descendants)
     if state == "ready":
         return None
@@ -1870,13 +2406,22 @@ def _ensure_server_running(
     token: str,
     *,
     settings_path: Path | None,
+    project_root: Path | None = None,
+    launch_project_root: Path | None = None,
     sensitive_names: Sequence[str] = (),
     startup_timeout: float = _STARTUP_TIMEOUT_SECONDS,
     log_dir: Path | None = None,
+    idle_shutdown: bool = True,
 ) -> subprocess.Popen[bytes] | None:
     """Connect to a healthy server or launch and own ``shotwright-serve``."""
     deadline = time.monotonic() + startup_timeout
-    state = _probe_server_state(base_url, token, timeout=startup_timeout)
+    state = _probe_server_state(
+        base_url,
+        token,
+        timeout=startup_timeout,
+        expected_settings_path=settings_path,
+        expected_project_root=project_root,
+    )
     if state == "ready":
         return None
     if time.monotonic() >= deadline:
@@ -1890,7 +2435,14 @@ def _ensure_server_running(
     start_offset = log_path.stat().st_size if log_path.exists() else 0
 
     instance_id = secrets.token_hex(16)
-    command = _launch_server_command(settings_path)
+    if launch_project_root is None and idle_shutdown:
+        command = _launch_server_command(settings_path)
+    else:
+        command = _launch_server_command(
+            settings_path,
+            launch_project_root,
+            idle_shutdown=idle_shutdown,
+        )
     # This trusted service child needs only the credentials named by its Settings,
     # plus its per-instance auth and lifetime controls. Do not copy unrelated tokens,
     # cloud credentials, or Python path injection into its environment. Explicitly
@@ -2023,7 +2575,9 @@ def _ensure_server_running(
     channel = _BootstrapChannel()
     settle = functools.partial(
         _settle_early_exit, process, known_descendants,
-        base_url=base_url, token=token, instance_id=instance_id, deadline=deadline,
+        base_url=base_url, token=token, settings_path=settings_path, project_root=project_root,
+        sensitive_names=sensitive_names,
+        instance_id=instance_id, deadline=deadline,
         log_path=log_path, start_offset=start_offset,
     )
     _capture_process_descendants(process, known_descendants)
@@ -2072,16 +2626,22 @@ def _ensure_server_running(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _stop_owned_server(process, known_descendants=known_descendants)
-            tail = _read_log_tail(log_path, start_offset, token)
+            tail = _read_log_tail(log_path, start_offset, token, sensitive_names=sensitive_names)
             raise _AutoStartError(
                 f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
                 f"Log: {log_path}\nLast output:\n{tail}"
             )
         try:
-            probe = _probe_server_state(base_url, token, timeout=remaining)
+            probe = _probe_server_state(
+                base_url,
+                token,
+                timeout=remaining,
+                expected_settings_path=settings_path,
+                expected_project_root=project_root,
+            )
         except _AutoStartError as error:
             _stop_owned_server(process, known_descendants=known_descendants)
-            tail = _read_log_tail(log_path, start_offset, token)
+            tail = _read_log_tail(log_path, start_offset, token, sensitive_names=sensitive_names)
             raise _AutoStartError(f"{error}\nLog: {log_path}\nLast output:\n{tail}") from error
         if probe == "ready":
             reported_id = getattr(probe, "instance_id", None)
@@ -2118,7 +2678,7 @@ def _ensure_server_running(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _stop_owned_server(process, known_descendants=known_descendants)
-            tail = _read_log_tail(log_path, start_offset, token)
+            tail = _read_log_tail(log_path, start_offset, token, sensitive_names=sensitive_names)
             raise _AutoStartError(
                 f"timed out after {startup_timeout:g}s waiting for shotwright-serve at {base_url}.\n"
                 f"Log: {log_path}\nLast output:\n{tail}"
@@ -2132,6 +2692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description=f"MCP stdio server for a running orchestrator; the token comes from ${TOKEN_ENV}.",
     )
     parser.add_argument("--settings", help="settings.toml; the server address is read from it")
+    parser.add_argument("--project-root", type=Path, help="project root expected from the server")
     parser.add_argument(
         "--timeout", type=float, default=_DEFAULT_TIMEOUT_SECONDS,
         help=(
@@ -2141,7 +2702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--no-auto-start", action="store_true",
-        help="do not check health or auto-start shotwright-serve on startup",
+        help="do not launch shotwright-serve; the server identity is still checked before use",
     )
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -2159,36 +2720,92 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.timeout > 0:
         print("--timeout must be a positive number of seconds.", file=sys.stderr)
         return 2
-    try:
-        # Only the address is needed, so the binary and directory checks that guard
-        # starting the server itself are skipped.
+    def load_target() -> _Target:
+        # Only the address and files are needed, so the binary and directory checks that
+        # guard starting the server itself are skipped.
         resolved = resolve_settings(args.settings, verify_paths=False)
         settings = resolved.settings
+        if args.project_root is not None:
+            settings = settings.model_copy(update={"project_root": args.project_root})
+        project_root = _resolved_identity_path(settings.project_root)
+        assert project_root is not None
+        return _Target(
+            _base_url(settings),
+            _resolved_identity_path(resolved.path),
+            project_root,
+            tuple(settings.credentials.values()),
+            args.project_root,
+        )
+
+    try:
+        target = load_target()
     except SettingsError as error:
-        print(redact(str(error), token), file=sys.stderr)
+        print(_redact_diagnostic(str(error), token), file=sys.stderr)
         return 2
-    base_url = _base_url(settings)
     owned_servers: list[subprocess.Popen[bytes]] = []
-    log_dir = (
-        Path(os.path.abspath(resolved.path.expanduser())).parent
-        if resolved.path is not None
-        else default_settings_dir()
-    )
-    if not args.no_auto_start:
-        try:
-            owned_server = _ensure_server_running(
-                base_url,
-                token,
-                settings_path=resolved.path,
-                sensitive_names=tuple(settings.credentials.values()),
-                startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
-                log_dir=log_dir,
-            )
+
+    def ensure_server(wanted: _Target) -> subprocess.Popen[bytes] | None:
+        return _ensure_server_running(
+            wanted.base_url,
+            token,
+            settings_path=wanted.settings_path,
+            project_root=wanted.project_root,
+            launch_project_root=args.project_root,
+            sensitive_names=wanted.sensitive_names,
+            startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
+            log_dir=(
+                wanted.settings_path.parent
+                if wanted.settings_path is not None
+                else default_settings_dir()
+            ),
+        )
+
+    try:
+        if not args.no_auto_start:
+            owned_server = ensure_server(target)
             if owned_server is not None:
                 owned_servers.append(owned_server)
-        except _AutoStartError as error:
-            print(redact(str(error), token), file=sys.stderr)
-            return 2
+        initial_state = _probe_server_state(
+            target.base_url,
+            token,
+            timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
+            expected_settings_path=target.settings_path,
+            expected_project_root=target.project_root,
+        )
+        if initial_state == "ready" and initial_state.settings_changed:
+            print(_settings_changed_warning(
+                target.base_url, target.settings_path, target.project_root,
+                start_root=target.root_override,
+            ), file=sys.stderr)
+    except _AutoStartError as error:
+        while owned_servers:
+            _stop_owned_server(owned_servers.pop())
+        print(
+            _redact_diagnostic(str(error), token, target.sensitive_names),
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as error:  # noqa: BLE001 - report unexpected startup failures safely.
+        while owned_servers:
+            _stop_owned_server(owned_servers.pop())
+        print(
+            _redact_diagnostic(
+                f"Shotwright startup failed: {type(error).__name__}: {error}",
+                token,
+                target.sensitive_names,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    transport = LoopbackTransport(
+        target.base_url,
+        token,
+        timeout=args.timeout,
+        target=target,
+        load_target=load_target,
+        verified=initial_state == "ready",
+    )
 
     def _restart_owned_server() -> bool:
         # Ownership is dynamic: a previous restart can discover and adopt another live
@@ -2197,14 +2814,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return False
         while owned_servers:
             _release_process(owned_servers.pop())
-        restarted = _ensure_server_running(
-            base_url,
-            token,
-            settings_path=resolved.path,
-            sensitive_names=tuple(settings.credentials.values()),
-            startup_timeout=min(args.timeout, _STARTUP_TIMEOUT_SECONDS),
-            log_dir=log_dir,
-        )
+        restarted = ensure_server(transport.reload())
         if restarted is not None:
             owned_servers.append(restarted)
             return True
@@ -2213,7 +2823,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     restart_callback = (
         _restart_owned_server if (not args.no_auto_start and bool(owned_servers)) else None
     )
-    transport = LoopbackTransport(base_url, token, timeout=args.timeout)
     try:
         serve_stdio(
             McpServer(transport, restart_server=restart_callback),

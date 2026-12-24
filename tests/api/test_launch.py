@@ -98,7 +98,7 @@ def test_read_token_returns_valid_token_absent_from_argv(monkeypatch: pytest.Mon
 def _install_serve_recorder(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Settings, str]]:
     calls: list[tuple[Settings, str]] = []
 
-    def record_serve(settings: Settings, token: str) -> None:
+    def record_serve(settings: Settings, token: str, **_kwargs: object) -> None:
         calls.append((settings, token))
 
     monkeypatch.setattr(launch, "serve", record_serve)
@@ -235,7 +235,7 @@ def test_launch_propagates_serve_exception_without_printing_token(
     token = "serve-exception-secret"
     monkeypatch.setenv(loopback_token.TOKEN_ENV, token)
 
-    def fail_serve(settings: Settings, served_token: str) -> None:
+    def fail_serve(settings: Settings, served_token: str, **_kwargs: object) -> None:
         raise RuntimeError("serve failed")
 
     monkeypatch.setattr(launch, "serve", fail_serve)
@@ -377,7 +377,8 @@ def test_launch_passes_instance_id_when_set_and_omits_when_absent(
     calls: list[tuple[Settings, str, str | None]] = []
 
     def record_serve(
-        settings: Settings, served_token: str, *, instance_id: str | None = None
+        settings: Settings, served_token: str, *, instance_id: str | None = None,
+        **_kwargs: object,
     ) -> None:
         calls.append((settings, served_token, instance_id))
 
