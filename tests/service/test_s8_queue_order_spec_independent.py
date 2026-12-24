@@ -1,6 +1,6 @@
-"""S8 item 1: queued turntable inspections go ahead of queued or waiting long jobs.
+"""S11a/S8 item 1: queued short jobs go ahead of queued or waiting long jobs.
 
-Written from the S8 spec only. The real JobRunner and JobQueue run against a fake worker
+Written from the spec. The real JobRunner and JobQueue run against a fake worker
 that blocks each job on its own event, so start order is deterministic.
 """
 
@@ -81,6 +81,26 @@ class _Gated:
         kind = request.kind.value
         if kind == "prop_mesh":
             return SimpleNamespace(mesh_path="props/x.glb", result_path="props/x.json")
+        if kind == "export":
+            eid = f"exp-{job.job_id[:8]}"
+            directory = f"exports/{eid}"
+            output_path = f"{directory}/project/delivery.mp4"
+            manifest_path = f"{directory}/manifest.json"
+            receipt_path = f"{directory}/export.json"
+            self.base.root.write_bytes(output_path, b"fake export " + job.job_id.encode())
+            self.base.root.write_text(manifest_path, "{}\n")
+            self.base.root.write_text(receipt_path, "{}\n")
+            return AdapterResult(
+                artifact_path=output_path,
+                value={
+                    "export_id": eid,
+                    "package_path": f"{directory}/project",
+                    "output_path": output_path,
+                    "manifest_path": manifest_path,
+                    "receipt_path": receipt_path,
+                    "publication_blockers": [],
+                },
+            )
         relative = f"renders/s1/{job.job_id}.mkv"
         self.base.root.write_bytes(relative, b"fake artifact " + job.job_id.encode())
         return AdapterResult(
@@ -139,11 +159,13 @@ def _render(env, **resources):
     return env.runner.submit("p1", env.request(**resources))
 
 
-def _scene(env, **resources):
-    return env.runner.submit("p1", env.request(env.AdapterKind.SCENE, **resources))
+def _export(env, **resources):
+    return env.runner.submit("p1", env.request(
+        env.AdapterKind.EXPORT, record_id="ep1", record_version=1, episode_id="ep1", **resources,
+    ))
 
 
-_LONG = {"render": _render, "mesh": lambda env, **kw: _mesh(env, "mesh-long", **kw), "scene": _scene}
+_LONG = {"render": _render, "mesh": lambda env, **kw: _mesh(env, "mesh-long", **kw), "export": _export}
 
 
 def _until(predicate, what: str):
@@ -202,7 +224,7 @@ def _finish(env, workers) -> None:
 # --- order between and within the classes ------------------------------------------------
 
 
-@pytest.mark.parametrize("long_kind", ["render", "mesh", "scene"])
+@pytest.mark.parametrize("long_kind", ["render", "mesh", "export"])
 def test_turntables_start_before_earlier_queued_long_jobs_without_interrupting(
     env, workers, long_kind,
 ) -> None:
@@ -273,7 +295,7 @@ def _feed(env, resource: str) -> None:
 
 @pytest.mark.parametrize(("long_kind", "resource"), [
     ("render", "ram"), ("render", "vram"), ("render", "disk"),
-    ("mesh", "ram"), ("mesh", "vram"), ("scene", "ram"), ("scene", "disk"),
+    ("mesh", "ram"), ("mesh", "vram"), ("export", "ram"), ("export", "disk"),
 ])
 def test_turntable_passes_a_resource_waiting_long_job_which_later_runs_once(
     env, workers, long_kind, resource,
@@ -355,7 +377,7 @@ def test_cancelling_a_queued_job_of_either_class_does_not_block_the_rest(
     assert _state(env, jobs[victim_name]) == "cancelled"
 
 
-@pytest.mark.parametrize("long_kind", ["render", "scene"])
+@pytest.mark.parametrize("long_kind", ["render", "export"])
 def test_cancelling_the_waiting_long_job_lets_the_next_ones_run(env, workers, long_kind) -> None:
     waiting = _LONG[long_kind](env, required_ram_gb=30.0)
     _until_waiting(env, waiting)
@@ -368,7 +390,7 @@ def test_cancelling_the_waiting_long_job_lets_the_next_ones_run(env, workers, lo
     assert _state(env, later) == "completed"
 
 
-@pytest.mark.parametrize("long_kind", ["render", "scene", "mesh"])
+@pytest.mark.parametrize("long_kind", ["render", "export", "mesh"])
 def test_cancelling_a_long_job_that_stepped_aside_for_a_turntable(env, workers, long_kind) -> None:
     waiting = _LONG[long_kind](env, required_ram_gb=30.0)
     _until_waiting(env, waiting)

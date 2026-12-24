@@ -10,6 +10,7 @@ import time
 import logging
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Protocol, TypeVar
 
@@ -277,6 +278,7 @@ class JobQueue:
         cancel_check: Callable[[], bool] | None = None,
         poll_seconds: float = 1.0,
         yield_if_priority: Callable[[], bool] | None = None,
+        try_gpu_slot: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> bool:
         """Run ``admit`` until it passes, waiting while a RAM, VRAM or disk shortfall may clear.
 
@@ -298,11 +300,18 @@ class JobQueue:
         reclaimed: list[str] = []
         try:
             while True:
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while waiting for resources",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                if yield_if_priority is not None and yield_if_priority():
+                    return False
                 try:
                     admit(job)
-                    return True
                 except AdmissionShortage as shortage:
-                    # A runner may let a short inspection job use the serialized
+                    # A runner may let a queued short job use the serialized
                     # execution lane while this job is still queued for resources.
                     # The caller releases the lease before resuming this admission.
                     if yield_if_priority is not None and yield_if_priority():
@@ -314,15 +323,30 @@ class JobQueue:
                             shortage.args = (shortage.message,)
                         shortage.admission = True
                         raise
-                    if (shortage.resource in {"ram", "vram"} and self.reclaim_idle_workers is not None
-                            and self.lease._owned):  # only while this job holds the GPU slot
-                        reclaimed.extend(self._reclaim_idle(job))
+                    if shortage.resource in {"ram", "vram"} and self.reclaim_idle_workers is not None:
+                        reclaimed.extend(
+                            self._reclaim_idle_safely(
+                                job,
+                                cancel_check=cancel_check,
+                                try_gpu_slot=try_gpu_slot,
+                            )
+                        )
                     note = f"; stopped idle {', '.join(reclaimed)}" if reclaimed else ""
                     job.waiting_for = f"{shortage.shortage}{note}; waiting for it to clear"
                     now = time.monotonic()
                     if shortage.resource != persisted_label or now - persisted_at >= 5.0:
                         self._persist(job)
                         persisted_label, persisted_at = shortage.resource, now
+                else:
+                    if cancel_check is not None and cancel_check():
+                        raise JobError(
+                            JobErrorKind.CANCELLED,
+                            "job cancelled while waiting for resources",
+                            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                        )
+                    if yield_if_priority is not None and yield_if_priority():
+                        return False
+                    return True
                 if cancel_check is not None and cancel_check():
                     raise JobError(
                         JobErrorKind.CANCELLED,
@@ -342,6 +366,66 @@ class JobQueue:
                 time.sleep(pause)
         finally:
             job.waiting_for = None
+
+    def _reclaim_idle_safely(
+        self,
+        job: Job,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        try_gpu_slot: Callable[[], AbstractContextManager[bool]] | None = None,
+    ) -> list[str]:
+        """Reclaim idle workers only while holding the GPU slot and project lease."""
+        if getattr(self.lease, "_owned", False) and getattr(self.lease, "_retained_job_id", None) is None:
+            return self._reclaim_idle(job)
+        try_reclaim_hold = getattr(self.lease, "try_reclaim_hold", None)
+        if not callable(try_reclaim_hold):
+            return []
+
+        def retain_reclaim_hold(attempt: LeaseAttempt, cleanup_error: Exception) -> None:
+            record = getattr(self.lease, "_record", None)
+            holder_pid = record.get("pid") if isinstance(record, dict) and isinstance(record.get("pid"), int) else None
+            if holder_pid is None:
+                holder_pid = self.lease.worker.pid() or os.getpid()
+            reason = (
+                "GPU lease cleanup failed after memory reclaim: "
+                f"{type(cleanup_error).__name__}: {cleanup_error}"
+            )
+            self._append_warning(job, reason)
+            _LOGGER.warning(
+                "retaining GPU slot after reclaim cleanup failure for job %s: %s",
+                job.job_id,
+                cleanup_error,
+            )
+            if self.lease.mark_retained(
+                attempt,
+                job_id=job.job_id,
+                lease_holder_pid=holder_pid,
+                reason=reason,
+            ):
+                job.gpu_slot_retained = True
+                self._start_retained_slot_recovery(
+                    job_id=job.job_id,
+                    attempt=attempt,
+                    watch_thread=None,
+                    watch_done=None,
+                    after_cuda_error=False,
+                    reclaim_only=True,
+                )
+
+        slot_guard = try_gpu_slot() if try_gpu_slot is not None else nullcontext(True)
+        with slot_guard as got_slot:
+            if not got_slot:
+                return []
+            with try_reclaim_hold(cancel_check=cancel_check, on_retain=retain_reclaim_hold) as got_lease:
+                if not got_lease:
+                    return []
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while waiting for resources",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                return self._reclaim_idle(job)
 
     def _reclaim_idle(self, job: Job) -> list[str]:
         """Stop idle resident workers; record what stopped and what memory came back."""
@@ -480,7 +564,7 @@ class JobQueue:
                     job, self.preflight, cancel_check=cancel_check,
                     yield_if_priority=yield_if_priority,
                 )
-                if not admitted:
+                if not admitted or (yield_if_priority is not None and yield_if_priority()):
                     self._release_lease(job)
                     acquired_here = False
                     job.attempts = max(0, job.attempts - 1)
@@ -488,6 +572,14 @@ class JobQueue:
                     if on_priority_yield is not None:
                         on_priority_yield()
                     continue
+                if cancel_check is not None and cancel_check():
+                    raise JobError(
+                        JobErrorKind.CANCELLED,
+                        "job cancelled while acquiring the GPU lease",
+                        job_id=job.job_id,
+                        shot_id=job.shot_id,
+                        run_id=job.run_id,
+                    )
                 job.current_phase = "running"
                 self._transition(job, "running")
                 if on_started is not None:
@@ -700,6 +792,7 @@ class JobQueue:
         watch_done: threading.Event | None,
         after_cuda_error: bool,
         attempt: LeaseAttempt | None = None,
+        reclaim_only: bool = False,
     ) -> None:
         """Watch a retained worker/process tree and release the GPU slot once its exit is confirmed."""
         retained = attempt if attempt is not None else self.lease.attempt
@@ -709,7 +802,8 @@ class JobQueue:
             with self.lease.retained_attempt(retained) as release:
                 if release is None:
                     return
-                self._snapshot_worker_descendants()
+                if not reclaim_only:
+                    self._snapshot_worker_descendants()
         except (JobError, OSError, ValueError):
             # The project record may be temporarily unreadable. Retry under the
             # same guard in the watcher without masking the original job error.
@@ -725,6 +819,9 @@ class JobQueue:
                         with self.lease.retained_attempt(retained) as release:
                             if release is None:
                                 return
+                            if reclaim_only:
+                                release(unload_worker=False, open_retry_seconds=0.0)
+                                return
                             self._snapshot_worker_descendants()
                             if ((watch_done is None or watch_done.is_set())
                                     and (watch_thread is None or not watch_thread.is_alive())
@@ -733,6 +830,7 @@ class JobQueue:
                                     self.settings.resources.vram_floor_mb,
                                     self.settings.resources.vram_release_timeout_seconds,
                                     after_cuda_error=after_cuda_error,
+                                    open_retry_seconds=0.0,
                                 )
                                 return
                     except Exception:  # noqa: BLE001 - keep watching if release precondition still fails.

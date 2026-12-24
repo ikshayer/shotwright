@@ -247,30 +247,30 @@ def make_rig(tmp_path: Path):
         rig.close()
 
 
-# --- 1. a memory-waiting Location build yields to a turntable ----------------------------
+# --- 1. a memory-waiting long job yields to a Location build ----------------------------
 
 
-def test_waiting_location_build_yields_to_a_turntable_and_runs_once(make_rig) -> None:
+def test_waiting_render_yields_to_a_location_build_and_runs_once(make_rig) -> None:
     rig = make_rig("p1", "p2")
-    build = rig.location_build("p1", "build-waiting", required_ram_gb=30.0)
-    rig.until_waiting("p1", build)
-    assert rig.workers.attempts(build) == 0
+    waiting = rig.render("p1", required_ram_gb=30.0)
+    rig.until_waiting("p1", waiting)
+    assert rig.workers.attempts(waiting) == 0
     other = rig.render("p2")
 
-    turntable = rig.turntable("p1")
-    rig.workers.wait_started(turntable)
-    rig.until_state("p1", turntable, *_TERMINAL)
-    assert rig.workers.attempts(build) == 0, "the build ran while memory was still short"
-    assert rig.record("p1", build)["state"] == "queued"
+    build = rig.location_build("p1", "build-short")
+    rig.workers.wait_started(build)
+    rig.until_state("p1", build, *_TERMINAL)
+    assert rig.workers.attempts(waiting) == 0, "the render ran while memory was still short"
+    assert rig.record("p1", waiting)["state"] == "queued"
 
     rig.envs["p1"].host.ram_gb = 40.0
-    rig.until_state("p1", build, *_TERMINAL)
+    rig.until_state("p1", waiting, *_TERMINAL)
     rig.until_state("p2", other, *_TERMINAL)
     _drain(rig.runner)
 
-    assert rig.record("p1", build)["state"] == "completed", rig.record("p1", build)
+    assert rig.record("p1", waiting)["state"] == "completed", rig.record("p1", waiting)
     assert rig.record("p2", other)["state"] == "completed", rig.record("p2", other)
-    assert rig.workers.attempts(build) == 1
+    assert rig.workers.attempts(waiting) == 1
 
 
 # --- 2. cancelled while waiting for the GPU ----------------------------------------------

@@ -186,7 +186,9 @@ from orchestrator.service.runner import (
     AdapterKind,
     AdapterRegistry,
     AdapterRequest,
+    JobQueueClass,
     JobRunner,
+    classify_job,
     get_location_build_report,
     location_owner_episode_id,
 )
@@ -2125,7 +2127,7 @@ class OperationContext:
                 include_traceback=bool(data.get("include_traceback", False)),
                 project_root=project_root,
                 detail=bool(data.get("detail", False)),
-                jobs_ahead=self._jobs_ahead(project_root, record),
+                jobs_ahead=self._jobs_ahead(project_root, record, project_id=data["project_id"]),
             )
             formatted["timed_out"] = timed_out
             formatted["images"] = []
@@ -2809,8 +2811,13 @@ class OperationContext:
         return {"job_id": job.job_id, "state": job.state, "run_id": run_id,
                 "asset_id": f"perfedit-{run_id}"}
 
-    @staticmethod
-    def _jobs_ahead(project_root: ProjectRoot | None, record: dict[str, Any]) -> int | None:
+    def _jobs_ahead(
+        self,
+        project_root: ProjectRoot | None,
+        record: dict[str, Any],
+        *,
+        project_id: str | None = None,
+    ) -> int | None:
         """Queue depth for a still-queued job; None when it is not queued or storage is down."""
         if project_root is None or record.get("state") != "queued":
             return None
@@ -2818,7 +2825,11 @@ class OperationContext:
             records = read_job_records(project_root, discover_job_ids(project_root))
         except (OSError, ProjectStorageUnavailable):
             return None
-        return _jobs_ahead_by_id(records).get(record.get("job_id"))
+        return _jobs_ahead_by_id(
+            records,
+            project_root=project_root,
+            turn_owner_id=_project_turn_owner_id(getattr(self, "job_runner", None), project_id),
+        ).get(record.get("job_id"))
 
     def _read_job_reports(
         self,
@@ -2871,7 +2882,11 @@ class OperationContext:
             if state is None or record.get("state") == state
             if not selected_types or record.get("type") in selected_types
         ]
-        ahead = _jobs_ahead_by_id(all_records)
+        ahead = _jobs_ahead_by_id(
+            all_records,
+            project_root=project_root,
+            turn_owner_id=_project_turn_owner_id(getattr(self, "job_runner", None), project_id),
+        )
         records.sort(key=_job_report_order_key, reverse=True)
         total = len(records)
         page = records[offset:offset + limit]
@@ -3185,38 +3200,60 @@ def _wait_timings(record: dict[str, Any]) -> dict[str, float]:
     }
 
 
-def _jobs_ahead_by_id(records: Sequence[dict[str, Any]]) -> dict[str, int]:
+def _project_turn_owner_id(job_runner: Any, project_id: str | None) -> str | None:
+    if project_id is None or job_runner is None:
+        return None
+    owner = getattr(job_runner, "project_turn_owner", None)
+    return owner(project_id) if callable(owner) else None
+
+
+def _jobs_ahead_by_id(
+    records: Sequence[dict[str, Any]],
+    *,
+    project_root: ProjectRoot | None = None,
+    turn_owner_id: str | None = None,
+) -> dict[str, int]:
     """For each queued job, count unfinished jobs scheduled before it.
 
-    Running work is never interrupted. Among queued work, prop turntables run before
-    other job kinds; submission order is preserved within both classes. An agy audio
-    review has its own lane and does not affect this project's queue count.
+    Running work is never interrupted. A queued job that already owns the project turn
+    (for example, while retrying) runs first. Among other queued work, short jobs
+    (turntables, location/scene builds, stills, previews) run before long jobs; submission
+    order is preserved within both classes. An agy audio review has its own lane and does
+    not affect this project's queue count.
     """
-    unfinished = sorted(
-        (
-            record for record in records
-            if record.get("state") in {"queued", "running"}
-            and record.get("type") != "agy_audio_review"
-            and isinstance(record.get("job_id"), str)
-        ),
-        key=lambda record: (str(record.get("created_at") or ""), str(record["job_id"])),
-    )
-    # agy audio reviews use their own runner lane; their project-log presence does
-    # not delay this serialized project queue.
-    project_work = [
-        record for record in unfinished
-        if record.get("type") != AdapterKind.AGY_AUDIO_REVIEW.value
+    classified: list[tuple[dict[str, Any], JobQueueClass]] = []
+    for record in records:
+        if record.get("state") not in {"queued", "running"} or not isinstance(record.get("job_id"), str):
+            continue
+        queue_class = classify_job(
+            record.get("type"),
+            root=project_root,
+            job_id=record["job_id"],
+        )
+        if queue_class is JobQueueClass.AUDIO_REVIEW:
+            continue
+        classified.append((record, queue_class))
+    classified.sort(key=lambda item: (
+        str(item[0].get("created_at") or ""),
+        str(item[0]["job_id"]),
+    ))
+    running = [record for record, _ in classified if record.get("state") == "running"]
+    queued = [
+        (record, queue_class) for record, queue_class in classified
+        if record.get("state") == "queued"
     ]
-    running = [record for record in project_work if record.get("state") == "running"]
-    queued = [record for record in project_work if record.get("state") == "queued"]
-    queued.sort(key=lambda record: (
-        record.get("type") != "prop_turntable",
-        str(record.get("created_at") or ""),
-        str(record["job_id"]),
+    queued.sort(key=lambda item: (
+        not (
+            item[0]["job_id"] == turn_owner_id
+            or parse_utc_iso(item[0].get("started_at")) is not None
+        ),
+        item[1] is not JobQueueClass.SHORT,
+        str(item[0].get("created_at") or ""),
+        str(item[0]["job_id"]),
     ))
     ahead = len(running)
     result: dict[str, int] = {}
-    for record in queued:
+    for record, _ in queued:
         result[record["job_id"]] = ahead
         ahead += 1
     return result

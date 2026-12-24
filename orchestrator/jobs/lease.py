@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import math
 import os
 import subprocess
@@ -21,6 +22,7 @@ import psutil
 
 from orchestrator.jobs.gpu_slot import (
     GpuExecutionSlot,
+    GpuSlotBusy,
     mark_retained_gpu_slot_released,
     record_retained_gpu_slot,
 )
@@ -265,6 +267,10 @@ class ComfyWorkerControl:
 _LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLOCK})
 _LOCK_NONBLOCKING_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
 _LOCK_OPEN_RETRY_SECONDS = 5.0
+_RECLAIM_CLEANUP_RETRY_SECONDS = 0.05
+_RECLAIM_CLEANUP_RETRY_INTERVAL_SECONDS = 0.005
+_RECLAIM_CLEANUP_MIN_ATTEMPTS = 3
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProcessLockBusy(RuntimeError):
@@ -274,9 +280,17 @@ class ProcessLockBusy(RuntimeError):
 class _ProcessLock:
     """Cross-process lock using the OS byte-range lock APIs."""
 
-    def __init__(self, path: Path, *, blocking: bool = True, byte_offset: int = 0) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        blocking: bool = True,
+        byte_offset: int = 0,
+        open_retry_seconds: float = _LOCK_OPEN_RETRY_SECONDS,
+    ) -> None:
         self._path, self._blocking = path, blocking
         self._byte_offset = byte_offset
+        self._open_retry_seconds = open_retry_seconds
         self._handle = None
 
     def __enter__(self) -> Self:
@@ -284,7 +298,7 @@ class _ProcessLock:
         # space, a permanent permission error) raises, so a journal write reports the
         # failure instead of retrying forever. A PermissionError while opening is retried
         # briefly: on Windows a scanner or a deleting process can hold the file a moment.
-        open_deadline = time.monotonic() + _LOCK_OPEN_RETRY_SECONDS
+        open_deadline = time.monotonic() + self._open_retry_seconds
         while True:
             try:
                 handle = open(self._path, "a+b")
@@ -326,22 +340,36 @@ class _ProcessLock:
             return self
 
     def __exit__(self, *_: object) -> None:
-        if self._handle is not None:
-            if os.name == "nt":
-                import msvcrt
-                self._handle.seek(self._byte_offset)
-                msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
-            self._handle.close()
+        handle = self._handle
+        if handle is not None:
+            self._handle = None
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(self._byte_offset)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
 
 
-def _gpu_lease_lock(path: Path, *, blocking: bool = True) -> _ProcessLock:
+def _gpu_lease_lock(
+    path: Path,
+    *,
+    blocking: bool = True,
+    open_retry_seconds: float = _LOCK_OPEN_RETRY_SECONDS,
+) -> _ProcessLock:
     # Windows byte-range locks deny overlapping reads, including buffered
     # project scans. Lock beyond the sentinel and read buffer without writing
     # there or extending the file. POSIX flock still locks the whole inode.
-    return _ProcessLock(path, blocking=blocking, byte_offset=1 << 30)
+    return _ProcessLock(
+        path,
+        blocking=blocking,
+        byte_offset=1 << 30,
+        open_retry_seconds=open_retry_seconds,
+    )
 
 
 def pid_is_alive(pid: int) -> bool:
@@ -474,6 +502,35 @@ class GpuLease:
         finally:
             self._local_handoff.release()
 
+    def _clear_stale_record_locked(self, now: float) -> dict[str, object] | None:
+        record = self._read()
+        if record is not None:
+            pid = record.get("pid")
+            expired = _heartbeat_expired(now, record.get("heartbeat", now), record.get("ttl", self.ttl_seconds))
+            dead = _lease_owner_is_dead(record, pid, self._pid_alive)
+            if expired and dead:
+                self._delete_if_same(record)
+                record = None
+        return record
+
+    def _claim_record_locked(self, *, pid: int, now: float, slot_owner: object | None) -> None:
+        try:
+            created = psutil.Process(pid).create_time()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            created = None
+        token = os.urandom(16).hex()
+        new = {
+            "pid": pid,
+            "pid_create_time": created,
+            "heartbeat": now,
+            "ttl": self.ttl_seconds,
+            "token": token,
+        }
+        self.root.write_text(self._path, json.dumps(new, sort_keys=True))
+        self._record, self._owned = new, True
+        self._attempt = LeaseAttempt(token, slot_owner)
+        self._retained_job_id = None
+
     def acquire(
         self,
         timeout_seconds: float | None = None,
@@ -498,36 +555,14 @@ class GpuLease:
                     self._locked_slot(blocking=False) as slot_owner,
                     _gpu_lease_lock(self._lock_path, blocking=False),
                 ):
-                    record = self._read()
                     now = self._clock()
-                    if record is not None:
-                        pid = record.get("pid")
-                        expired = _heartbeat_expired(now, record.get("heartbeat", now), record.get("ttl", self.ttl_seconds))
-                        dead = _lease_owner_is_dead(record, pid, self._pid_alive)
-                        if expired and dead:
-                            self._delete_if_same(record)
-                            record = None
+                    record = self._clear_stale_record_locked(now)
                     if record is None:
                         pid = self.worker.pid()
                         if pid is None:
                             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "GPU worker has no live PID")
                         self.baseline_mb = self.nvml.device_memory().used_mb
-                        try:
-                            created = psutil.Process(pid).create_time()
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            created = None
-                        token = os.urandom(16).hex()
-                        new = {
-                            "pid": pid,
-                            "pid_create_time": created,
-                            "heartbeat": now,
-                            "ttl": self.ttl_seconds,
-                            "token": token,
-                        }
-                        self.root.write_text(self._path, json.dumps(new, sort_keys=True))
-                        self._record, self._owned = new, True
-                        self._attempt = LeaseAttempt(token, slot_owner)
-                        self._retained_job_id = None
+                        self._claim_record_locked(pid=pid, now=now, slot_owner=slot_owner)
                         return
                 if deadline is not None and self._clock() >= deadline:
                     raise JobError(JobErrorKind.WORKER_UNREACHABLE, "timed out waiting for the GPU lease")
@@ -537,6 +572,109 @@ class GpuLease:
             if slot_acquired and not self._owned:
                 self.execution_slot.release()
             raise
+
+    def _drop_owned_with_retry(self) -> Exception | None:
+        """Attempt to drop the owned lease record for a short, bounded time."""
+        deadline = time.monotonic() + _RECLAIM_CLEANUP_RETRY_SECONDS
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                with _gpu_lease_lock(self._lock_path, open_retry_seconds=0.0):
+                    self._drop_owned_locked()
+                return None
+            except OSError as exc:
+                last_error: Exception = exc
+            except JobError as exc:
+                return exc
+            if attempts >= _RECLAIM_CLEANUP_MIN_ATTEMPTS and time.monotonic() >= deadline:
+                return last_error
+            time.sleep(_RECLAIM_CLEANUP_RETRY_INTERVAL_SECONDS)
+
+    @contextmanager
+    def try_reclaim_hold(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        on_retain: Callable[[LeaseAttempt, Exception], None] | None = None,
+    ) -> Iterator[bool]:
+        """Briefly hold the GPU slot and lease without touching NVML or a worker.
+
+        Used by CPU-only jobs to stop idle Shotwright workers under the same slot/lease
+        exclusion as GPU jobs. Yields False immediately when the slot or lease is busy.
+        """
+        if self._owned:
+            if self._retained_job_id is not None or (
+                self.execution_slot is not None and self.execution_slot.retained_info() is not None
+            ):
+                yield False
+                return
+            yield True
+            return
+        slot_acquired = False
+        if self.execution_slot is not None:
+            try:
+                self.execution_slot.acquire(0, cancel_check=cancel_check)
+            except GpuSlotBusy:
+                yield False
+                return
+            slot_acquired = True
+        claimed = False
+        try:
+            try:
+                with (
+                    suppress(ProcessLockBusy),
+                    self._locked_slot(blocking=False) as slot_owner,
+                    _gpu_lease_lock(self._lock_path, blocking=False),
+                ):
+                    if cancel_check is not None and cancel_check():
+                        raise JobError(
+                            JobErrorKind.CANCELLED,
+                            "job cancelled while acquiring GPU lease for memory reclaim",
+                        )
+                    now = self._clock()
+                    record = self._clear_stale_record_locked(now)
+                    if record is None:
+                        pid = self.worker.pid()
+                        if pid is None:
+                            pid = os.getpid()
+                        self._claim_record_locked(pid=pid, now=now, slot_owner=slot_owner)
+                        claimed = True
+            except OSError as exc:
+                _LOGGER.warning("GPU lease unavailable during memory reclaim acquisition: %s", exc)
+            if not claimed and not self._owned:
+                if slot_acquired:
+                    self.execution_slot.release()
+                    slot_acquired = False
+                yield False
+                return
+            yield True
+        finally:
+            retained_cleanup_error: Exception | None = None
+            retained_attempt: LeaseAttempt | None = None
+            if claimed or self._owned:
+                attempt = self._attempt
+                with self._locked_slot() as owner:
+                    if attempt is not None and attempt is self._attempt and owner is attempt.slot_owner:
+                        if self._owned:
+                            retained_cleanup_error = self._drop_owned_with_retry()
+                        if retained_cleanup_error is None:
+                            # Delete the lease record first so no process sees a live
+                            # lease claiming this process after the OS slot opens.
+                            if self.execution_slot is not None:
+                                self.execution_slot.release()
+                            self._attempt = None
+                        else:
+                            retained_attempt = attempt
+            elif slot_acquired and not self._owned:
+                self.execution_slot.release()
+            if retained_cleanup_error is not None and retained_attempt is not None:
+                _LOGGER.warning(
+                    "GPU lease cleanup failed after memory reclaim; retaining slot for recovery: %s",
+                    retained_cleanup_error,
+                )
+                if on_retain is not None:
+                    on_retain(retained_attempt, retained_cleanup_error)
 
     def heartbeat(self) -> None:
         attempt = self._attempt
@@ -560,12 +698,16 @@ class GpuLease:
             self._release_locked(floor_mb, timeout_seconds, after_cuda_error=after_cuda_error)
 
     def _release_locked(
-        self, floor_mb: float, timeout_seconds: float, *, after_cuda_error: bool,
-        project_lock_held: bool = False,
+        self, floor_mb: float = 0.0, timeout_seconds: float = 0.0, *, after_cuda_error: bool = False,
+        project_lock_held: bool = False, unload_worker: bool = True,
+        open_retry_seconds: float = _LOCK_OPEN_RETRY_SECONDS,
     ) -> None:
         if self._owned:
-            self._unload_worker(floor_mb, timeout_seconds, after_cuda_error=after_cuda_error)
-            with nullcontext() if project_lock_held else _gpu_lease_lock(self._lock_path):
+            if unload_worker:
+                self._unload_worker(floor_mb, timeout_seconds, after_cuda_error=after_cuda_error)
+            with nullcontext() if project_lock_held else _gpu_lease_lock(
+                self._lock_path, open_retry_seconds=open_retry_seconds,
+            ):
                 self._drop_owned_locked()
         if self.execution_slot is not None:
             self.execution_slot.release()
@@ -606,7 +748,7 @@ class GpuLease:
         self, attempt: LeaseAttempt, *, job_id: str, lease_holder_pid: int | None, reason: str,
     ) -> bool:
         """Register the failed attempt even if reading its project record failed."""
-        with self._locked_slot() as owner, _gpu_lease_lock(self._lock_path):
+        with self._locked_slot() as owner:
             if not self._holds_attempt(attempt, owner):
                 return False
             self._retained_job_id = job_id
@@ -624,7 +766,7 @@ class GpuLease:
             if not self._holds_attempt(attempt, owner):
                 yield None
                 return
-            with _gpu_lease_lock(self._lock_path):
+            with _gpu_lease_lock(self._lock_path, open_retry_seconds=0.0):
                 owns_record = self._owned and self._record is not None and self._read() == self._record
                 if owner is None:
                     # Without an OS slot, only the project lock can exclude a

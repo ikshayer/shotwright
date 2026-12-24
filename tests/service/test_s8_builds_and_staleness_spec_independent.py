@@ -112,7 +112,7 @@ def test_a_build_that_loses_the_gpu_while_queued_for_it_does_not_keep_it(make_ri
     _build_completed_once(rig, build)
 
 
-def test_a_cpu_build_does_not_take_the_gpu_back_after_yielding_to_a_turntable(make_rig) -> None:
+def test_a_cpu_build_does_not_yield_to_a_later_turntable_and_keeps_the_gpu_free(make_rig) -> None:
     rig = make_rig("p1", "p2")
     real = rig.envs["p1"]._queue.nvml
     _hide_gpu(rig.envs["p1"])
@@ -128,26 +128,24 @@ def test_a_cpu_build_does_not_take_the_gpu_back_after_yielding_to_a_turntable(ma
         preflight(job)
 
     env._queue.preflight_cpu = counted  # before the build binds its admission check
-    build = rig.location_build("p1", "build-yields", required_ram_gb=30.0)
+    build = rig.location_build("p1", "build-cpu-short", required_ram_gb=30.0)
     rig.until_waiting("p1", build)
-    _restore_gpu(rig, real)  # the turntable needs it; the build has already chosen CPU
+    _restore_gpu(rig, real)  # the turntable needs it; the build stays on CPU and keeps its turn
 
-    release = rig.workers.held["t1"] = threading.Event()
     turntable = rig.turntable("p1")
-    rig.workers.wait_started(turntable)  # so the build has stepped aside
-    release.set()
-    rig.until_state("p1", turntable, *_TERMINAL)
-
     with condition:
         seen = checks.count(build.job_id)
         assert condition.wait_for(lambda: checks.count(build.job_id) >= seen + 2, _WAIT), (
             "the build stopped checking for memory"
         )
-    _gpu_job_runs(rig, "after the CPU build resumed waiting")
+    assert rig.workers.attempts(turntable) == 0, "first-class jobs must not give way to each other"
+    _gpu_job_runs(rig, "while the CPU build waits ahead of the turntable")
     assert rig.workers.attempts(build) == 0
 
     env.host.ram_gb = 40.0
     _build_completed_once(rig, build)
+    rig.until_state("p1", turntable, *_TERMINAL)
+    assert rig.workers.started.index(build.job_id) < rig.workers.started.index(turntable.job_id)
 
 
 def test_a_running_cpu_build_does_not_block_another_projects_gpu_job(make_rig) -> None:

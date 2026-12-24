@@ -322,8 +322,11 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
     assert "job_type" in description
     assert "slim" in description
     assert "202" in description
+    # S11a: queued short jobs go first; submission order holds within each class.
+    assert "queued short jobs" in description
+    assert "submission order holds within each class" in description
     status_text = _operation("wait_for_job").summary
-    assert "prop_turntable inspection jobs go before" in status_text
+    assert "queued short jobs" in status_text
     assert "submission order holds within each class" in status_text
 
 

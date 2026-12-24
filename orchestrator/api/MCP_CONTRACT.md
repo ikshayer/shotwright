@@ -266,7 +266,7 @@ For each manifest tool, in manifest order:
 
 | Message | Response |
 |---|---|
-| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `instructions` includes: tools for stages that are not ready are hidden; call `pipeline_setup_status` to see their status and how to enable them; `serverInfo: {"name": "shotwright", "version": <package version>}` |
+| `initialize` | `protocolVersion`: the client's requested version if it is in `SUPPORTED_PROTOCOL_VERSIONS`, else `SUPPORTED_PROTOCOL_VERSIONS[0]`; `capabilities: {"tools": {"listChanged": false}}`; `instructions` includes: tools for stages that are not ready are hidden, call `pipeline_setup_status` to see their status and how to enable them, and project jobs run in submission order within two classes (queued short jobs—turntables, location/scene builds, stills, previews—go before long jobs; agy audio reviews keep their own lane); `serverInfo: {"name": "shotwright", "version": <package version>}` |
 | any notification (no `id`) | `None` — including `notifications/initialized` and `notifications/cancelled`. An unexpected failure while handling one is written to stderr, never dropped. |
 | `ping` | `result: {}` |
 | `tools/list` | fetch `GET /tool-manifest` **fresh**, answer `{"tools": tools_from_manifest(...)}` using only its ready-stage `tools` array, and keep that manifest for routing calls. Hidden blocker metadata is not published as MCP tools. No pagination. |
@@ -565,7 +565,7 @@ is paged with `limit` (1–100) and `offset`.
 
 `get_surface_map_preview` returns one labelled image sheet through the existing image
 envelope. It includes each verified material map present, plus a low-side-light swatch
-computed from diffuse, normal and roughness with NumPy and Pillow. The swatch is an
+computed from diffuse, normal and roughness. The swatch is an
 approximation, not a Blender render. A `metallic` map is included when the manifest has
 one; the current MatFuse output also has a `specular` map. `generate_surface_maps.prompt`
 and the stored material texture prompt have a 300-character limit. The optional

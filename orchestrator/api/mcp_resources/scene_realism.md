@@ -38,7 +38,7 @@ craft advice; the script remains yours to direct. For props, either:
      characters. It generates diffuse, normal, roughness, and specular maps as a material
      Asset. After it completes, call **`get_surface_map_preview`** with the returned
      `material_asset_id` and inspect the labelled map sheet and approximate low-side-light
-     swatch. The swatch uses the normal and roughness maps with NumPy and Pillow; it is an
+     swatch. The swatch uses the normal and roughness maps; it is an
      approximation, not a Blender render. Then set `surface_detail` on a model placement
      to overlay normal and roughness while keeping the GLB's own colour and metallic maps.
 

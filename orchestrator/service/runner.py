@@ -66,7 +66,11 @@ from orchestrator.jobs.lease import (
 )
 from orchestrator.jobs.queue import AdmissionShortage, JobQueue
 from orchestrator.jobs.runtime_ownership import cleanup_orphan_runtimes
-from orchestrator.platform.containment import AppendDeadlineExceeded, ProjectRoot
+from orchestrator.platform.containment import (
+    AppendDeadlineExceeded,
+    ContainmentError,
+    ProjectRoot,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind, failure_diagnostics
 from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import camera_profile_for_render, compose_degrade_request
@@ -142,6 +146,76 @@ _GPU_KINDS = frozenset({
     AdapterKind.SURFACE_MAPS,
 })
 _AUDIO_REVIEW_KINDS = frozenset({AdapterKind.AUDIO_REVIEW, AdapterKind.AGY_AUDIO_REVIEW})
+_SHORT_KINDS = frozenset({
+    AdapterKind.PROP_TURNTABLE,
+    AdapterKind.LOCATION_BUILD,
+    AdapterKind.SCENE,
+})
+_SHORT_RENDER_MODES = frozenset({"preview", "still"})
+
+
+class JobQueueClass(StrEnum):
+    SHORT = "short"
+    LONG = "long"
+    AUDIO_REVIEW = "audio_review"
+
+
+def _saved_request_payload(root: ProjectRoot, job_id: str) -> Any:
+    try:
+        record = json.loads(root.read_text(f"{JOB_DIRECTORY}/requests/{job_id}.json", encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, ContainmentError):
+        return None
+    if isinstance(record, Mapping):
+        return record.get("payload")
+    return None
+
+
+def classify_job(
+    kind: AdapterKind | str | None,
+    payload: Any = None,
+    *,
+    root: ProjectRoot | None = None,
+    job_id: str | None = None,
+) -> JobQueueClass:
+    """Classify a job into short (first class), long (second class), or audio_review.
+
+    First class (``SHORT``): prop turntables, location builds, scene builds, single
+    stills, and previews. Second class (``LONG``): master renders and everything else.
+    Agy audio reviews keep their own lane.
+    """
+    if isinstance(kind, AdapterKind):
+        adapter_kind = kind
+    elif isinstance(kind, str):
+        try:
+            adapter_kind = AdapterKind(kind)
+        except ValueError:
+            return JobQueueClass.LONG
+    else:
+        return JobQueueClass.LONG
+    if adapter_kind is AdapterKind.AGY_AUDIO_REVIEW:
+        return JobQueueClass.AUDIO_REVIEW
+    if adapter_kind in _SHORT_KINDS:
+        return JobQueueClass.SHORT
+    if adapter_kind is AdapterKind.RENDER:
+        effective_payload = payload
+        if effective_payload is None and root is not None and isinstance(job_id, str) and job_id:
+            effective_payload = _saved_request_payload(root, job_id)
+        body = (
+            effective_payload.get("request", effective_payload)
+            if isinstance(effective_payload, Mapping)
+            else effective_payload
+        )
+        mode = body.get("mode") if isinstance(body, Mapping) else getattr(body, "mode", None)
+        if isinstance(mode, Enum):
+            mode = mode.value
+        if isinstance(mode, str) and mode in _SHORT_RENDER_MODES:
+            return JobQueueClass.SHORT
+    return JobQueueClass.LONG
+
+
+def classify_request(request: AdapterRequest) -> JobQueueClass:
+    """Classify an in-memory ``AdapterRequest`` via ``classify_job``."""
+    return classify_job(request.kind, request.payload)
 #: Kinds whose output is a candidate/take beside the Shot: payload `{"request": ..., "expected_version": ...}`,
 #: a `run_id` of their own, and no change to the Shot, its status or its ShotOutputs.
 _SIDECAR_KINDS = frozenset({
@@ -419,12 +493,13 @@ class JobRunner:
         self._active: dict[tuple[str, str], AdapterRequest] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
         # Threads are launched per queued job. Separate per-project class tickets preserve
-        # submission order within production and inspection work. The project owner gate
-        # gives queued turntables priority without relying on unfair lock acquisition.
+        # submission order within short and long work. The project owner gate gives
+        # queued short jobs priority without relying on unfair lock acquisition.
         self._kind_start_assigned: dict[str, int] = {}
         self._kind_start_next: dict[str, int] = {}
         self._kind_start_skipped: dict[str, set[int]] = {}
         self._project_owner: dict[str, tuple[str, str]] = {}
+        self._turn_locked_owners: dict[str, tuple[str, str]] = {}
         # Terminal snapshots retained after a journal failure, including exports
         # whose package rename succeeded before the completed append failed.
         self._failed_unpersisted: dict[tuple[str, str], Job] = {}
@@ -1860,44 +1935,44 @@ class JobRunner:
 
     @staticmethod
     def _start_lane_for(project_id: str, request: AdapterRequest) -> str:
-        if request.kind is AdapterKind.AGY_AUDIO_REVIEW:
+        queue_class = classify_request(request)
+        if queue_class is JobQueueClass.AUDIO_REVIEW:
             return request.kind.value
-        lane = "inspection" if request.kind is AdapterKind.PROP_TURNTABLE else "production"
-        return f"project:{project_id}:{lane}"
+        return f"project:{project_id}:{queue_class.value}"
 
-    def _has_pending_inspection_locked(
+    def _has_pending_short_locked(
         self,
         project_id: str,
         *,
         excluding: tuple[str, str] | None = None,
     ) -> bool:
-        """Whether a non-cancelled turntable is queued or owned by a worker thread."""
+        """Whether a non-cancelled short-class job is queued or owned by a worker thread."""
         for queued_project, request, job in self._pending:
             key = (queued_project, job.job_id)
             if (queued_project == project_id and key != excluding
                     and key not in self._cancelled
-                    and request.kind is AdapterKind.PROP_TURNTABLE):
+                    and classify_request(request) is JobQueueClass.SHORT):
                 return True
         for key, request in self._active.items():
             if (key[0] == project_id and key != excluding and key not in self._cancelled
-                    and request.kind is AdapterKind.PROP_TURNTABLE):
+                    and classify_request(request) is JobQueueClass.SHORT):
                 return True
         return False
 
     def _claim_project_start(self, project_id: str, key: tuple[str, str], lane: str, ticket: int) -> bool:
-        """Take the project execution turn in class order, giving queued inspections priority."""
-        inspection_lane = lane.endswith(":inspection")
+        """Take the project execution turn in class order, giving queued short jobs priority."""
+        short_lane = lane.endswith(f":{JobQueueClass.SHORT.value}")
         with self._condition:
             while True:
                 if key in self._cancelled:
                     return False
                 ticket_ready = self._kind_start_next.get(lane, 1) == ticket
                 project_free = project_id not in self._project_owner
-                inspection_waiting = (
-                    not inspection_lane
-                    and self._has_pending_inspection_locked(project_id, excluding=key)
+                short_waiting = (
+                    not short_lane
+                    and self._has_pending_short_locked(project_id, excluding=key)
                 )
-                if ticket_ready and project_free and not inspection_waiting:
+                if ticket_ready and project_free and not short_waiting:
                     self._project_owner[project_id] = key
                     return True
                 self._condition.wait()
@@ -1906,7 +1981,28 @@ class JobRunner:
         with self._condition:
             if self._project_owner.get(project_id) == key:
                 self._project_owner.pop(project_id, None)
+            if self._turn_locked_owners.get(project_id) == key:
+                self._turn_locked_owners.pop(project_id, None)
             self._condition.notify_all()
+
+    def project_turn_owner(self, project_id: str) -> str | None:
+        """Return the job_id holding a non-yielding project turn (e.g., during retry)."""
+        with self._condition:
+            key = self._turn_locked_owners.get(project_id)
+            if key is not None and self._project_owner.get(project_id) == key:
+                return key[1]
+            return None
+
+    @contextmanager
+    def _try_gpu_slot_for_reclaim(self) -> Iterator[bool]:
+        """Try to claim the in-process GPU slot without blocking, for CPU RAM reclaim."""
+        if not self._gpu_lock.acquire(blocking=False):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self._gpu_lock.release()
 
     def _dispatch(self) -> None:
         while True:
@@ -2047,9 +2143,10 @@ class JobRunner:
         kind: str,
         ticket: int,
     ) -> None:
-        """Run in class order; let queued turntables pass only unstarted work."""
-        is_audio_review = request.kind is AdapterKind.AGY_AUDIO_REVIEW
-        is_inspection = request.kind is AdapterKind.PROP_TURNTABLE
+        """Run in class order; let queued short jobs pass only unstarted long work."""
+        queue_class = classify_request(request)
+        is_audio_review = queue_class is JobQueueClass.AUDIO_REVIEW
+        is_short = queue_class is JobQueueClass.SHORT
         project_lock = self._project_lock_for(project_id)
         project_locked = False
         gpu_locked = False
@@ -2062,19 +2159,24 @@ class JobRunner:
             if not ticket_advanced:
                 self._advance_start_ticket(kind, ticket)
                 ticket_advanced = True
+                if not is_audio_review:
+                    with self._condition:
+                        if self._project_owner.get(project_id) == key:
+                            self._turn_locked_owners[project_id] = key
 
         def yield_if_priority() -> bool:
             # A start ticket is retired once the adapter starts. A retry already owns
             # its project turn and may not yield it and then try to reclaim that ticket.
-            if ticket_advanced or is_audio_review or is_inspection:
+            # First-class (short) jobs never give way to each other.
+            if ticket_advanced or is_audio_review or is_short:
                 return False
             with self._condition:
-                return self._has_pending_inspection_locked(project_id, excluding=key)
+                return self._has_pending_short_locked(project_id, excluding=key)
 
         def yield_project_turn() -> bool:
             nonlocal project_locked, gpu_locked, project_claimed
             # JobQueue releases its GPU lease before this hook. Drop the runner
-            # locks and project turn, then let all queued turntables finish.
+            # locks and project turn, then let all queued short jobs finish.
             if gpu_locked:
                 self._gpu_lock.release()
                 gpu_locked = False
@@ -2085,7 +2187,7 @@ class JobRunner:
                 self._release_project_start(project_id, key)
                 project_claimed = False
             with self._condition:
-                while self._has_pending_inspection_locked(project_id, excluding=key):
+                while self._has_pending_short_locked(project_id, excluding=key):
                     if key in self._cancelled:
                         return False
                     self._condition.wait()
@@ -2116,7 +2218,7 @@ class JobRunner:
             if not yield_project_turn():
                 raise _job_error(
                     JobErrorKind.CANCELLED,
-                    "job cancelled while yielding to a turntable inspection",
+                    "job cancelled while yielding to a short job",
                     job,
                 )
             if (
@@ -2413,15 +2515,21 @@ class JobRunner:
                     if request.kind in _CPU_KINDS or cpu_fallback is not None
                     else queue.preflight
                 )
-                while queue.await_admission(
-                    job,
-                    preflight,
-                    cancel_check=lambda: self._is_cancelled(key),
-                    yield_if_priority=yield_if_priority,
-                ) is False:
-                    if on_priority_yield is None:
-                        raise RuntimeError("priority admission yield has no runner handoff")
-                    on_priority_yield()
+                while True:
+                    admitted = queue.await_admission(
+                        job,
+                        preflight,
+                        cancel_check=lambda: self._is_cancelled(key),
+                        yield_if_priority=yield_if_priority,
+                        try_gpu_slot=self._try_gpu_slot_for_reclaim,
+                    )
+                    if admitted is False or (yield_if_priority is not None and yield_if_priority()):
+                        if on_priority_yield is None:
+                            raise RuntimeError("priority admission yield has no runner handoff")
+                        queue._persist(job)
+                        on_priority_yield()
+                        continue
+                    break
                 if self._is_cancelled(key):
                     raise _job_error(JobErrorKind.CANCELLED, "job cancelled before adapter start", job)
                 job.attempts += 1
