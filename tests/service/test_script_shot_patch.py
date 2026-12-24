@@ -922,7 +922,7 @@ def test_http_revise_script_envelope_and_errors(tmp_path: Path) -> None:
         ok_body = ok.json()
         assert ok_body["invalidated"] == []
         saved = store.load(Script, "sc1", episode_id="ep1")
-        assert ok_body["script"] == saved.model_dump(mode="json")
+        assert ok_body["script"] == {**saved.model_dump(mode="json"), "expected_version": tok + 1}
         assert saved.version == 2
         assert saved.supersedes == 1
         assert saved.logline == "HTTP revised"
@@ -981,7 +981,7 @@ def test_http_revise_shot_envelope_and_errors(tmp_path: Path) -> None:
         )
         assert ok.status_code == 200, ok.text
         saved = store.load(Shot, "s1", episode_id="ep1")
-        assert ok.json() == saved.model_dump(mode="json")
+        assert ok.json() == {**saved.model_dump(mode="json"), "expected_version": tok + 1}
         assert saved.version == 2
         assert saved.supersedes == 1
         assert saved.status is ShotStatus.DRAFT

@@ -335,6 +335,13 @@ class Env:
     def job(self, job_id: str) -> dict[str, Any]:
         return next(job for job in self.jobs() if job["job_id"] == job_id)
 
+    def job_detail(self, job_id: str) -> dict[str, Any]:
+        response = self.get(JOBS_URL, job_id=job_id, detail=True)
+        assert response.status_code == 200, response.text
+        jobs = response.json()["jobs"]
+        assert len(jobs) == 1 and jobs[0]["job_id"] == job_id, response.text
+        return jobs[0]
+
     def wait(self, job_id: str, timeout: float = 90.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         last: dict[str, Any] | None = None
@@ -622,7 +629,8 @@ def test_r2_a_cut_is_a_valid_target(env: Env, media: dict[str, bytes]) -> None:
     body = _with(output_body("cut-1"), mode="joint")
     job, review_id = env.run_review(body)
     assert job["state"] == "completed", job
-    assert job["episode_id"] == EP and job["shot_id"] is None
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["episode_id"] == EP and detailed_job["shot_id"] is None
     assert env.projection(review_id).json()["target"]["output_id"] == "cut-1"
 
 
@@ -692,7 +700,9 @@ def test_r3_the_job_runs_under_the_production_lease_and_holds_the_execution_slot
     assert observed["owned"] is True
     assert observed["slot_busy"] == "GpuSlotBusy", "the lease did not hold GpuExecutionSlot during the helper run"
     assert job["type"] == "qwen_audio_review"
-    assert job["lease_holder_pid"] is None, "the lease was not released with the job"
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["lease_holder_pid"] is None, "the GPU lease holder was not cleared after the job"
+    assert detailed_job["gpu_slot_retained"] is False, "the GPU execution slot remained retained after the job"
 
 
 def test_r3_the_job_queues_behind_a_held_gpu_slot(env: Env) -> None:
@@ -715,8 +725,9 @@ def test_r3_an_output_job_has_no_shot_but_its_episode_and_changes_no_shot_state(
     }
     job, _review_id = env.run_review(output_body())
     assert job["state"] == "completed", job
-    assert job["shot_id"] is None
-    assert job["episode_id"] == EP
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["shot_id"] is None
+    assert detailed_job["episode_id"] == EP
     assert store.load_with_version(Shot, "s1", episode_id=EP) == before["shot"]
     assert store.list_shot_outputs("s1", episode_id=EP) == before["outputs"]
     assert store.load_with_version(Episode, EP) == before["episode"]
@@ -729,7 +740,8 @@ def test_r3_an_output_job_has_no_shot_but_its_episode_and_changes_no_shot_state(
 def test_r3_an_asset_job_has_neither_shot_nor_episode_and_records_its_own_gpu_seconds(env: Env) -> None:
     job, _review_id = env.run_review(asset_body())
     assert job["state"] == "completed", job
-    assert job["shot_id"] is None and job["episode_id"] is None
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["shot_id"] is None and detailed_job["episode_id"] is None
     assert job["resource_metrics"]["gpu_seconds"] >= 0, "GPU-seconds were not recorded on the job"
     assert not (env.root.path / "jobs" / "budgets.json").exists(), "the removed budget ledger was written"
 

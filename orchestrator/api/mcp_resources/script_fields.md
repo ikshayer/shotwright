@@ -4,6 +4,13 @@ Reference for `pipeline_draft_script` (`script`), `pipeline_revise_script` (`cha
 `expected_version`), and `pipeline_derive_script_scene_plan`. A Script owns its embedded
 Location blueprints. A scene may instead explicitly reuse an existing Location by ID.
 Read `shotwright://references/location-scripts` for the Blender build-script rules.
+Use `pipeline_get_episode` to read its Script and Shot heads, or `pipeline_get_script` for
+the full current Script. The returned `expected_version` is the mutation token to pass to
+`pipeline_revise_script`; it is distinct from Script `version`. Draft, revise, and derive
+results return `expected_version` tokens too. For derivation, pass the Script token as
+`expected_version`, the Episode token from `get_episode` as `expected_episode_version`,
+and each Shot and Location token in `expected_shot_versions` and
+`expected_location_versions`; these are store mutation tokens, not content versions.
 
 ## Creation and revision
 

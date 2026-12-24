@@ -4,6 +4,12 @@ Reference for `pipeline_create_camera_profile` (optional `based_on` + `overrides
 `pipeline_revise_camera_profile` (`changes` + `expected_version`), plus `PostProfile`
 overlay configuration.
 
+Read `pipeline_get_camera_profile` without `camera_id` to list project profiles, or with
+`camera_id` to read one full current profile, including camera position, target, focal
+length, depth of field, focus distance, and exposure. Use its `expected_version` value for
+`pipeline_revise_camera_profile`; create and revise results return the same token. On a
+`version_conflict`, the top-level `expected_version` is the current token to pass next.
+
 ## Seeded Project Profiles
 
 Omit `based_on` to start at `1920x1080`, `16:9`, `24 fps` with neutral camera effects. Supply `overrides.camera_mode` (`cctv` or `non_cctv`) when creating a profile this way.

@@ -71,6 +71,8 @@ def _seed(store: ProjectStore) -> None:
     """A mesh job running for 60 s after 40 s in the queue, and two queued jobs behind it."""
     append_job(store._root, Job(
         job_id="run" + "a" * 29, type="prop_mesh", state="running", progress=0.3,
+        run_id="run-mesh", episode_id="episode-mesh", shot_id="shot-mesh",
+        target_id="target-mesh",
         current_phase="generating_mesh", created_at=_ago(100), started_at=_ago(60),
     ))
     append_job(store._root, Job(
@@ -91,9 +93,19 @@ def test_running_job_elapsed_is_measured_from_its_start_not_its_submission(
     server: mcp.McpServer, settings: Settings,
 ) -> None:
     _seed(_store(settings))
-    running = _row(_call(server, "pipeline_report_jobs", {"project_id": "p1"})["jobs"], "run")
+    listed = _row(_call(server, "pipeline_report_jobs", {"project_id": "p1"})["jobs"], "run")
 
-    assert 55 <= running["elapsed_sec"] <= 75, running["elapsed_sec"]
+    assert 55 <= listed["elapsed_sec"] <= 75, listed["elapsed_sec"]
+    assert {"job_id", "type", "state", "elapsed_sec", "error"} <= set(listed)
+    assert listed["error"] is None
+    assert listed["run_id"] == "run-mesh"
+    assert listed["episode_id"] == "episode-mesh"
+    assert listed["shot_id"] == "shot-mesh"
+    assert listed["target_id"] == "target-mesh"
+
+    running = _call(server, "pipeline_report_jobs", {
+        "project_id": "p1", "job_id": "run" + "a" * 29,
+    })["jobs"][0]
     assert 35 <= running["queued_sec"] <= 50, running["queued_sec"]
     assert 95 <= running["since_submitted_sec"] <= 115, running["since_submitted_sec"]
     assert running.get("jobs_ahead", 0) == 0
@@ -108,13 +120,31 @@ def test_queued_jobs_show_waiting_time_position_and_reason(
 
     assert first["state"] == "queued" and second["state"] == "queued"
     assert first["elapsed_sec"] == 0 and second["elapsed_sec"] == 0
-    assert 45 <= first["queued_sec"] <= 65 and 45 <= first["since_submitted_sec"] <= 65
+    assert {"queued_sec", "jobs_ahead", "error"} <= set(first)
+    assert {"queued_sec", "jobs_ahead", "waiting_for", "error"} <= set(second)
+    assert first["error"] is None and second["error"] is None
+
+    first_detail = _call(server, "pipeline_report_jobs", {
+        "project_id": "p1", "job_id": "q1" + "b" * 30,
+    })["jobs"][0]
+    second_detail = _call(server, "pipeline_report_jobs", {
+        "project_id": "p1", "job_id": "q2" + "c" * 30,
+    })["jobs"][0]
+    assert 45 <= first["queued_sec"] <= 65
     assert 25 <= second["queued_sec"] <= 45
-    # One unfinished job (the running mesh) is ahead of the first; two are ahead of the second.
+    # The slim list keeps the details needed to explain why queued work is waiting.
     assert first["jobs_ahead"] == 1
     assert second["jobs_ahead"] == 2
     assert second["waiting_for"] == "RAM: 10.5 of 11.0 GB free"
-    assert not first.get("waiting_for")
+    assert "waiting_for" not in first
+
+    assert 45 <= first_detail["queued_sec"] <= 65 and 45 <= first_detail["since_submitted_sec"] <= 65
+    assert 25 <= second_detail["queued_sec"] <= 45
+    # One unfinished job (the running mesh) is ahead of the first; two are ahead of the second.
+    assert first_detail["jobs_ahead"] == 1
+    assert second_detail["jobs_ahead"] == 2
+    assert second_detail["waiting_for"] == "RAM: 10.5 of 11.0 GB free"
+    assert not first_detail.get("waiting_for")
 
 
 def test_wait_for_job_reports_the_same_fields_for_a_queued_job(

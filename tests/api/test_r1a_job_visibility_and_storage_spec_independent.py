@@ -144,10 +144,8 @@ def test_usage_seconds_recorded_on_a_job_are_visible_in_its_report(
         job_id="usage", type="render", state="completed", progress=1.0,
         started_at=_ago(60), finished_at=_ago(10), resource_metrics={"gpu_seconds": 41.5},
     ))
-    row = next(
-        item for item in _rows(client.get("/projects/p1/jobs", headers=_AUTH).json())
-        if item["job_id"] == "usage"
-    )
+    response = client.get("/projects/p1/jobs", params={"job_id": "usage"}, headers=_AUTH)
+    row = _rows(response.json())[0]
     assert row["resource_metrics"]["gpu_seconds"] == pytest.approx(41.5)
 
 

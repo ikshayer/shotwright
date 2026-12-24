@@ -3,6 +3,12 @@
 Reference for `pipeline_propose_shots` (`shots`) and `pipeline_revise_shot` (`changes` +
 `expected_version`). When shots originate from a structured `Script`, prefer
 `pipeline_derive_script_scene_plan` instead of authoring shots manually.
+Use `pipeline_get_episode` for the compact Shot list in story order or `pipeline_get_shot`
+for one full current Shot and its resolved CameraProfile and Location heads. Use the
+returned `expected_version` mutation token for `pipeline_revise_shot`; it can differ from
+the Shot's content `version`. For derivation, use each Shot token in
+`expected_shot_versions`; `get_location` tokens go in `expected_location_versions`.
+Propose, revise, and derive results return the same token.
 
 ## Creation vs Revision
 

@@ -15,8 +15,10 @@ craft advice; the script remains yours to direct. For props, either:
 
 - **Download a fitting model** with `search_assets` → `asset_preview` → `acquire_asset`, or
 - **Generate a prop** from a photograph one reviewed step at a time:
-  1. **`generate_prop_reference`** (Z-Image RealGen): pass one `subject` (and optional
-     `prompt`). Wait with `wait_for_job`, then inspect the image with
+  1. **`generate_prop_reference`** (Z-Image RealGen): pass one `subject` (up to 300
+     characters) and optional `prompt` (up to 1000 characters). Measurements in the text
+     tend to produce diagrams instead of photographs; use visual descriptions when a
+     photograph is intended. Wait with `wait_for_job`, then inspect the image with
      **`get_prop_reference`**. When `prompt` is omitted, the service uses:
      `Documentary product photograph of one real, aged object: {subject}. Plain light-grey studio backdrop, even diffuse light, no hard shadows, whole object in frame.`
   2. **`generate_prop_mesh`** (TRELLIS): accepts only a completed reference created by
@@ -32,12 +34,13 @@ craft advice; the script remains yours to direct. For props, either:
   3. **`register_prop`**: pass `turntable_run_id`, `front_yaw_deg`, and real-world
      `nominal_dimensions_m`, then place the registered model Asset via `AssetPlacement`
      with authoritative `dimensions`.
-  4. **`generate_surface_maps`** (MatFuse, optional): generates diffuse, normal,
-     roughness, and specular maps as a material Asset. After it completes, call
-     **`get_surface_map_preview`** with the returned `material_asset_id` and inspect its
-     256 × 256 diffuse-map swatch before applying it. This is the flat colour map, not a
-     lit material render. Then set `surface_detail` on a model placement to overlay
-     normal and roughness while keeping the GLB's own colour and metallic maps.
+  4. **`generate_surface_maps`** (MatFuse, optional): its text prompt is limited to 300
+     characters. It generates diffuse, normal, roughness, and specular maps as a material
+     Asset. After it completes, call **`get_surface_map_preview`** with the returned
+     `material_asset_id` and inspect the labelled map sheet and approximate low-side-light
+     swatch. The swatch uses the normal and roughness maps with NumPy and Pillow; it is an
+     approximation, not a Blender render. Then set `surface_detail` on a model placement
+     to overlay normal and roughness while keeping the GLB's own colour and metallic maps.
 
 For Poly Haven, textures expose provider map names from that asset's file catalog (common
 examples: `Diffuse`, `nor_gl`, `Roughness`, `AO`, `Metal`) and download as JPG or PNG.

@@ -148,7 +148,13 @@ def test_report_jobs_over_mcp_is_small_for_heavy_records(
 
     assert not result.get("isError"), result
     assert _text_bytes(result) < _BOUND_BYTES
-    assert "camera_sees_no_structure" in _text(result)
+    assert "out-heavy" in _text(result)
+    assert "geometry_checks" not in _text(result)
+    selected = _tool(server, "pipeline_report_jobs", {
+        "project_id": "p1", "job_id": f"{0:02x}" * 16,
+    })
+    assert not selected.get("isError"), selected
+    assert "camera_sees_no_structure" in _text(selected)
 
 
 def test_detail_flag_returns_full_per_frame_data_and_disk_record_is_untouched(

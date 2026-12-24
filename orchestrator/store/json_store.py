@@ -651,6 +651,24 @@ class ProjectStore:
                 outputs.append(output)
             return tuple(outputs[-1:] if latest else outputs)
 
+    def latest_visual_shot_output_id(self, shot_id: str, *, episode_id: str) -> str | None:
+        """Read the newest visual receipt id without touching its media artifact."""
+        with self._store_lock():
+            ledger = self._shot_output_directory(episode_id, shot_id)
+            for expected_token, relative in reversed(self._shot_output_files(ledger)):
+                output, token = self._read_shot_output_receipt(
+                    relative, token=expected_token, episode_id=episode_id, shot_id=shot_id,
+                )
+                if token != expected_token:
+                    raise _invalid(f"{relative} mutation token does not match its filename")
+                if output.kind in {
+                    ShotOutputKind.STILL,
+                    ShotOutputKind.PREVIEW,
+                    ShotOutputKind.MASTER,
+                }:
+                    return output.output_id
+            return None
+
     def append_episode_output(self, output: EpisodeOutput, *, expected_version: int) -> int:
         """Append an immutable episode-cut receipt with its own ledger token."""
         if type(expected_version) is not int or expected_version < 0:
@@ -1278,8 +1296,8 @@ class ProjectStore:
         """Whether this project still needs a retry of a skipped temp-file sweep."""
         return self.has_pending_temp_cleanup(self._root.path)
 
-    def _read_shot_output(self, relative: str, *, token: int, episode_id: str,
-                          shot_id: str) -> tuple[ShotOutput, int]:
+    def _read_shot_output_receipt(self, relative: str, *, token: int, episode_id: str,
+                                  shot_id: str) -> tuple[ShotOutput, int]:
         match = _SHOT_OUTPUT_FILE.fullmatch(Path(relative).name)
         if match is None or int(match.group(1)) != token:
             raise _invalid(f"{relative} filename does not match its expected ledger token")
@@ -1305,6 +1323,13 @@ class ProjectStore:
             raise _invalid(f"{relative} filename output_id does not match its payload")
         if output.episode_id != episode_id or output.shot_id != shot_id:
             raise _invalid(f"{relative} Shot identity does not match its ledger")
+        return output, metadata
+
+    def _read_shot_output(self, relative: str, *, token: int, episode_id: str,
+                          shot_id: str) -> tuple[ShotOutput, int]:
+        output, metadata = self._read_shot_output_receipt(
+            relative, token=token, episode_id=episode_id, shot_id=shot_id,
+        )
         # Receipts may bind historical Shot versions, but the named source version
         # must actually exist in this project. Never treat content_version as a token.
         self.load(Episode, output.episode_id)

@@ -319,10 +319,9 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
     description = _operation("report_jobs").summary
     assert "job_id" in description
     assert "state" in description
+    assert "job_type" in description
+    assert "slim" in description
     assert "202" in description
-    # S8: queued turntables go first; submission order holds within each class.
-    assert "prop_turntable inspection jobs go before" in description
-    assert "submission order holds within each class" in description
     status_text = _operation("wait_for_job").summary
     assert "prop_turntable inspection jobs go before" in status_text
     assert "submission order holds within each class" in status_text
@@ -331,7 +330,7 @@ def test_report_jobs_description_mentions_filters_and_job_id_from_202() -> None:
 def test_report_jobs_tool_exposes_both_filters(app: FastAPI) -> None:
     tools = {t["name"]: t for t in manifest_module.build_manifest(app)["tools"]}
     properties = tools["report_jobs"]["input_schema"]["properties"]
-    assert {"job_id", "state", "detail", "limit", "offset"} <= set(properties)
+    assert {"job_id", "state", "job_type", "detail", "limit", "offset"} <= set(properties)
     assert tools["report_jobs"]["input_schema"]["required"] == ["project_id"]
 
 
@@ -369,6 +368,9 @@ def test_job_reports_are_compact_by_default_and_full_detail_is_opt_in(
     job_id = "compact-job-record"
     append_job(store._root, Job(
         job_id=job_id, type=job_type, state="completed", progress=1.0,
+        attempts=2, required_vram_gb=2.5, required_ram_gb=3.0, required_disk_gb=1.25,
+        run_id="run-compact", episode_id="episode-compact",
+        shot_id="shot-compact", target_id="target-compact",
         current_phase="complete", created_at="2026-12-18T10:00:00Z",
         started_at="2026-12-18T10:00:01Z", finished_at="2026-12-18T10:00:04Z",
         warnings=[warning_12, warning_13], result=result,
@@ -381,11 +383,35 @@ def test_job_reports_are_compact_by_default_and_full_detail_is_opt_in(
     assert row["progress"] == 1.0
     assert row["current_phase"] == "complete"
     assert row["elapsed_sec"] == pytest.approx(3.0, abs=0.01)
-    assert row["result"]["output_id"] == "out-123"
-    assert row["result"]["output_path"] == "renders/out-123/master.mp4"
-    assert "geometry_checks" not in row["result"]
-    assert "placement_report" not in row["result"]
-    summary = row["warnings_summary"]
+    assert row["output_ids"] == ["out-123"]
+    assert row["output_path"] == "renders/out-123/master.mp4"
+    assert row["error"] is None
+    assert row["run_id"] == "run-compact"
+    assert row["episode_id"] == "episode-compact"
+    assert row["shot_id"] == "shot-compact"
+    assert row["target_id"] == "target-compact"
+    assert row["attempts"] == 2
+    assert row["required_vram_gb"] == 2.5
+    assert row["required_ram_gb"] == 3.0
+    assert row["required_disk_gb"] == 1.25
+    assert row["warnings_summary"] == {"camera_inside_solid": 2}
+    assert {
+        "job_id", "type", "state", "created_at", "started_at", "finished_at",
+        "elapsed_sec", "progress", "current_phase", "error", "output_ids", "output_path",
+        "run_id", "episode_id", "shot_id", "target_id", "queued_sec",
+        "warnings_summary",
+    } <= set(row)
+    # One job_id query retains the prior compact detail, including warning summaries.
+    selected_report = client.get(
+        "/projects/p1/jobs", params={"job_id": job_id}, headers=_AUTH,
+    )
+    assert selected_report.status_code == 200, selected_report.text
+    selected = _job_rows(selected_report.json())[0]
+    assert selected["result"]["output_id"] == "out-123"
+    assert selected["result"]["output_path"] == "renders/out-123/master.mp4"
+    assert "geometry_checks" not in selected["result"]
+    assert "placement_report" not in selected["result"]
+    summary = selected["warnings_summary"]
     assert summary["total"] == 2
     assert summary["unique"] == 1
     warning = summary["items"][0]
@@ -450,7 +476,9 @@ def test_placement_report_duplicate_warning_counts_once_and_keeps_its_frame(
         },
     ))
 
-    response = client.get("/projects/p1/jobs", headers=_AUTH)
+    response = client.get(
+        "/projects/p1/jobs", params={"job_id": "placement-warning"}, headers=_AUTH,
+    )
     assert response.status_code == 200, response.text
     row = _job_rows(response.json())[0]
     summary = row["warnings_summary"]

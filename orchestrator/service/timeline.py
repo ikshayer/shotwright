@@ -920,6 +920,7 @@ def _ordered_shots(
     *,
     script_override: Script | None = None,
 ) -> tuple[str, ...]:
+    """Return the cut-ready Episode shot order after validating Script mappings."""
     scripts = [
         store.load(Script, script_id, episode_id=episode.episode_id)
         for script_id in store.ids(Script, episode_id=episode.episode_id)
@@ -931,7 +932,6 @@ def _ordered_shots(
         ]
         if all(script.script_id != script_override.script_id for script in scripts):
             scripts.append(script_override)
-    candidates: list[tuple[Script, tuple[str, ...]]] = []
     known = set(shot_ids)
     for script in scripts:
         if not script.beat_to_shot:
@@ -942,17 +942,39 @@ def _ordered_shots(
             raise _invalid(
                 f"Script {script.script_id!r} maps unknown beat(s): {', '.join(sorted(unknown_beats))}"
             )
-        mapped = tuple(
-            script.beat_to_shot[beat.beat_id]
-            for beat in script.beats
-            if beat.beat_id in script.beat_to_shot
-        )
+        mapped = tuple(script.beat_to_shot[beat.beat_id]
+                       for beat in script.beats if beat.beat_id in script.beat_to_shot)
         outside = set(mapped) - known
         if outside:
             raise _invalid(
                 f"Script {script.script_id!r} maps to Shot(s) outside Episode {episode.episode_id!r}: "
                 + ", ".join(sorted(outside))
             )
+    return _script_ordered_shot_ids(
+        shot_ids, scripts, episode_id=episode.episode_id, strict_ambiguity=True,
+    )
+
+
+def _script_ordered_shot_ids(
+    shot_ids: Sequence[str], scripts: Sequence[Script], *, episode_id: str,
+    strict_ambiguity: bool = False,
+) -> tuple[str, ...]:
+    """Order available Shots by mapped Script beats, then retain Episode order.
+
+    This read-only ordering helper tolerates incomplete derivations: mappings to
+    Shots that are not in the current Episode are ignored. Cut assembly validates
+    those mappings in ``_ordered_shots`` before it calls this helper.
+    """
+    candidates: list[tuple[Script, tuple[str, ...]]] = []
+    known = set(shot_ids)
+    for script in scripts:
+        if not script.beat_to_shot:
+            continue
+        mapped = tuple(
+            script.beat_to_shot[beat.beat_id]
+            for beat in script.beats
+            if beat.beat_id in script.beat_to_shot and script.beat_to_shot[beat.beat_id] in known
+        )
         if mapped:
             # Keep each episode shot once: a beat can refer back to the same shot.
             unique = tuple(dict.fromkeys(mapped))
@@ -964,8 +986,10 @@ def _ordered_shots(
     chosen = approved if approved else candidates
     orderings = {ordering for _script, ordering in chosen}
     if len(orderings) > 1:
+        if not strict_ambiguity:
+            return tuple(shot_ids)
         names = ", ".join(sorted(script.script_id for script, _ in chosen))
-        raise _invalid(f"Episode {episode.episode_id!r} has ambiguous Script beat ordering: {names}")
+        raise _invalid(f"Episode {episode_id!r} has ambiguous Script beat ordering: {names}")
     return next(iter(orderings))
 
 

@@ -1062,15 +1062,18 @@ class OperationContext:
         if operation == "install_default_overlay_font":
             return install_default_overlay_font(self._store(data["project_id"]))
         if operation == "create_camera_profile":
-            created = create_camera_profile_from_base(
-                self._store(data["project_id"]),
-                data["camera_id"],
-                profile_name=data["profile_name"],
-                based_on=data.get("based_on"),
-                overrides=data.get("overrides", {}),
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
-            return created.profile.model_dump(mode="json") | {"overlay_fit": created.overlay_fit}
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                created = create_camera_profile_from_base(
+                    store,
+                    data["camera_id"],
+                    profile_name=data["profile_name"],
+                    based_on=data.get("based_on"),
+                    overrides=data.get("overrides", {}),
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(CameraProfile, data["camera_id"])
+            return _entity_head(created.profile, token) | {"overlay_fit": created.overlay_fit}
         if operation == "create_post_profile":
             profile = PostProfile.model_validate(data["post_profile"])
             _require_path_match(data, "profile_name", profile.name)
@@ -1089,28 +1092,143 @@ class OperationContext:
         if operation == "create_episode":
             episode = Episode.model_validate(data["episode"])
             _require_path_match(data, "project_id", episode.project_id)
-            created = create_episode(
-                self._store(data["project_id"]),
-                episode,
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
-            return created.model_dump(mode="json")
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                created = create_episode(
+                    store,
+                    episode,
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(Episode, created.episode_id)
+            return _entity_head(created, token)
         if operation == "create_location":
             location = Location.model_validate(data["location"])
             _require_path_match(data, "location_id", location.location_id)
-            created = create_location(self._store(data["project_id"]), location)
-            return _summarize_location_response(created)
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                created = create_location(store, location)
+                _, token = store.load_with_version(Location, created.location_id)
+            return _summarize_location_response(created, expected_version=token)
         if operation == "get_location":
-            location, _token = self._store(data["project_id"]).load_with_version(
+            location, token = self._store(data["project_id"]).load_with_version(
                 Location, data["location_id"],
             )
             payload = _summarize_location_response(
                 location,
+                expected_version=token,
                 include_script_source_metadata=True,
             )
             if data.get("include_script"):
                 payload["build_script"] = location.build_script
             return payload
+        if operation == "get_episode":
+            store = self._store(data["project_id"])
+            episode, episode_token = store.load_with_version(Episode, data["episode_id"])
+            scripts: list[tuple[Script, int]] = []
+            for script_id in store.ids(Script, episode_id=episode.episode_id):
+                scripts.append(store.load_with_version(
+                    Script, script_id, episode_id=episode.episode_id,
+                ))
+            from orchestrator.service.timeline import _script_ordered_shot_ids
+            ordered_shot_ids = _script_ordered_shot_ids(
+                episode.shot_ids, [script for script, _token in scripts],
+                episode_id=episode.episode_id,
+            )
+            shot_order = {shot_id: index for index, shot_id in enumerate(ordered_shot_ids)}
+            script_heads = []
+            for script, token in scripts:
+                linked_order = [
+                    shot_order[shot_id]
+                    for shot_id in script.beat_to_shot.values()
+                    if shot_id in shot_order
+                ]
+                script_heads.append((
+                    min(linked_order, default=len(shot_order)), script.script_id,
+                    {
+                        "script_id": script.script_id,
+                        "version": script.version,
+                        "logline": script.logline,
+                        "expected_version": token,
+                    },
+                ))
+            shot_heads = []
+            for shot_id in ordered_shot_ids:
+                shot, token = store.load_with_version(
+                    Shot, shot_id, episode_id=episode.episode_id,
+                )
+                latest_visual_id = store.latest_visual_shot_output_id(
+                    shot_id, episode_id=episode.episode_id,
+                )
+                shot_heads.append({
+                    "shot_id": shot.shot_id,
+                    "version": shot.version,
+                    "narrative_beat": shot.narrative_beat,
+                    "duration_sec": shot.duration_sec,
+                    "location_id": shot.location_id,
+                    "camera_profile": shot.camera_profile,
+                    "status": shot.status.value,
+                    "latest_output_id": latest_visual_id,
+                    "expected_version": token,
+                })
+            script_heads.sort(key=lambda item: (item[0], item[1]))
+            return {
+                "episode": _entity_head(episode, episode_token),
+                "scripts": [item[2] for item in script_heads],
+                "shots": shot_heads,
+            }
+        if operation == "get_script":
+            script, token = self._store(data["project_id"]).load_with_version(
+                Script, data["script_id"], episode_id=data["episode_id"],
+            )
+            return _entity_head(script, token)
+        if operation == "get_shot":
+            store = self._store(data["project_id"])
+            shot, token = store.load_with_version(
+                Shot, data["shot_id"], episode_id=data["episode_id"],
+            )
+            camera_profile, camera_token = store.load_with_version(
+                CameraProfile, shot.camera_profile,
+            )
+            location_head = None
+            if shot.location_id is not None:
+                location, location_token = store.load_with_version(Location, shot.location_id)
+                location_head = {
+                    "location_id": location.location_id,
+                    "version": location.version,
+                    "expected_version": location_token,
+                }
+            return {
+                "shot": _entity_head(shot, token),
+                "camera_profile": {
+                    "camera_id": camera_profile.camera_id,
+                    "version": camera_profile.version,
+                    "expected_version": camera_token,
+                },
+                "location": location_head,
+            }
+        if operation == "get_camera_profile":
+            store = self._store(data["project_id"])
+            camera_id = data.get("camera_id")
+            if camera_id is not None:
+                profile, token = store.load_with_version(CameraProfile, camera_id)
+                return _entity_head(profile, token)
+            profiles = []
+            for profile_id in store.ids(CameraProfile):
+                profile, token = store.load_with_version(CameraProfile, profile_id)
+                profiles.append({
+                    "camera_id": profile.camera_id,
+                    "profile_name": profile.profile_name,
+                    "version": profile.version,
+                    "camera_mode": profile.camera_mode,
+                    "camera_position": profile.camera_position,
+                    "camera_target": profile.camera_target,
+                    "field_of_view_mm": profile.field_of_view_mm,
+                    "depth_of_field": profile.depth_of_field,
+                    "focus_distance_m": profile.focus_distance_m,
+                    "exposure_ev": profile.exposure_ev,
+                    "expected_version": token,
+                })
+            return {"profiles": profiles}
         if operation == "revise_location":
             store = self._store(data["project_id"])
             if data.get("script_patch") is not None:
@@ -1159,14 +1277,16 @@ class OperationContext:
                         + new_text
                         + revised_script[match_offset + len(old_text):]
                     )
-                result = revise_location_fields(
-                    store,
-                    data["location_id"],
-                    changes={"build_script": revised_script},
-                    expected_version=data["expected_version"],
-                )
+                with store._store_lock():
+                    result = revise_location_fields(
+                        store,
+                        data["location_id"],
+                        changes={"build_script": revised_script},
+                        expected_version=data["expected_version"],
+                    )
+                    current, token = store.load_with_version(Location, data["location_id"])
                 return {
-                    "location": _summarize_location_response(result.location),
+                    "location": _summarize_location_response(current, expected_version=token),
                     "invalidated": list(result),
                 }
             placement_edits = data.get("placement_edits")
@@ -1192,25 +1312,29 @@ class OperationContext:
                 )
                 changes = dict(data.get("changes") or {})
                 changes["placements"] = placements
-                result = revise_location_fields(
-                    store,
-                    data["location_id"],
-                    changes=changes,
-                    expected_version=data["expected_version"],
-                )
+                with store._store_lock():
+                    result = revise_location_fields(
+                        store,
+                        data["location_id"],
+                        changes=changes,
+                        expected_version=data["expected_version"],
+                    )
+                    current, token = store.load_with_version(Location, data["location_id"])
                 return {
-                    "location": _summarize_location_response(result.location),
+                    "location": _summarize_location_response(current, expected_version=token),
                     "invalidated": list(result),
                 }
             if data.get("changes") is not None:
-                result = revise_location_fields(
-                    store,
-                    data["location_id"],
-                    changes=data["changes"],
-                    expected_version=data["expected_version"],
-                )
+                with store._store_lock():
+                    result = revise_location_fields(
+                        store,
+                        data["location_id"],
+                        changes=data["changes"],
+                        expected_version=data["expected_version"],
+                    )
+                    current, token = store.load_with_version(Location, data["location_id"])
                 return {
-                    "location": _summarize_location_response(result.location),
+                    "location": _summarize_location_response(current, expected_version=token),
                     "invalidated": list(result),
                 }
             raw_location = dict(data["location"])
@@ -1270,24 +1394,31 @@ class OperationContext:
                         "current head; send mutable fields in `changes`"
                     )
                 raw_location.pop(key)
-            result = revise_location_fields(
-                store,
-                data["location_id"],
-                changes=raw_location,
-                expected_version=data["expected_version"],
-            )
+            with store._store_lock():
+                result = revise_location_fields(
+                    store,
+                    data["location_id"],
+                    changes=raw_location,
+                    expected_version=data["expected_version"],
+                )
+                current, token = store.load_with_version(Location, data["location_id"])
             return {
-                "location": _summarize_location_response(result.location),
+                "location": _summarize_location_response(current, expected_version=token),
                 "invalidated": list(result),
             }
         if operation == "draft_script":
             script = _ScriptDraftPayload.model_validate({"script": data["script"]}).script
             _require_path_match(data, "episode_id", script.episode_id)
-            created = draft_script(
-                self._store(data["project_id"]),
-                script,
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                created = draft_script(
+                    store,
+                    script,
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(
+                    Script, created.script_id, episode_id=created.episode_id,
+                )
             beat_ids = {beat.beat_id for beat in created.beats}
             scene_ids = {
                 scene.location_id if isinstance(scene, Location) else scene.reuse_location_id
@@ -1314,37 +1445,55 @@ class OperationContext:
                 "Ready for derive_script_scene_plan when you send expected_version, "
                 "expected_episode_version, expected_shot_versions, and expected_location_versions."
             )
-            return created.model_dump(mode="json") | {"note": note}
+            return _entity_head(created, token) | {"note": note}
         if operation == "propose_shots":
             shots = _ShotProposalPayload.model_validate({"shots": data["shots"]}).shots
             for shot in shots:
                 _require_path_match(data, "episode_id", shot.episode_id)
-            created = propose_shots(
-                self._store(data["project_id"]),
-                shots,
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
-            return [shot.model_dump(mode="json") for shot in created]
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                created = propose_shots(
+                    store,
+                    shots,
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                heads = [
+                    _entity_head(shot, store.load_with_version(
+                        Shot, shot.shot_id, episode_id=shot.episode_id,
+                    )[1])
+                    for shot in created
+                ]
+            return heads
         if operation == "revise_script":
-            result = revise_script_fields(
-                self._store(data["project_id"]),
-                data["episode_id"],
-                data["script_id"],
-                changes=data["changes"],
-                expected_version=data["expected_version"],
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
-            return {"script": result.script.model_dump(mode="json"), "invalidated": list(result)}
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                result = revise_script_fields(
+                    store,
+                    data["episode_id"],
+                    data["script_id"],
+                    changes=data["changes"],
+                    expected_version=data["expected_version"],
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(
+                    Script, result.script.script_id, episode_id=result.script.episode_id,
+                )
+            return {"script": _entity_head(result.script, token), "invalidated": list(result)}
         if operation == "revise_shot":
-            revised = revise_shot_fields(
-                self._store(data["project_id"]),
-                data["episode_id"],
-                data["shot_id"],
-                changes=data["changes"],
-                expected_version=data["expected_version"],
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
-            return revised.model_dump(mode="json")
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                revised = revise_shot_fields(
+                    store,
+                    data["episode_id"],
+                    data["shot_id"],
+                    changes=data["changes"],
+                    expected_version=data["expected_version"],
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(
+                    Shot, revised.shot_id, episode_id=revised.episode_id,
+                )
+            return _entity_head(revised, token)
         if operation == "derive_script_scene_plan":
             from orchestrator.service.script_authoring import derive_script_scene_plan
             return derive_script_scene_plan(
@@ -1489,15 +1638,18 @@ class OperationContext:
             resumed = resume_invalidations(self._store(data["project_id"]))
             return {"resumed": list(resumed)}
         if operation == "revise_camera_profile":
-            invalidated = revise_camera_profile_fields(
-                self._store(data["project_id"]),
-                data["camera_id"],
-                changes=data["changes"],
-                expected_version=data["expected_version"],
-                ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
-            )
+            store = self._store(data["project_id"])
+            with store._store_lock():
+                invalidated = revise_camera_profile_fields(
+                    store,
+                    data["camera_id"],
+                    changes=data["changes"],
+                    expected_version=data["expected_version"],
+                    ffmpeg_exe=self.settings.binaries.ffmpeg_exe,
+                )
+                _, token = store.load_with_version(CameraProfile, data["camera_id"])
             return {
-                "camera_profile": invalidated.camera_profile.model_dump(mode="json"),
+                "camera_profile": _entity_head(invalidated.camera_profile, token),
                 "invalidated": list(invalidated),
                 "overlay_fit": invalidated.overlay_fit,
             }
@@ -1906,6 +2058,7 @@ class OperationContext:
                 root=queue.root if queue else None,
                 job_id=data.get("job_id"),
                 state=data.get("state"),
+                job_type=data.get("job_type"),
                 limit=int(data.get("limit", 20)),
                 offset=int(data.get("offset", 0)),
                 detail=bool(data.get("detail", False)),
@@ -2674,11 +2827,21 @@ class OperationContext:
         root: ProjectRoot | None = None,
         job_id: str | None = None,
         state: str | None = None,
+        job_type: list[str] | None = None,
         limit: int = 20,
         offset: int = 0,
         detail: bool = False,
         include_traceback: bool = False,
     ) -> dict[str, Any]:
+        known_job_types = {kind.value for kind in AdapterKind}
+        selected_types = list(dict.fromkeys(job_type or ()))
+        unknown_types = sorted(set(selected_types) - known_job_types)
+        if unknown_types:
+            known = ", ".join(sorted(known_job_types))
+            raise PatchRequestError(
+                f"unknown job_type {', '.join(repr(item) for item in unknown_types)}; "
+                f"known types: {known}"
+            )
         try:
             project_root = root or self._project_root(project_id)
             records = read_job_records(project_root, discover_job_ids(project_root))
@@ -2706,6 +2869,7 @@ class OperationContext:
         records = [
             record for record in records
             if state is None or record.get("state") == state
+            if not selected_types or record.get("type") in selected_types
         ]
         ahead = _jobs_ahead_by_id(all_records)
         records.sort(key=_job_report_order_key, reverse=True)
@@ -2723,6 +2887,15 @@ class OperationContext:
             )
             for record in page
         ]
+        if job_id is None and not detail:
+            jobs = [
+                _slim_job_list_row(
+                    job, raw_result=record.get("result"),
+                    raw_record=record,
+                    include_traceback=include_traceback,
+                )
+                for job, record in zip(jobs, page)
+            ]
         next_offset = offset + len(jobs)
         return {
             "jobs": jobs,
@@ -2732,6 +2905,7 @@ class OperationContext:
             "limit": limit,
             "omitted": max(0, total - len(jobs)),
             "next_offset": next_offset if next_offset < total else None,
+            "detail_hint": "Use job_id with report_jobs or wait_for_job; detail=true returns the full record.",
         }
 
 
@@ -2884,7 +3058,9 @@ def _canonical_warning_message(message: str) -> tuple[str, set[int]]:
     return canonical or message.strip(), frames
 
 
-def _job_warnings_summary(record: dict[str, Any]) -> dict[str, Any]:
+def _job_warnings_summary(
+    record: dict[str, Any], *, max_items: int | None = 50,
+) -> dict[str, Any]:
     """Deduplicate warning messages and retain frame counts from detailed reports."""
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     message_codes: dict[str, str] = {}
@@ -2943,9 +3119,10 @@ def _job_warnings_summary(record: dict[str, Any]) -> dict[str, Any]:
     total = sum(
         item.get("frame_count", item.get("count", 1)) for item in items
     )
-    summary: dict[str, Any] = {"total": total, "unique": len(items), "items": items[:50]}
-    if len(items) > 50:
-        summary["omitted"] = len(items) - 50
+    visible_items = items if max_items is None else items[:max_items]
+    summary: dict[str, Any] = {"total": total, "unique": len(items), "items": visible_items}
+    if max_items is not None and len(items) > max_items:
+        summary["omitted"] = len(items) - max_items
     return summary
 
 
@@ -3147,9 +3324,152 @@ def _format_job_report(
     return compact
 
 
+def _slim_job_list_row(
+    record: dict[str, Any], *, raw_result: Any = None,
+    raw_record: Any = None,
+    include_traceback: bool = False,
+) -> dict[str, Any]:
+    """Keep list rows small while retaining job identity, wait context, and result pointers."""
+    result = record.get("result")
+    result = result if isinstance(result, dict) else {}
+    result_sources = [result]
+    if isinstance(raw_result, dict):
+        result_sources.append(raw_result)
+    output_ids: list[str] = []
+    explicit_multiple_outputs = False
+    for source in result_sources:
+        for key in (
+            "output_id", "output_ids", "candidate_id", "asset_id", "material_asset_id",
+            "export_id", "cut_output_id", "turntable_run_id",
+        ):
+            value = source.get(key)
+            values = value if isinstance(value, list) else [value]
+            if isinstance(value, list) and len({item for item in values if isinstance(item, str) and item}) > 1:
+                explicit_multiple_outputs = True
+            for item in values:
+                if isinstance(item, str) and item and item not in output_ids:
+                    output_ids.append(item)
+        for key, value in source.items():
+            if key.endswith("_output_id"):
+                values = value if isinstance(value, list) else [value]
+                if isinstance(value, list) and len({item for item in values if isinstance(item, str) and item}) > 1:
+                    explicit_multiple_outputs = True
+                for item in values:
+                    if isinstance(item, str) and item and item not in output_ids:
+                        output_ids.append(item)
+    if not explicit_multiple_outputs:
+        output_ids = output_ids[:1]
+    main_path = None
+    for source in result_sources:
+        for key in (
+            "output_path", "image_path", "video_path", "file_path", "relative_path",
+        ):
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                main_path = value
+                break
+        if main_path is None:
+            main_path = next((
+                value for key, value in source.items()
+                if key.endswith("_path") and key != "log_path"
+                and isinstance(value, str) and value
+            ), None)
+        if main_path is None:
+            for key in ("output_paths", "image_paths", "file_paths"):
+                value = source.get(key)
+                if isinstance(value, list):
+                    main_path = next((item for item in value if isinstance(item, str) and item), None)
+                    if main_path is not None:
+                        break
+        if main_path is not None:
+            break
+    if main_path in output_ids:
+        main_path = None
+    error_kind = record.get("error_kind")
+    raw_error_message = record.get("error_message")
+    error_message = raw_error_message
+    error_truncated = isinstance(raw_error_message, str) and len(raw_error_message) > 250
+    if error_truncated:
+        error_message = raw_error_message[:247] + "..."
+    error: dict[str, Any] = {}
+    if error_kind not in (None, ""):
+        error["error_kind"] = error_kind
+    if error_message not in (None, ""):
+        if isinstance(raw_error_message, str) and len(raw_error_message) > 80:
+            error["message"] = raw_error_message[:77] + "..."
+            error["truncated"] = True
+        else:
+            error["message"] = error_message
+    elapsed_sec = record.get("elapsed_sec")
+    if isinstance(elapsed_sec, (int, float)) and not isinstance(elapsed_sec, bool):
+        elapsed_sec = round(elapsed_sec, 2) if math.isfinite(elapsed_sec) else elapsed_sec
+    row: dict[str, Any] = {}
+    for key, value in (
+        ("job_id", record.get("job_id")),
+        ("type", record.get("type")),
+        ("state", record.get("state")),
+        ("created_at", record.get("created_at")),
+        ("started_at", record.get("started_at")),
+        ("finished_at", record.get("finished_at")),
+        ("elapsed_sec", elapsed_sec),
+        ("progress", record.get("progress")),
+        ("current_phase", record.get("current_phase")),
+        ("run_id", record.get("run_id")),
+        ("episode_id", record.get("episode_id")),
+        ("shot_id", record.get("shot_id")),
+        ("target_id", record.get("target_id")),
+        ("queued_sec", record.get("queued_sec")),
+        ("jobs_ahead", record.get("jobs_ahead")),
+        ("waiting_for", record.get("waiting_for")),
+        ("error_kind", error_kind),
+        ("error_message", error_message),
+        ("attempts", record.get("attempts")),
+        ("required_vram_gb", record.get("required_vram_gb")),
+        ("required_ram_gb", record.get("required_ram_gb")),
+        ("required_disk_gb", record.get("required_disk_gb")),
+        ("resource_metrics", record.get("resource_metrics")),
+        ("output_ids", output_ids[:2] or None),
+        ("output_path", main_path),
+    ):
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        if key in {"attempts", "required_vram_gb", "required_ram_gb", "required_disk_gb"} and value == 0:
+            continue
+        row[key] = value
+    row["error"] = error or None
+    if len(output_ids) > 2:
+        row["output_ids_omitted"] = len(output_ids) - 2
+    warning_counts: dict[str, int] = {}
+    if isinstance(raw_record, dict):
+        warning_summary = _job_warnings_summary(raw_record, max_items=None)
+    else:
+        warning_summary = record.get("warnings_summary")
+    if isinstance(warning_summary, dict) and isinstance(warning_summary.get("items"), list):
+        for item in warning_summary["items"]:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("code") if isinstance(item.get("code"), str) else "warning"
+            count = item.get("frame_count", item.get("count", 1))
+            if type(count) is int and count > 0:
+                warning_counts[code] = warning_counts.get(code, 0) + count
+    elif (
+        isinstance(warning_summary, dict)
+        and type(warning_summary.get("total")) is int
+        and warning_summary["total"] > 0
+    ):
+        warning_counts["warning"] = warning_summary["total"]
+    if warning_counts:
+        row["warnings_summary"] = warning_counts
+    if include_traceback and isinstance(record.get("error_traceback"), str):
+        if record["error_traceback"]:
+            row["error_traceback"] = record["error_traceback"]
+    return row
+
+
 def _summarize_location_response(
     location: Location,
     *,
+    expected_version: int | None = None,
     include_script_source_metadata: bool = False,
 ) -> dict[str, Any]:
     """Return a Location response dict without echoing the full build_script source."""
@@ -3164,7 +3484,14 @@ def _summarize_location_response(
             payload["build_script_path"] = (
                 f"locations/{location.location_id}/v{location.version:04d}.json#/build_script"
             )
+    if expected_version is not None:
+        payload["expected_version"] = expected_version
     return payload
+
+
+def _entity_head(entity: Any, expected_version: int) -> dict[str, Any]:
+    """Serialize one persisted head with its store mutation token."""
+    return entity.model_dump(mode="json") | {"expected_version": expected_version}
 
 
 def _apply_location_placement_edits(
@@ -3880,6 +4207,7 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                 ))
     elif operation.name in {"health", "doctor", "get_reference", "list_references", "get_style_bible",
                             "get_location",
+                            "get_camera_profile",
                             "get_location_build_report",
                             "search_assets", "asset_browser", "list_asset_categories",
                             "asset_preview", "search_freesound", "inspect_take_pauses", "list_reviews",

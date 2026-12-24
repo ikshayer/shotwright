@@ -250,7 +250,10 @@ def derive_script_scene_plan(
 
         changed = bool(new_locations or revised_locations or proposed_shots or revised_shots)
         if not changed:
-            result = _result(script, script_token, episode_token, [], current_shots, current_locations, None)
+            result = _result(
+                script, script_token, episode_id, episode_token, [],
+                current_shots, current_locations, None,
+            )
             result["timing_summary"] = _timing_summary(script, episode)
             return result
 
@@ -349,7 +352,10 @@ def derive_script_scene_plan(
         shot_heads = {shot_id: store.load_with_version(Shot, shot_id, episode_id=episode_id) for shot_id in shot_ids}
         location_heads = {location_id: store.load_with_version(Location, location_id) for location_id in location_ids}
         episode_token = store.load_with_version(Episode, episode_id)[1]
-        result = _result(script, script_token, episode_token, committed, shot_heads, location_heads, journal_relative)
+        result = _result(
+            script, script_token, episode_id, episode_token, committed,
+            shot_heads, location_heads, journal_relative,
+        )
         result["timing_summary"] = _timing_summary(script, episode)
         return result
 
@@ -437,17 +443,32 @@ def _shot_content(shot: Shot) -> dict[str, Any]:
     return result
 
 
-def _result(script: Script, script_token: int, episode_token: int, changed: list[str], shots: dict[str, Any], locations: dict[str, Any], journal: str | None) -> dict[str, Any]:
-    shot_versions = {key: value[0].version for key, value in shots.items() if value[0] is not None}
-    shot_tokens = {key: value[1] for key, value in shots.items() if value[0] is not None}
-    location_versions = {key: value[0].version for key, value in locations.items() if value[0] is not None}
-    location_tokens = {key: value[1] for key, value in locations.items() if value[0] is not None}
+def _result(
+    script: Script,
+    script_token: int,
+    episode_id: str,
+    episode_token: int,
+    changed: list[str],
+    shots: dict[str, Any],
+    locations: dict[str, Any],
+    journal: str | None,
+) -> dict[str, Any]:
     return {
-        "script_version": script.version, "script_token": script_token,
-        "episode_token": episode_token,
+        "script": {
+            "script_id": script.script_id,
+            "version": script.version,
+            "expected_version": script_token,
+        },
+        "episode": {"episode_id": episode_id, "expected_version": episode_token},
         "changed": list(dict.fromkeys(item.split(":", 2)[1] for item in changed)), "conflicts": [],
-        "shots": shot_versions, "shot_tokens": shot_tokens,
-        "locations": location_versions, "location_tokens": location_tokens,
+        "shots": {
+            key: {"version": value[0].version, "expected_version": value[1]}
+            for key, value in shots.items() if value[0] is not None
+        },
+        "locations": {
+            key: {"version": value[0].version, "expected_version": value[1]}
+            for key, value in locations.items() if value[0] is not None
+        },
         "journal_path": journal,
     }
 

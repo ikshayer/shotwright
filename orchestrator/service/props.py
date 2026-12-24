@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
@@ -84,8 +84,19 @@ class _FrozenModel(BaseModel):
 
 class PropReferenceBody(_FrozenModel):
     asset_id: str
-    subject: str = Field(min_length=1, max_length=300)
-    prompt: str | None = Field(default=None, max_length=1000)
+    subject: str = Field(
+        min_length=1,
+        max_length=300,
+        description=(
+            "Reference subject, up to 300 characters. Measurements in text tend to produce "
+            "diagrams instead of photographs; use visual descriptions when a photograph is intended."
+        ),
+    )
+    prompt: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Optional image prompt, up to 1000 characters.",
+    )
     seed: StrictInt = Field(ge=0, le=2**31 - 1)
     profile: Literal["z_image_realgen", "z_image"] = "z_image_realgen"
     width: int = Field(default=768, ge=512, le=1024, multiple_of=64)
@@ -149,7 +160,11 @@ class PropTurntableBody(_FrozenModel):
 
 class SurfaceMapsBody(_FrozenModel):
     material_id: str
-    prompt: str = Field(min_length=1, max_length=300)
+    prompt: str = Field(
+        min_length=1,
+        max_length=300,
+        description="Text prompt for the material maps, up to 300 characters.",
+    )
     seed: StrictInt = Field(default=70707, ge=0, le=2**31 - 1)
     expected_version: StrictInt = Field(default=0, ge=0, le=0)
 
@@ -234,16 +249,20 @@ class MaterialMapReference(_FrozenModel):
 
 class MaterialManifest(_FrozenModel):
     schema_version: Literal[1]
-    maps: dict[Literal["diffuse", "normal", "roughness", "specular"], MaterialMapReference]
+    maps: dict[Literal["diffuse", "normal", "roughness", "specular", "metallic"], MaterialMapReference]
     size: Literal[256]
-    prompt: str = Field(min_length=1, max_length=300)
+    prompt: str = Field(
+        min_length=1,
+        max_length=300,
+        description="Text prompt for the material maps, up to 300 characters.",
+    )
     seed: StrictInt = Field(ge=0, le=2**31 - 1)
     run_id: str
 
     @field_validator("maps")
     @classmethod
     def _all_roles(cls, value: dict[str, MaterialMapReference]) -> dict[str, MaterialMapReference]:
-        if set(value) != set(_MATERIAL_ROLES):
+        if not set(_MATERIAL_ROLES).issubset(value):
             raise ValueError("material manifest must contain diffuse, normal, roughness, and specular maps")
         return value
 
@@ -740,41 +759,136 @@ def create_texture_from_reference(
 
 
 def get_surface_map_preview(store: ProjectStore, material_asset_id: str) -> dict[str, Any]:
-    """Return the verified diffuse texture as a flat map swatch for visual inspection."""
+    """Return verified maps and a Pillow side-light approximation in one sheet."""
     manifest = load_verified_material_manifest(store, material_asset_id)
-    diffuse = manifest.maps["diffuse"]
-    try:
-        image_data = store._root.read_bytes(diffuse.path)
-    except OSError as exc:
-        raise _invalid(
-            f"surface-map diffuse swatch for Material Asset {material_asset_id!r} could not be read: {exc}",
-            cause=exc,
-        ) from exc
-    if hashlib.sha256(image_data).hexdigest() != diffuse.sha256:
-        raise _invalid(f"surface-map diffuse swatch for Material Asset {material_asset_id!r} changed")
-    try:
-        image = _inspect_still(image_data, max_side=256, allowed_modes={"RGB"})
-    except ValueError as exc:
-        raise _invalid(
-            f"surface-map diffuse swatch for Material Asset {material_asset_id!r} is invalid: {exc}",
-            cause=exc,
-        ) from exc
-    if image.format != "PNG" or image.size != (256, 256):
-        raise _invalid(f"surface-map diffuse swatch for Material Asset {material_asset_id!r} is not a 256 by 256 PNG")
+    map_images: dict[str, Image.Image] = {}
+    for role, map_ref in manifest.maps.items():
+        try:
+            image_data = store._root.read_bytes(map_ref.path)
+        except OSError as exc:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} could not be read: {exc}",
+                cause=exc,
+            ) from exc
+        if hashlib.sha256(image_data).hexdigest() != map_ref.sha256:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} changed"
+            )
+        try:
+            image = _inspect_still(image_data, max_side=256, allowed_modes={"RGB"})
+        except ValueError as exc:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} is invalid: {exc}",
+                cause=exc,
+            ) from exc
+        if image.format != "PNG" or image.size != (256, 256):
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} "
+                "is not a 256 by 256 PNG"
+            )
+        map_images[role] = Image.open(BytesIO(image_data)).convert("RGB")
+    sheet = _material_map_contact_sheet(map_images)
+    output = BytesIO()
+    sheet.save(output, format="PNG", optimize=True)
+    sheet_data = output.getvalue()
+    map_labels = [role for role in ("diffuse", "normal", "roughness", "metallic", "specular") if role in map_images]
+    map_paths = {
+        role: {"file_path": manifest.maps[role].path, "sha256": manifest.maps[role].sha256}
+        for role in map_labels
+    }
     return {
         "material_asset_id": material_asset_id,
-        "preview_kind": "diffuse_map_swatch",
-        "preview_note": "Flat diffuse-map swatch; this is not a lit material render.",
-        "file_path": diffuse.path,
-        "sha256": diffuse.sha256,
-        "width": image.width,
-        "height": image.height,
+        "preview_kind": "material_map_contact_sheet",
+        "preview_note": (
+            "One labelled sheet of the verified maps plus a low side-light approximation "
+            "computed from diffuse, normal and roughness with Pillow and the standard library. "
+            "It is not a Blender render."
+        ),
+        "maps_included": map_labels,
+        "map_files": map_paths,
+        "width": sheet.width,
+        "height": sheet.height,
         "images": [{
-            "label": f"MatFuse diffuse-map swatch: {material_asset_id}",
+            "label": f"MatFuse material maps and approximate side-lit swatch: {material_asset_id}",
             "mime_type": "image/png",
-            "data_base64": base64.b64encode(image_data).decode("ascii"),
+            "data_base64": base64.b64encode(sheet_data).decode("ascii"),
         }],
     }
+
+
+def _material_map_contact_sheet(maps: Mapping[str, Image.Image]) -> Image.Image:
+    """Compose small, labelled material maps and an approximate low side-lit swatch."""
+    size = 192
+    diffuse = maps["diffuse"].resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+    normal_image = maps.get("normal")
+    normal = (normal_image.resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+              if normal_image is not None else None)
+    roughness_image = maps.get("roughness")
+    roughness = (roughness_image.resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+                 if roughness_image is not None else None)
+    diffuse_pixels = diffuse.load()
+    normal_pixels = normal.load() if normal is not None else None
+    rough_pixels = roughness.load() if roughness is not None else None
+    lit_image = Image.new("RGB", (size, size))
+    lit_pixels = lit_image.load()
+    # Low light from upper-left, with a visible broad-to-tight Blinn highlight.
+    lx, ly, lz = -0.82, -0.31, 0.48
+    length = math.sqrt(lx * lx + ly * ly + lz * lz)
+    lx, ly, lz = lx / length, ly / length, lz / length
+    hx, hy, hz = lx, ly, lz + 1.0
+    length = math.sqrt(hx * hx + hy * hy + hz * hz)
+    hx, hy, hz = hx / length, hy / length, hz / length
+    for y in range(size):
+        for x in range(size):
+            if normal_pixels is None:
+                nx, ny, nz = 0.0, 0.0, 1.0
+            else:
+                red, green, blue = normal_pixels[x, y]
+                nx, ny, nz = red / 127.5 - 1.0, green / 127.5 - 1.0, blue / 127.5 - 1.0
+                length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                nx, ny, nz = nx / length, ny / length, nz / length
+            rough = (sum(rough_pixels[x, y]) / (3 * 255)
+                     if rough_pixels is not None else 0.7)
+            lambert = max(nx * lx + ny * ly + nz * lz, 0.0)
+            halfway = max(nx * hx + ny * hy + nz * hz, 0.0)
+            highlight = halfway ** (2.0 + (1.0 - rough) * 58.0) * (1.0 - rough) * 0.28
+            base = 0.22 + 0.74 * lambert
+            lit_pixels[x, y] = tuple(
+                min(255, int(channel * base + highlight * 255))
+                for channel in diffuse_pixels[x, y]
+            )
+
+    labels = {
+        "diffuse": "Diffuse",
+        "normal": "Normal (OpenGL)",
+        "roughness": "Roughness",
+        "metallic": "Metallic",
+        "specular": "Specular",
+    }
+    entries = [
+        (labels[role], maps[role].convert("RGB"))
+        for role in ("diffuse", "normal", "roughness", "metallic", "specular")
+        if role in maps
+    ]
+    entries.append(("Approx. low side light", lit_image))
+    tile_width, tile_height, title_height, gutter = 256, 256, 24, 10
+    columns = 3
+    rows = math.ceil(len(entries) / columns)
+    sheet = Image.new(
+        "RGB",
+        (columns * tile_width + (columns + 1) * gutter,
+         rows * (tile_height + title_height) + (rows + 1) * gutter),
+        (22, 24, 29),
+    )
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    for index, (label, image) in enumerate(entries):
+        column, row = index % columns, index // columns
+        left = gutter + column * (tile_width + gutter)
+        top = gutter + row * (tile_height + title_height + gutter)
+        draw.text((left, top + 4), label, fill=(244, 244, 244), font=font)
+        sheet.paste(image.resize((tile_width, tile_height)), (left, top + title_height))
+    return sheet
 
 
 def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, Any]:
@@ -851,8 +965,7 @@ def load_verified_material_manifest(store: ProjectStore, material_asset_id: str)
     run_dir_parts = PurePosixPath(
         f"props/surface-maps/{material_asset_id}/{manifest.run_id}"
     ).parts
-    for role in _MATERIAL_ROLES:
-        item = manifest.maps[role]
+    for role, item in manifest.maps.items():
         item_parts = PurePosixPath(item.path).parts
         if item_parts[:len(run_dir_parts)] != run_dir_parts or len(item_parts) <= len(run_dir_parts):
             raise _invalid(

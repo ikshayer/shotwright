@@ -118,7 +118,9 @@ class ProjectStorageUnavailable(Exception):
 
 #: Keys promoted to the top level of every body when the exception supplies them, so a
 #: client can read them without knowing which exception it is looking at (Amendment 1).
-_PROMOTED = ("expected", "actual", "current", "limit", "observed", "remediation")
+_PROMOTED = (
+    "expected", "actual", "expected_version", "current", "limit", "observed", "remediation",
+)
 
 #: Exception types :func:`describe` maps. Transport-specific failures (a missing token,
 #: a malformed request body) are mapped by the surface that can raise them.
@@ -226,6 +228,7 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 409, error_body(
             "version_conflict", str(exc), expected=exc.expected, actual=exc.actual,
             current=current, record=exc.record,
+            expected_version=exc.actual,
         )
     if isinstance(exc, CreatorOnly):
         return 403, error_body("creator_only", str(exc), field="approval")

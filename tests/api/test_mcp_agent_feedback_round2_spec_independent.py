@@ -26,7 +26,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from orchestrator.api import manifest as manifest_module, mcp
-from orchestrator.api.app import create_app
+from orchestrator.api.app import _slim_job_list_row, create_app
 from orchestrator.api.errors import ProjectStorageUnavailable
 from orchestrator.api.routes import OPERATIONS
 from orchestrator.domain.base import FramingStatus, ShotStatus
@@ -363,10 +363,9 @@ def test_report_jobs_rows_carry_timestamps_and_elapsed_seconds(
     assert timed["finished_at"] == "2026-12-17T10:00:14.500Z"
     assert timed["elapsed_sec"] == pytest.approx(12.5, abs=0.01)
     waiting = rows["waiting"]
-    for key in ("created_at", "started_at", "finished_at", "elapsed_sec"):
-        assert key in waiting
-    assert waiting["started_at"] is None
-    assert waiting["finished_at"] is None
+    assert {"elapsed_sec", "error"} <= set(waiting)
+    # This queued seed has no source timestamps, so slim rows omit those null values.
+    assert not {"created_at", "started_at", "finished_at"} & set(waiting)
 
 
 def test_a_running_job_reports_growing_elapsed_seconds(
@@ -382,6 +381,7 @@ def test_a_running_job_reports_growing_elapsed_seconds(
     first = _rows(client.get("/projects/p1/jobs", headers=_AUTH).json())[0]["elapsed_sec"]
     time.sleep(0.6)
     second = _rows(client.get("/projects/p1/jobs", headers=_AUTH).json())[0]["elapsed_sec"]
+    assert _slim_job_list_row({"elapsed_sec": 0.74})["elapsed_sec"] == 0.74
     assert second > first >= 0
 
 
@@ -792,11 +792,18 @@ def test_report_jobs_omits_tracebacks_unless_asked(
     row = _rows(default.json())[0]
     assert "Traceback" not in default.text
     assert "secret" not in default.text
+    assert row["error"] == {
+        "error_kind": "out_of_memory",
+        "message": "ran out of memory",
+    }
     assert row["error_kind"] == "out_of_memory"
     assert row["error_message"] == "ran out of memory"
-    assert "retryable" in row
 
-    asked = client.get("/projects/p1/jobs", params={"include_traceback": "true"}, headers=_AUTH)
+    asked = client.get(
+        "/projects/p1/jobs",
+        params={"job_id": "bad", "include_traceback": "true"},
+        headers=_AUTH,
+    )
     assert "Traceback" in asked.text
 
     waited = client.get(_wait_url("bad"), headers=_AUTH)

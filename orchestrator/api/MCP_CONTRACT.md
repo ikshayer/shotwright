@@ -15,7 +15,7 @@ adapter process would start a second adapter job runner beside the server's, and
 server already owns the job queue and the GPU lease.
 
 ```
-MCP client ──stdio JSON-RPC──▶ orchestrator.api.mcp ──loopback HTTP + token──▶ serve()
+MCP client â”€â”€stdio JSON-RPCâ”€â”€â–¶ orchestrator.api.mcp â”€â”€loopback HTTP + tokenâ”€â”€â–¶ serve()
 ```
 
 - **Tool discovery** is a `GET /tool-manifest` against the running server, so the tools an
@@ -515,6 +515,63 @@ The Claude Code skills under `.claude/skills/` point to them, and their evidence
 
 `README.md`'s MCP section gains one sentence saying the adapter also serves the reference
 documents as resources and naming the `scene-realism` URI.
+
+## Part E — Round S10: read back current scene entities
+
+The following GET operations are read-only. They do not enqueue a job, require a setup
+stage, or change a record:
+
+| Operation | HTTP route and parameters | Response |
+|---|---|---|
+| `get_episode` | `GET /projects/{project_id}/episodes/{episode_id}`; path: `project_id`, `episode_id` | `{episode: <Episode + expected_version>, scripts: [compact Script heads], shots: [compact Shot heads]}`. Shots follow the Script beat order used by cut assembly; Shots without a mapped beat follow in `episode.shot_ids` order. If Script orderings conflict, the read falls back to `episode.shot_ids` so an unfinished Episode remains readable. Each Shot summary has `shot_id`, `version`, `narrative_beat`, `duration_sec`, `location_id`, `camera_profile`, `status`, `latest_output_id` (newest still, preview or master, otherwise null), and `expected_version`. Script summaries are ordered by the first mapped Shot in story order, then `script_id`; each has `script_id`, `version`, `logline`, and `expected_version`. For derivation, pass the Episode token as `expected_episode_version` and each Shot token in `expected_shot_versions`. |
+| `get_script` | `GET /projects/{project_id}/episodes/{episode_id}/scripts/{script_id}`; path: `project_id`, `episode_id`, `script_id` | Full current Script plus `expected_version`; use it for `revise_script` or as `derive_script_scene_plan.expected_version`. |
+| `get_shot` | `GET /projects/{project_id}/episodes/{episode_id}/shots/{shot_id}`; path: `project_id`, `episode_id`, `shot_id` | `{shot: <full Shot + expected_version>, camera_profile: {camera_id, version, expected_version}, location: {location_id, version, expected_version} | null}`. CameraProfile and Location fields name their current heads. Use each head token for its matching revise call or in the derivation maps. |
+| `get_camera_profile` | `GET /projects/{project_id}/camera-profiles`; path: `project_id`, optional query: `camera_id` | With `camera_id`, the full current CameraProfile plus `expected_version`; without it, `{profiles: [...]}` with compact profile summaries, each carrying `camera_id`, `profile_name`, `version`, `camera_mode`, camera position/target, focal length, depth of field, focus distance, exposure, and `expected_version`. |
+
+`get_location` also returns its current mutation token as `expected_version`. Pass it to
+`revise_location`, or in `expected_location_versions` for derivation. A token is separate
+from an entity's content `version`. Results from `create_episode`, `create_location`,
+`create_camera_profile`, `draft_script`, `propose_shots`, `revise_location`,
+`revise_camera_profile`, `revise_script`, and `revise_shot` carry `expected_version` on
+each returned entity. `derive_script_scene_plan` returns compact `script`, `episode`,
+`shots`, and `locations` heads; each head has the same `expected_version` field.
+
+A `version_conflict` response retains `expected`, `actual`, and `current`, and also returns
+top-level `expected_version: actual`. `expected_version` is the current mutation token to
+pass on the next matching revise call; `current.version` remains the content version and
+can differ.
+
+## Part F — compact job selection and material previews
+
+`report_jobs` accepts an optional repeated `job_type` query parameter with one or more
+exact `AdapterKind` values. Unknown values produce `422 validation_error` and name all
+known types. For an unfiltered list, rows omit null and empty fields except that `error` is
+always present (null when there is no error). Rows contain `job_id`, `type`, `state`,
+`created_at`, `started_at`, `finished_at`, `elapsed_sec` (rounded to 0.01 seconds),
+`progress`, `current_phase`, any valued `run_id`, `episode_id`, `shot_id`, and `target_id`,
+and the available `queued_sec`, `jobs_ahead`, and `waiting_for` queue context. Failures
+retain the flat `error_kind` and `error_message` names, plus the compact `error` object;
+`error_message` is capped at 250 characters and `error.message` is an 80-character preview;
+the nested `truncated` flag marks a shortened preview. Rows also retain nonempty `attempts`,
+resource metrics, and nonzero resource reservations. Rows contain `output_ids` and one
+`output_path` when present. A row keeps one output id unless the job reports several;
+rows include at most 2 ids and `output_ids_omitted` counts any remaining ids. `job_id`
+lookup with `detail=true` returns the full record. The response
+includes a `detail_hint` naming `report_jobs` and `wait_for_job`; a query for one `job_id`
+retains today's compact detail, and `detail=true` retains the full record. Each
+row with warnings includes `warnings_summary`, a compact count by warning code without
+messages. `include_traceback=true` includes tracebacks in listed rows. The default list
+is paged with `limit` (1–100) and `offset`.
+
+`get_surface_map_preview` returns one labelled image sheet through the existing image
+envelope. It includes each verified material map present, plus a low-side-light swatch
+computed from diffuse, normal and roughness with NumPy and Pillow. The swatch is an
+approximation, not a Blender render. A `metallic` map is included when the manifest has
+one; the current MatFuse output also has a `specular` map. `generate_surface_maps.prompt`
+and the stored material texture prompt have a 300-character limit. The optional
+`generate_prop_reference.prompt` has a 1000-character limit; its `subject` has a
+300-character limit, and measurements in its text tend to produce diagrams instead of
+photographs.
 
 ## Test rules
 

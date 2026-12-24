@@ -20,10 +20,16 @@ revises a reused Location.
 
 ## Inspecting and revising a Location
 
-Call `get_location` before editing. Its compact response includes the current version,
+Call `pipeline_get_location` before editing. Its compact response includes the current version,
 placements, `structure_asset_ids`, material and environment bindings, and the build script
-path and full SHA-256. The script contains the structure and practical-light definitions;
-pass `include_script=true` to return its source text.
+path and full SHA-256. Its `expected_version` is the mutation token for
+`pipeline_revise_location`, and may differ from the content `version`. The script contains
+the structure and practical-light definitions; pass `include_script=true` to return its
+source text. `pipeline_get_episode` shows the Episode's Scripts and Shots in story order;
+`pipeline_get_shot` returns one Shot with its CameraProfile and Location head ids and
+versions and mutation tokens. Use the Location token in `expected_location_versions` when
+calling `derive_script_scene_plan`. A conflict's top-level `expected_version` is the token
+to pass on the next revision.
 
 For a small prop edit, call `revise_location` with `expected_version` and
 `placement_edits: [{index, set: {...}}]`. Indices refer to the current head placements
