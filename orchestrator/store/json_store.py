@@ -29,7 +29,6 @@ gate-C revocation, and verifying an approval_review_id names a real approving Re
 from __future__ import annotations
 
 import hashlib
-from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -40,14 +39,12 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, Literal, TypeVar
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from orchestrator.domain.base import (
-    LEGACY_SCHEMA_VERSION,
     SCHEMA_VERSION,
     Entity,
     FramingStatus,
@@ -59,14 +56,15 @@ from orchestrator.domain.entities import (
     Asset,
     AudioPostProfile,
     CameraProfile,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
     CAMERA_PROFILE_SCHEMA_VERSION,
+    LEGACY_V1_RENDER_DEFAULTS,
     Episode,
     EpisodeOutput,
     Export,
     GenerationRun,
     H3Candidate,
     Location,
+    LocationSchemaError,
     PostProfile,
     Project,
     Reference,
@@ -86,7 +84,11 @@ from orchestrator.domain.state import (
     check_revision,
     check_transition,
 )
-from orchestrator.platform.containment import ContainmentError, ProjectRoot
+from orchestrator.platform.containment import (
+    ContainmentError,
+    ProjectRoot,
+    is_symlink_or_junction,
+)
 from orchestrator.platform.errors import JobError, JobErrorKind
 
 E = TypeVar("E", bound=Entity)
@@ -95,15 +97,8 @@ _ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _VERSION_FILE = re.compile(r"^v(\d{4,})\.json$")
 _LIFECYCLE_FILE = re.compile(r"^v(\d{4,})\.lifecycle\.(\d{8,})\.json$")
 _SHOT_OUTPUT_FILE = re.compile(r"^o(\d{8,})-([A-Za-z0-9_-]+)\.json$")
-# The types main (CameraProfile schema 2) read these post-only fields with; a pre-v3
-# record must satisfy them before the v3 migration normalises it.
-_LEGACY_CAMERA_FIELD_TYPES: dict[str, TypeAdapter[Any]] = {
-    # null never occurred on main, but it maps to the same inactive value below.
-    "bitrate_kbps": TypeAdapter(Annotated[int, Field(gt=0)] | None),
-    "noise_model": TypeAdapter(dict[str, float]),
-    "grade_white_balance": TypeAdapter(dict[str, float]),
-    "overlay_model": TypeAdapter(dict[str, str | int | float]),
-}
+_SHOT_OUTPUT_TEMP_FILE = re.compile(r"^o(\d{8,})-([A-Za-z0-9_-]+)\.json\.([0-9a-f]{32})\.tmp$")
+_STORE_TEMP_FILE = re.compile(r"^.+\.json\.[0-9a-f]{32}\.tmp$")
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.02
 _LIFECYCLE_FIELDS = frozenset({
@@ -112,10 +107,23 @@ _LIFECYCLE_FIELDS = frozenset({
     # markers change atomically with accepted framing.
     "framing_panel_ref", "creator_authored", "camera_profile_version",
 })
+
+
+def migrate_camera_profile_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Copy a CameraProfile payload and annotate v4 records with legacy render semantics."""
+    migrated = dict(data)
+    if migrated.get("schema_version") == 4:
+        migrated["schema_version"] = CAMERA_PROFILE_SCHEMA_VERSION
+        migrated["render_semantics_version"] = 1
+        for key, default in LEGACY_V1_RENDER_DEFAULTS.items():
+            migrated.setdefault(key, list(default) if isinstance(default, tuple) else default)
+    return migrated
+
+
 # Only declared filesystem references are paths; prose and identifiers are not.
 _PATH_FIELDS: dict[type[Entity], tuple[str, ...]] = {
     Asset: ("file_path",),
-    Location: ("blend_path",),
+    Location: (),
     Shot: ("audio_refs", "framing_panel_ref"),
     Timeline: ("audio_tracks",),
     EpisodeOutput: ("relative_path", "credit_manifest_path", "input_manifest_path"),
@@ -142,6 +150,10 @@ class VersionConflict(Exception):
 
 class CommandInProgress(RuntimeError):
     """A nested service command was attempted on the same project thread."""
+
+
+class CommandDeadlineExceeded(TimeoutError):
+    """A command could not acquire its project lock before its inherited deadline."""
 
 
 class RecordNotFound(LookupError):
@@ -246,6 +258,7 @@ class ProjectStore:
     _locks: ClassVar[dict[Path, Any]] = {}
     _locks_guard: ClassVar[threading.Lock] = threading.Lock()
     _commands_local: ClassVar[threading.local] = threading.local()
+    _pending_temp_cleanups: ClassVar[set[Path]] = set()
 
     def __init__(self, root: ProjectRoot) -> None:
         self._root = root
@@ -253,21 +266,66 @@ class ProjectStore:
             self._lock = self._locks.setdefault(root.path.resolve(), threading.RLock())
 
     @contextmanager
-    def command(self) -> Iterator[None]:
-        """Serialize one complete service command for this resolved project."""
+    def command_deadline(self, deadline: float | None) -> Iterator[None]:
+        """Apply a deadline to ProjectStore commands made in this thread."""
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError("command deadline must be finite")
+        root = self._root.path.resolve()
+        deadlines = dict(getattr(self._commands_local, "deadlines", {}))
+        previous = deadlines.get(root)
+        deadlines[root] = deadline if previous is None else (
+            previous if deadline is None else min(previous, deadline)
+        )
+        self._commands_local.deadlines = deadlines
+        try:
+            yield
+        finally:
+            deadlines = dict(getattr(self._commands_local, "deadlines", {}))
+            if previous is None:
+                deadlines.pop(root, None)
+            else:
+                deadlines[root] = previous
+            self._commands_local.deadlines = deadlines
+
+    @contextmanager
+    def _store_lock(self, deadline: float | None = None) -> Iterator[None]:
+        root = self._root.path.resolve()
+        inherited = getattr(self._commands_local, "deadlines", {}).get(root)
+        if inherited is not None:
+            deadline = inherited if deadline is None else min(deadline, inherited)
+        if deadline is None:
+            self._lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise CommandDeadlineExceeded(
+                    f"could not acquire the project store lock before its deadline for {root}"
+                )
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def command(self, *, deadline: float | None = None) -> Iterator[None]:
+        """Serialize one service command, honoring any cancellation deadline in scope."""
         active = getattr(self._commands_local, "roots", set())
         root = self._root.path.resolve()
         if root in active:
             raise CommandInProgress(f"a service command is already active for {root}")
-        with self._lock:
-            active = set(getattr(self._commands_local, "roots", set()))
-            active.add(root)
-            self._commands_local.roots = active
-            try:
-                yield
-            finally:
-                active.remove(root)
+        inherited = getattr(self._commands_local, "deadlines", {}).get(root)
+        if inherited is not None:
+            deadline = inherited if deadline is None else min(deadline, inherited)
+        with self.command_deadline(deadline):
+            with self._store_lock(deadline):
+                active = set(getattr(self._commands_local, "roots", set()))
+                active.add(root)
                 self._commands_local.roots = active
+                try:
+                    yield
+                finally:
+                    active.remove(root)
+                    self._commands_local.roots = active
 
     # -- reads -----------------------------------------------------------------------
 
@@ -293,7 +351,7 @@ class ProjectStore:
         version: int | None = None,
     ) -> tuple[E, int]:
         """Load an entity and the mutation token from one locked snapshot."""
-        with self._lock:
+        with self._store_lock():
             layout = self._checked_layout(cls, record_id, episode_id)
             place = layout.place(record_id, episode_id)
             if not layout.versioned:
@@ -309,12 +367,12 @@ class ProjectStore:
             return self._read_version_snapshot(cls, place, selected)
 
     def load_timeline_at(self, episode_id: str, store_version: int) -> Timeline:
-        """Load one immutable Timeline snapshot, with a legacy-head fallback."""
+        """Load one immutable Timeline snapshot."""
         if type(store_version) is not int or store_version < 1:
             raise RecordNotFound(
                 f"Timeline for Episode {episode_id!r} store version {store_version!r} does not exist"
             )
-        with self._lock:
+        with self._store_lock():
             current, current_version = self.load_with_version(Timeline, episode_id)
             # A snapshot above the head token is an orphan from a save whose head write
             # failed. It was never a committed cut and the next save replaces it, so a
@@ -328,12 +386,9 @@ class ProjectStore:
             if store_version == current_version:
                 if current.episode_id != episode_id:
                     raise _invalid(f"episodes/{episode_id}/edits/timeline.json Episode identity does not match its path")
-                # The head's own snapshot (absent for a legacy head) must agree with it,
-                # or history and head would describe different cuts at the same version.
-                if self._resolve(relative).exists():
-                    snapshot, found_version = self._read_record(Timeline, relative)
-                    if found_version != store_version or snapshot != current:
-                        raise _invalid(f"{relative} disagrees with the Timeline head at the same version")
+                snapshot, found_version = self._read_record(Timeline, relative)
+                if found_version != store_version or snapshot != current:
+                    raise _invalid(f"{relative} disagrees with the Timeline head at the same version")
                 return current
             try:
                 timeline, found_version = self._read_record(Timeline, relative)
@@ -353,7 +408,7 @@ class ProjectStore:
         self, cls: type[Entity], record_id: str | None, *, episode_id: str | None = None
     ) -> list[int]:
         """Stored version numbers, ascending. Empty if the record does not exist."""
-        with self._lock:
+        with self._store_lock():
             layout = self._checked_layout(cls, record_id, episode_id)
             if not layout.versioned:
                 raise _invalid(f"{cls.__name__} is not versioned")
@@ -361,7 +416,7 @@ class ProjectStore:
 
     def ids(self, cls: type[Entity], *, episode_id: str | None = None) -> list[str]:
         """Ids of stored records of a per-id versioned type (sorted)."""
-        with self._lock:
+        with self._store_lock():
             layout = _layout_for(cls)
             if not layout.versioned:
                 raise _invalid(f"{cls.__name__} cannot be enumerated")
@@ -372,9 +427,30 @@ class ProjectStore:
                 return []
             return sorted(p.name for p in parent.iterdir() if self._versions_in_path(p))
 
+    def list_generation_runs(self) -> tuple[GenerationRun, ...]:
+        """Read and validate all immutable GenerationRun receipts in stable order."""
+        with self._store_lock():
+            directory = self._resolve("generations")
+            if not directory.is_dir():
+                return ()
+            try:
+                entries = tuple(directory.iterdir())
+            except OSError as exc:
+                raise JobError.from_exception(exc) from exc
+            runs: list[GenerationRun] = []
+            for entry in sorted(entries, key=lambda item: item.name):
+                if entry.suffix != ".json":
+                    continue
+                relative = f"generations/{entry.name}"
+                run, _version = self._read_record(GenerationRun, relative)
+                if run.run_id != entry.stem:
+                    raise _invalid(f"{relative} GenerationRun identity does not match its filename")
+                runs.append(run)
+            return tuple(runs)
+
     def episode_ids(self) -> list[str]:
         """Sorted ids for Episodes with a project-local episode.json manifest."""
-        with self._lock:
+        with self._store_lock():
             episodes = self._resolve("episodes")
             if not episodes.is_dir():
                 return []
@@ -396,7 +472,7 @@ class ProjectStore:
         whose episode.json is missing must still be found, so that the revision is
         refused when the plan loads that Episode, instead of the Shot being skipped.
         """
-        with self._lock:
+        with self._store_lock():
             episodes = self._resolve("episodes")
             if not episodes.is_dir():
                 return []
@@ -406,8 +482,8 @@ class ProjectStore:
                 raise JobError.from_exception(exc) from exc
 
     def list_reviews(self) -> list[Review]:
-        """Read every project Review, including legacy unscoped opinions."""
-        with self._lock:
+        """Read every project Review in creation order."""
+        with self._store_lock():
             directory = self._resolve("reviews")
             try:
                 entries = tuple(directory.iterdir())
@@ -423,14 +499,7 @@ class ProjectStore:
                 if entry.suffix == ".json"
             ]
             reviews = [self._read_record(Review, relative)[0] for relative in relatives]
-
-            def created_utc(review: Review) -> datetime:
-                # Legacy Reviews may carry naive timestamps; new ones are UTC-aware.
-                # Read a naive value as UTC so mixed projects still sort.
-                stamp = review.created_at
-                return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
-
-            return sorted(reviews, key=lambda review: (created_utc(review), review.review_id))
+            return sorted(reviews, key=lambda review: (review.created_at, review.review_id))
 
     def find_output(self, episode_id: str, output_id: str) -> ShotOutput | EpisodeOutput:
         """Find one Shot or cut output receipt by id, verifying only that receipt.
@@ -438,7 +507,7 @@ class ProjectStore:
         Ledger filenames carry the output id, so other receipts are never read: a
         damaged artifact elsewhere in the episode cannot block this lookup.
         """
-        with self._lock:
+        with self._store_lock():
             self.load(Episode, episode_id)
             matches: list[ShotOutput | EpisodeOutput] = []
             for shot_id in self.ids(Shot, episode_id=episode_id):
@@ -462,9 +531,36 @@ class ProjectStore:
                 raise _invalid(f"output id {output_id!r} is ambiguous in Episode {episode_id!r}")
             return matches[0]
 
+    def find_output_id_spelling(self, episode_id: str, output_id: str) -> str | None:
+        """Find a persisted output-id spelling from receipt filenames only.
+
+        This supports Windows API path canonicalization without opening or verifying
+        the selected receipt. The service operation remains responsible for reading
+        that receipt and preserving its corruption/error classification.
+        """
+        with self._store_lock():
+            self.load(Episode, episode_id)
+            spellings: set[str] = set()
+            directories = [
+                self._resolve(self._shot_output_directory(episode_id, shot_id))
+                for shot_id in self.ids(Shot, episode_id=episode_id)
+            ]
+            directories.append(self._resolve(self._episode_output_directory(episode_id)))
+            for directory in directories:
+                if not directory.is_dir():
+                    continue
+                for entry in directory.iterdir():
+                    match = _SHOT_OUTPUT_FILE.fullmatch(entry.name)
+                    if match is None:
+                        continue
+                    candidate = match.group(2)
+                    if candidate.casefold() == output_id.casefold():
+                        spellings.add(candidate)
+            return next(iter(spellings)) if len(spellings) == 1 else None
+
     def list_h3_candidates(self, shot_id: str, *, episode_id: str) -> tuple[H3Candidate, ...]:
         """List immutable candidate receipts for a Shot in stable filename order."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("generated/h3/candidates")
             if not directory.is_dir():
                 return ()
@@ -480,7 +576,7 @@ class ProjectStore:
         """Append an immutable output receipt using its per-Shot ledger token."""
         if type(expected_version) is not int or expected_version < 0:
             raise _invalid("ShotOutput expected_version must be a non-negative ledger token")
-        with self._lock:
+        with self._store_lock():
             try:
                 output = ShotOutput.model_validate(output.model_dump(mode="python"))
             except (ValidationError, AttributeError, TypeError) as exc:
@@ -524,12 +620,14 @@ class ProjectStore:
 
     def list_shot_outputs(
         self, shot_id: str, *, episode_id: str, record_version: int | None = None,
-        kind: ShotOutputKind | None = None,
+        kind: ShotOutputKind | None = None, latest: bool = False,
     ) -> tuple[ShotOutput, ...]:
-        """Return verified output receipts in append order."""
-        with self._lock:
+        """Return verified output receipts in append order, optionally only the newest match."""
+        with self._store_lock():
             if record_version is not None and (type(record_version) is not int or record_version < 1):
                 raise _invalid("record_version must be a positive Shot content version")
+            if type(latest) is not bool:
+                raise _invalid("latest must be a boolean")
             try:
                 if kind is not None:
                     kind = ShotOutputKind(kind)
@@ -551,13 +649,31 @@ class ProjectStore:
                 if kind is not None and output.kind is not kind:
                     continue
                 outputs.append(output)
-            return tuple(outputs)
+            return tuple(outputs[-1:] if latest else outputs)
+
+    def latest_visual_shot_output_id(self, shot_id: str, *, episode_id: str) -> str | None:
+        """Read the newest visual receipt id without touching its media artifact."""
+        with self._store_lock():
+            ledger = self._shot_output_directory(episode_id, shot_id)
+            for expected_token, relative in reversed(self._shot_output_files(ledger)):
+                output, token = self._read_shot_output_receipt(
+                    relative, token=expected_token, episode_id=episode_id, shot_id=shot_id,
+                )
+                if token != expected_token:
+                    raise _invalid(f"{relative} mutation token does not match its filename")
+                if output.kind in {
+                    ShotOutputKind.STILL,
+                    ShotOutputKind.PREVIEW,
+                    ShotOutputKind.MASTER,
+                }:
+                    return output.output_id
+            return None
 
     def append_episode_output(self, output: EpisodeOutput, *, expected_version: int) -> int:
         """Append an immutable episode-cut receipt with its own ledger token."""
         if type(expected_version) is not int or expected_version < 0:
             raise _invalid("EpisodeOutput expected_version must be a non-negative ledger token")
-        with self._lock:
+        with self._store_lock():
             try:
                 output = EpisodeOutput.model_validate(output.model_dump(mode="python"))
             except (ValidationError, AttributeError, TypeError) as exc:
@@ -605,7 +721,7 @@ class ProjectStore:
 
     def list_episode_outputs(self, episode_id: str) -> tuple[EpisodeOutput, ...]:
         """Return verified cut receipts in append order."""
-        with self._lock:
+        with self._store_lock():
             self.load(Episode, episode_id)
             directory = self._episode_output_directory(episode_id)
             found = self._episode_output_files(directory)
@@ -636,7 +752,7 @@ class ProjectStore:
 
         Use expected_version=0 to create. The returned token increments on each
         save and is persisted as `_store_version`, separate from domain fields.
-        Read it with load_with_version(). Legacy files without metadata have token 1.
+        Read it with load_with_version().
         """
         layout = _layout_for(type(entity))
         if layout.versioned:
@@ -652,7 +768,7 @@ class ProjectStore:
             raise _invalid("PostProfile records are immutable; a changed chain needs a new name")
         if isinstance(entity, Export) and expected_version != 0:
             raise _invalid("Export receipts are immutable; only expected_version=0 creation is allowed")
-        with self._lock:
+        with self._store_lock():
             creating = False
             try:
                 current, actual = self._read_record(type(entity), relative)
@@ -669,16 +785,6 @@ class ProjectStore:
             next_version = actual + 1
             if isinstance(entity, Timeline):
                 history = f"episodes/{entity.episode_id}/edits/timelines"
-                if actual:
-                    # A head saved before history existed has no snapshot of its own.
-                    # Preserve its exact bytes before replacing it, so earlier cut
-                    # receipts keep their source edit.
-                    current_snapshot = f"{history}/{actual:06d}.json"
-                    if not self._resolve(current_snapshot).exists():
-                        self._atomic_write(
-                            current_snapshot,
-                            self._root.read_bytes(relative).decode("utf-8"),
-                        )
                 # Snapshot first, then head. Snapshots at or below the head token are
                 # never written here, so they are immutable; one at next_version can only
                 # be an orphan from a save whose head write failed, and is replaced.
@@ -697,7 +803,7 @@ class ProjectStore:
         if isinstance(entity, Shot) and entity.status is not ShotStatus.DRAFT:
             raise _invalid("a new Shot must be draft")
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             existing = self._versions_in(directory)
             if existing:
                 head, token = self._read_version_snapshot(type(entity), directory, existing[-1])
@@ -707,7 +813,7 @@ class ProjectStore:
     def update(self, entity: VersionedEntity, *, expected_version: int) -> None:
         """Append a lifecycle snapshot for the current content version."""
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             head, token = self._head_checked(entity, directory, expected_version)
             validated = self.validate_entity_payload(entity)
             if validated.version != head.version or validated.supersedes != head.supersedes:
@@ -719,7 +825,7 @@ class ProjectStore:
     def revise(self, entity: VersionedEntity, *, expected_version: int) -> None:
         """Append a content successor; mutation token advances independently."""
         directory = self._directory_of(entity)
-        with self._lock:
+        with self._store_lock():
             _, token = self._validate_revision_locked(entity, expected_version)
             target = self._version_path(directory, entity.version)
             if self._resolve(target).exists():
@@ -731,22 +837,14 @@ class ProjectStore:
         self, entity: VersionedEntity, *, expected_version: int,
     ) -> tuple[VersionedEntity, int]:
         """Validate CAS, payload, successor policy, and path containment without writing."""
-        with self._lock:
+        with self._store_lock():
             return self._validate_revision_locked(entity, expected_version)
 
     def validate_entity_payload(self, entity: Entity) -> Entity:
         """Revalidate a model instance and its declared paths without writing."""
-        with self._lock:
+        with self._store_lock():
             try:
-                context = None
-                if (isinstance(entity, CameraProfile)
-                        and entity.analog_artifacts.legacy_flat_values is not None):
-                    context = {
-                        "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-                    }
-                validated = type(entity).model_validate(
-                    entity.model_dump(mode="python"), context=context,
-                )
+                validated = type(entity).model_validate(entity.model_dump(mode="python"))
             except (ValidationError, TypeError, ValueError) as exc:
                 raise _invalid(f"{type(entity).__name__} payload is invalid: {exc}", cause=exc) from exc
             self._check_path_fields(validated.model_dump(mode="json"), type(validated))
@@ -766,7 +864,7 @@ class ProjectStore:
 
     def record_cascade(self, plan: dict[str, Any]) -> None:
         """Append an opaque cascade plan after validating its journal envelope."""
-        with self._lock:
+        with self._store_lock():
             self._validate_cascade_plan(plan)
             cascade_id = plan["cascade_id"]
             relative = f"_journal/cascades/{cascade_id}.json"
@@ -776,7 +874,7 @@ class ProjectStore:
 
     def cascades(self, *, pending_only: bool = False) -> tuple[dict[str, Any], ...]:
         """Return validated immutable plans, including completed history by default."""
-        with self._lock:
+        with self._store_lock():
             directory = self._resolve("_journal/cascades")
             if not directory.exists():
                 return ()
@@ -808,7 +906,7 @@ class ProjectStore:
             return tuple(plan for plan in plans if not pending_only or plan["cascade_id"] not in completed)
 
     def complete_cascade(self, cascade_id: str) -> None:
-        with self._lock:
+        with self._store_lock():
             plans = {p["cascade_id"] for p in self.cascades()}
             if cascade_id not in plans:
                 raise _invalid(f"cannot complete unknown cascade {cascade_id}")
@@ -827,6 +925,49 @@ class ProjectStore:
             raise _invalid("cascade before/after payloads must be objects")
         if type(plan.get("expected_version")) is not int or plan["expected_version"] < 1:
             raise _invalid("cascade expected_version must be a positive token")
+        location_structure = plan["entity_type"] == "LocationStructure"
+        master_invalidation = plan["entity_type"] == "MasterInvalidation"
+        if location_structure:
+            before, after = plan["before"], plan["after"]
+            if (
+                set(before) != {"location_id", "location_version", "prior_structure_sha256s"}
+                or set(after) != {
+                    "location_id", "location_version", "build_run_id", "blend_path", "structure_sha256",
+                }
+                or not isinstance(before.get("location_id"), str) or not before["location_id"]
+                or type(before.get("location_version")) is not int or before["location_version"] < 1
+                or after.get("location_id") != before["location_id"]
+                or after.get("location_version") != before["location_version"]
+                or not isinstance(after.get("build_run_id"), str) or not after["build_run_id"]
+                or not isinstance(after.get("blend_path"), str) or not after["blend_path"]
+                or "\\" in after["blend_path"] or after["blend_path"].startswith("/")
+                or any(part in {"", ".", ".."} for part in after["blend_path"].split("/"))
+                or not isinstance(after.get("structure_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", after["structure_sha256"]) is None
+            ):
+                raise _invalid("malformed LocationStructure cascade identity")
+            prior_hashes = before.get("prior_structure_sha256s")
+            if (
+                not isinstance(prior_hashes, list) or not prior_hashes
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in prior_hashes)
+                or prior_hashes != sorted(set(prior_hashes))
+            ):
+                raise _invalid("malformed LocationStructure prior structure hashes")
+        elif master_invalidation:
+            before, after = plan["before"], plan["after"]
+            if (
+                set(before) != {"episode_id", "shot_id", "shot_version"}
+                or set(after) != {"episode_id", "shot_id", "shot_version", "output_id"}
+                or not isinstance(before.get("episode_id"), str) or not before["episode_id"]
+                or not isinstance(before.get("shot_id"), str) or not before["shot_id"]
+                or type(before.get("shot_version")) is not int or before["shot_version"] < 1
+                or after.get("episode_id") != before["episode_id"]
+                or after.get("shot_id") != before["shot_id"]
+                or after.get("shot_version") != before["shot_version"]
+                or not isinstance(after.get("output_id"), str) or not after["output_id"]
+            ):
+                raise _invalid("malformed MasterInvalidation cascade identity")
         if (not isinstance(plan.get("episode_ids"), list)
                 or any(not isinstance(x, str) or not x for x in plan["episode_ids"])):
             raise _invalid("cascade episode_ids must be strings")
@@ -834,6 +975,9 @@ class ProjectStore:
             raise _invalid("cascade episode_ids must be sorted and unique")
         if not isinstance(plan.get("affected"), list):
             raise _invalid("cascade affected must be a list")
+        if (location_structure or master_invalidation) and not plan["affected"]:
+            raise _invalid(f"{plan['entity_type']} cascade must affect at least one Shot")
+        allowed_scopes = {"location_structure"} if location_structure else {"post"}
         seen: set[tuple[str, str]] = set()
         for row in plan["affected"]:
             required_row_fields = {"episode_id", "shot_id", "version"}
@@ -844,12 +988,25 @@ class ProjectStore:
                     or not isinstance(row["episode_id"], str) or not row["episode_id"]
                     or not isinstance(row["shot_id"], str) or not row["shot_id"]
                     or type(row["version"]) is not int or row["version"] < 1
-                    or ("scope" in row and row["scope"] != "post")):
+                    or ("scope" in row and row["scope"] not in allowed_scopes)
+                    or (location_structure and row.get("scope") != "location_structure")
+                    or (master_invalidation and row.get("scope") != "post")
+                    ):
                 raise _invalid("malformed affected Shot reference in cascade plan")
             key = (row["episode_id"], row["shot_id"])
             if key in seen or row["episode_id"] not in plan["episode_ids"]:
                 raise _invalid("duplicate or unlisted affected Shot in cascade plan")
             seen.add(key)
+        if master_invalidation and (
+            plan["episode_ids"] != [before["episode_id"]]
+            or plan["affected"] != [{
+                "episode_id": before["episode_id"],
+                "shot_id": before["shot_id"],
+                "version": before["shot_version"],
+                "scope": "post",
+            }]
+        ):
+            raise _invalid("MasterInvalidation cascade targets must match its Shot identity")
 
     # -- guards ----------------------------------------------------------------------
 
@@ -864,8 +1021,7 @@ class ProjectStore:
             raise VersionConflict(directory, expected, token, head)
         return head, token
 
-    @staticmethod
-    def _check_in_place_change(head: VersionedEntity, new: VersionedEntity) -> None:
+    def _check_in_place_change(self, head: VersionedEntity, new: VersionedEntity) -> None:
         before, after = head.model_dump(mode="json"), new.model_dump(mode="json")
         changed = {name for name in before if before[name] != after[name]}
         if isinstance(head, Shot):
@@ -889,6 +1045,20 @@ class ProjectStore:
                         if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
                     ),
                 }
+                if new.camera_profile_version is not None and not required_authored.issubset(new.creator_authored):
+                    # A v4 framing approval predates the semantics marker and froze
+                    # only physical settings. Check the actual pin before accepting
+                    # that historical field set, including during lifecycle replay.
+                    try:
+                        pinned = self.load(CameraProfile, new.camera_profile, version=new.camera_profile_version)
+                    except RecordNotFound as exc:
+                        raise _invalid("FR-29 framing approval references a missing CameraProfile", cause=exc) from exc
+                    if pinned.render_semantics_version == 1:
+                        required_authored.discard("camera_profile.render_semantics_version")
+                        required_authored.difference_update(
+                            f"camera_profile.{name}" for name in CameraProfile.model_fields
+                            if field_invalidation(pinned, name) is Invalidation.POST_ONLY
+                        )
                 if not (
                     head.status is ShotStatus.BLOCKING
                     and new.status is ShotStatus.BUILDING
@@ -1002,44 +1172,132 @@ class ProjectStore:
         return f"{cls._episode_output_directory(episode_id)}/o{token:08d}-{output_id}.json"
 
     def _shot_output_files(self, directory: str) -> list[tuple[int, str]]:
-        path = self._resolve(directory)
-        if not path.exists():
-            return []
-        if not path.is_dir():
-            raise _invalid(f"ShotOutput ledger path is not a directory: {directory}")
-        found: list[tuple[int, str]] = []
-        for item in path.iterdir():
-            match = _SHOT_OUTPUT_FILE.fullmatch(item.name)
-            if match is None:
-                raise _invalid(f"unexpected entry in ShotOutput ledger: {item.name!r}")
-            token = int(match.group(1))
-            found.append((token, f"{directory}/{item.name}"))
-        found.sort()
-        for expected, (token, relative) in enumerate(found, start=1):
-            if token != expected:
-                raise _invalid(f"{relative} does not advance the ShotOutput ledger token exactly once")
-        return found
+        return self._ledger_output_files(directory, ledger_label="ShotOutput")
 
     def _episode_output_files(self, directory: str) -> list[tuple[int, str]]:
+        return self._ledger_output_files(directory, ledger_label="EpisodeOutput")
+
+    def _ledger_output_files(self, directory: str, *, ledger_label: str) -> list[tuple[int, str]]:
         path = self._resolve(directory)
         if not path.exists():
             return []
         if not path.is_dir():
-            raise _invalid(f"EpisodeOutput ledger path is not a directory: {directory}")
+            raise _invalid(f"{ledger_label} ledger path is not a directory: {directory}")
         found: list[tuple[int, str]] = []
-        for item in path.iterdir():
-            match = _SHOT_OUTPUT_FILE.fullmatch(item.name)
-            if match is None:
-                raise _invalid(f"unexpected entry in EpisodeOutput ledger: {item.name!r}")
-            found.append((int(match.group(1)), f"{directory}/{item.name}"))
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if _SHOT_OUTPUT_TEMP_FILE.fullmatch(entry.name) is not None:
+                    if is_symlink_or_junction(Path(entry.path)) or entry.is_dir(follow_symlinks=False):
+                        raise _invalid(f"unexpected entry in {ledger_label} ledger: {entry.name!r}")
+                    temp_path = self._resolve(f"{directory}/{entry.name}")
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                match = _SHOT_OUTPUT_FILE.fullmatch(entry.name)
+                if match is None:
+                    raise _invalid(f"unexpected entry in {ledger_label} ledger: {entry.name!r}")
+                token = int(match.group(1))
+                found.append((token, f"{directory}/{entry.name}"))
         found.sort()
         for expected, (token, relative) in enumerate(found, start=1):
             if token != expected:
-                raise _invalid(f"{relative} does not advance the EpisodeOutput ledger token exactly once")
+                raise _invalid(f"{relative} does not advance the {ledger_label} ledger token exactly once")
         return found
 
-    def _read_shot_output(self, relative: str, *, token: int, episode_id: str,
-                          shot_id: str) -> tuple[ShotOutput, int]:
+    def cleanup_stale_temp_files(self, *, blocking: bool = True) -> list[str]:
+        """Remove leftover `_atomic_write` temp files in store metadata directories."""
+        removed: list[str] = []
+        store_dirs = (
+            "_journal/cascades",
+            "assets/registry",
+            "episodes",
+            "locations",
+            "camera_profiles",
+            "post_profiles",
+            "audio_post_profiles",
+            "references/style_bible",
+            "references/entries",
+            "reviews",
+            "generations",
+            "generated/h3/candidates",
+            "exports",
+        )
+        skipped_episode_dirs = frozenset({"renders", "media", "frames"})
+
+        def sweep_file(relative: str, entry_path: Path, is_dir: bool) -> None:
+            if is_dir or is_symlink_or_junction(entry_path):
+                return
+            if _STORE_TEMP_FILE.fullmatch(entry_path.name) is None:
+                return
+            try:
+                resolved = self._resolve(relative)
+                resolved.unlink(missing_ok=True)
+                removed.append(relative)
+            except (OSError, JobError):
+                pass
+
+        def sweep_tree(base_relative: str) -> None:
+            base_path = self._root.path / base_relative
+            if not base_path.exists() or is_symlink_or_junction(base_path) or not base_path.is_dir():
+                return
+            try:
+                resolved_base = self._resolve(base_relative)
+            except JobError:
+                return
+            stack: list[tuple[str, Path]] = [(base_relative, resolved_base)]
+            while stack:
+                rel_dir, dir_path = stack.pop()
+                try:
+                    with os.scandir(dir_path) as entries:
+                        items = list(entries)
+                except OSError:
+                    continue
+                for item in items:
+                    item_path = Path(item.path)
+                    if is_symlink_or_junction(item_path):
+                        continue
+                    rel_item = f"{rel_dir}/{item.name}"
+                    if item.is_dir(follow_symlinks=False):
+                        if item.name in skipped_episode_dirs:
+                            continue
+                        stack.append((rel_item, item_path))
+                    else:
+                        sweep_file(rel_item, item_path, False)
+
+        if not self._lock.acquire(blocking=blocking):
+            with self._locks_guard:
+                self._pending_temp_cleanups.add(self._root.path.resolve())
+            return []
+        try:
+            try:
+                with os.scandir(self._root.path) as root_entries:
+                    for item in root_entries:
+                        sweep_file(item.name, Path(item.path), item.is_dir(follow_symlinks=False))
+            except OSError:
+                pass
+            for rel_dir in store_dirs:
+                sweep_tree(rel_dir)
+            with self._locks_guard:
+                self._pending_temp_cleanups.discard(self._root.path.resolve())
+        finally:
+            self._lock.release()
+        return sorted(removed)
+
+    @classmethod
+    def has_pending_temp_cleanup(cls, root_path: Path) -> bool:
+        """Whether a previous nonblocking temp-file sweep was skipped due to lock contention."""
+        resolved = root_path.resolve()
+        with cls._locks_guard:
+            return resolved in cls._pending_temp_cleanups
+
+    def temp_cleanup_pending(self) -> bool:
+        """Whether this project still needs a retry of a skipped temp-file sweep."""
+        return self.has_pending_temp_cleanup(self._root.path)
+
+    def _read_shot_output_receipt(self, relative: str, *, token: int, episode_id: str,
+                                  shot_id: str) -> tuple[ShotOutput, int]:
         match = _SHOT_OUTPUT_FILE.fullmatch(Path(relative).name)
         if match is None or int(match.group(1)) != token:
             raise _invalid(f"{relative} filename does not match its expected ledger token")
@@ -1065,6 +1323,13 @@ class ProjectStore:
             raise _invalid(f"{relative} filename output_id does not match its payload")
         if output.episode_id != episode_id or output.shot_id != shot_id:
             raise _invalid(f"{relative} Shot identity does not match its ledger")
+        return output, metadata
+
+    def _read_shot_output(self, relative: str, *, token: int, episode_id: str,
+                          shot_id: str) -> tuple[ShotOutput, int]:
+        output, metadata = self._read_shot_output_receipt(
+            relative, token=token, episode_id=episode_id, shot_id=shot_id,
+        )
         # Receipts may bind historical Shot versions, but the named source version
         # must actually exist in this project. Never treat content_version as a token.
         self.load(Episode, output.episode_id)
@@ -1277,10 +1542,7 @@ class ProjectStore:
                 raw_base = json.loads(self._read_text(base_relative))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise _invalid(f"cannot read content record {base_relative}: {exc}", cause=exc) from exc
-            tracked_base = "_mutation_token" in raw_base
-            expected_predecessor = (
-                raw_base.get("_predecessor_token") if tracked_base else version - 1
-            )
+            expected_predecessor = raw_base.get("_predecessor_token")
             if (expected_predecessor != previous_token
                     or base_token != previous_token + 1):
                 raise _invalid(f"{base_relative} mutation token does not continue prior content history")
@@ -1288,14 +1550,10 @@ class ProjectStore:
                 raise _invalid(f"{base_relative} changes entity identity across content versions")
             if base.supersedes != previous.version:
                 raise _invalid(f"{base_relative} supersedes does not name the preceding content version")
-            # Legacy stores replaced the base record with its latest lifecycle state,
-            # so those records need structural chain validation without birth-only
-            # revision guards (for example, a draft-state guard on a successor).
-            if tracked_base:
-                try:
-                    check_revision(previous, base)
-                except RevisionError as exc:
-                    raise _invalid(f"{base_relative} has inconsistent successor metadata: {exc}", cause=exc) from exc
+            try:
+                check_revision(previous, base)
+            except RevisionError as exc:
+                raise _invalid(f"{base_relative} has inconsistent successor metadata: {exc}", cause=exc) from exc
         token = base_token
         snapshot = base
         for candidate_token, relative in self._lifecycle_files(directory, version):
@@ -1371,126 +1629,33 @@ class ProjectStore:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise _invalid(f"{relative} is not valid JSON: {exc}", cause=exc) from exc
+        if cls is Location and isinstance(data, dict):
+            removed_fields = sorted({"base_shell", "scene_look"} & set(data))
+            if removed_fields:
+                raise LocationSchemaError(
+                    f"{relative} uses removed built-in room american_living_room fields "
+                    f"{removed_fields}; replace them with build_script and "
+                    "structure_asset_ids. Create a new Location ID and relink its Script "
+                    "and Shots; legacy Location records are not migrated."
+                )
+        if cls is CameraProfile and isinstance(data, dict):
+            data = migrate_camera_profile_payload(data)
         self._require_readable_schema(relative, data, entity_type=cls)
-        if cls is CameraProfile and data["schema_version"] < CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-            # A pre-v3 record is first held to the types main read it with, so the
-            # migration neither revives a record main refused nor refuses one it loaded.
-            for field, adapter in _LEGACY_CAMERA_FIELD_TYPES.items():
-                if field in data:
-                    value = data[field]
-                    if isinstance(value, dict):
-                        # main's dicts could not hold null; a null key is the neutral value.
-                        value = {key: item for key, item in value.items() if item is not None}
-                    try:
-                        data[field] = adapter.validate_python(value)
-                    except ValidationError as exc:
-                        raise _invalid(
-                            f"{relative} legacy CameraProfile.{field} is invalid: {exc.errors()[0]['msg']}",
-                            cause=exc,
-                        ) from exc
-            # bitrate_kbps was formerly a stored default with no encoder effect.
-            # Treat every pre-v3 value as inactive so loading old projects cannot
-            # silently change their output under the newly wired encoder option.
-            data["bitrate_kbps"] = None
-            legacy_dict_fields = {
-                "noise_model": (
-                    {"luma", "chroma"},
-                    {"luma", "chroma", "temporal", "uniform"},
-                    {"temporal", "uniform"},
-                ),
-                "grade_white_balance": (
-                    {"temperature_k"},
-                    {"temperature_k", "red_gain", "green_gain", "blue_gain",
-                     "brightness", "contrast", "saturation"},
-                    set(),
-                ),
-                "overlay_model": (
-                    {"clock_epoch", "fontsize", "x", "y"},
-                    {"camera_id_text", "clock_epoch", "clock_format", "fontsize",
-                     "x", "y", "placement"},
-                    set(),
-                ),
-            }
-            for field, (integer_keys, allowed_keys, boolean_keys) in legacy_dict_fields.items():
-                nested_value = data.get(field)
-                if not isinstance(nested_value, dict):
-                    continue  # The typed model below reports the field's type error.
-                unknown = set(nested_value) - allowed_keys
-                if unknown:
-                    names = ", ".join(sorted(repr(name) for name in unknown))
-                    raise _invalid(
-                        f"{relative} has unknown legacy CameraProfile.{field} key(s): {names}"
-                    )
-                normalized = dict(nested_value)
-                for key in boolean_keys & normalized.keys():
-                    value = normalized[key]
-                    if isinstance(value, bool):
-                        continue
-                    if (
-                        type(value) in (int, float)
-                        and value in (0, 1)
-                        and math.isfinite(value)
-                    ):
-                        normalized[key] = bool(value)
-                    else:
-                        raise _invalid(
-                            f"{relative} legacy CameraProfile.{field}.{key} must be boolean or exactly 0 or 1"
-                        )
-                for key in integer_keys & normalized.keys():
-                    number = normalized[key]
-                    if type(number) is str:  # main's overlay_model kept numeric strings as str
-                        # Decimal, not float: "16.0000000000000001" must stay fractional.
-                        try:
-                            exact = Decimal(number.strip())
-                        except InvalidOperation:
-                            exact = Decimal("NaN")
-                        if not exact.is_finite() or exact != exact.to_integral_value():
-                            raise _invalid(
-                                f"{relative} legacy CameraProfile.{field}.{key} must be an integral finite number"
-                            )
-                        number = int(exact)
-                    if type(number) in (int, float):
-                        if isinstance(number, float) and (
-                            not math.isfinite(number) or not number.is_integer()
-                        ):
-                            raise _invalid(
-                                f"{relative} legacy CameraProfile.{field}.{key} must be an integral finite number"
-                            )
-                        normalized[key] = int(number)
-                if field == "overlay_model":
-                    # main stored overlay_model as dict[str, str|int|float] and never read it,
-                    # so a numeric camera id such as 123 loaded there; keep it loading as text.
-                    text = normalized.get("camera_id_text")
-                    if type(text) in (int, float):
-                        normalized["camera_id_text"] = str(text)
-                data[field] = normalized
         # Also on load: a project folder can be hand-edited or arrive from an
         # export, so a stored path is untrusted input until containment says so.
         self._check_path_fields(data, cls)
         versioned = _layout_for(cls).versioned
         metadata_name = "_mutation_token" if versioned else "_store_version"
-        legacy_default = None
-        if versioned:
-            match = _VERSION_FILE.match(Path(relative).name)
-            legacy_default = int(match.group(1)) if match else None
-        explicit_metadata = metadata_name in data
-        metadata = data.pop(metadata_name, legacy_default if versioned else 1)
+        metadata = data.pop(metadata_name, None)
         predecessor = data.pop("_predecessor_token", None) if versioned else None
         if type(metadata) is not int or metadata < 1:
             raise _invalid(f"{relative} has no positive integer {metadata_name}")
-        if versioned and explicit_metadata and (
+        if versioned and (
             type(predecessor) is not int or predecessor < 0 or predecessor >= metadata
         ):
             raise _invalid(f"{relative} has malformed _predecessor_token")
-        if versioned and not explicit_metadata and predecessor is not None:
-            raise _invalid(f"{relative} has predecessor metadata without a mutation token")
-        context = None
-        if cls is CameraProfile and data["schema_version"] <= CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-            context = {
-                "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-            }
         try:
-            entity = cls.model_validate(data, context=context)
+            entity = cls.model_validate(data)
         except ValidationError as exc:
             raise _invalid(f"{relative} does not match {cls.__name__}: {exc}", cause=exc) from exc
         return entity, metadata
@@ -1504,15 +1669,7 @@ class ProjectStore:
             raise _invalid(f"{relative} has no integer schema_version")
         camera_profile = entity_type is CameraProfile
         current = CAMERA_PROFILE_SCHEMA_VERSION if camera_profile else SCHEMA_VERSION
-        allowed = (
-            {
-                LEGACY_SCHEMA_VERSION,
-                SCHEMA_VERSION,
-                CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-                CAMERA_PROFILE_SCHEMA_VERSION,
-            }
-            if camera_profile else {LEGACY_SCHEMA_VERSION, SCHEMA_VERSION}
-        )
+        allowed = {CAMERA_PROFILE_SCHEMA_VERSION} if camera_profile else {SCHEMA_VERSION}
         if stored > current:
             raise JobError(
                 JobErrorKind.SCHEMA_VERSION_MISMATCH,

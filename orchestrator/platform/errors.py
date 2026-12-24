@@ -14,6 +14,11 @@ from enum import StrEnum
 from typing import Any
 
 DIAGNOSTIC_TRACEBACK_LIMIT = 16 * 1024
+GPU_UNAVAILABLE_GUIDANCE = (
+    "The host must fix this: NVIDIA GPU not visible or NVML not permitted; "
+    "check that the machine is on mains power "
+    "and in a GPU mode that powers the discrete card; check `nvidia-smi`."
+)
 
 #: The layers that may be named as a failure's origin. Closed, like JobErrorKind: an
 #: operator reads this to tell an adapter failure from a runner or queue failure, and a
@@ -81,6 +86,7 @@ class JobErrorKind(StrEnum):
     """The FR-27 enumeration, verbatim and closed. Values are the JSONL wire names."""
 
     OUT_OF_MEMORY = "out_of_memory"
+    GPU_UNAVAILABLE = "gpu_unavailable"
     MISSING_MODEL_ARTIFACT = "missing_model_artifact"
     PROVIDER_HTTP_4XX = "provider_http_4xx"
     PROVIDER_RATE_LIMIT = "provider_rate_limit"
@@ -139,8 +145,12 @@ class ErrorPolicy:
 _POLICIES: dict[JobErrorKind, ErrorPolicy] = {
     JobErrorKind.OUT_OF_MEMORY: ErrorPolicy(
         RetryPolicy(max_attempts=2, base_delay_s=5.0, multiplier=2.0, max_delay_s=30.0),
-        "Close other GPU/RAM consumers (check the browser) or retry with the lower-memory "
-        "option, then re-run the stage.",
+        "Free GPU/RAM (close other heavy consumers such as browsers or idle tools), "
+        "retry later once memory is free, or adjust this stage's admission reservations in settings.",
+    ),
+    JobErrorKind.GPU_UNAVAILABLE: ErrorPolicy(
+        None,
+        GPU_UNAVAILABLE_GUIDANCE,
     ),
     JobErrorKind.MISSING_MODEL_ARTIFACT: ErrorPolicy(
         None,
@@ -220,6 +230,7 @@ class JobError(Exception):
         cause: BaseException | None = None,
         remediation: str | None = None,
         origin: str | None = None,
+        admission: bool = False,
     ) -> None:
         if not isinstance(kind, JobErrorKind):
             raise TypeError(f"kind must be a JobErrorKind, got {type(kind).__name__}")
@@ -232,10 +243,13 @@ class JobError(Exception):
         self.__cause__ = cause
         self._remediation = remediation
         self.origin = origin
+        #: Refused at admission, before any work ran: retrying cannot help and no worker
+        #: needs tearing down.
+        self.admission = admission
 
     @property
     def retryable(self) -> bool:
-        return self.kind.retryable
+        return not self.admission and self.kind.retryable
 
     @property
     def remediation(self) -> str:

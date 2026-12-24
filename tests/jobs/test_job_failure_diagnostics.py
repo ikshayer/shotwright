@@ -191,6 +191,7 @@ def test_failure_log_path_is_project_relative_and_contained(tmp_path) -> None:
 def test_failure_diagnostics_do_not_extend_closed_job_error_kind_set() -> None:
     assert {kind.value for kind in JobErrorKind} == {
         "out_of_memory",
+        "gpu_unavailable",
         "missing_model_artifact",
         "provider_http_4xx",
         "provider_rate_limit",

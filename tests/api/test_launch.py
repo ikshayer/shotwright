@@ -21,12 +21,12 @@ def test_is_valid_token_accepts_only_nonempty_visible_ascii() -> None:
         expected = 0x21 <= codepoint <= 0x7E
         assert loopback_token.is_valid_token(character) is expected, repr(character)
 
-    assert not loopback_token.is_valid_token("é")
-    assert not loopback_token.is_valid_token("snowman-☃")
+    assert not loopback_token.is_valid_token("Ã©")
+    assert not loopback_token.is_valid_token("snowman-â˜ƒ")
 
 
 def test_loopback_transport_validation_matches_token_predicate() -> None:
-    candidates = ["", *(chr(codepoint) for codepoint in range(128)), "é", "token-☃"]
+    candidates = ["", *(chr(codepoint) for codepoint in range(128)), "Ã©", "token-â˜ƒ"]
 
     for token in candidates:
         if loopback_token.is_valid_token(token):
@@ -98,7 +98,7 @@ def test_read_token_returns_valid_token_absent_from_argv(monkeypatch: pytest.Mon
 def _install_serve_recorder(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Settings, str]]:
     calls: list[tuple[Settings, str]] = []
 
-    def record_serve(settings: Settings, token: str) -> None:
+    def record_serve(settings: Settings, token: str, **_kwargs: object) -> None:
         calls.append((settings, token))
 
     monkeypatch.setattr(launch, "serve", record_serve)
@@ -235,7 +235,7 @@ def test_launch_propagates_serve_exception_without_printing_token(
     token = "serve-exception-secret"
     monkeypatch.setenv(loopback_token.TOKEN_ENV, token)
 
-    def fail_serve(settings: Settings, served_token: str) -> None:
+    def fail_serve(settings: Settings, served_token: str, **_kwargs: object) -> None:
         raise RuntimeError("serve failed")
 
     monkeypatch.setattr(launch, "serve", fail_serve)
@@ -377,7 +377,8 @@ def test_launch_passes_instance_id_when_set_and_omits_when_absent(
     calls: list[tuple[Settings, str, str | None]] = []
 
     def record_serve(
-        settings: Settings, served_token: str, *, instance_id: str | None = None
+        settings: Settings, served_token: str, *, instance_id: str | None = None,
+        **_kwargs: object,
     ) -> None:
         calls.append((settings, served_token, instance_id))
 
@@ -461,7 +462,14 @@ def test_serve_exit_on_stdin_eof_triggers_server_should_exit_without_sockets(
     fake_uvicorn_server = types.ModuleType("uvicorn.server")
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     monkeypatch.setitem(sys.modules, "uvicorn.server", fake_uvicorn_server)
-    monkeypatch.setattr(app_mod, "create_app", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        app_mod, "create_app",
+        lambda *a, **kw: types.SimpleNamespace(
+            state=types.SimpleNamespace(
+                activity=app_mod._ServerActivity(), runner=types.SimpleNamespace(),
+            ),
+        ),
+    )
 
     class _StdinBuf:
         def __init__(self) -> None:

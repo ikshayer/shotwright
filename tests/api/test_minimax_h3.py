@@ -1,8 +1,20 @@
 """Registry/security H3 checks authored independently from the contract."""
 import pytest
+from fastapi import FastAPI
 
-from .conftest import operations
+from orchestrator.api.app import create_app
+from orchestrator.platform.settings import Settings
+
+from .conftest import TOKEN, operations
+from .test_mcp_adapter import _all_ready_setup_status
 from .test_parity import _cli, _command_names, _manifest, _runner_and_command
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
 
 BASE = '/projects/p1/episodes/ep1/shots/s1/h3-candidates'
 EXPECTED = {'generate_h3_candidate', 'list_h3_candidates',
@@ -93,7 +105,7 @@ def bound_h3(tmp_path):
     seed_source(env.root.path)
     settings = Settings.model_validate({'project_root': tmp_path, 'minimax_h3': {
         'enabled': True, 'required_vram_gb': 1.25, 'required_ram_gb': 2.5,
-        'required_disk_gb': 3.75, 'throughput_floor_per_second': 0.01}})
+        'required_disk_gb': 3.75}})
     env.settings.minimax_h3 = settings.minimax_h3
     env.adapter.release.set()
     app = create_app(settings=settings, token=TOKEN, job_runner=env.runner)
@@ -228,7 +240,7 @@ def test_cli_settings_prompt_file_and_wait_deliver_candidate_links(bound_h3, mon
         f"[binaries]\nblender_exe = '{tools}/blender.exe'\ncomfyui_root = '{tools}/ComfyUI'\n"
         f"[image_models]\nweights_dir = '{tools}/weights'\n"
         '[minimax_h3]\nenabled = true\nrequired_vram_gb = 1.25\n'
-        'required_ram_gb = 2.5\nrequired_disk_gb = 3.75\nthroughput_floor_per_second = 0.01\n')
+        'required_ram_gb = 2.5\nrequired_disk_gb = 3.75\n')
     prompt = '  廊下の音\n\nquiet.  '
     env.root.write_bytes('prompts/h3.txt', prompt.encode('utf-8'))
     results = []
@@ -419,7 +431,6 @@ def test_runtime_hands_the_h3_adapter_and_its_queue_the_same_project_root(settin
     settings.minimax_h3.required_vram_gb = 1.25
     settings.minimax_h3.required_ram_gb = 2.5
     settings.minimax_h3.required_disk_gb = 3.75
-    settings.minimax_h3.throughput_floor_per_second = 0.01
 
     (settings.project_root / 'p1').mkdir(parents=True, exist_ok=True)
     runtime = _DefaultRuntime(settings, ProjectRoot(settings.project_root))

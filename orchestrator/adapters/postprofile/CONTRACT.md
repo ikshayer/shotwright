@@ -1,7 +1,7 @@
 # FR-21 PostProfile adapter contract
 
 Written before implementation. Normative PRD: FR-21, §4.4, FR-25/27,
-FR-32, §8.4, AT-05 and AT-14. Promote `spikes/01_postprofile_determinism`;
+FR-32, §8.4, AT-05 and AT-14. Promote spike 01 (`docs/SPIKE_FINDINGS.md`);
 do not alter the measured behavior without a reproduced measurement and a written
 adjudication. API/service/store integration is owned elsewhere.
 
@@ -12,16 +12,19 @@ adjudication. API/service/store integration is owned elsewhere.
 - `profile.py` defines `PostProfileSpec`, `OverlaySpec`, `EncodeSpec`, and
   `ValidatedPostProfile`. `PostProfileSpec` is a frozen, extra-forbid adapter value
   model that carries the domain
-  `PostProfile` as `identity: PostProfile`, plus the fields absent from that domain type:
+  `PostProfile` as `identity: PostProfile`, plus the derived adapter fields
   `output_fps: int`, `storage_resolution: tuple[int,int]`,
   `sample_aspect_ratio: str`, `artifact_schedule: tuple[ArtifactScheduleEntry,...]`,
   `overlay: OverlaySpec | None`, and `encode: EncodeSpec`. `OverlaySpec` has
   `camera_id`, `clock_epoch`, `fontsize`, `x`, `y`, and
   `placement: Literal['in_recording','on_playback']`. `EncodeSpec` has `codec`, `preset`,
-  `crf`, `pix_fmt`, and `threads`. The domain profile supplies name, semver, ordered
-  `PostStage` list, pinned binaries and filter graph hash; adapter config supplies only
-  values not represented there. `supersedes: str | None` records the previous profile
-  semver when creating a new version; it does not mutate the domain entity.
+  `crf`, `pix_fmt`, and `threads`. The domain `PostProfile` supplies name, semver, ordered
+  `PostStage` list, pinned binaries, filter graph hash, `overlay`, and `encode` quality
+  (`preset`, `crf`, `pix_fmt`, `threads`); `CameraProfile` supplies `output_fps`,
+  `storage_resolution`, `sample_aspect_ratio` (from `display_aspect_ratio`),
+  `artifact_schedule` (`frame_drop_schedule`), and `encode.codec`. `supersedes: str | None`
+  records the previous profile semver when creating a new version; it does not mutate the
+  domain entity.
 - `validate_profile(profile: PostProfileSpec, camera: CameraProfile, *, master_frames: int,
   master_rate: Fraction)
   -> ValidatedPostProfile`. Revalidate at call time. Reject unknown filters/options,

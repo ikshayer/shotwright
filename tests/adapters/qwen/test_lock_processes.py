@@ -51,15 +51,15 @@ except Exception as exc:
             time.sleep(0.02)
         assert project.resolve("ready").exists(), "holder did not reach its contained preparation"
         locks = [p for p in project.path.rglob("*") if p.is_file() and "lock" in p.name.lower()]
-        expected_paths = {
-            "spikes/23_joint_av_analyzer/_work/helper.lock",
-            "_work/gpu_execution.lock",
-        }
+        expected_paths = {"_work/qwen_helper.lock"}
         assert {p.relative_to(project.path).as_posix() for p in locks} == expected_paths
         identities = {
             relative: project.resolve(relative).stat().st_ino for relative in expected_paths
         }
         assert all(identities.values())
+        shared_slot_path = REPO / "_work" / "gpu_execution.lock"
+        assert shared_slot_path.is_file(), "standalone helper did not use the repository GPU slot"
+        shared_slot_identity = shared_slot_path.stat().st_ino
         began = time.monotonic()
         contender = subprocess.run(
             [*argv, "contender"], cwd=REPO, env=env, check=False, capture_output=True, timeout=5
@@ -72,6 +72,7 @@ except Exception as exc:
         for relative, identity in identities.items():
             assert project.resolve(relative).is_file()
             assert project.resolve(relative).stat().st_ino == identity
+        assert shared_slot_path.stat().st_ino == shared_slot_identity
         project.write_text("release", "release")
         stdout, stderr = holder.communicate(timeout=15)
         assert holder.returncode == 0, stderr
@@ -79,6 +80,7 @@ except Exception as exc:
         for relative, identity in identities.items():
             assert project.resolve(relative).is_file()
             assert project.resolve(relative).stat().st_ino == identity
+        assert shared_slot_path.stat().st_ino == shared_slot_identity
         third = subprocess.run(
             [*argv, "contender"], cwd=REPO, env=env, check=False, capture_output=True, timeout=15
         )
@@ -87,6 +89,7 @@ except Exception as exc:
         for relative, identity in identities.items():
             assert project.resolve(relative).is_file()
             assert project.resolve(relative).stat().st_ino == identity
+        assert shared_slot_path.stat().st_ino == shared_slot_identity
     finally:
         if holder.poll() is None:
             for child in psutil.Process(holder.pid).children(recursive=True):

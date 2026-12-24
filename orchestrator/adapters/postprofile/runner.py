@@ -29,6 +29,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .profile import (
     PostProfileSpec,
@@ -102,6 +103,7 @@ class DegradeRequest(BaseModel):
     run_id: str
     degrade_seed: int = Field(ge=0)
     master_relative: str
+    master_output_id: str | None = None
     font_relative: str | None = None
     camera_profile: CameraProfile
     profile: PostProfileSpec
@@ -110,6 +112,13 @@ class DegradeRequest(BaseModel):
     @classmethod
     def _safe_id(cls, value: str) -> str:
         if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("identifier must match [A-Za-z0-9_-]+")
+        return value
+
+    @field_validator("master_output_id")
+    @classmethod
+    def _safe_optional_id(cls, value: str | None) -> str | None:
+        if value is not None and not _IDENTIFIER.fullmatch(value):
             raise ValueError("identifier must match [A-Za-z0-9_-]+")
         return value
 
@@ -289,28 +298,18 @@ class PostProfileAdapter:
         self.ffprobe_exe = ffprobe_exe or Path("ffprobe")
         self.ntsc_pipe_exe = Path(settings.binaries.ntsc_pipe_exe).expanduser().resolve()
         self._cancel_check: Callable[[], bool] | None = None
-        self._deadline: float | None = None
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
         """Install a parent job cancellation callback for direct adapter callers."""
         self._cancel_check = check
-
-    def set_deadline(self, deadline: float | None) -> None:
-        """Install a monotonic deadline supplied by the job scheduler."""
-        self._deadline = deadline
 
     def degrade(
         self,
         request: DegradeRequest,
         *,
         cancel: Callable[[], bool] | None = None,
-        deadline: float | None = None,
     ) -> DegradeResult:
         cancel = cancel or self._cancel_check
-        if deadline is None:
-            deadline = self._deadline
-        if deadline is None:
-            deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
         try:
             request = DegradeRequest.model_validate(request.model_dump(mode="python"))
         except (ValidationError, AttributeError, TypeError) as exc:
@@ -331,7 +330,7 @@ class PostProfileAdapter:
         pipe_sha256 = self._verify_ntsc_pipe(request) if analog_active else None
         identity = normalize_ffmpeg_identity(
             self._capture([str(self.ffmpeg_exe), "-hide_banner", "-version"], request,
-                          cancel=cancel, deadline=deadline)
+                          cancel=cancel)
         )
         if not identity.startswith("ffmpeg version "):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "FFmpeg did not return a version banner",
@@ -341,8 +340,8 @@ class PostProfileAdapter:
             raise JobError(JobErrorKind.INVALID_MANIFEST,
                            "PostProfile FFmpeg pin does not exactly match installed `ffmpeg -version` output",
                            shot_id=request.shot_id, run_id=request.run_id)
-        self._check_capabilities(request, cancel=cancel, deadline=deadline)
-        probe = self._probe(master, request, cancel=cancel, deadline=deadline)
+        self._check_capabilities(request, cancel=cancel)
+        probe = self._probe(master, request, cancel=cancel)
         try:
             validated = validate_profile(request.profile, request.camera_profile,
                                          master_frames=probe["frame_count"],
@@ -531,7 +530,7 @@ class PostProfileAdapter:
                             "ntsc-pipe": processor_log_rel,
                             "encoder": encoder_log_rel,
                         },
-                        request=request, cancel=cancel, deadline=deadline,
+                        request=request, cancel=cancel,
                     ),
                 )
             except JobError as exc:
@@ -562,7 +561,10 @@ class PostProfileAdapter:
                         with log_path.open("wb") as log_file:
                             try:
                                 proc = self.popen(command, stdin=subprocess.DEVNULL, stdout=log_file,
-                                                  stderr=subprocess.STDOUT, shell=False, cwd=self.root.path)
+                                                  stderr=subprocess.STDOUT, shell=False, cwd=self.root.path,
+                                                  env=scrub_worker_environment(
+                                                      sensitive_names=self.settings.credentials.values(),
+                                                  ))
                             except OSError as exc:
                                 raise _LaunchFailure(exc) from exc
                             code = proc.wait()
@@ -616,7 +618,7 @@ class PostProfileAdapter:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, metadata["error"],
                            shot_id=request.shot_id, run_id=request.run_id)
         try:
-            output_probe = self._probe(output, request, cancel=cancel, deadline=deadline)
+            output_probe = self._probe(output, request, cancel=cancel)
         except JobError as exc:
             metadata.update(
                 status="cancelled" if exc.kind is JobErrorKind.CANCELLED else "failed",
@@ -649,7 +651,7 @@ class PostProfileAdapter:
                 final_path = self.root.resolve(output_rel)
                 if final_path.exists():
                     raise FileExistsError(f"PostProfile output already exists: {output_rel}")
-                control = self._control_error(request, cancel, deadline)
+                control = self._control_error(request, cancel)
                 if control is not None:
                     raise control
                 self.root.write_with(
@@ -758,8 +760,20 @@ class PostProfileAdapter:
     ) -> Any:
         if stage == "ntsc-pipe":
             with self._verified_ntsc_pipe_for_launch(request):
-                return self.popen(command, shell=False, cwd=self.root.path, **streams)
-        return self.popen(command, shell=False, cwd=self.root.path, **streams)
+                return self.popen(
+                    command, shell=False, cwd=self.root.path,
+                    env=scrub_worker_environment(
+                        sensitive_names=self.settings.credentials.values(),
+                    ),
+                    **streams,
+                )
+        return self.popen(
+            command, shell=False, cwd=self.root.path,
+            env=scrub_worker_environment(
+                sensitive_names=self.settings.credentials.values(),
+            ),
+            **streams,
+        )
 
     def _run_analog_pipeline(
         self,
@@ -770,7 +784,6 @@ class PostProfileAdapter:
         log_relatives: dict[str, str],
         request: DegradeRequest,
         cancel: Callable[[], bool] | None,
-        deadline: float | None,
     ) -> None:
         """Run the RGB pipe with owned children, drained stage logs, and bounded teardown."""
         processes: list[tuple[str, Any]] = []
@@ -803,7 +816,7 @@ class PostProfileAdapter:
                 }),
             )
             for stage, command, streams in launch_order:
-                control = self._control_error(request, cancel, deadline)
+                control = self._control_error(request, cancel)
                 if control is not None:
                     raise control
                 try:
@@ -867,7 +880,7 @@ class PostProfileAdapter:
                 threads.append(thread)
 
             while True:
-                control = self._control_error(request, cancel, deadline)
+                control = self._control_error(request, cancel)
                 if control is not None:
                     raise control
                 try:
@@ -1034,16 +1047,10 @@ class PostProfileAdapter:
     def _control_error(
         request: DegradeRequest,
         cancel: Callable[[], bool] | None,
-        deadline: float | None,
     ) -> JobError | None:
         if cancel is not None and cancel():
             return JobError(
                 JobErrorKind.CANCELLED, "PostProfile pipeline cancelled by its parent job",
-                shot_id=request.shot_id, run_id=request.run_id,
-            )
-        if deadline is not None and time.monotonic() >= deadline:
-            return JobError(
-                JobErrorKind.BUDGET_EXCEEDED, "PostProfile per-shot wall-clock deadline expired",
                 shot_id=request.shot_id, run_id=request.run_id,
             )
         return None
@@ -1055,17 +1062,19 @@ class PostProfileAdapter:
         *,
         nonzero_kind: JobErrorKind = JobErrorKind.WORKER_UNREACHABLE,
         cancel: Callable[[], bool] | None = None,
-        deadline: float | None = None,
     ) -> str:
-        control = self._control_error(request, cancel, deadline)
+        control = self._control_error(request, cancel)
         if control is not None:
             raise control
         proc = None
         try:
             proc = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, shell=False)
+                              stderr=subprocess.PIPE, shell=False,
+                              env=scrub_worker_environment(
+                                  sensitive_names=self.settings.credentials.values(),
+                              ))
             while True:
-                control = self._control_error(request, cancel, deadline)
+                control = self._control_error(request, cancel)
                 if control is not None:
                     self._stop_capture_process(proc, request)
                     raise control
@@ -1103,10 +1112,9 @@ class PostProfileAdapter:
         request: DegradeRequest,
         *,
         cancel: Callable[[], bool] | None = None,
-        deadline: float | None = None,
     ) -> None:
         capture = lambda argv, **kwargs: self._capture(  # noqa: E731 - binds job controls for preflight probes.
-            argv, request, cancel=cancel, deadline=deadline, **kwargs
+            argv, request, cancel=cancel, **kwargs
         )
         filters = capture([str(self.ffmpeg_exe), "-hide_banner", "-filters"])
         required = {
@@ -1224,7 +1232,6 @@ class PostProfileAdapter:
         request: DegradeRequest,
         *,
         cancel: Callable[[], bool] | None = None,
-        deadline: float | None = None,
     ) -> dict[str, Any]:
         raw = self._capture([str(self.ffprobe_exe), "-v", "error", "-select_streams", "v:0",
                              "-count_frames", "-show_entries",
@@ -1232,7 +1239,7 @@ class PostProfileAdapter:
                              "-show_frames",
                              "-of", "json", str(path)], request,
                             nonzero_kind=JobErrorKind.CORRUPT_ARTIFACT,
-                            cancel=cancel, deadline=deadline)
+                            cancel=cancel)
         try:
             data = json.loads(raw)
             if not isinstance(data, dict):

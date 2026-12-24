@@ -26,8 +26,8 @@ def command(argv):
 
 
 @pytest.mark.parametrize("silent", [False, True])
-def test_native_decoded_trim_preserves_pcm_stereo_rate_frames(silent):
-    root = ProjectRoot(ROOT)
+def test_native_decoded_trim_preserves_pcm_stereo_rate_frames(silent, tmp_path):
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/preparation/" + uuid.uuid4().hex
     rel = prefix + "/source.mkv"
     expression = "0|0" if silent else "0.25*sin(2*PI*317*t)|-0.25*sin(2*PI*317*t)"
@@ -68,8 +68,8 @@ def test_native_decoded_trim_preserves_pcm_stereo_rate_frames(silent):
     assert all(values[index] == -values[index + 1] for index in range(0, len(values), 2))
 
 
-def test_nonfinite_native_pcm_is_corrupt_not_inference():
-    root = ProjectRoot(ROOT)
+def test_nonfinite_native_pcm_is_corrupt_not_inference(tmp_path):
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/nonfinite/" + uuid.uuid4().hex
     payload = struct.pack("<" + "f" * 48000, *([math.nan] + [0.0] * 47999))
     fmt = struct.pack("<HHIIHH", 3, 1, 48000, 192000, 4, 32)
@@ -83,8 +83,8 @@ def test_nonfinite_native_pcm_is_corrupt_not_inference():
     assert error.value.kind == JobErrorKind.CORRUPT_ARTIFACT
 
 
-def test_joint_probe_rejects_material_start_misalignment():
-    root = ProjectRoot(ROOT)
+def test_joint_probe_rejects_material_start_misalignment(tmp_path):
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/misalignment/" + uuid.uuid4().hex
     rel = prefix + "/source.mkv"
     root.write_with(rel, lambda path: command([
@@ -98,22 +98,22 @@ def test_joint_probe_rejects_material_start_misalignment():
     assert any(word in str(error.value).lower() for word in ("align", "start", "sync"))
 
 
-def test_native_prepare_checks_disk_before_ffmpeg(monkeypatch):
-    root = ProjectRoot(ROOT)
+def test_native_prepare_checks_disk_before_ffmpeg(monkeypatch, tmp_path):
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/lowdisk/" + uuid.uuid4().hex
     rel = prefix + "/source.wav"
     fmt = struct.pack("<HHIIHH", 1, 1, 48000, 96000, 2, 16)
     pcm = b"\0" * 96000
     wav = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack("<I", 16) + fmt
     root.write_bytes(rel, wav + b"data" + struct.pack("<I", len(pcm)) + pcm)
-    usage = shutil.disk_usage(ROOT)
+    usage = shutil.disk_usage(tmp_path)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: type(usage)(usage.total, usage.total - 1024, 1024))
     with pytest.raises(QwenSetupError, match="(?i)disk"):
         NativeBackend(root).prepare(rel, WindowSpec(1, 0, 1, 0, 1), work_rel=prefix + "/window", modality="audio")
 
 
-def test_common_nonzero_stream_origin_is_normalized_before_trim():
-    root = ProjectRoot(ROOT)
+def test_common_nonzero_stream_origin_is_normalized_before_trim(tmp_path):
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/commonorigin/" + uuid.uuid4().hex
     rel = prefix + "/source.mkv"
     root.write_with(rel, lambda path: command([

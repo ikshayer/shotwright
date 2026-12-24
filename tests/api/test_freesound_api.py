@@ -1,4 +1,4 @@
-"""HTTP, CLI, manifest and MCP conformance for Freesound (contract §6, A1.7, A1.11).
+"""HTTP, CLI, manifest and MCP conformance for Freesound (contract Â§6, A1.7, A1.11).
 
 Only the HTTP seam is faked. Acquisition goes through the real ``register_asset``, and the
 Asset is reopened from a fresh store.
@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
+from orchestrator.api.app import create_app
 from orchestrator.domain.entities import Asset, Project
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
@@ -36,8 +37,13 @@ from tests.adapters.freesound._support import (
 )
 
 from .conftest import TOKEN, TOKEN_HEADER, operations
-from .test_mcp_adapter import AppTransport, _rpc
+from .test_mcp_adapter import AppTransport, _all_ready_setup_status, _rpc
 from .test_parity import _cli, _command_names
+
+
+def _authed_get(client, *args, **kwargs):
+    """Provider reads call out to providers, so they need the loopback token (A3)."""
+    return client.get(*args, headers={TOKEN_HEADER: TOKEN}, **kwargs)
 
 SEARCH = "search_freesound"
 ACQUIRE = "acquire_freesound_sound"
@@ -46,6 +52,13 @@ ACQUIRE = "acquire_freesound_sound"
 @pytest.fixture
 def settings(project_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     return make_env(tmp_path, monkeypatch).settings
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
 
 
 def _op(app: FastAPI, name: str):
@@ -60,7 +73,7 @@ def _seed_project(root: Path, project_id: str = "p1") -> ProjectStore:
     parent = ProjectRoot(root)
     parent.make_dir(project_id)
     store = ProjectStore(ProjectRoot(parent.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Freesound tests"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Freesound tests", output_profile="dvr-2005"), expected_version=0)
     return store
 
 
@@ -104,7 +117,7 @@ def test_search_returns_typed_results_filtered_by_licence(
         sound_meta(2, license_url=BY3_URL_HTTP, name="Three"),
         sound_meta(3, license_url="https://creativecommons.org/licenses/by-nc/4.0/", name="NC"),
     ])
-    response = client.get(
+    response = _authed_get(client,
         _url(app, SEARCH), params={"q": "rain", "licence": "any", "limit": 5, "page": 1}
     )
     assert response.status_code == 200, response.text
@@ -127,7 +140,7 @@ def test_search_validates_the_query_before_any_provider_io(
 ) -> None:
     _seed_project(app.state.settings.project_root)
     fake_type = _install_fake(monkeypatch, [])
-    response = client.get(_url(app, SEARCH), params=params)
+    response = _authed_get(client, _url(app, SEARCH), params=params)
     assert response.status_code == 422, response.text
     assert not _touched(fake_type)
 
@@ -136,7 +149,7 @@ def test_search_of_an_unknown_project_is_404_before_provider_io(
     app: FastAPI, client: TestClient, monkeypatch
 ) -> None:
     fake_type = _install_fake(monkeypatch, [])
-    response = client.get(_url(app, SEARCH, "missing"), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH, "missing"), params={"q": "rain"})
     assert response.status_code == 404, response.text
     assert not _touched(fake_type)
 
@@ -146,7 +159,7 @@ def test_a_missing_token_file_is_422_provider_configuration_error(
 ) -> None:
     """No fake: the real HTTP layer finds no token file, and the mapped response must say so."""
     _seed_project(app.state.settings.project_root)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code == 422, response.text
     body = response.json()
     assert body["error"] == "provider_configuration_error"
@@ -171,7 +184,7 @@ def test_a_configuration_error_from_the_service_maps_to_422(
         module = importlib.import_module(name)
         if hasattr(module, "FreesoundHTTP"):
             monkeypatch.setattr(module, "FreesoundHTTP", Broken)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code == 422, response.text
     assert response.json()["error"] == "provider_configuration_error"
 
@@ -193,7 +206,7 @@ def test_provider_rate_limit_is_reported_with_its_closed_kind(
         module = importlib.import_module(name)
         if hasattr(module, "FreesoundHTTP"):
             monkeypatch.setattr(module, "FreesoundHTTP", Limited)
-    response = client.get(_url(app, SEARCH), params={"q": "rain"})
+    response = _authed_get(client, _url(app, SEARCH), params={"q": "rain"})
     assert response.status_code in (409, 422, 429), response.text
     assert response.json()["kind"] == "provider_rate_limit"
 
@@ -368,7 +381,7 @@ def test_both_freesound_operations_are_mcp_tools_and_login_is_not(
 
 def test_freesound_login_is_the_one_cli_only_command(app: FastAPI) -> None:
     cli_module = importlib.import_module("orchestrator.api.cli")
-    assert set(cli_module.CLI_ONLY_COMMANDS) == {"freesound-login", "setup"}
+    assert set(cli_module.CLI_ONLY_COMMANDS) == {"freesound-login", "setup", "start", "stop"}
     names = {name.replace(" ", "-") for name in _command_names(_cli())}
     assert "freesound-login" in names
     route_names = {op.name.replace("_", "-") for op in operations(app)}

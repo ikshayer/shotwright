@@ -30,9 +30,6 @@ from tests.adapters.comfyui.test_runner_contract import (
     _cap_retry_sleep,  # noqa: F401  (autouse fixture, re-exported so the sleep cap applies here)
 )
 from tests.adapters.comfyui.zimage_fixtures import (
-    FLUX_DIFFUSION,
-    FLUX_TEXT_ENCODER_FP4,
-    FLUX_VAE,
     Z_DIFFUSION,
     Z_LORA,
     Z_TEXT_ENCODER,
@@ -43,10 +40,7 @@ from tests.adapters.comfyui.zimage_fixtures import (
 CATEGORY = {"diffusion": "diffusion_models", "text_encoder": "text_encoders",
             "vae": "vae", "lora": "loras"}
 Z_FILES = {"diffusion": Z_DIFFUSION, "text_encoder": Z_TEXT_ENCODER, "vae": Z_VAE, "lora": Z_LORA}
-FLUX_FILES = {"diffusion": FLUX_DIFFUSION, "text_encoder": FLUX_TEXT_ENCODER_FP4, "vae": FLUX_VAE}
-#: A4.4: FLUX keeps 128.4 s; Z-Image is DERIVED 128.4 x 14.90 / 11.94, rounded up = 161 s.
-#: A4.8 will replace the 161 with a measurement; update this constant, not the wiring test.
-FLUX_STARTUP_ALLOWANCE = 128.4
+#: Historical derived bound: 128.4 x 14.90 / 11.94, rounded up = 161 s.
 Z_IMAGE_STARTUP_ALLOWANCE = 161
 
 
@@ -71,7 +65,7 @@ def setup_family(tmp_path: Path, *, family: str, lora: bool = False, mode: str =
     install = root.make_dir("fake-comfy")
     root.write_bytes("fake-comfy/python_embeded/python.exe", b"python shim")
     root.write_bytes("fake-comfy/ComfyUI/main.py", b"entry point")
-    files = Z_FILES if family == "z_image" else FLUX_FILES
+    files = Z_FILES
     roles = [r for r in files if r != "lora" or lora]
     pins: list[ModelPin] = []
     for role in roles:
@@ -181,25 +175,6 @@ def test_z_image_without_lora_records_no_lora_provenance(tmp_path: Path) -> None
     adapter.close()
 
 
-def test_flux_provenance_is_unchanged_plus_family_and_cfg(tmp_path: Path) -> None:
-    root, adapter, queue, job, req, _popen, _transport = setup_family(tmp_path, family="flux2_klein")
-    result = adapter.generate(req, job, queue=queue)
-    settings = result.generation_run.settings
-    workflow = json.loads(root.resolve(result.workflow_path).read_text(encoding="utf-8"))
-    assert settings["family"] == "flux2_klein"
-    assert settings["cfg"] == 1.0
-    assert settings["sampler"] == "euler"
-    assert settings["steps"] == 4
-    assert "lora_strength" not in settings and not [k for k in settings if k.startswith("lora")]
-    assert result.generation_run.seed == graph_seed(workflow) == workflow["9"]["inputs"]["noise_seed"]
-    for pin in req.models:
-        assert settings[f"{pin.role}_sha256"] == pin.sha256
-        assert settings[f"{pin.role}_license"] == pin.license_id
-    metadata = json.loads(root.resolve(result.metadata_path).read_text(encoding="utf-8"))
-    assert "flux2_klein" in find_values(metadata, "family")
-    adapter.close()
-
-
 # ----------------------------------------------------------------------- model config
 
 
@@ -222,13 +197,6 @@ def test_model_config_has_loras_category_only_when_a_lora_pin_exists(tmp_path: P
     adapter2.generate(req2, job2, queue=queue2)
     assert find_values(model_config(popen2), "loras") == []
     adapter2.close()
-
-
-def test_flux_model_config_has_no_loras_category(tmp_path: Path) -> None:
-    _root, adapter, queue, job, req, popen, _transport = setup_family(tmp_path, family="flux2_klein")
-    adapter.generate(req, job, queue=queue)
-    assert find_values(model_config(popen), "loras") == []
-    adapter.close()
 
 
 # ----------------------------------------------------------------------- lora hashing
@@ -282,9 +250,8 @@ def test_z_image_hash_mismatch_in_any_base_role_is_rejected(tmp_path: Path, role
 
 
 @pytest.mark.parametrize("family,lora,expected", [
-    ("flux2_klein", False, FLUX_STARTUP_ALLOWANCE),
-    ("z_image", False, Z_IMAGE_STARTUP_ALLOWANCE),
-    ("z_image", True, Z_IMAGE_STARTUP_ALLOWANCE),
+    ("z_image", False, None),
+    ("z_image", True, None),
 ])
 def test_startup_allowance_is_per_family(
         tmp_path: Path, family: str, lora: bool, expected: float) -> None:

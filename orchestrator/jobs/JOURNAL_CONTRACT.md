@@ -62,13 +62,13 @@ retained** (append-only; nothing is deleted) but do not change the reported stat
 The vocabulary is `queued`, `running`, `completed`, `failed`, `cancelled`, as
 `JobQueue._transition` already uses. Do not invent a sixth.
 
-### Legacy records
+### Unsupported old `.json` job records
 
-Existing projects contain `state/jobs/<job_id>.json`. A reader that finds no `.jsonl` must
-fall back to reading that file, and **must not rewrite its bytes** — the same rule the
-store already follows for schema-1 JSON. Note `glob("*.json")` does not match `*.jsonl`,
-so the two cannot be confused; `report_jobs` must enumerate both and must not report a job
-twice.
+Old `state/jobs/<job_id>.json` records are no longer read. Discovery (`report_jobs`,
+`reconcile_project`, and shot-protection scans) enumerates top-level `state/jobs/*.json`
+alongside `state/jobs/*.jsonl` (excluding `state/jobs/requests/*.json`), and `read_job`
+raises `JobJournalError` when a `<job_id>.json` record exists without a `.jsonl` journal,
+naming the file and stating that the old format is no longer supported.
 
 ## What to change
 
@@ -105,8 +105,9 @@ worked around quietly.
   the race is deterministic rather than schedule-dependent.
 - Required cases: a partial final line is ignored rather than failing a read; first
   terminal state wins over a later terminal entry; a later non-terminal entry does not
-  resurrect a terminal job; a legacy `.json` record is still readable and its bytes are
-  unchanged; `report_jobs` lists a legacy and a journal job without duplication; a path
+  resurrect a terminal job; an old `<job_id>.json` record is refused with
+  `JobJournalError` through both `read_job` and discovery (`report_jobs` and
+  `reconcile_project`), while `state/jobs/requests/*.json` keeps working; a path
   escaping the root is refused by `append_line` exactly as the write methods refuse it.
 - Assert the journal is **append-only**: an earlier entry is still present and byte-identical
   after later ones are appended.
@@ -180,14 +181,12 @@ deal with it.
   not a reason to fail the read. A skipped line must be **surfaced**, not swallowed: the
   reader reports that it happened, because invariant "never swallow an error" still applies
   and a damaged journal is something an operator should learn about.
-- If `.jsonl` exists but contains **no complete snapshot**, fall back to a legacy `.json` if
-  one is present; with neither, the record is damaged and that is a loud failure. The
-  literal "fall back only when `.jsonl` is absent" rule was too narrow.
+- If `.jsonl` exists but contains **no complete snapshot**, `read_job` fails loudly with
+  `JobJournalError` (there is no fallback to a legacy `.json` record).
 
-This requirement is implemented: `ProjectRoot.append_line` seals an unterminated tail,
-`read_job` logs and skips malformed lines, and it falls back to the legacy `.json` record
-when a journal contains no complete snapshot. The torn-tail tests in `tests/jobs` cover
-these cases.
+This requirement is implemented: `ProjectRoot.append_line` seals an unterminated tail, and
+`read_job` logs and skips malformed lines and raises `JobJournalError` when a journal
+contains no complete snapshot. The torn-tail tests in `tests/jobs` cover these cases.
 
 ### Two concurrent terminal appends: the race is real and that is correct
 
@@ -202,9 +201,10 @@ test author pinned by forcing both orders explicitly.
 
 - `orchestrator/jobs/journal.py` owns serialisation, reading and resolution, and the
   precedence rule has exactly one implementation.
-- Legacy `.json` is read without rewriting its bytes; `report_jobs` enumerates both
-  suffixes, prefers `.jsonl`, and de-duplicates using the host's path-case rules — which
-  correctly accounts for Windows case-insensitivity.
+- Old `<job_id>.json` records are no longer read; discovery enumerates top-level `*.jsonl`
+  and `*.json` (de-duplicated using the host's path-case rules, which correctly accounts
+  for Windows case-insensitivity) so an unsupported `<job_id>.json` without a `.jsonl`
+  journal surfaces as `JobJournalError` instead of being silently skipped.
 - `append_line` must **reject text containing a newline**, as the test author asked: a
   literal newline would silently break the one-line-per-record invariant.
 
@@ -351,8 +351,9 @@ receipt.
 For a nonterminal job absent from both sets, it checks the recorded `owner_pid` and
 `owner_create_time` and writes nothing. An alive or ambiguous owner with both identity
 fields recorded produces HTTP 409 with the owning PID and an instruction to cancel through
-that process or wait. A job without a complete owner identity may be force-recovered only
-after the creator confirms that the owner stopped; that confirmation is the only evidence.
+that process or wait. A job without a complete owner identity produces HTTP 409 and remains
+nonterminal because it cannot be recovered automatically without the identity that was
+never fully recorded.
 A dead recorded owner produces HTTP 409 and an instruction to run `reconcile_jobs`, which
 persists recovery receipts before marking the job failed. If recovery for an untracked
 self-owned job fails, cancel returns HTTP 409 with the failure message and leaves the job
@@ -423,17 +424,9 @@ saved request and terminal hook, and then appends the failed snapshot. A normal,
 `cancel` still waits for the per-job lock as before.
 
 Jobs with missing or otherwise ambiguous owner identity remain protected automatically.
-The creator-only, one-job `force_recover_job` operation accepts only legacy jobs where
-`owner_pid` or `owner_create_time` is missing, and requires
-`confirm_owner_stopped: true`. For these legacy jobs, the creator's confirmation is the
-only evidence that the owner stopped. The per-job OS lock only prevents recovery from
-overlapping a journal write; a free lock does not prove that a worker stopped. Jobs with
-both owner fields recorded are refused even when the process API cannot verify liveness. A
-dead recorded owner must be handled by `reconcile_jobs`; a live or ambiguous recorded
-owner must be cancelled through its process or left alone. Force recovery also refuses
-terminal jobs and jobs pending/active/finalizing/submitting in this runner. It takes the
-per-job lock without waiting, re-reads the job and owner identity, then uses the same
-recovery path. If the legacy job has no saved recovery request, it records that no receipts
-could be replayed and still journals the job failed; it never invents receipts. Malformed
-or unreadable saved requests and hook failures keep the job nonterminal and are reported for
-retry. Reconciliation's automatic protection for ambiguous owners is unchanged.
+During reconciliation, an incomplete identity is listed under `protected_jobs` with the
+reason that the owner identity is missing or cannot be verified, and a warning is logged.
+The job remains nonterminal. `report_jobs` returns the raw journal snapshots and does not
+reconcile or mutate them; an ownerless job therefore remains visible in its existing
+state. There is no automatic recovery for a job
+whose complete owner identity was never recorded.

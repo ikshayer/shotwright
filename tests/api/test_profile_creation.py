@@ -2,8 +2,9 @@
 
 The composition contract names the operations but not their route templates,
 request envelopes, or composition function signatures. These tests assume item
-routes ending in a profile identifier, request envelopes named ``camera_profile``
-and ``post_profile``, and direct composition functions
+routes ending in a profile identifier, ``create_post_profile`` wrapping
+``post_profile``, ``create_camera_profile`` taking ``profile_name`` /
+``based_on`` / ``overrides``, and direct composition functions
 ``compose_render_request(store, *, shot_id, episode_id, run_id, mode)`` and
 ``compose_post_profile_spec(store)``.
 """
@@ -40,7 +41,9 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.domain.invalidation import field_invalidation
 from orchestrator.platform.containment import ProjectRoot
-from orchestrator.store.json_store import ProjectStore
+from orchestrator.platform.errors import JobError
+from orchestrator.store.json_store import ProjectStore, RecordNotFound
+from tests.location_support import create_built_location
 
 from .conftest import TOKEN, TOKEN_HEADER, Op, operations
 from .test_parity import _cli
@@ -75,13 +78,14 @@ def _path(op: Op, *, project_id: str, profile_id: str) -> str:
 
 def _body(name: str, profile_id: str, *, invalid: bool = False) -> dict[str, Any]:
     if name == "create_camera_profile":
-        profile: dict[str, Any] = {
-            "camera_id": profile_id,
-            "profile_name": "Test DVR profile",
-        }
+        overrides: dict[str, Any] = {}
         if invalid:
-            profile["field_of_view_mm"] = 0
-        return {"camera_profile": profile}
+            overrides["field_of_view_mm"] = 0
+        return {
+            "profile_name": "Test DVR profile",
+            "based_on": "dvr-2005",
+            "overrides": overrides,
+        }
     if name == "create_post_profile":
         return {
             "post_profile": {
@@ -93,17 +97,12 @@ def _body(name: str, profile_id: str, *, invalid: bool = False) -> dict[str, Any
     raise AssertionError(name)
 
 
-def _profile_key(name: str, body: dict[str, Any]) -> str:
-    envelope = "camera_profile" if name == "create_camera_profile" else "post_profile"
-    field = "camera_id" if name == "create_camera_profile" else "name"
-    return body[envelope][field]
-
-
 def _store(root: Path, project_id: str = "p1") -> ProjectStore:
     projects = ProjectRoot(root)
     projects.make_dir(project_id)
     store = ProjectStore(ProjectRoot(projects.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Profile test"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Profile test", output_profile="dvr-2005"), expected_version=0)
+    store.create(CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv"))
     return store
 
 
@@ -133,10 +132,13 @@ def test_profile_creation_persists_a_readable_project_local_record(
     response = _post(client, op, body, profile_id="profile-created")
 
     assert response.status_code == 200, f"{op.key}: {response.status_code} {response.text}"
-    created = _load_profile(store, name, _profile_key(name, body))
+    created = _load_profile(store, name, "profile-created")
     assert created.model_dump(mode="json")
     if isinstance(created, CameraProfile):
+        assert created.camera_id == "profile-created"
+        assert created.profile_name == "Test DVR profile"
         assert created.version == 1
+        assert created.supersedes is None
     else:
         assert created.name == "profile-created"
 
@@ -153,11 +155,10 @@ def test_profile_creation_conflicts_without_overwriting_the_original(
     original = _load_profile(store, name, "profile-once")
 
     replacement = json.loads(json.dumps(body))
-    envelope = "camera_profile" if name == "create_camera_profile" else "post_profile"
     if name == "create_camera_profile":
-        replacement[envelope]["profile_name"] = "must not overwrite"
+        replacement["profile_name"] = "must not overwrite"
     else:
-        replacement[envelope]["semver"] = "9.8.7"
+        replacement["post_profile"]["semver"] = "9.8.7"
     second = _post(client, op, replacement, profile_id="profile-once")
 
     assert second.status_code == 409, f"{op.key}: {second.status_code} {second.text}"
@@ -166,18 +167,173 @@ def test_profile_creation_conflicts_without_overwriting_the_original(
     assert after.model_dump(mode="json") == original.model_dump(mode="json")
 
 
-@pytest.mark.parametrize("name", sorted(PROFILE_OPERATION_NAMES))
 def test_profile_creation_rejects_url_body_identifier_mismatch(
-    app: FastAPI, client: TestClient, name: str,
+    app: FastAPI, client: TestClient,
 ) -> None:
     _store(app.state.settings.project_root)
-    op = _profile_operations(app)[name]
-    body = _body(name, "body-profile")
+    op = _profile_operations(app)["create_post_profile"]
+    body = _body("create_post_profile", "body-profile")
 
     response = _post(client, op, body, profile_id="url-profile")
 
     assert response.status_code == 400, response.text
     assert response.json().get("error") == "request_mismatch", response.text
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    ["camera_id", "version", "supersedes", "schema_version", "profile_name"],
+)
+def test_camera_profile_creation_refuses_server_managed_keys_in_overrides(
+    app: FastAPI, client: TestClient, forbidden_key: str,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {
+        "profile_name": "Valid Name",
+        "based_on": "dvr-2005",
+        "overrides": {forbidden_key: "bad" if forbidden_key in {"camera_id", "profile_name"} else 2},
+    }
+
+    response = _post(client, op, body, profile_id="cam-bad-override")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert forbidden_key in payload.get("message", ""), payload
+
+
+def test_camera_profile_creation_rejects_unknown_nested_override_with_field_path(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {
+        "profile_name": "Bad Nested",
+        "based_on": "dvr-2005",
+        "overrides": {"analog_artifacts": {"vhs": {"nonexistent_flag": True}}},
+    }
+
+    response = _post(client, op, body, profile_id="cam-bad-nested")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert "analog_artifacts.vhs.nonexistent_flag" in payload.get("message", ""), payload
+
+
+def test_camera_profile_creation_missing_based_on_returns_404(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {"profile_name": "Missing Base", "based_on": "no-such-camera"}
+
+    response = _post(client, op, body, profile_id="cam-missing-base")
+
+    assert response.status_code == 404, response.text
+    assert response.json().get("error") == "not_found", response.text
+
+
+def test_camera_profile_creation_without_based_on_uses_defaults_when_camera_mode_given(
+    app: FastAPI, client: TestClient,
+) -> None:
+    store = _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    body = {"profile_name": "No Base", "overrides": {"camera_mode": "non_cctv"}}
+
+    response = _post(client, op, body, profile_id="cam-no-base")
+
+    assert response.status_code in (200, 201), response.text
+    created = store.load(CameraProfile, "cam-no-base")
+    assert created.render_semantics_version == 2
+    assert created.storage_resolution == (1920, 1080)
+    assert created.display_aspect_ratio == "16:9"
+    assert created.fps == 24.0
+    assert created.camera_mode == "non_cctv"
+
+
+def test_camera_profile_creation_without_based_on_or_camera_mode_is_refused_and_writes_nothing(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_camera_profile"]
+    before = _tree_snapshot(app.state.settings.project_root)
+
+    response = _post(client, op, {"profile_name": "No Base"}, profile_id="cam-no-base")
+
+    assert 400 <= response.status_code < 500, response.text
+    assert "camera_mode" in response.text, response.text
+    assert _tree_snapshot(app.state.settings.project_root) == before
+
+
+@pytest.mark.parametrize(
+    ("based_on", "expected_mode", "expected_res", "expected_fps", "expected_mono"),
+    [
+        ("dvr-2005", "cctv", [640, 480], 12.0, False),
+        ("low-light-bw", "cctv", [352, 288], 10.0, True),
+        ("consumer-2002", "non_cctv", [640, 480], 30.0, False),
+    ],
+)
+def test_camera_profile_creation_from_seeded_and_custom_bases(
+    app: FastAPI,
+    client: TestClient,
+    based_on: str,
+    expected_mode: str,
+    expected_res: list[int],
+    expected_fps: float,
+    expected_mono: bool,
+) -> None:
+    create_proj = next(op for op in operations(app) if op.name == "create_project")
+    proj_resp = client.request(
+        create_proj.method,
+        create_proj.path,
+        json=Project(project_id="p1", title="Seeded bases", output_profile="dvr-2005").model_dump(mode="json"),
+        headers={TOKEN_HEADER: TOKEN},
+    )
+    assert proj_resp.status_code == 200, proj_resp.text
+
+    op = _profile_operations(app)["create_camera_profile"]
+    derived_id = f"from-{based_on}"
+    resp = _post(
+        client,
+        op,
+        {
+            "profile_name": f"Wide {based_on}",
+            "based_on": based_on,
+            "overrides": {"field_of_view_mm": 8.0},
+        },
+        profile_id=derived_id,
+    )
+    assert resp.status_code == 200, resp.text
+    created = resp.json()
+    assert created["camera_id"] == derived_id
+    assert created["profile_name"] == f"Wide {based_on}"
+    assert created["version"] == 1
+    assert created["supersedes"] is None
+    assert created["camera_mode"] == expected_mode
+    assert created["storage_resolution"] == expected_res
+    assert created["fps"] == expected_fps
+    assert created["monochrome_night"] is expected_mono
+    assert created["field_of_view_mm"] == 8.0
+
+    # Also verify creating from a user-made profile inherits its overrides.
+    child = _post(
+        client,
+        op,
+        {
+            "profile_name": f"Child of {derived_id}",
+            "based_on": derived_id,
+            "overrides": {"sharpening": 1.25},
+        },
+        profile_id=f"child-{based_on}",
+    )
+    assert child.status_code == 200, child.text
+    child_data = child.json()
+    assert child_data["camera_id"] == f"child-{based_on}"
+    assert child_data["field_of_view_mm"] == 8.0
+    assert child_data["sharpening"] == 1.25
+    assert child_data["camera_mode"] == expected_mode
 
 
 @pytest.mark.parametrize("name", sorted(PROFILE_OPERATION_NAMES))
@@ -264,8 +420,8 @@ def test_profile_creation_api_and_cli_parity_is_derived_from_the_route_table(
     _store(cli_root)
 
     for name, op in entries.items():
-        body = _body(name, f"parity-{name}")
-        profile_id = _profile_key(name, body)
+        profile_id = f"parity-{name}"
+        body = _body(name, profile_id)
         api_response = _post(client, op, body, profile_id=profile_id)
         assert api_response.status_code == 200, f"API {op.key}: {api_response.text}"
 
@@ -312,7 +468,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     from orchestrator.service.compose import compose_post_profile_spec, compose_render_request
 
     project_id = "fresh-project"
-    project = Project(project_id=project_id, title="Fresh project")
+    project = Project(project_id=project_id, title="Fresh project", output_profile="dvr-2005")
     create_project = next(op for op in operations(app) if op.name == "create_project")
     response = client.request(
         create_project.method,
@@ -330,7 +486,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     low_light_camera = store.load(CameraProfile, "low-light-bw")
     low_light_post = store.load(PostProfile, "low-light-bw")
     measured = json.loads(
-        (Path(__file__).parents[2] / "spikes" / "01_postprofile_determinism" / "post_profile.json")
+        (Path(__file__).resolve().parents[2] / "orchestrator" / "service" / "data" / "post_profile.json")
         .read_text(encoding="utf-8")
     )
 
@@ -367,21 +523,38 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         Episode(episode_id="ep-default", project_id=project_id, number=1, duration_target_sec=30),
         expected_version=0,
     )
+    create_built_location(store)
     shot = Shot(
         shot_id="shot-default",
         episode_id="ep-default",
+        location_id="loc-test",
         camera_profile=camera_profile.camera_id,
         duration_sec=5.625,
         degrade_seed=15062025,
     )
     store.create(shot)
 
+    # No camera is invented: the seeded profile has no camera_position, so composing
+    # fails with a clear "place the camera" error until the creator places one.
+    assert camera_profile.camera_position is None
+    with pytest.raises(JobError, match="camera_position"):
+        compose_render_request(
+            store, shot_id=shot.shot_id, episode_id=shot.episode_id,
+            run_id="run-unplaced-camera", mode="master",
+        )
+    placed = camera_profile.model_copy(
+        update={**camera_profile.next_version(), "camera_position": (0.0, -1.5, 1.5)},
+    )
+    _, camera_token = store.load_with_version(CameraProfile, "dvr-2005")
+    store.revise(placed, expected_version=camera_token)
+    camera_profile = store.load(CameraProfile, "dvr-2005")
+
     before = _tree_snapshot(project_root)
     request = compose_render_request(
         store, shot_id=shot.shot_id, episode_id=shot.episode_id,
         run_id="run-fresh-project", mode="master",
     )
-    profile_spec = compose_post_profile_spec(store)
+    profile_spec = compose_post_profile_spec(store, camera_profile)
     after = _tree_snapshot(project_root)
 
     assert isinstance(request, RenderRequest)
@@ -406,17 +579,20 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
 
     low_light_spec = PostProfileSpec(
         identity=low_light_post,
-        output_fps=low_light_post.output_fps,
-        storage_resolution=low_light_post.storage_resolution,
-        sample_aspect_ratio=low_light_post.sample_aspect_ratio,
-        artifact_schedule=tuple(low_light_post.artifact_schedule),
+        output_fps=int(low_light_camera.fps),
+        storage_resolution=low_light_camera.storage_resolution,
+        sample_aspect_ratio="12/11",
+        artifact_schedule=tuple(low_light_camera.frame_drop_schedule),
         overlay=OverlaySpec.model_validate(
             low_light_post.overlay.model_dump(
                 exclude={"schema_version": True, "font_relative": True,
                          "indicator": {"schema_version"}}
             )
         ),
-        encode=EncodeSpec.model_validate(low_light_post.encode.model_dump(exclude={"schema_version"})),
+        encode=EncodeSpec.model_validate(
+            low_light_post.encode.model_dump(exclude={"schema_version"})
+            | {"codec": low_light_camera.codec}
+        ),
     )
     # Real composition of a profile with a battery/REC indicator. The nested indicator
     # entity's schema_version must not leak into the FFmpeg spec (it broke when entity
@@ -426,7 +602,7 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         camera_profile=low_light_camera.camera_id, duration_sec=5.625,
         post_profile=low_light_post.name,
     )
-    assert compose_post_profile_spec(store, shot=low_light_override) == low_light_spec
+    assert compose_post_profile_spec(store, low_light_camera, shot=low_light_override) == low_light_spec
     assert Fraction(*low_light_spec.storage_resolution) == Fraction(11, 9)
     assert Fraction(*low_light_spec.storage_resolution) * Fraction(12, 11) == Fraction(4, 3)
     low_light_checked = validate_profile(
@@ -448,10 +624,17 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
     low_light_shot = Shot(
         shot_id="shot-low-light",
         episode_id="ep-default",
+        location_id="loc-test",
         camera_profile=low_light_camera.camera_id,
         duration_sec=5.625,
     )
     store.create(low_light_shot)
+    low_light_placed = low_light_camera.model_copy(
+        update={**low_light_camera.next_version(), "camera_position": (0.0, -1.5, 1.5)},
+    )
+    _, low_light_token = store.load_with_version(CameraProfile, "low-light-bw")
+    store.revise(low_light_placed, expected_version=low_light_token)
+    low_light_camera = store.load(CameraProfile, "low-light-bw")
     low_light_render = compose_render_request(
         store, shot_id=low_light_shot.shot_id, episode_id=low_light_shot.episode_id,
         run_id="run-low-light", mode="master",
@@ -469,9 +652,141 @@ def test_fresh_project_materializes_default_profiles_on_disk_and_composes_withou
         expected_version=mutation_token,
     )
     before_selected = _tree_snapshot(project_root)
-    selected_spec = compose_post_profile_spec(store)
+    selected_spec = compose_post_profile_spec(store, camera_profile)
     after_selected = _tree_snapshot(project_root)
 
     assert selected_spec.identity == selected_profile
     assert selected_spec.identity.name == "selected-profile"
     assert after_selected == before_selected, "PostProfile composition changed the project tree"
+
+
+def test_project_can_be_created_without_an_output_profile_or_implicit_degradation(
+    app: FastAPI,
+    client: TestClient,
+) -> None:
+    from orchestrator.service.compose import compose_post_profile_spec
+
+    create_op = next(op for op in operations(app) if op.name == "create_project")
+    response = client.request(
+        create_op.method,
+        create_op.path,
+        json={"project_id": "photographic-stills", "title": "Photographic stills"},
+        headers={TOKEN_HEADER: TOKEN},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["output_profile"] is None
+    project_dir = ProjectRoot(app.state.settings.project_root).resolve("photographic-stills")
+    store = ProjectStore(ProjectRoot(project_dir))
+    project = store.load(Project)
+    assert project.output_profile is None
+    # Seeded profile records remain available for projects that opt into a look, but
+    # omission must not silently pick one for this photographic stills project.
+    assert store.load(PostProfile, "dvr-2005").name == "dvr-2005"
+    with pytest.raises(RecordNotFound):
+        compose_post_profile_spec(store, store.load(CameraProfile, "dvr-2005"))
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("output_fps", 12),
+        ("storage_resolution", [640, 480]),
+        ("sample_aspect_ratio", "1/1"),
+        ("artifact_schedule", []),
+    ],
+)
+def test_create_post_profile_refuses_removed_post_profile_fields(
+    app: FastAPI, client: TestClient, field_name: str, value: object,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_post_profile"]
+    body = {
+        "post_profile": {
+            "name": "bad-fields",
+            "semver": "1.0.0",
+            "stages": [],
+            field_name: value,
+        }
+    }
+
+    response = _post(client, op, body, profile_id="bad-fields")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert field_name in payload.get("message", ""), payload
+
+
+def test_create_post_profile_refuses_codec_on_encode(
+    app: FastAPI, client: TestClient,
+) -> None:
+    _store(app.state.settings.project_root)
+    op = _profile_operations(app)["create_post_profile"]
+    body = {
+        "post_profile": {
+            "name": "bad-encode-codec",
+            "semver": "1.0.0",
+            "stages": [],
+            "encode": {
+                "codec": "libx264",
+                "preset": "medium",
+                "crf": 30,
+                "pix_fmt": "yuv420p",
+                "threads": 1,
+            },
+        }
+    }
+
+    response = _post(client, op, body, profile_id="bad-encode-codec")
+
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert "codec" in payload.get("message", ""), payload
+
+
+def test_seed_profiles_produce_same_spec_values_for_paired_cameras(tmp_path: Path) -> None:
+    from orchestrator.service.compose import compose_post_profile_spec
+    from orchestrator.service.dependencies import create_project
+    from orchestrator.service.runner import postprofile_spec_from_camera
+
+    store = ProjectStore(ProjectRoot(tmp_path))
+    create_project(store, Project(project_id="seed-check", title="Seed check", output_profile="dvr-2005"))
+    store.save(
+        Episode(episode_id="ep1", project_id="seed-check", number=1, duration_target_sec=30),
+        expected_version=0,
+    )
+
+    expected = {
+        "dvr-2005": (
+            12,
+            (640, 480),
+            "1/1",
+            "libx264",
+            (
+                ArtifactScheduleEntry(type="drop", start_frame=24, count=6),
+                ArtifactScheduleEntry(type="freeze", start_frame=48, count=11),
+            ),
+        ),
+        "low-light-bw": (10, (352, 288), "12/11", "libx264", ()),
+        "consumer-2002": (30, (640, 480), "1/1", "libx264", ()),
+    }
+
+    for profile_id, (fps, res, sar, codec, schedule) in expected.items():
+        camera = store.load(CameraProfile, profile_id)
+        shot = Shot(
+            shot_id=f"shot-{profile_id}",
+            episode_id="ep1",
+            camera_profile=profile_id,
+            post_profile=profile_id,
+            duration_sec=10.0,
+        )
+        base = compose_post_profile_spec(store, camera, shot=shot)
+        derived = postprofile_spec_from_camera(camera, base)
+        for spec in (base, derived):
+            assert spec.output_fps == fps
+            assert spec.storage_resolution == res
+            assert spec.sample_aspect_ratio == sar
+            assert spec.encode.codec == codec
+            assert spec.artifact_schedule == schedule

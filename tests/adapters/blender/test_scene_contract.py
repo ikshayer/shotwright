@@ -13,14 +13,14 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.entities import CameraProfile
 from orchestrator.domain.seeds import INT32_MAX, derive_seed
+from tests.location_support import structure_binding
 
 
 def profile(**changes: object) -> CameraProfile:
-    return CameraProfile(camera_id="cam", profile_name="test", **changes)
+    return CameraProfile(camera_id="cam", profile_name="test", **changes, camera_mode="cctv")
 
 
 def request(**changes: object) -> RenderRequest:
@@ -36,6 +36,7 @@ def request(**changes: object) -> RenderRequest:
         "shot_id": "shot-1", "shot_version": 2, "run_id": "run-1",
         "degrade_seed": 9, "duration_sec": 1.01,
         "camera_profile": profile(), "scene": scene,
+        "location_structure": structure_binding(),
     }
     defaults.update(changes)
     return RenderRequest(**defaults)
@@ -63,12 +64,16 @@ def test_scene_rejects_duplicate_names_keyframes_and_coincident_camera() -> None
 
 
 def test_master_plan_dimensions_frames_seed_and_rebuild_fields() -> None:
-    req = request(camera_profile=profile(storage_resolution=(640, 480), fps=5))
+    req = request(camera_profile=profile(
+        storage_resolution=(640, 480), display_aspect_ratio="16:9", fps=5,
+    ))
     plan = build_scene_plan(req)
     assert plan["schema_version"] == 1
-    assert (plan["width"], plan["height"]) == (1280, 960)
-    assert plan["fps"] == 60
-    assert (plan["frame_start"], plan["frame_end"]) == (1, 61)
+    assert (plan["width"], plan["height"]) == (640, 480)
+    assert plan["display_aspect_ratio"] == "16:9"
+    assert plan["pixel_aspect"] == pytest.approx([4 / 3, 1.0])
+    assert plan["fps"] == 5
+    assert (plan["frame_start"], plan["frame_end"]) == (1, 6)
     assert plan["seed"] == derive_seed("shot-1", 9, "blender", INT32_MAX)
     assert "fps" not in plan["camera"]
 
@@ -76,8 +81,7 @@ def test_master_plan_dimensions_frames_seed_and_rebuild_fields() -> None:
 def test_every_post_only_field_is_excluded_from_plan() -> None:
     base = build_scene_plan(request())
     post_changed = build_scene_plan(request(camera_profile=profile(
-        codec="mpeg2video", bitrate_kbps=1200, storage_resolution=(1920, 1080),
-        display_aspect_ratio="16:9", fps=25, decimation_pattern="2:3",
+        codec="mpeg2video", bitrate_kbps=1200, decimation_pattern="2:3",
         noise_model={"luma": 90}, chroma_smearing=0.3, block_artifacts=0.4,
         sharpening=0.2, grade_white_balance={"red_gain": 1.2},
         overlay_model={"camera_id_text": "CAM 1"}, analog_artifacts={"noise": {"luma": {"intensity": 90.0}}},
@@ -85,19 +89,32 @@ def test_every_post_only_field_is_excluded_from_plan() -> None:
     assert base == post_changed
 
 
-def test_master_resolution_is_explicit_and_4_by_3() -> None:
-    larger = build_scene_plan(request(master_resolution=(1920, 1440)))
-    assert (larger["width"], larger["height"]) == (1920, 1440)
-    with pytest.raises(ValidationError):
-        request(master_resolution=(1920, 1080))
+def test_master_resolution_accepts_any_positive_aspect() -> None:
+    widescreen = build_scene_plan(request(
+        master_resolution=(1920, 1080), display_aspect_ratio="16:9",
+    ))
+    assert (widescreen["width"], widescreen["height"]) == (1920, 1080)
+    assert widescreen["display_aspect_ratio"] == "16:9"
+    assert widescreen["pixel_aspect"] == pytest.approx([1.0, 1.0])
 
 
-@pytest.mark.parametrize("requested_engine", ["eevee", "cycles"])
-def test_preview_uses_workbench_regardless_of_requested_master_engine(requested_engine: str) -> None:
-    preview = build_scene_plan(request(mode="preview", engine=requested_engine, samples=99))
-    assert (preview["width"], preview["height"]) == (640, 480)
+@pytest.mark.parametrize("requested_engine", ["eevee", "cycles", None])
+def test_preview_honors_explicit_engine_and_samples_with_workbench_default(
+    requested_engine: str | None,
+) -> None:
+    if requested_engine is None:
+        preview = build_scene_plan(request(mode="preview"))
+        expected_engine, expected_samples = "workbench", 1
+    else:
+        preview = build_scene_plan(
+            request(mode="preview", engine=requested_engine, samples=99),
+        )
+        expected_engine, expected_samples = requested_engine, 99
+    assert (preview["width"], preview["height"]) == (640, 360)
+    assert preview["display_aspect_ratio"] == "16:9"
     assert preview["frame_start"] == preview["frame_end"] == 1
-    assert preview["engine"] == "workbench"
+    assert preview["engine"] == expected_engine
+    assert preview["samples"] == expected_samples
 
 
 @pytest.mark.parametrize("changes", [
@@ -109,9 +126,3 @@ def test_request_rejects_invalid_identity_and_ranges(changes: dict[str, object])
     with pytest.raises(ValidationError):
         request(**changes)
 
-
-def test_synthetic_interior_has_explicit_room_scale_and_unique_names() -> None:
-    a, b = synthetic_interior(), synthetic_interior()
-    assert a == b
-    assert len({item.name for item in (*a.objects, *a.lights)}) == len(a.objects) + len(a.lights)
-    assert any(max(obj.dimensions) >= 6 for obj in a.objects)

@@ -15,7 +15,6 @@ from orchestrator.adapters.blender.scene import (
     CameraProfile,
     RenderRequest,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain import entities
 from orchestrator.domain.base import FramingStatus, Invalidation, ShotStatus
@@ -40,6 +39,15 @@ from tests.service.test_asset_contract import (
     _asset,
     _project_store,
     _register_asset,
+)
+from tests.location_support import (
+    DEFAULT_MATERIALS,
+    STATIC_PLAN_SHA256,
+    assemble_scene_with_fake_worker,
+    make_location,
+    primitive_scene,
+    seed_structure_build,
+    structure_binding,
 )
 
 _BASE = {"base_color": "wall-albedo"}
@@ -72,12 +80,12 @@ def _register_png(root: ProjectRoot, asset_id: str, color=(128, 128, 128)) -> As
 
 
 def _material_name():
-    from orchestrator.adapters.blender.scene import american_living_room
-    return american_living_room().materials[0].name
+    return DEFAULT_MATERIALS[0]
 
 
 def _bind_location(store: ProjectStore, location: Location) -> None:
     store.create(location)
+    seed_structure_build(store, store.load(Location, location.location_id))
     shot = store.load(Shot, "shot-1", episode_id="ep1")
     store.revise(shot.model_copy(update={**shot.next_version(), "location_id": location.location_id}),
                  expected_version=shot.version)
@@ -106,26 +114,22 @@ def test_pbr_texture_set_validation_is_explicit_and_finite():
     }, "same registered image should be reusable across explicit roles"
 
 
-def test_location_rejects_map_ids_overlapping_asset_ids():
-    with pytest.raises(ValidationError):
-        Location(location_id="pbr-room", material_overrides={
-            _material_name(): _texture_set(),
-        }, asset_ids=["wall-albedo"])
-
-
 def test_texture_override_rebuild_tag_and_scoped_invalidation(tmp_path: Path):
     from datetime import UTC, datetime
-    _root, store = _new_project(tmp_path)
+    root, store = _new_project(tmp_path)
+    # revise_location verifies every registered map a Location binds.
+    _register_png(root, "wall-albedo")
+    _register_png(root, "wall-r", )
     assert field_invalidation(Location, "material_overrides") is Invalidation.REBUILD, (
         "material_overrides was not tagged rebuild-triggering"
     )
-    before = Location(location_id="pbr-room", material_overrides={_material_name(): _texture_set()})
-    unrelated_location = Location(location_id="other-room")
+    before = make_location(location_id="pbr-room", material_overrides={_material_name(): _texture_set()})
+    unrelated_location = make_location(location_id="other-room")
     store.create(before)
     store.create(unrelated_location)
 
     def approved(shot_id: str, location_id: str, review_id: str) -> None:
-        shot = Shot(shot_id=shot_id, episode_id="ep1", location_id=location_id, duration_sec=4.0)
+        shot = Shot(shot_id=shot_id, episode_id="ep1", location_id=location_id, duration_sec=4.0, camera_profile="dvr-2005")
         store.create(shot)
         for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
             values = {"status": status}
@@ -167,15 +171,15 @@ def test_registered_texture_roundtrips_through_persisted_scene_and_adapter_verif
     )
     with pytest.raises(JobError):
         store.verify_asset("wall-albedo")
-    loc = Location(location_id="pbr-room", material_overrides={_material_name(): _texture_set(
+    loc = make_location(location_id="pbr-room", material_overrides={_material_name(): _texture_set(
         maps={"base_color": "wall-albedo", "normal_gl": "wall-albedo"}
     )})
     _bind_location(store, loc)
     request = _compose(store)
     plan = build_scene_plan(request)
-    materials = plan["scene"]["materials"]
-    target = next(m for m in materials if m["name"] == _material_name())
-    textures = target.get("textures")
+    # Overrides target the structure build's own material names; they ride beside the
+    # scene, not inside a Shotwright-authored SceneSpec material.
+    textures = plan["location_material_overrides"].get(_material_name())
     assert textures and textures["maps"] == {"base_color": "wall-albedo", "normal_gl": "wall-albedo"}, (
         f"material map identity missing from plan: {textures!r}"
     )
@@ -186,25 +190,24 @@ def test_registered_texture_roundtrips_through_persisted_scene_and_adapter_verif
     assert textures["bindings"]["normal_gl"] == expected_binding, (
         "one registered image could not be reused across explicit texture roles"
     )
-    scene_rel = "scenes/shot-1/v0002/pbr-contract/scene.json"
-    root.write_text(scene_rel, json.dumps({"schema_version": 1, "plan": plan}, sort_keys=True))
+    assembled = assemble_scene_with_fake_worker(root, request)
+    scene_rel = assembled.scene_path
     output = ShotOutput(output_id="pbr-scene", episode_id="ep1", shot_id="shot-1",
                         record_version=2, kind=ShotOutputKind.SCENE, relative_path=scene_rel,
                         content_sha256=hashlib.sha256(root.read_bytes(scene_rel)).hexdigest())
     store.append_shot_output(output, expected_version=0)
     reopened = ProjectStore(ProjectRoot(root.path))
     rebuilt = _compose(reopened, built=True)
-    assert rebuilt.scene.materials and next(
-        m for m in rebuilt.scene.materials if m.name == _material_name()
-    ).textures.maps == {"base_color": "wall-albedo", "normal_gl": "wall-albedo"}
+    assert rebuilt.location_material_overrides[_material_name()].maps == {
+        "base_color": "wall-albedo", "normal_gl": "wall-albedo",
+    }
     adapter = BlenderAdapter(ProjectRoot(root.path), parse_settings({"project_root": str(root.path)}))
     verified_plan = build_scene_plan(rebuilt)
     adapter._verify_plan_assets(verified_plan, job=Job(job_id="j-pbr", type="blender_render",
         shot_id="shot-1", run_id="pbr-contract"), bind_paths=True)
-    bound = verified_plan["scene"]["materials"]
-    target = next(m for m in bound if m["name"] == _material_name())
+    bound = verified_plan["location_material_overrides"][_material_name()]
     for role in ("base_color", "normal_gl"):
-        runtime_binding = target["textures"]["bindings"][role]
+        runtime_binding = bound["bindings"][role]
         assert runtime_binding["asset_path"] == str(root.resolve(registered.file_path)).replace("\\", "/"), (
             f"adapter did not authorize nested {role} texture path: {runtime_binding!r}"
         )
@@ -220,7 +223,7 @@ def test_wrong_kind_or_extension_is_refused_before_adapter(tmp_path: Path, kind:
         "file_path": rel, "checksum": hashlib.sha256(content).hexdigest(),
     })
     store.save(asset, expected_version=0)
-    loc = Location(location_id="pbr-room", material_overrides={
+    loc = make_location(location_id="pbr-room", material_overrides={
         _material_name(): _texture_set(maps={"base_color": "wrong-map"})
     })
     _bind_location(store, loc)
@@ -238,7 +241,7 @@ def test_registry_tampering_is_rejected_during_composition(tmp_path: Path):
     rel = asset.file_path
     assert rel
     root.write_bytes(rel, _png((1, 2, 3)))
-    loc = Location(location_id="pbr-room", material_overrides={_material_name(): _texture_set()})
+    loc = make_location(location_id="pbr-room", material_overrides={_material_name(): _texture_set()})
     _bind_location(store, loc)
     with pytest.raises(JobError) as caught:
         _compose(store)
@@ -274,7 +277,7 @@ def test_adapter_refuses_corrupt_or_oversized_texture_before_worker(tmp_path: Pa
         "file_path": rel, "checksum": hashlib.sha256(payload).hexdigest(),
     })
     store.save(asset, expected_version=0)
-    loc = Location(location_id="pbr-room", material_overrides={
+    loc = make_location(location_id="pbr-room", material_overrides={
         _material_name(): _texture_set(maps={"base_color": "bounded-map"})
     })
     _bind_location(store, loc)
@@ -296,20 +299,20 @@ def test_empty_pbr_bindings_preserve_pinned_static_plan_hash():
     request = RenderRequest(
         shot_id="shot-1", shot_version=2, run_id="run-1", degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
-        scene=synthetic_interior(),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
+        scene=primitive_scene(), location_structure=structure_binding(),
     )
     encoded = json.dumps(build_scene_plan(request), sort_keys=True, separators=(",", ":"),
                          ensure_ascii=False, allow_nan=False).encode("utf-8")
     observed = hashlib.sha256(encoded).hexdigest()
-    expected = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
+    expected = STATIC_PLAN_SHA256
     assert observed == expected, f"legacy static worker plan hash changed: {observed}; expected {expected}"
 
 
 def test_unknown_material_override_is_classified_and_names_target(tmp_path: Path):
     _root, store = _new_project(tmp_path)
     target = "not-an-existing-room-material"
-    _bind_location(store, Location(location_id="pbr-room", material_overrides={
+    _bind_location(store, make_location(location_id="pbr-room", material_overrides={
         target: _texture_set(),
     }))
     with pytest.raises(JobError) as caught:
@@ -323,15 +326,16 @@ def test_unknown_material_override_is_classified_and_names_target(tmp_path: Path
 def test_persisted_scene_rejects_conflicting_texture_role_binding(tmp_path: Path):
     root, store = _new_project(tmp_path)
     _register_png(root, "wall-albedo")
-    loc = Location(location_id="pbr-room", material_overrides={_material_name(): _texture_set(
+    loc = make_location(location_id="pbr-room", material_overrides={_material_name(): _texture_set(
         maps={"base_color": "wall-albedo", "normal_gl": "wall-albedo"}
     )})
     _bind_location(store, loc)
-    plan = build_scene_plan(_compose(store))
-    target = next(m for m in plan["scene"]["materials"] if m["name"] == _material_name())
-    target["textures"]["bindings"]["normal_gl"]["asset_id"] = "conflicting-map-id"
-    scene_rel = "scenes/shot-1/v0002/conflicting-pbr/scene.json"
-    root.write_text(scene_rel, json.dumps({"schema_version": 1, "plan": plan}, sort_keys=True))
+    assembled = assemble_scene_with_fake_worker(root, _compose(store))
+    scene_rel = assembled.scene_path
+    artifact = json.loads(root.read_text(scene_rel))
+    target = artifact["plan"]["location_material_overrides"][_material_name()]
+    target["bindings"]["normal_gl"]["asset_id"] = "conflicting-map-id"
+    root.write_text(scene_rel, json.dumps(artifact, sort_keys=True))
     output = ShotOutput(output_id="pbr-conflict", episode_id="ep1", shot_id="shot-1",
                         record_version=2, kind=ShotOutputKind.SCENE, relative_path=scene_rel,
                         content_sha256=hashlib.sha256(root.read_bytes(scene_rel)).hexdigest())

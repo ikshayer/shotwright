@@ -153,8 +153,8 @@ def test_r1_every_entry_is_well_formed_and_has_a_source() -> None:
 # Rig: a real adapter over a temporary checkpoint tree and a fake worker.
 # --------------------------------------------------------------------------------------
 
-CHECKPOINTS = "spikes/05_voice/_work/index-tts/checkpoints"
-PYTHON = "spikes/05_voice/_work/index-tts/.venv/Scripts/python.exe"
+CHECKPOINTS = "checkpoints"
+PYTHON = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
 BIG = 5 * 1024 * 1024
 
 BASE_FILES: dict[str, bytes] = {
@@ -266,11 +266,6 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         core = _core()
         index_module = pytest.importorskip("orchestrator.adapters.tts.indextts2")
 
-        real_dir = Path(__file__).resolve().parents[3] / "spikes/05_voice/_work/index-tts"
-        if not (real_dir / ".venv/Scripts/python.exe").is_file() or not (
-                real_dir / "checkpoints/config.yaml").is_file():
-            pytest.skip("the pinned IndexTTS-2 interpreter is not installed; no model will be started")
-
         rig = _Rig()
         repo = base / "repo"
         rig.checkpoints = repo / CHECKPOINTS
@@ -335,10 +330,10 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         env.settings.indextts2.enabled = True
         for key, value in INDEX_RESERVATIONS.items():
             setattr(env.settings.indextts2, key, value)
-        env.store.save(Project(project_id="p1", title="weight pins"), expected_version=0)
+        env.store.save(Project(project_id="p1", title="weight pins", output_profile="dvr-2005"), expected_version=0)
         env.store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                                duration_target_sec=30), expected_version=0)
-        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
         wav = _wav_bytes()
         env.root.write_bytes("assets/audio/speaker/source.wav", wav)
         env.store.save(Asset.model_validate({
@@ -478,7 +473,7 @@ def test_r2_real_junction_on_non_pin_runtime_file_refuses_before_launch(make_rig
     import _winapi
 
     rig = make_rig()
-    repo_root = rig.checkpoints.parents[4]
+    repo_root = rig.checkpoints.parent
     scripts_dir = (repo_root / PYTHON).parent
     elsewhere = rig.checkpoints.parent / "elsewhere_scripts_junction"
     elsewhere.mkdir()
@@ -608,7 +603,7 @@ def test_r2_size_change_after_a_cached_success_fails_on_size(make_rig) -> None:
 
 def test_r2_cache_is_memory_only_and_writes_nothing_to_disk(make_rig) -> None:
     rig = make_rig()
-    repo = rig.checkpoints.parents[4]
+    repo = rig.checkpoints.parent
 
     def snapshot() -> dict[str, tuple[int, int]]:
         return {
@@ -674,7 +669,7 @@ def test_r3_persisted_run_with_the_old_identity_loads_unchanged(tmp_path: Path) 
         "ea9c2815ecc3874577c7ac158b97248c027250e5b05972fbbb1216b6d6539081"
     )
     env = Environment(tmp_path / "p1")
-    env.store.save(Project(project_id="p1", title="legacy"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="legacy", output_profile="dvr-2005"), expected_version=0)
     run = GenerationRun(run_id="old-run", tool="indextts2", tool_version=old_identity,
                         invocation="legacy take", status="completed")
     env.store.save(run, expected_version=0)

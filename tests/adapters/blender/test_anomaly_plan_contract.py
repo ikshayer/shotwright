@@ -14,10 +14,15 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.anomaly import AnomalySpec, AnomalyTiming
 from orchestrator.domain.entities import CameraProfile
+from tests.location_support import (
+    STATIC_PLAN_SHA256,
+    inject_composed_scene,
+    primitive_scene,
+    structure_binding,
+)
 
 _ANOMALY_KINDS = (
     "static_silhouette",
@@ -32,7 +37,7 @@ _ANOMALY_KINDS = (
 # This digest freezes today's canonical worker payload for the same fixture
 # used in tests/adapters/blender/test_scene_contract.py. Canonical JSON is the
 # serialization under comparison; the digest avoids a large inline snapshot.
-_STATIC_PLAN_SHA256 = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
+_STATIC_PLAN_SHA256 = STATIC_PLAN_SHA256
 
 _TEST_OCCLUDER = "AnomalyTestOccluder"
 _TEST_TARGET = "AnomalyTestTarget"
@@ -45,8 +50,9 @@ def _request() -> RenderRequest:
         run_id="run-1",
         degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
-        scene=synthetic_interior(),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
+        scene=primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -102,7 +108,7 @@ def _valid_anomaly(kind: str, **changes: object) -> AnomalySpec:
 
 def _scene_with_anomaly_targets() -> SceneSpec:
     """Return an owned room fixture with objects for the object-bound anomalies."""
-    scene = synthetic_interior()
+    scene = primitive_scene()
     targets = (
         ObjectSpec(
             name=_TEST_OCCLUDER,
@@ -428,24 +434,40 @@ def test_linear_walk_moves_every_silhouette_part_as_one_rigid_body(tmp_path: Pat
     )
 
 
-def test_linear_walk_still_rejects_declared_geometry_constraint_violations(
+def test_linear_walk_reports_declared_minimum_distance_violation(
     tmp_path: Path,
 ) -> None:
     from tests.service.test_anomaly_composition_contract import _compose_plan
 
     anomaly = _valid_anomaly("linear_walk_path", minimum_distance_m=100.0)
-    with pytest.raises(ValueError, match="minimum_distance_m"):
-        _compose_plan(tmp_path, anomaly, event_sec=1.0)
+    plan = _compose_plan(tmp_path, anomaly, event_sec=1.0)
+    checks = plan["scene"]["figure_framing_checks"]
+
+    assert checks, "linear walk emitted no figure framing measurements"
+    assert all(
+        check["minimum_distance_m"] == 100.0
+        and isinstance(check["camera_distance_to_box_m"], (int, float))
+        and check["minimum_distance_exceeded"] is True
+        for check in checks
+    ), f"linear walk did not report measured minimum-distance warnings: {checks!r}"
 
 
-def test_linear_walk_still_rejects_projected_height_over_the_declared_limit(
+def test_linear_walk_reports_projected_height_over_the_declared_limit(
     tmp_path: Path,
 ) -> None:
     from tests.service.test_anomaly_composition_contract import _compose_plan
 
     anomaly = _valid_anomaly("linear_walk_path", maximum_on_frame_height_px=1)
-    with pytest.raises(ValueError, match="exceeds 1 px"):
-        _compose_plan(tmp_path, anomaly, event_sec=1.0)
+    plan = _compose_plan(tmp_path, anomaly, event_sec=1.0)
+    checks = plan["scene"]["figure_framing_checks"]
+
+    assert checks, "linear walk emitted no figure framing measurements"
+    assert all(
+        check["maximum_on_frame_height_px"] == 1
+        and isinstance(check["projected_height_px"], (int, float))
+        and check["projected_height_exceeded"] is True
+        for check in checks
+    ), f"linear walk did not report measured projected-height warnings: {checks!r}"
 
 
 @pytest.mark.parametrize("kind", _ANOMALY_KINDS)
@@ -462,9 +484,7 @@ def test_each_fr20_primitive_validates_and_reaches_worker_plan(
     if kind in object_bound_kinds:
         # Keep this composer-to-worker test independent of the composer's room choice.
         # These cases need named objects, so supply a scene that belongs to this test.
-        from orchestrator.service import compose as compose_service
-
-        monkeypatch.setattr(compose_service, "american_living_room", _scene_with_anomaly_targets)
+        inject_composed_scene(monkeypatch, _scene_with_anomaly_targets())
 
     anomaly = _valid_anomaly(kind)
     plan = _compose_plan(tmp_path, anomaly, event_sec=1.0)
@@ -489,34 +509,33 @@ def test_anomaly_union_rejects_an_eighth_kind() -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "bad_value", "diagnostic"),
+    ("field", "bad_value", "measured_field", "exceeded_field"),
     [
-        ("minimum_distance_m", 100.0, "required at least 100.000 m"),
-        ("maximum_on_frame_height_px", 1, "exceeds 1 px"),
+        ("minimum_distance_m", 100.0, "camera_distance_to_box_m", "minimum_distance_exceeded"),
+        ("maximum_on_frame_height_px", 1, "projected_height_px", "projected_height_exceeded"),
     ],
 )
-def test_scene_constraints_reject_and_name_the_offending_value(
-    field: str, bad_value: float, diagnostic: str, tmp_path: Path,
+def test_scene_constraints_report_measurements_and_exceeded_flags(
+    field: str, bad_value: float, measured_field: str, exceeded_field: str, tmp_path: Path,
 ) -> None:
     from tests.service.test_anomaly_composition_contract import _compose_plan
 
-    # Exercise actual projected geometry. Positive thresholds are valid model
-    # values; scene planning must reject them without silently clamping either.
+    # Exercise actual projected geometry. Positive thresholds remain intact and
+    # their measured violations are retained in the plan as warnings.
     anomaly = _valid_anomaly("static_silhouette", **{field: bad_value})
     assert getattr(anomaly, field) == bad_value, (
         f"valid {field} threshold changed before planning; observed {getattr(anomaly, field)!r}"
     )
-    with pytest.raises(ValueError) as caught:
-        _compose_plan(tmp_path, anomaly, event_sec=0.5)
-    observed = str(caught.value)
+    plan = _compose_plan(tmp_path, anomaly, event_sec=0.5)
+    checks = plan["scene"]["figure_framing_checks"]
 
-    assert field in observed, (
-        f"scene geometry violation did not name {field}; observed {observed!r}"
-    )
-    assert diagnostic in observed, (
-        f"scene geometry violation did not name offending value {bad_value!r}; "
-        f"observed {observed!r}"
-    )
+    assert checks, f"scene plan omitted figure framing measurements for {field}"
+    assert all(
+        check[field] == bad_value
+        and isinstance(check[measured_field], (int, float))
+        and check[exceeded_field] is True
+        for check in checks
+    ), f"scene plan did not report measured {field} violations: {checks!r}"
 
 
 def test_event_sec_edits_reveal_timing_without_reauthoring_anomaly(tmp_path: Path) -> None:
@@ -538,7 +557,7 @@ def test_event_sec_edits_reveal_timing_without_reauthoring_anomaly(tmp_path: Pat
         "event_sec changed serialized plan bytes but not anomaly visibility timing; "
         f"observed early {early_samples!r} and late {late_samples!r}"
     )
-    assert early_samples[1][0] == 31 and late_samples[1][0] == 121, (
+    assert early_samples[1][0] == 13 and late_samples[1][0] == 49, (
         "Shot.event_sec did not set the anomaly reveal frame; "
         f"observed early {early_samples!r} and late {late_samples!r}"
     )

@@ -160,12 +160,12 @@ Both validate the request and require an existing Project before any network cal
 
 `StableAudioAdapter(root, settings, *, popen=subprocess.Popen, transport=None)` implements the same Adapter protocol the queue already uses: `require_ready()`, `invoke(request, job, *, queue, cancel)` returning `AdapterResult`, and a `worker` property that is a `WorkerControl`.
 
-**Reuse** `runtime.py`'s `OwnedComfyWorker`, `HttpTransport` and `build_command`, the pin verification, the deadline and cancel rules, and the shared `GpuExecutionSlot`. Do not write a second ComfyUI launcher.
+**Reuse** `runtime.py`'s `OwnedComfyWorker`, `HttpTransport` and `build_command`, the pin verification and cancellation rules, and the shared `GpuExecutionSlot`. Do not write a second ComfyUI launcher.
 
 Run steps:
 1. Verify the pinned weights' size and SHA-256 before launch, through `profiles.py`. Extend `PinSpec.category` with `"checkpoints"`; it is needed for the checkpoint.
 2. Launch with `--disable-all-custom-nodes` and the offline environment.
-3. Fetch `/object_info`, build and submit the graph, and wait on history with the existing deadline semantics.
+3. Fetch `/object_info`, build and submit the graph, then observe history until ComfyUI completes, the AI cancels, or the owned process exits. Per-request HTTP timeouts only bound an individual request; they do not impose a total job duration.
 4. Take exactly one FLAC output.
 5. Convert it with FFmpeg to `pcm_s24le` WAV, keeping 44.1 kHz stereo. Check the result with the existing WAV inspection where one exists.
 6. Retain `workflow.json`, `object-info.json`, `metadata.json` and the job log in the run directory, like the image runner.
@@ -208,8 +208,6 @@ Run steps:
 |---|---|
 | `enabled` | `false` |
 | `required_vram_gb`, `required_ram_gb`, `required_disk_gb` | Explicit, and required when enabled, as the existing validator does for IndexTTS-2. Parent-measured starting values: VRAM 6.5, RAM 6, disk 12. |
-| `startup_allowance_seconds` | Derived from the measured 169.3 s three-clip run minus generation time. Document the derivation, as `runner.py` does for images. |
-| `execution_timeout_seconds` | `600` |
 | `max_seconds` | Default 30. Validated ≤ the measured model maximum (§1). |
 
 **Weights** are found through the existing `models.model_roots` search, never a hard-coded `_work` path.
@@ -296,7 +294,7 @@ Credits will list these as unrecognised-licence publication blockers. That is de
 | `inspect_stable_audio` | `GET /stable-audio` | — | readiness: enabled flag, pins present with size match, configured limits. No hashing here and no secrets. |
 | `generate_stable_audio` | `POST /projects/{project_id}/assets/audio/stable-audio` | `StableAudioRequest` | 202 job (add to `ASYNC_ADAPTER_OPERATIONS` and to the CLI async list); mutating |
 
-- **A new `AdapterKind.GENERATE_AUDIO`** is in `_GPU_KINDS`. Its adapter is constructed lazily in `app.py` like `TTS_INDEXTTS2`, and its startup allowance comes from settings.
+- **A new `AdapterKind.GENERATE_AUDIO`** is in `_GPU_KINDS`. Its adapter is constructed lazily in `app.py` like `TTS_INDEXTTS2` and uses the configured resource reservations for admission.
 - **`freesound-login` is a CLI-only command.** It is not in `OPERATIONS`, so it can never be an MCP tool.
   - It runs `begin_login()`, prints the authorize URL and opens the browser.
   - It reads the code from stdin without echoing it, then runs `complete_login(code)`.
@@ -328,7 +326,7 @@ Credits will list these as unrecognised-licence publication blockers. That is de
 - the graph built against an `/object_info` fixture (extend a *copy* of the subset in your own test data if needed), with schema drift refused;
 - request validation, including `seconds` above `max_seconds`;
 - pin verification failure → `MISSING_MODEL_ARTIFACT`, before launch;
-- the fake ComfyUI process and transport: success, one FLAC output → WAV, the receipt fields, the Asset registered with the §5 licence fields, cancel and deadline paths, and no output or two outputs → `CORRUPT_ARTIFACT`;
+- the fake ComfyUI process and transport: success, one FLAC output → WAV, the receipt fields, the Asset registered with the §5 licence fields, cancellation and owned-process failure, and no output or two outputs → `CORRUPT_ARTIFACT`;
 - the 202 job flow through the API and CLI;
 - settings validators;
 - `inspect_stable_audio` without hashing.
@@ -337,7 +335,7 @@ Credits will list these as unrecognised-licence publication blockers. That is de
 - runs the full suite and Ruff;
 - reviews security and licensing;
 - runs one live Freesound search and acquisition of a small CC0 sound, and one live Stable Audio generation of a 5 s clip once disk headroom allows;
-- records both in a new spike `spikes/33_audio_sources/FINDINGS.md`.
+- records both in a new spike (33, now summarised in `docs/SPIKE_FINDINGS.md`).
 
 Nothing is reported complete that was not run.
 
@@ -371,7 +369,7 @@ There is no caller `asset_id`: the Asset id is `stable-audio-<run_id>`, mirrorin
 - `close()`;
 - `worker`.
 
-`StableAudioResult` is frozen and holds `wav_path`, `wav_sha256`, `samplerate`, `channels`, `duration_sec`, `run_dir` and `generation_run: GenerationRun`. Cancellation, deadline and terminal persistence follow the TTS take semantics (one outcome per cancel).
+`StableAudioResult` is frozen and holds `wav_path`, `wav_sha256`, `samplerate`, `channels`, `duration_sec`, `run_dir` and `generation_run: GenerationRun`. Cancellation, owned-process failure and terminal persistence follow the TTS take semantics (one outcome per cancel).
 
 **`inspect_stable_audio`** stays at `GET /models/stable-audio`, beside `inspect_tts` at `/models/tts`.
 
@@ -417,11 +415,10 @@ Both must be absolute and are required when enabled.
 
 `inspect_stable_audio` and the doctor report presence and size only; they never hash.
 
-### A1.5 Operational limits
+### A1.5 Job lifetime and input limits
 
-- **Startup.** `runtime.py`'s 150 s readiness cap applies to server boot and is not changed. `startup_allowance_seconds` covers pin hashing plus boot. Take its default from `verification.json`: total wall time minus the summed per-clip generation time. Write the derivation in a comment, as `runner.py:27-46` does.
+- **Job lifetime.** A stable-audio job continues until generation and conversion complete, the AI cancels it, a real resource failure occurs, or its owned process exits. Report phase, progress and elapsed time; none is a stop threshold. A readiness HTTP timeout applies to an individual request and polling continues while the owned server is alive.
 - **No automatic retries** for GPU generation.
-- **`execution_timeout_seconds`** defaults to 600.
 - **Maximum duration.** The implementer reads the `EmptyLatentAudio.seconds` maximum from the live `/object_info` at run time.
   - A request above it fails pre-submission with a request-validation error naming the limit.
   - `settings.stable_audio.max_seconds` defaults to 30. The parent measures the true ceiling during live verification and amends the default.
@@ -559,18 +556,18 @@ The test authors could not be resumed, so the parent made these narrow edits and
 
 ### A3.2 Implementation corrections (the implementation was wrong)
 
-1. **The owned ComfyUI is shut down after every take:** on success, failure, deadline and cancel (§2 step 7). Stable Audio holds about 6 GB of VRAM, and it must not stay resident after the GPU slot is released.
+1. **The owned ComfyUI is shut down after every take:** on success, failure and cancel (§2 step 7). Stable Audio holds about 6 GB of VRAM, and it must not stay resident after the GPU slot is released.
 2. **Success persistence is all-or-nothing.** If the Asset save fails, no `completed` receipt may remain. Mirror the TTS take recovery: the terminal path verifies the Asset exists; otherwise it marks the receipt failed and discards the take.
 3. **Loaders name the verified files.** The graph's `CheckpointLoaderSimple` and text-encoder loader use the basenames of the pinned paths that were hashed. Each name must appear in `/object_info`'s choices. A verified file must never be shadowed by an unverified file with a canonical name in the same directory.
 4. **Freesound URLs and exceptions.**
    - Refuse any URL containing whitespace, a control character or DEL before opening it.
    - Convert every transport exception (including `http.client.InvalidURL` and `HTTPException`) into a safe `JobError` raised `from None`. A signed CDN path or query must never appear in an error, log or receipt.
-5. **Execution deadlines are reset at the start of each invocation.** The adapter is cached across takes.
+5. **Each invocation is tracked independently.** The adapter is cached across takes, but progress and elapsed time belong to the current job and do not enforce a time limit.
 6. **A take cancelled before dispatch still gets its terminal receipt.** `runner.py` currently skips cancelled pending jobs and persists a terminal receipt only for `AUDIO_REVIEW`. Every `_TAKE_KINDS` member now goes through `_take_persistence`'s terminal path. This also corrects the same pre-existing gap for IndexTTS-2.
 7. **Graph validation checks link types.** Each linked input's declared type must equal the upstream node's output type at the referenced index.
 8. **The FLAC is probed before conversion.** Codec `flac`, 44 100 Hz, 2 channels, checked with ffprobe; anything else → `CORRUPT_ARTIFACT`.
 9. **A refresh that fails on the network → `WORKER_UNREACHABLE`**, per A2.3. Only a 400 or 401 from the token endpoint is a `FreesoundConfigurationError`.
-10. **FFmpeg conversion gets the real remaining execution budget**, not the 5 s HTTP polling cap.
+10. **FFmpeg conversion remains part of the same job.** HTTP polling intervals do not limit the conversion or total job duration.
 11. **Freesound acquisition write failures** with `ENOSPC` → `DISK_EXHAUSTED`. Containment errors pass through unchanged.
 12. **Credits for `audio_refs` (a pre-existing defect).**
     - `credits.py` adds each Shot `audio_ref` with an empty binding and an expected type of `"audio"`.

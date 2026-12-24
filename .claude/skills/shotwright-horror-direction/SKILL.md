@@ -7,8 +7,8 @@ Help the creator decide what the viewer knows, suspects and discovers, and how d
 Keep the requested tone. Do not add a monster or a jump scare automatically. The full guidance
 is the packaged reference [horror-direction](../../../orchestrator/api/mcp_resources/horror_direction.md),
 also served over MCP as `shotwright://references/horror-direction`. Read it first. The
-technique cards are [T-01, T-03 and T-13 to T-18](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md),
-and the evidence is in the [register](../../../spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md).
+technique cards are [T-01, T-03 and T-13 to T-18](../../../docs/filmmaking-knowledge/TECHNIQUES.md),
+and the evidence is in the [register](../../../docs/filmmaking-knowledge/PROFESSIONAL_SOURCES.md).
 
 Work in this order:
 1. **Tension plan.** For every beat, record its exposition, conflict, climax or resolution
@@ -34,5 +34,5 @@ Example: "The night corridor matches the earlier scene except that the vending m
 hum is gone and the camera's timestamp has stopped. The viewer notices before the guard
 does, and a scuff offscreen confirms it."
 
-For production choices, consult [execution authority](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-01).
+For production choices, consult [execution authority](../../../docs/filmmaking-knowledge/EXECUTION.md#x-01).
 Craft advice grants no approvals and no inference budget.

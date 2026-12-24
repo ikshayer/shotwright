@@ -23,9 +23,7 @@ from .conftest import TOKEN, TOKEN_HEADER, Op, operations, valid_request_kwargs
 from .test_parity import _cli
 
 ENTRY_NAMES = {"create_episode", "draft_script", "propose_shots"}
-DELIBERATE_501 = {
-    "apply_typed_feedback",
-}
+DELIBERATE_501: set[str] = set()
 
 
 def _entries(app: FastAPI) -> dict[str, Op]:
@@ -51,7 +49,7 @@ def _project_store(root: Path, project_id: str = "p1", *, episode: bool = True) 
     project_root = ProjectRoot(root)
     project_root.make_dir(project_id)
     store = ProjectStore(ProjectRoot(project_root.resolve(project_id)))
-    store.save(Project(project_id=project_id, title="Entry test"), expected_version=0)
+    store.save(Project(project_id=project_id, title="Entry test", output_profile="dvr-2005"), expected_version=0)
     if episode:
         store.save(Episode(
             episode_id="ep1", project_id=project_id, number=1,
@@ -82,6 +80,7 @@ def _shot(sid: str = "s1", eid: str = "ep1", *, invalid_event: bool = False) -> 
         "shot_id": sid,
         "episode_id": eid,
         "duration_sec": 5,
+        "camera_profile": "dvr-2005",
         "event_sec": 6 if invalid_event else 2,
     }
 
@@ -140,7 +139,7 @@ def test_every_route_is_implemented_or_deliberately_501(
             else:
                 for shot in body["shots"]:
                     shot["episode_id"] = "ep1"
-        elif op.name in {"build_scene", "render_preview", "generate_media", "degrade_media"}:
+        elif op.name == "generate_media":
             body = kwargs.get("json")
             if isinstance(body, dict):
                 body.update(project_id="x", episode_id="ep1", shot_id="s1")
@@ -267,7 +266,6 @@ def test_propose_shots_persists_all_and_appends_on_later_proposal(
             _shot("s1") | {
                 "camera_profile": "low-light-bw",
                 "post_profile": "low-light-bw",
-                "scene_look": "low_key",
             },
             _shot("s2"),
         ]
@@ -275,11 +273,9 @@ def test_propose_shots_persists_all_and_appends_on_later_proposal(
     first = _post(client, op, first_body, project_id="p1", episode_id="ep1")
     assert first.status_code == 200, first.text
     selected = store.load(Shot, "s1", episode_id="ep1")
-    assert (selected.camera_profile, selected.post_profile, selected.scene_look) == (
-        "low-light-bw", "low-light-bw", "low_key",
-    )
+    assert (selected.camera_profile, selected.post_profile) == ("low-light-bw", "low-light-bw")
     unset = store.load(Shot, "s2", episode_id="ep1")
-    assert unset.post_profile is None and unset.scene_look is None
+    assert unset.post_profile is None
     second_body = {"shots": [_shot("s3"), _shot("s4")]}
     second = _post(client, op, second_body, project_id="p1", episode_id="ep1")
     assert second.status_code == 200, second.text

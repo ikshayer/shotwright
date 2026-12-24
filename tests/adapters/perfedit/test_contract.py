@@ -18,12 +18,11 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from orchestrator.domain.entities import Asset, Episode, GenerationRun, Project, Shot
+from orchestrator.domain.entities import Asset, Episode, Project, Shot
 from orchestrator.domain.seeds import INT32_MAX, derive_seed, jitter
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
 from orchestrator.platform.settings import Settings
-from orchestrator.store.json_store import RecordNotFound
 from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
 from tests.service.conftest import Environment
 
@@ -305,7 +304,7 @@ class FakeFFmpegProcess:
 
 
 class NeverFinishingFFmpegProcess:
-    """Popen fake for cancellation and timeout coverage of breath synthesis."""
+    """Popen fake for cancellation coverage of breath synthesis."""
 
     def __init__(self, argv, *, fake: FakeFFmpeg, **kwargs) -> None:
         self.argv = [str(value) for value in argv]
@@ -323,7 +322,7 @@ class NeverFinishingFFmpegProcess:
         wait_seconds = 5.0 if timeout is None else max(0.0, float(timeout))
         if not self.killed.wait(wait_seconds):
             if timeout is None:
-                raise AssertionError("hung FFmpeg was not given a timeout or cancelled")
+                raise AssertionError("FFmpeg wait must be polled so cancellation can be checked")
             raise subprocess.TimeoutExpired(self.argv, timeout)
         return b"", b"fake hung FFmpeg killed\n"
 
@@ -331,7 +330,7 @@ class NeverFinishingFFmpegProcess:
         wait_seconds = 5.0 if timeout is None else max(0.0, float(timeout))
         if not self.killed.wait(wait_seconds):
             if timeout is None:
-                raise AssertionError("hung FFmpeg was not given a timeout or cancelled")
+                raise AssertionError("FFmpeg wait must be polled so cancellation can be checked")
             raise subprocess.TimeoutExpired(self.argv, timeout)
         return self.returncode
 
@@ -356,9 +355,9 @@ def perfedit_service(tmp_path: Path, perfedit_adapter_factory):
     projects = tmp_path / "projects"
     project_path = projects / "p1"
     env = Environment(project_path)
-    env.store.save(Project(project_id="p1", title="PerformanceEdit service contract"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="PerformanceEdit service contract", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005")
     env.store.create(shot)
     fake = FakeFFmpeg()
     adapter = perfedit_adapter_factory(env.root, env.settings, fake.popen)

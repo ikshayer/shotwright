@@ -6,9 +6,9 @@ description: Plan, spot, design and revise Shotwright sound: sound map, location
 Treat sound as information and action, not decoration. Read the packaged reference
 [sound-design](../../../orchestrator/api/mcp_resources/sound_design.md)
 (`shotwright://references/sound-design`) first. The technique cards are
-[T-08, T-09, T-12 and T-18](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md), and the
+[T-08, T-09, T-12 and T-18](../../../docs/filmmaking-knowledge/TECHNIQUES.md), and the
 creator's spotting guide is the
-[horror sound design report](../../../spikes/32_filmmaking_knowledge/HORROR_SOUND_DESIGN_REPORT.md).
+[horror sound design report](../../../docs/filmmaking-knowledge/HORROR_SOUND_DESIGN_REPORT.md).
 
 - **Plan with a sound map** under the sequence's intensity curve. Give each location two or
   three signature sounds, use at most two foreground elements at a time, and give each element
@@ -30,7 +30,7 @@ Keep room bed, effects, speech and music separately controllable. Listen at norm
 on the intended devices and in mono. Infrasound "fear", interval emotions and brainwave
 entrainment are not established, so do not use them as rules.
 
-[Audio execution](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-09) distinguishes
+[Audio execution](../../../docs/filmmaking-knowledge/EXECUTION.md#x-09) distinguishes
 synthesis, performance edits and post processing. Voice consent and publication rights remain
 separate. H3 is required for captured narrative footage: keep the selected picture and its
 aligned generated WAV bound together in the cut. A targeted sound correction reuses the

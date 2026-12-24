@@ -98,9 +98,9 @@ def test_expired_live_production_lease_refuses_without_os_kill(project, monkeypa
 
 
 @pytest.mark.parametrize("verified_cleanup", [True, False])
-def test_native_keyboard_interrupt_retains_valid_partial_result(monkeypatch, verified_cleanup):
+def test_native_keyboard_interrupt_retains_valid_partial_result(monkeypatch, verified_cleanup, tmp_path):
     repo = Path(__file__).resolve().parents[3]
-    root = ProjectRoot(repo)
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/native_partial/" + uuid.uuid4().hex
     windows = [WindowSpec(1, 0, 10, 0, 10), WindowSpec(2, 8, 18, 8, 18)]
     fake = BatchBackend(root)
@@ -112,7 +112,7 @@ def test_native_keyboard_interrupt_retains_valid_partial_result(monkeypatch, ver
     result = fake.infer_batch(prepared, windows, prompt=prompt, max_new_tokens=500,
                              modality="joint", work_rel=prefix).results[0]
     # Native paths/hashes refer to real contained bytes; this remains synthetic model output.
-    spec = importlib.util.spec_from_file_location("independent_partial_cancel", repo / "spikes/23_joint_av_analyzer/analyze.py")
+    spec = importlib.util.spec_from_file_location("independent_partial_cancel", repo / "orchestrator/adapters/qwen/analyze.py")
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
 
@@ -121,7 +121,7 @@ def test_native_keyboard_interrupt_retains_valid_partial_result(monkeypatch, ver
 
     def interrupted_supervisor(items, mode, max_new_tokens, duration_limit,
                                result_rel, stdout_rel, stderr_rel, resources_rel,
-                               analysis_prompt=None):
+                               analysis_prompt=None, **_configuration):
         assert mode == "joint" and max_new_tokens == 500 and analysis_prompt == prompt
         assert len(items) == 2
         root.write_text(result_rel, json.dumps({"status": "failure", "results": [result],

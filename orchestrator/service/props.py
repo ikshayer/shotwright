@@ -8,11 +8,13 @@ import json
 import math
 import os
 import re
+import uuid
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
@@ -22,6 +24,7 @@ from orchestrator.adapters.blender.turntable import (
     TURN_TABLE_YAW_ORDER,
     TurntableRequest,
     TurntableResult,
+    legacy_turntable_camera_settings,
     turntable_camera_settings,
 )
 from orchestrator.adapters.comfyui.profiles import PROFILES
@@ -29,7 +32,10 @@ from orchestrator.adapters.comfyui.runner import ImageResult
 from orchestrator.adapters.comfyui.trellis_runner import TrellisMeshRequest, TrellisResult
 from orchestrator.adapters.comfyui.workflow import ModelPin, PropImageRequest
 from orchestrator.adapters.matfuse.runner import MatFuseRequest, MatFuseResult
-from orchestrator.domain.entities import Asset, GenerationRun, Job, ModelFrame, Project, SurfaceDetail
+from orchestrator.domain.entities import (
+    Asset, GenerationRun, Job, ModelFrame, Project, SurfaceDetail, TextureIntent, TextureMetadata,
+)
+from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.service.assets import register_asset_record
@@ -54,11 +60,14 @@ _MESH_DETAIL: dict[str, tuple[int, int]] = {
 }
 _MESH_LICENSE = "unverified-generated-output"
 _MESH_MODEL_LICENSE = (
-    "TRELLIS.2-4B GGUF (Aero-Ex, no licence published; upstream believed MIT); "
-    "DINOv3 (Meta DINOv3 licence, unverified); BRIA RMBG "
-    "(unverified, believed non-commercial)"
+    "TRELLIS.2 GGUF and supporting files (Aero-Ex, MIT); "
+    "DINOv3 (Meta DINOv3 License, custom; upstream "
+    "facebook/dinov3-vitl16-pretrain-lvd1689m is gated despite the MIT-tagged mirror); "
+    "BRIA RMBG-2.0 (CC BY-NC 4.0; commercial use requires an agreement with BRIA)"
 )
-_MATFUSE_MODEL_LICENSE = "MatFuse (gvecchio, unverified); CLIP ViT-B/16 (unverified)"
+_MATFUSE_MODEL_LICENSE = (
+    "MatFuse (gvecchio, MIT); CLIP ViT-B/16 (licence not stated by the source)"
+)
 
 
 class PropRequestError(ValueError):
@@ -75,8 +84,19 @@ class _FrozenModel(BaseModel):
 
 class PropReferenceBody(_FrozenModel):
     asset_id: str
-    subject: str = Field(min_length=1, max_length=300)
-    prompt: str | None = Field(default=None, max_length=1000)
+    subject: str = Field(
+        min_length=1,
+        max_length=300,
+        description=(
+            "Reference subject, up to 300 characters. Measurements in text tend to produce "
+            "diagrams instead of photographs; use visual descriptions when a photograph is intended."
+        ),
+    )
+    prompt: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Optional image prompt, up to 1000 characters.",
+    )
     seed: StrictInt = Field(ge=0, le=2**31 - 1)
     profile: Literal["z_image_realgen", "z_image"] = "z_image_realgen"
     width: int = Field(default=768, ge=512, le=1024, multiple_of=64)
@@ -128,13 +148,23 @@ class PropMeshBody(_FrozenModel):
         return value.strip() if value is not None else None
 
 
+class CreateTextureFromReferenceBody(TextureIntent):
+    reference_asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    asset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    expected_version: StrictInt = Field(default=0, ge=0, le=0)
+
+
 class PropTurntableBody(_FrozenModel):
     """Turntable rendering takes its mesh run from the route and no body fields."""
 
 
 class SurfaceMapsBody(_FrozenModel):
     material_id: str
-    prompt: str = Field(min_length=1, max_length=300)
+    prompt: str = Field(
+        min_length=1,
+        max_length=300,
+        description="Text prompt for the material maps, up to 300 characters.",
+    )
     seed: StrictInt = Field(default=70707, ge=0, le=2**31 - 1)
     expected_version: StrictInt = Field(default=0, ge=0, le=0)
 
@@ -219,16 +249,20 @@ class MaterialMapReference(_FrozenModel):
 
 class MaterialManifest(_FrozenModel):
     schema_version: Literal[1]
-    maps: dict[Literal["diffuse", "normal", "roughness", "specular"], MaterialMapReference]
+    maps: dict[Literal["diffuse", "normal", "roughness", "specular", "metallic"], MaterialMapReference]
     size: Literal[256]
-    prompt: str = Field(min_length=1, max_length=300)
+    prompt: str = Field(
+        min_length=1,
+        max_length=300,
+        description="Text prompt for the material maps, up to 300 characters.",
+    )
     seed: StrictInt = Field(ge=0, le=2**31 - 1)
     run_id: str
 
     @field_validator("maps")
     @classmethod
     def _all_roles(cls, value: dict[str, MaterialMapReference]) -> dict[str, MaterialMapReference]:
-        if set(value) != set(_MATERIAL_ROLES):
+        if not set(_MATERIAL_ROLES).issubset(value):
             raise ValueError("material manifest must contain diffuse, normal, roughness, and specular maps")
         return value
 
@@ -383,14 +417,18 @@ def compose_prop_reference_adapter_request(
     *,
     body: PropReferenceBody,
     run_id: str,
-    required_ram_gb: float = 0.0,
+    required_ram_gb: float | None = None,
     required_disk_gb: float = 0.0,
 ) -> AdapterRequest:
     from orchestrator.service.runner import AdapterKind, AdapterRequest
 
     body = _body(PropReferenceBody, body)
     payload = compose_prop_reference_request(store, settings, body=body, run_id=run_id)
-    _validate_resource(required_ram_gb, "required_ram_gb")
+    ram_reservation = (
+        float(PROFILES[body.profile].required_ram_gb)
+        if required_ram_gb is None else required_ram_gb
+    )
+    _validate_resource(ram_reservation, "required_ram_gb")
     _validate_resource(required_disk_gb, "required_disk_gb")
     return AdapterRequest(
         kind=AdapterKind.PROP_REFERENCE,
@@ -398,7 +436,7 @@ def compose_prop_reference_adapter_request(
         record_id=body.asset_id,
         record_version=body.expected_version,
         required_vram_gb=float(PROFILES[body.profile].required_vram_gb),
-        required_ram_gb=float(required_ram_gb),
+        required_ram_gb=float(ram_reservation),
         required_disk_gb=float(required_disk_gb),
         binding="project",
     )
@@ -488,7 +526,7 @@ def submit_prop_reference(
     *,
     body: PropReferenceBody,
     run_id: str,
-    required_ram_gb: float = 0.0,
+    required_ram_gb: float | None = None,
     required_disk_gb: float = 0.0,
 ) -> tuple[Job, PropReferenceRequest]:
     request = compose_prop_reference_adapter_request(
@@ -615,6 +653,10 @@ def get_prop_reference(store: ProjectStore, asset_id: str) -> dict[str, Any]:
     try:
         asset, generation, image_path, image_data, mime_type = _load_prop_reference_for_read(store, asset_id)
     except RecordNotFound:
+        _raise_for_pending_prop_output(
+            store, kind="prop_reference", target_id=asset_id,
+            output_label=f"prop reference {asset_id!r}",
+        )
         raise
     try:
         image = _inspect_still(image_data, max_side=4096, allowed_modes={"RGB", "RGBA"})
@@ -641,12 +683,235 @@ def get_prop_reference(store: ProjectStore, asset_id: str) -> dict[str, Any]:
     }
 
 
+def create_texture_from_reference(
+    store: ProjectStore, *, body: CreateTextureFromReferenceBody,
+) -> Asset:
+    """Register a verified generated prop reference (or a crop) as a texture asset."""
+    body = _body(CreateTextureFromReferenceBody, body)
+    asset_id = body.asset_id or uuid.uuid4().hex
+    root = store._root
+    with store.command():
+        _require_new_asset(store, asset_id)
+        try:
+            source, generation, _path, data, mime_type = _load_prop_reference_for_read(
+                store, body.reference_asset_id,
+            )
+        except ContainmentError:
+            raise
+        except JobError as exc:
+            if exc.kind is not JobErrorKind.INVALID_MANIFEST:
+                raise
+            raise PropRequestError(exc.message) from exc
+        except (OSError, ValueError) as exc:
+            raise PropRequestError(f"invalid prop reference image: {exc}") from exc
+        if not source.license.strip() or not source.reuse_scope.strip():
+            raise PropRequestError("prop reference requires recorded licence and reuse scope")
+        metadata = TextureMetadata(
+            physical_size_m=body.physical_size_m,
+            crop_rect=body.crop_rect,
+            tiling_intent=body.tiling_intent,
+            source_reference_asset_id=source.asset_id,
+            source_reference_sha256=hashlib.sha256(data).hexdigest(),
+            source_generation_run_id=generation.run_id,
+        )
+        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime_type]
+        if body.crop_rect is not None:
+            with Image.open(BytesIO(data)) as image:
+                left, top, right, bottom = body.crop_rect
+                box = (
+                    round(left * image.width), round(top * image.height),
+                    round(right * image.width), round(bottom * image.height),
+                )
+                if box[0] >= box[2] or box[1] >= box[3]:
+                    raise PropRequestError("crop_rect contains no pixels at the reference image's resolution")
+                with BytesIO() as buffer:
+                    image.crop(box).save(buffer, format="PNG")
+                    data = buffer.getvalue()
+            extension = "png"
+        relative = f"assets/textures/{asset_id}/texture.{extension}"
+        destination = root.resolve(relative)
+        if destination != root.path / relative:
+            raise PropRequestError("texture registration destination must not be a symlink or junction")
+        if destination.exists():
+            raise PropRequestError(f"texture registration destination already exists: {relative}")
+        root.write_bytes(relative, data)
+        try:
+            return register_asset_record(
+                store,
+                file_path=relative,
+                asset_id=asset_id,
+                asset_type="texture",
+                generated=source.generated,
+                source_url=source.source_url,
+                provider=source.provider,
+                license=source.license,
+                model_or_voice_license=source.model_or_voice_license,
+                attribution=source.attribution,
+                attribution_surface_required=source.attribution_surface_required,
+                reuse_scope=source.reuse_scope,
+                expected_version=body.expected_version,
+                expected_checksum=hashlib.sha256(data).hexdigest(),
+                texture_metadata=metadata,
+            )
+        except BaseException:
+            # A failed registration must not leave an unregistered file that blocks this asset_id.
+            try:
+                store.load(Asset, asset_id)
+            except RecordNotFound:
+                root.resolve(relative).unlink(missing_ok=True)
+            raise
+
+
+def get_surface_map_preview(store: ProjectStore, material_asset_id: str) -> dict[str, Any]:
+    """Return verified maps and a Pillow side-light approximation in one sheet."""
+    manifest = load_verified_material_manifest(store, material_asset_id)
+    map_images: dict[str, Image.Image] = {}
+    for role, map_ref in manifest.maps.items():
+        try:
+            image_data = store._root.read_bytes(map_ref.path)
+        except OSError as exc:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} could not be read: {exc}",
+                cause=exc,
+            ) from exc
+        if hashlib.sha256(image_data).hexdigest() != map_ref.sha256:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} changed"
+            )
+        try:
+            image = _inspect_still(image_data, max_side=256, allowed_modes={"RGB"})
+        except ValueError as exc:
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} is invalid: {exc}",
+                cause=exc,
+            ) from exc
+        if image.format != "PNG" or image.size != (256, 256):
+            raise _invalid(
+                f"surface-map {role} preview for Material Asset {material_asset_id!r} "
+                "is not a 256 by 256 PNG"
+            )
+        map_images[role] = Image.open(BytesIO(image_data)).convert("RGB")
+    sheet = _material_map_contact_sheet(map_images)
+    output = BytesIO()
+    sheet.save(output, format="PNG", optimize=True)
+    sheet_data = output.getvalue()
+    map_labels = [role for role in ("diffuse", "normal", "roughness", "metallic", "specular") if role in map_images]
+    map_paths = {
+        role: {"file_path": manifest.maps[role].path, "sha256": manifest.maps[role].sha256}
+        for role in map_labels
+    }
+    return {
+        "material_asset_id": material_asset_id,
+        "preview_kind": "material_map_contact_sheet",
+        "preview_note": (
+            "One labelled sheet of the verified maps plus a low side-light approximation "
+            "computed from diffuse, normal and roughness with Pillow and the standard library. "
+            "It is not a Blender render."
+        ),
+        "maps_included": map_labels,
+        "map_files": map_paths,
+        "width": sheet.width,
+        "height": sheet.height,
+        "images": [{
+            "label": f"MatFuse material maps and approximate side-lit swatch: {material_asset_id}",
+            "mime_type": "image/png",
+            "data_base64": base64.b64encode(sheet_data).decode("ascii"),
+        }],
+    }
+
+
+def _material_map_contact_sheet(maps: Mapping[str, Image.Image]) -> Image.Image:
+    """Compose small, labelled material maps and an approximate low side-lit swatch."""
+    size = 192
+    diffuse = maps["diffuse"].resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+    normal_image = maps.get("normal")
+    normal = (normal_image.resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+              if normal_image is not None else None)
+    roughness_image = maps.get("roughness")
+    roughness = (roughness_image.resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
+                 if roughness_image is not None else None)
+    diffuse_pixels = diffuse.load()
+    normal_pixels = normal.load() if normal is not None else None
+    rough_pixels = roughness.load() if roughness is not None else None
+    lit_image = Image.new("RGB", (size, size))
+    lit_pixels = lit_image.load()
+    # Low light from upper-left, with a visible broad-to-tight Blinn highlight.
+    lx, ly, lz = -0.82, -0.31, 0.48
+    length = math.sqrt(lx * lx + ly * ly + lz * lz)
+    lx, ly, lz = lx / length, ly / length, lz / length
+    hx, hy, hz = lx, ly, lz + 1.0
+    length = math.sqrt(hx * hx + hy * hy + hz * hz)
+    hx, hy, hz = hx / length, hy / length, hz / length
+    for y in range(size):
+        for x in range(size):
+            if normal_pixels is None:
+                nx, ny, nz = 0.0, 0.0, 1.0
+            else:
+                red, green, blue = normal_pixels[x, y]
+                nx, ny, nz = red / 127.5 - 1.0, green / 127.5 - 1.0, blue / 127.5 - 1.0
+                length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                nx, ny, nz = nx / length, ny / length, nz / length
+            rough = (sum(rough_pixels[x, y]) / (3 * 255)
+                     if rough_pixels is not None else 0.7)
+            lambert = max(nx * lx + ny * ly + nz * lz, 0.0)
+            halfway = max(nx * hx + ny * hy + nz * hz, 0.0)
+            highlight = halfway ** (2.0 + (1.0 - rough) * 58.0) * (1.0 - rough) * 0.28
+            base = 0.22 + 0.74 * lambert
+            lit_pixels[x, y] = tuple(
+                min(255, int(channel * base + highlight * 255))
+                for channel in diffuse_pixels[x, y]
+            )
+
+    labels = {
+        "diffuse": "Diffuse",
+        "normal": "Normal (OpenGL)",
+        "roughness": "Roughness",
+        "metallic": "Metallic",
+        "specular": "Specular",
+    }
+    entries = [
+        (labels[role], maps[role].convert("RGB"))
+        for role in ("diffuse", "normal", "roughness", "metallic", "specular")
+        if role in maps
+    ]
+    entries.append(("Approx. low side light", lit_image))
+    tile_width, tile_height, title_height, gutter = 256, 256, 24, 10
+    columns = 3
+    rows = math.ceil(len(entries) / columns)
+    sheet = Image.new(
+        "RGB",
+        (columns * tile_width + (columns + 1) * gutter,
+         rows * (tile_height + title_height) + (rows + 1) * gutter),
+        (22, 24, 29),
+    )
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    for index, (label, image) in enumerate(entries):
+        column, row = index % columns, index // columns
+        left = gutter + column * (tile_width + gutter)
+        top = gutter + row * (tile_height + title_height + gutter)
+        draw.text((left, top + 4), label, fill=(244, 244, 244), font=font)
+        sheet.paste(image.resize((tile_width, tile_height)), (left, top + title_height))
+    return sheet
+
+
 def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, Any]:
     _require_safe_id(turntable_run_id, "turntable_run_id")
     try:
         generation = store.load(GenerationRun, turntable_run_id)
     except RecordNotFound:
+        _raise_for_pending_prop_output(
+            store, kind="prop_turntable", target_id=turntable_run_id,
+            run_id=turntable_run_id,
+            output_label=f"prop turntable {turntable_run_id!r}",
+        )
         raise
+    if generation.status != "completed":
+        _raise_for_pending_prop_output(
+            store, kind="prop_turntable", target_id=turntable_run_id,
+            run_id=turntable_run_id,
+            output_label=f"prop turntable {turntable_run_id!r}",
+        )
     if generation.tool != "blender" or generation.status != "completed":
         raise _invalid(f"turntable run {turntable_run_id!r} is not a completed Blender turntable")
     sidecar_path = next((path for path in generation.output_paths if path.endswith("/turntable.json")), None)
@@ -689,6 +954,63 @@ def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, 
     }
 
 
+def _raise_for_pending_prop_output(
+    store: ProjectStore,
+    *,
+    kind: str,
+    target_id: str,
+    output_label: str,
+    run_id: str | None = None,
+) -> None:
+    """Name the job that will produce a prop output that is not available yet."""
+    from orchestrator.jobs.journal import discover_job_ids, read_job_records
+    from orchestrator.service.runner import AdapterKind, ResultNotFinished
+
+    adapter_kind = AdapterKind(kind)
+    records = [
+        record for record in read_job_records(store._root, discover_job_ids(store._root))
+        if record.get("type") == adapter_kind.value
+        and record.get("target_id") == target_id
+        and (run_id is None or record.get("run_id") == run_id)
+    ]
+    if not records:
+        return
+    record = max(records, key=lambda item: str(item.get("created_at", "")))
+    state = record.get("state")
+    job_id = record.get("job_id")
+    record_run_id = record.get("run_id")
+    if state in {"queued", "running"}:
+        raise ResultNotFinished(
+            f"{output_label} is still being produced by job {job_id!r} ({state}); "
+            "call wait_for_job and try again when it has finished",
+            job_id=job_id,
+            run_id=record_run_id,
+            state=state,
+            remediation="Call wait_for_job and retry this read after the job finishes.",
+        )
+    if state == "failed":
+        error_kind = record.get("error_kind")
+        try:
+            kind_value = JobErrorKind(error_kind) if isinstance(error_kind, str) else JobErrorKind.INTERNAL
+        except ValueError:
+            kind_value = JobErrorKind.INTERNAL
+        error_message = record.get("error_message")
+        detail = f": {error_message}" if isinstance(error_message, str) and error_message else ""
+        raise JobError(
+            kind_value,
+            f"{output_label} was not created because job {job_id!r} failed{detail}",
+            job_id=job_id,
+            run_id=record_run_id,
+        )
+    if state in {"cancelled", "stale"}:
+        raise JobError(
+            JobErrorKind.CANCELLED,
+            f"{output_label} was not created because job {job_id!r} is {state}",
+            job_id=job_id,
+            run_id=record_run_id,
+        )
+
+
 def load_verified_material_manifest(store: ProjectStore, material_asset_id: str) -> MaterialManifest:
     """Load a registered material and verify the manifest and all four PNG maps."""
     _require_safe_id(material_asset_id, "material_asset_id")
@@ -715,8 +1037,7 @@ def load_verified_material_manifest(store: ProjectStore, material_asset_id: str)
     run_dir_parts = PurePosixPath(
         f"props/surface-maps/{material_asset_id}/{manifest.run_id}"
     ).parts
-    for role in _MATERIAL_ROLES:
-        item = manifest.maps[role]
+    for role, item in manifest.maps.items():
         item_parts = PurePosixPath(item.path).parts
         if item_parts[:len(run_dir_parts)] != run_dir_parts or len(item_parts) <= len(run_dir_parts):
             raise _invalid(
@@ -1177,7 +1498,7 @@ def _reference_model_license(request: PropImageRequest) -> str:
             "vae": "Z-Image VAE",
             "lora": "RealGen LoRA",
         }.get(pin.role, f"Z-Image {pin.role}")
-        components.append(f"{label} (unverified)")
+        components.append(f"{label} ({pin.license_id})")
     return "; ".join(components)
 
 
@@ -1203,6 +1524,12 @@ def _load_generated_prop_reference(
         generation = store.load(GenerationRun, run_id)
     except RecordNotFound as exc:
         raise _invalid(f"prop reference Asset {asset_id!r} has no GenerationRun", cause=exc) from exc
+    if generation.status != "completed":
+        _raise_for_pending_prop_output(
+            store, kind="prop_reference", target_id=asset_id,
+            run_id=run_id,
+            output_label=f"prop reference {asset_id!r}",
+        )
     if (
         generation.status != "completed" or generation.tool != "comfyui"
         or asset.file_path not in generation.output_paths
@@ -1327,7 +1654,7 @@ def _load_completed_turntable(
         or sidecar.get("mesh_sha256") != expected_mesh_hash
         or sidecar.get("sheet_sha256") != sheet_hash
         or sidecar.get("yaw_order") != list(TURN_TABLE_YAW_ORDER)
-        or sidecar.get("camera") != turntable_camera_settings()
+        or sidecar.get("camera") not in (turntable_camera_settings(), legacy_turntable_camera_settings())
         or sidecar.get("engine") != "BLENDER_EEVEE"
         or sidecar.get("resolution") != list(TURN_TABLE_SHEET_SIZE)
     ):
@@ -1796,8 +2123,6 @@ def _reject_symlink(root: Any, relative: str) -> None:
 
 def _inspect_still(data: bytes, *, max_side: int, allowed_modes: set[str]) -> _ImageFacts:
     try:
-        from io import BytesIO
-
         with Image.open(BytesIO(data)) as image:
             image.load()
             if image.format not in {"PNG", "JPEG", "WEBP"}:

@@ -11,13 +11,13 @@ import pytest
 from orchestrator.adapters.blender.scene import (
     RenderRequest,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.anomaly import StaticSilhouette
 from orchestrator.domain.entities import CameraProfile, Shot
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import inject_composed_scene, primitive_scene, structure_binding
 from tests.service.test_asset_contract import (
     _asset,
     _asset_fit_function,
@@ -100,10 +100,7 @@ def _revise_shot_with_anomaly(store: ProjectStore, anomaly: StaticSilhouette) ->
 
 
 def _compose_request(store: ProjectStore, monkeypatch: pytest.MonkeyPatch):
-    from orchestrator.service import compose as compose_service
-
-    scene = synthetic_interior()
-    monkeypatch.setattr(compose_service, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, primitive_scene())
     return compose_render_request(
         store,
         shot_id="shot-1",
@@ -113,13 +110,9 @@ def _compose_request(store: ProjectStore, monkeypatch: pytest.MonkeyPatch):
     )
 
 
-def _geometry_refusal(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> str:
+def _geometry_plan(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     request = _compose_request(store, monkeypatch)
-    try:
-        build_scene_plan(request)
-    except Exception as error:  # noqa: BLE001 - the contract pins refusal, not exception class
-        return str(error)
-    pytest.fail("figure with minimum_distance_m=100.0 was accepted by scene planning")
+    return build_scene_plan(request)
 
 
 def test_figure_without_asset_keeps_the_eight_primitive_objects() -> None:
@@ -129,8 +122,9 @@ def test_figure_without_asset_keeps_the_eight_primitive_objects() -> None:
         run_id="run-figure-primitives",
         degrade_seed=9,
         duration_sec=4.0,
-        camera_profile=CameraProfile(camera_id="cam-1", profile_name="test"),
-        scene=synthetic_interior(),
+        camera_profile=CameraProfile(camera_id="cam-1", profile_name="test", camera_mode="cctv"),
+        scene=primitive_scene(),
+        location_structure=structure_binding(),
         event_sec=0.5,
         anomaly=_figure_anomaly(),
     )
@@ -303,7 +297,7 @@ def test_anomaly_only_asset_is_checksum_verified_before_use(
     )
 
 
-def test_figure_asset_does_not_change_geometry_refusal(
+def test_figure_asset_does_not_change_warn_only_geometry_check(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -312,7 +306,7 @@ def test_figure_asset_does_not_change_geometry_refusal(
         store,
         _figure_anomaly(minimum_distance_m=100.0),
     )
-    plain_refusal = _geometry_refusal(store, monkeypatch)
+    plain_plan = _geometry_plan(store, monkeypatch)
     _revise_shot_with_anomaly(
         store,
         _figure_anomaly(
@@ -320,15 +314,39 @@ def test_figure_asset_does_not_change_geometry_refusal(
             minimum_distance_m=100.0,
         ),
     )
-    asset_refusal = _geometry_refusal(store, monkeypatch)
+    asset_plan = _geometry_plan(store, monkeypatch)
 
-    assert plain_refusal == asset_refusal, (
-        "asset-backed figure changed the refusal for the same declared geometry; "
-        f"observed primitive path {plain_refusal!r} and asset path {asset_refusal!r}"
+    plain_scene = plain_plan.get("scene")
+    asset_scene = asset_plan.get("scene")
+    assert isinstance(plain_scene, dict) and isinstance(asset_scene, dict), (
+        "figure plan did not contain scene data; "
+        f"observed primitive {plain_scene!r} and asset {asset_scene!r}"
     )
-    assert "minimum_distance_m" in asset_refusal, (
-        "asset-backed figure bypassed the declared minimum-distance refusal; "
-        f"observed {asset_refusal!r}"
+    plain_checks = plain_scene.get("figure_framing_checks")
+    asset_checks = asset_scene.get("figure_framing_checks")
+    assert isinstance(plain_checks, list) and len(plain_checks) == 1, (
+        f"primitive figure plan omitted its framing check; observed {plain_checks!r}"
+    )
+    assert isinstance(asset_checks, list) and len(asset_checks) == 1, (
+        f"asset-backed figure plan omitted its framing check; observed {asset_checks!r}"
+    )
+    plain_check, asset_check = plain_checks[0], asset_checks[0]
+    assert isinstance(plain_check, dict) and isinstance(asset_check, dict), (
+        f"figure framing checks were not objects: primitive={plain_check!r}, asset={asset_check!r}"
+    )
+    assert plain_check == asset_check, (
+        "asset-backed figure changed the measured framing check for the same declared geometry; "
+        f"observed primitive path {plain_check!r} and asset path {asset_check!r}"
+    )
+    assert plain_check.get("minimum_distance_m") == 100.0
+    assert plain_check.get("minimum_distance_exceeded") is True, (
+        "large minimum distance was not retained as a framing warning; "
+        f"observed {plain_check!r}"
+    )
+    measured_distance = plain_check.get("camera_distance_to_box_m")
+    assert isinstance(measured_distance, (int, float)) and 0 < measured_distance < 100, (
+        "framing warning omitted the measured camera-to-figure distance; "
+        f"observed {measured_distance!r}"
     )
 
 

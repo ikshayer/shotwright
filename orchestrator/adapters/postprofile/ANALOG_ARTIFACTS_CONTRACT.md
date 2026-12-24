@@ -33,8 +33,8 @@ Candidate exposed controls (ranges are from v0.9.7's public setting descriptors)
 | `ringing` | `frequency` 0–100%; `power` 1–10; `intensity` 0–10. |
 
 The library's `random_seed` is internal and is never creator supplied. `ScaleSettings` is
-excluded initially because resolution and scaling already belong to PostProfile. An
-active stage always includes the crate's NTSC encode/decode path; a `head_switching`-only
+excluded initially because resolution belongs to `CameraProfile` and scaling stages belong
+to `PostProfileSpec`. An active stage always includes the crate's NTSC encode/decode path; a `head_switching`-only
 profile is not a pixel-preserving pass-through.
 
 ## R2 — Derived plan and measured order
@@ -131,24 +131,26 @@ video output produced by a job stay under `ProjectRoot` and go through its conta
 helper. The exact provisioned binary directory and how installation writes fit FR-25's
 containment rule need creator/PRD-owner adjudication.
 
-## R6 — Process lifecycle, timeout, and partial artifacts
+## R6 — Process lifecycle, cancellation, and partial artifacts
 
 The runner owns all three children (FFmpeg producer, `ntsc-pipe`, FFmpeg encoder) and
 both pipes. Use argv with `shell=False`. Drain stderr to separate contained logs so a
 full pipe cannot deadlock. If any child fails, close both pipes, terminate the other
 children, wait, then kill any survivor and confirm all are gone before reporting. The
-parent cancellation token must stop all three children and report `JobError(CANCELLED)`;
-deadline expiry uses the existing per-shot job deadline and maps to
-`JobError(BUDGET_EXCEEDED)`. The current adapter waits on one process without a timeout
-or cancellation hook, and the service integration contract notes this gap; step 3c must
-extend the handoff rather than claim cancellation that cannot stop the pipeline. No
-automatic retry for a failed processor. Retain failure metadata/logs. Raw frames travel
-only in pipes; any required scratch file stays in the reserved run directory.
+parent cancellation token must stop all three children and report `JobError(CANCELLED)`.
+There is no per-shot runtime cutoff: the stage continues until its owned processes complete,
+the AI cancels, or a real process/resource failure occurs. The current adapter waits on one
+process without a cancellation hook, and the service integration contract notes this gap;
+step 3c must extend the handoff rather than claim cancellation that cannot stop the pipeline.
+Transient failures use the queue's bounded retry-with-backoff policy; terminal failures are
+not retried. Retain failure metadata/logs. Raw frames travel only in pipes; any required
+scratch file stays in the reserved run directory.
 
-## R7 — Initial performance budget and licensing
+## R7 — Measured performance and licensing
 
-Initial acceptance proposal: at least 30 processed fps at 640×480 with the no-Rayon
-release build and single-threaded x264 encoding. The generated testsrc2 run measured
+The historical 30 processed fps figure at 640×480 was a controlled benchmark reference,
+not an ongoing runtime threshold. The no-Rayon release build and single-threaded x264
+encoding measured the generated testsrc2 run at
 90–93 fps for the light VHS preset and 121 fps for heavy tracking at 640×480; 352×288
 measured 224–245 fps. These are one-run feasibility results, not a production SLA. The
 four-worker optional build measured 169 fps at 640×480 and 30 fps input. Larger sizes,
@@ -260,24 +262,21 @@ alone leaves NTSC inactive.
 
 ## Verification on a retained FFV1 master (2026-11-24)
 
-The creator approved using the 30 fps floor for a controlled 640×480 benchmark
-of the pinned single-threaded NTSC processor and x264 encoder. Use fixed RGB24
+The creator approved a controlled 640×480 benchmark of the pinned single-threaded NTSC
+processor and x264 encoder. Use fixed RGB24
 frames, settings, and seed. Measure output frames per wall-clock second and
 compare the completed encodes by SHA-256 across two runs.
 
-The production pipeline uses its per-shot wall-clock deadline and cancellation
-to supervise all three children, including FFmpeg decoding the source and
-finalizing the output. A sustained frame-rate floor across source decoding and
-encoding has been removed. The retained FFV1 fixture supplied three output
-frames in 4.63 seconds, which tripped the previous 30 fps runtime guard.
+The retained FFV1 fixture supplied three output frames in 4.63 seconds, which tripped the
+previous 30 fps runtime guard. That guard and the per-shot deadline are historical behavior;
+current processing continues until its children finish or the AI cancels it.
 
 For real-media verification, run the existing 640×480 scratch camera through
 `degrade-media`. Confirm that the retained master and immutable PostProfile
 are preserved, that the completed receipt matches the measured output frame
 count and the pinned settings, and that the contact sheet is ready for creator review.
-Report the measured production wall time and frame rate independently of the
-controlled benchmark. Preserve the deadline, cancellation, and teardown
-regressions.
+Report measured production elapsed time and frame rate independently of the controlled
+benchmark. Preserve cancellation and process-teardown behavior.
 
 The controlled benchmark used 300 `testsrc2` frames, the original spike's light VHS
 preset, and `libx264` Ultrafast at CRF 23 with one encoder thread. The pinned build

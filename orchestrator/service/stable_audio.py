@@ -88,15 +88,7 @@ def effective_stable_audio_settings(settings: Settings) -> Settings:
         raise StableAudioSetupError("Stable Audio requires explicit positive VRAM/RAM/disk reservations")
     if policy.checkpoint_path is None or policy.text_encoder_path is None:
         raise StableAudioSetupError("Stable Audio requires absolute checkpoint_path and text_encoder_path pins")
-    budget = settings.budget.model_copy(update={
-        "retries_per_shot": 0,
-        "per_shot_wall_clock_seconds": policy.startup_allowance_seconds + policy.execution_timeout_seconds,
-    })
-    resources = settings.resources.model_copy(update={
-        "startup_allowance_seconds": policy.startup_allowance_seconds,
-        "throughput_floor_per_second": 0.0,
-    })
-    return settings.model_copy(update={"budget": budget, "resources": resources})
+    return settings.model_copy()
 
 
 def inspect_stable_audio(settings: Settings) -> dict[str, Any]:
@@ -119,7 +111,6 @@ def inspect_stable_audio(settings: Settings) -> dict[str, Any]:
         "pins": pins,
         "limits": {
             "max_seconds": policy.max_seconds,
-            "execution_timeout_seconds": policy.execution_timeout_seconds,
             "required_vram_gb": policy.required_vram_gb,
             "required_ram_gb": policy.required_ram_gb,
             "required_disk_gb": policy.required_disk_gb,

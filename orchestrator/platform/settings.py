@@ -8,7 +8,9 @@ unknown keys are rejected so a pasted ``api_key = "..."`` is an error, not a lea
 
 from __future__ import annotations
 
+import copy
 import ipaddress
+import logging
 import math
 import os
 import re
@@ -27,6 +29,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+_log = logging.getLogger(__name__)
 
 from orchestrator.platform.containment import UploadLimits
 
@@ -58,27 +62,49 @@ class BinariesSettings(_Section):
         ),
     )
     comfyui_root: Path = Field(
-        Path(r"D:\ComfyUI_0.44.0\ComfyUI_windows_portable"), description="ComfyUI portable install directory."
+        Path(r"E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable"), description="ComfyUI portable install directory."
     )
     comfyui_port: int = Field(8188, ge=1, le=65535, description="Port the orchestrator launches ComfyUI on.")
 
 
 class ModelsSettings(_Section):
     extra_model_paths_file: Path | None = Field(
-        None, description="extra_model_paths.yaml that lets weights live on another volume."
+        None, description="Deprecated; forbidden under the pinned-weights policy."
     )
-    model_roots: list[Path] = Field(default_factory=list, description="Additional directories holding model weights.")
+    model_roots: list[Path] = Field(
+        default_factory=list, description="Deprecated; forbidden under the pinned-weights policy."
+    )
+
+    @field_validator("extra_model_paths_file")
+    @classmethod
+    def _reject_extra_model_paths_file(cls, value: Path | None) -> Path | None:
+        if value is not None:
+            raise ValueError(
+                "ambient extra_model_paths_file is forbidden under the pinned-weights policy; "
+                "remove it and configure explicit pinned paths such as image_models.weights_dir"
+            )
+        return value
+
+    @field_validator("model_roots")
+    @classmethod
+    def _reject_model_roots(cls, value: list[Path]) -> list[Path]:
+        if value:
+            raise ValueError(
+                "ambient model_roots are forbidden under the pinned-weights policy; "
+                "remove them and configure explicit pinned paths such as image_models.weights_dir"
+            )
+        return value
 
 
 #: Names of the pinned still-image model profiles. The profile contents live with the
 #: adapter (`orchestrator.adapters.comfyui.profiles`); only the names belong to settings.
-ProfileName = Literal["z_image_realgen", "z_image", "flux2_klein"]
+ProfileName = Literal["z_image_realgen", "z_image"]
 
 
-#: The reference machine keeps its weights on D:. Off Windows that path is not absolute, and
+#: The reference machine keeps its weights on E:. Off Windows that path is not absolute, and
 #: the validator below would then refuse the default and Settings() could not be built at all.
 DEFAULT_WEIGHTS_DIR = (
-    Path(r"D:\Work\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
+    Path(r"E:\AI\pipeline-models") if os.name == "nt" else Path.home() / "pipeline-models"
 )
 
 
@@ -100,6 +126,19 @@ class ServerSettings(_Section):
     host: str = Field("127.0.0.1", description="API bind address; must be loopback (FR-25).")
     # UNMEASURED PLACEHOLDER: 8765 is an arbitrary default, not a measured or spec-derived value.
     port: int = Field(8765, ge=1, le=65535, description="API port.")
+    idle_shutdown_seconds: float = Field(
+        600.0,
+        gt=0,
+        description=(
+            "Seconds without queued/running jobs or HTTP requests before an "
+            "MCP-started server shuts itself down."
+        ),
+    )
+
+    @field_validator("idle_shutdown_seconds", mode="before")
+    @classmethod
+    def _finite_idle_shutdown(cls, value: object) -> object:
+        return _strict_finite_number(value, "server.idle_shutdown_seconds")
 
     @field_validator("host")
     @classmethod
@@ -117,21 +156,6 @@ class ServerSettings(_Section):
         return host
 
 
-class BudgetSettings(_Section):
-    """FR-26 ceilings. Exceeding any hard-stops the job."""
-
-    # UNMEASURED PLACEHOLDERS: every default in this block is an invented number, not a measured figure.
-    # Replace each with a value measured on this hardware before relying on it.
-    gpu_minutes_per_shot: float = Field(20.0, gt=0)
-    retries_per_shot: int = Field(3, ge=0)
-    gpu_minutes_per_episode: float = Field(240.0, gt=0)
-    disk_ceiling_gb: float = Field(40.0, gt=0, description="Project size ceiling.")
-    min_free_disk_gb: float = Field(10.0, ge=0, description="Hard threshold below which jobs are refused.")
-    per_shot_wall_clock_seconds: float = Field(900.0, gt=0, description="AT-15 final-render wall-clock budget.")
-    # UNMEASURED PLACEHOLDER: no cut encode has been timed on this machine.
-    cut_assembly_wall_clock_seconds: float = Field(900.0, gt=0)
-
-
 class RetentionSettings(_Section):
     unapproved_versions_per_shot: int = Field(3, ge=0, description="Latest N unapproved versions kept per shot.")
     purge_previews: bool = Field(True, description="Previews are purgeable.")
@@ -141,32 +165,25 @@ class RetentionSettings(_Section):
 
 
 class ResourceSettings(_Section):
-    # UNMEASURED PLACEHOLDERS: the three defaults below are invented numbers, not measured figures.
-    # Replace each with a value measured on this hardware before relying on it.
     vram_floor_mb: int = Field(1024, ge=0, description="Device memory used must fall below this after a lease release.")
     vram_release_timeout_seconds: float = Field(30.0, gt=0)
     foreign_vram_allowance_mb: int | None = Field(
         None, ge=0, description="Unset means: use the idle VRAM baseline recorded by preflight (FR-24)."
     )
     ram_floor_gb: float = Field(4.0, ge=0, description="Free system RAM that must remain after loading a checkpoint.")
-    # UNMEASURED PLACEHOLDER: configure from observed progress rates on this hardware.
-    throughput_floor_per_second: float = Field(
-        0.001, ge=0, description="Minimum job progress per second before the GPU stall watchdog fires."
-    )
-    startup_allowance_seconds: float = Field(
-        150.0,
-        ge=0,
-        description=(
-            "Derived watchdog bound, not a measurement: 150 s is just over 2x the measured ~74 s cold "
-            "Blender shader/kernel cache cost (PRD §8.4), with allowance through the first frame."
-        ),
+    min_free_disk_gb: float = Field(10.0, ge=0, description="Hard threshold below which jobs are refused.")
+    admission_wait_seconds: float | None = Field(
+        None, ge=0,
+        description="Optional limit on how long a job waits, queued, for a RAM, VRAM or disk shortfall to "
+                    "clear before it fails. Unset (default): wait until resources are free or the job is "
+                    "cancelled. A request larger than the machine fails at once.",
     )
 
-    @field_validator("throughput_floor_per_second", "startup_allowance_seconds")
+    @field_validator("ram_floor_gb", "min_free_disk_gb", "admission_wait_seconds")
     @classmethod
-    def _watchdog_value_is_finite(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("watchdog thresholds must be finite")
+    def _resource_floor_is_finite(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("resource floors must be finite")
         return value
 
 
@@ -193,32 +210,42 @@ class AssetProviderSettings(_Section):
         return value
 
 
+def _absolute_runtime_dir(value: Path | None, label: str) -> Path | None:
+    if value is not None and not value.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    return value
+
+
 class MinimaxH3Settings(_Section):
     enabled: bool = False
+    runtime_dir: Path | None = Field(
+        None, description="Absolute directory containing local_runtime/ and local_models/; unset uses shared runtime discovery."
+    )
+
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
-    startup_allowance_seconds: float = Field(600.0, gt=0)
-    execution_timeout_seconds: float = Field(1800.0, gt=0)
-    wall_clock_seconds: float = Field(2400.0, gt=0)
-    throughput_floor_per_second: float | None = None
 
-    @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", "throughput_floor_per_second", mode="before")
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_h3_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "minimax_h3.runtime_dir")
+
+    @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", mode="before")
     @classmethod
     def _strict_numeric_when_set(cls, value: object) -> object:
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
-            raise ValueError("H3 reservations and throughput floor must be numeric values, not booleans or strings")
+            raise ValueError("H3 reservations must be numeric values, not booleans or strings")
         if value is not None and (not math.isfinite(value) or value <= 0):
-            raise ValueError("H3 reservations and throughput floor must be finite positive values")
+            raise ValueError("H3 reservations must be finite positive values")
         return value
 
     @model_validator(mode="after")
     def _enabled_is_explicit(self) -> MinimaxH3Settings:
         if self.enabled and any(value is None for value in (
             self.required_vram_gb, self.required_ram_gb, self.required_disk_gb,
-            self.throughput_floor_per_second,
         )):
-            raise ValueError("enabled MiniMax H3 requires explicit VRAM/RAM/disk reservations and throughput floor")
+            raise ValueError("enabled MiniMax H3 requires explicit VRAM/RAM/disk reservations")
         return self
 
 
@@ -230,18 +257,6 @@ def _strict_finite_number(value: object, label: str) -> object:
     return value
 
 
-class PiperSettings(_Section):
-    """Piper (CPU) text-to-speech for processed-source voices. Disabled by default."""
-
-    enabled: bool = False
-    timeout_seconds: float = Field(120.0, gt=0, description="Wall clock for one synthesis subprocess.")
-
-    @field_validator("timeout_seconds", mode="before")
-    @classmethod
-    def _strict_timeout(cls, value: object) -> object:
-        return _strict_finite_number(value, "piper.timeout_seconds")
-
-
 class Indextts2Settings(_Section):
     """IndexTTS-2 (GPU) diegetic voice synthesis. Disabled by default.
 
@@ -250,12 +265,18 @@ class Indextts2Settings(_Section):
     """
 
     enabled: bool = False
+    runtime_dir: Path | None = Field(
+        None, description="Absolute IndexTTS-2 checkout directory; unset uses shared runtime discovery."
+    )
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
-    startup_allowance_seconds: float = Field(300.0, gt=0)
-    execution_timeout_seconds: float = Field(900.0, gt=0)
     use_fp16: bool = True
+
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_indextts2_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "indextts2.runtime_dir")
 
     @field_validator("required_vram_gb", "required_ram_gb", "required_disk_gb", mode="before")
     @classmethod
@@ -266,11 +287,6 @@ class Indextts2Settings(_Section):
         if value <= 0:  # type: ignore[operator]
             raise ValueError("IndexTTS-2 reservations must be finite positive values")
         return value
-
-    @field_validator("startup_allowance_seconds", "execution_timeout_seconds", mode="before")
-    @classmethod
-    def _strict_timeouts(cls, value: object) -> object:
-        return _strict_finite_number(value, "IndexTTS-2 timeouts")
 
     @model_validator(mode="after")
     def _enabled_is_explicit(self) -> Indextts2Settings:
@@ -325,12 +341,6 @@ class StableAudioSettings(_Section):
     required_vram_gb: float | None = None
     required_ram_gb: float | None = None
     required_disk_gb: float | None = None
-    # Pin hashing (10.4 GB) plus server boot, paid on every take because the worker is
-    # shut down after each one. Measured live on 2026-12-04 (spike 33): a 5 s take ran
-    # 185.75 s wall with 39.0 s of generation, so about 147 s of startup. 220 s is
-    # about 1.5x that, for a cold file cache.
-    startup_allowance_seconds: float = Field(220.0, gt=0)
-    execution_timeout_seconds: float = Field(600.0, gt=0)
     # Live 0.44.0 /object_info gives EmptyLatentAudio.seconds default 47.6 and max 1000
     # (a UI bound, not a model limit). Only 5 s takes are verified (spike 33); keep the
     # ceiling at 30 s until a longer take is measured.
@@ -340,7 +350,7 @@ class StableAudioSettings(_Section):
 
     @field_validator(
         "required_vram_gb", "required_ram_gb", "required_disk_gb",
-        "startup_allowance_seconds", "execution_timeout_seconds", "max_seconds",
+        "max_seconds",
         mode="before",
     )
     @classmethod
@@ -405,8 +415,6 @@ class TrellisSettings(_Section):
     required_disk_gb: dict[Literal["clutter", "standard", "hero"], float] | None = Field(
         None, description="Explicit clutter/standard/hero disk GiB reservations; measured starting values are 2/2/2."
     )
-    startup_allowance_seconds: float = Field(300.0, gt=0)
-    execution_timeout_seconds: float = Field(1200.0, gt=0)
 
     @field_validator("comfyui_root", "python_exe", "rembg_model_path")
     @classmethod
@@ -419,14 +427,6 @@ class TrellisSettings(_Section):
     @classmethod
     def _strict_trellis_reservations(cls, value: object, info: Any) -> object:
         return _strict_reservations_by_detail(value, f"trellis.{info.field_name}")
-
-    @field_validator("startup_allowance_seconds", "execution_timeout_seconds", mode="before")
-    @classmethod
-    def _strict_trellis_timeouts(cls, value: object, info: Any) -> object:
-        _strict_finite_number(value, f"trellis.{info.field_name}")
-        if value <= 0:  # type: ignore[operator]
-            raise ValueError(f"trellis.{info.field_name} must be finite and positive")
-        return value
 
     @model_validator(mode="after")
     def _enabled_trellis_is_configured(self) -> TrellisSettings:
@@ -451,7 +451,6 @@ class MatfuseSettings(_Section):
     required_vram_gb: float | None = Field(None, description="Explicit VRAM GiB reservation; measured starting value is 3.")
     required_ram_gb: float | None = Field(None, description="Explicit RAM GiB reservation; measured starting value is 4.")
     required_disk_gb: float | None = Field(None, description="Explicit disk GiB reservation; measured starting value is 0.1.")
-    execution_timeout_seconds: float = Field(300.0, gt=0)
 
     @field_validator("python_exe", "model_dir", "clip_dir")
     @classmethod
@@ -461,7 +460,7 @@ class MatfuseSettings(_Section):
         return value
 
     @field_validator(
-        "required_vram_gb", "required_ram_gb", "required_disk_gb", "execution_timeout_seconds",
+        "required_vram_gb", "required_ram_gb", "required_disk_gb",
         mode="before",
     )
     @classmethod
@@ -486,26 +485,42 @@ class MatfuseSettings(_Section):
         return self
 
 
-class QwenReviewSettings(_Section):
-    """Admission and watchdog policy for queued advisory Qwen reviews."""
+class AgyReviewSettings(_Section):
+    """Executable, model, and explicit external-upload consent for agy reviews."""
 
+    executable: str = Field("agy", min_length=1)
+    model: str = Field("gemini-4-hydrogen-high", min_length=1)
+    upload_consent: bool = Field(False, strict=True)
+
+    @field_validator("executable", "model")
+    @classmethod
+    def _nonempty_agy_strings(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("agy review executable and model must be nonempty and contain no NUL")
+        return value
+
+
+class QwenReviewSettings(_Section):
+    """Admission and runtime location for queued advisory Qwen reviews."""
+
+    runtime_dir: Path | None = Field(
+        None, description="Absolute directory containing env/ and model/; unset uses shared runtime discovery."
+    )
     required_vram_gb: float = Field(8.0, gt=0, description="Measured helper admission guard.")
     required_ram_gb: float = Field(6.0, gt=0, description="Measured helper admission guard.")
     required_disk_gb: float = Field(8.0, gt=0, description="Measured helper admission guard.")
-    startup_allowance_seconds: float = Field(
-        960.0, gt=0, description="One native batch can run for up to its 900-second deadline."
-    )
-    wall_clock_seconds: float = Field(
-        1800.0, gt=0,
-        description="A1 unmeasured placeholder; the existing GPU-minute ceiling remains binding.",
-    )
     max_interval_seconds: float = Field(
         120.0, gt=0, description="A1 limit: five 25-second windows in two native batches."
     )
 
+    @field_validator("runtime_dir")
+    @classmethod
+    def _absolute_qwen_runtime_dir(cls, value: Path | None) -> Path | None:
+        return _absolute_runtime_dir(value, "qwen_review.runtime_dir")
+
     @field_validator(
         "required_vram_gb", "required_ram_gb", "required_disk_gb",
-        "startup_allowance_seconds", "wall_clock_seconds", "max_interval_seconds",
+        "max_interval_seconds",
         mode="before",
     )
     @classmethod
@@ -513,6 +528,24 @@ class QwenReviewSettings(_Section):
         _strict_finite_number(value, "qwen_review settings")
         if value <= 0:  # type: ignore[operator]
             raise ValueError("Qwen review settings must be finite positive values")
+        return value
+
+
+class LocationSandboxSettings(_Section):
+    """Windows AppContainer controls for script-built Location structures."""
+
+    profile_name: str = Field(
+        "Shotwright.LocationBuilds",
+        min_length=1,
+        max_length=64,
+        description="Persistent Windows AppContainer profile name used for Location builds.",
+    )
+
+    @field_validator("profile_name")
+    @classmethod
+    def _safe_appcontainer_profile_name(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", value):
+            raise ValueError("location_sandbox.profile_name may contain only letters, digits, dot, underscore, and hyphen")
         return value
 
 
@@ -544,6 +577,7 @@ class SetupSettings(_Section):
 
 class Settings(_Section):
     _runtime_secrets: set[str] = PrivateAttr(default_factory=set)
+    _deprecated_keys: tuple[str, ...] = PrivateAttr(default=())
     project_root: Path = Field(Path("projects"), description="Active project root; all writes are contained here.")
     use_windows_share_delete_reads: bool = Field(
         False,
@@ -560,17 +594,17 @@ class Settings(_Section):
     server: ServerSettings = ServerSettings()
     upload: UploadLimits = UploadLimits()
     approvals: ApprovalSettings = ApprovalSettings()
-    budget: BudgetSettings = BudgetSettings()
+    location_sandbox: LocationSandboxSettings = LocationSandboxSettings()
     retention: RetentionSettings = RetentionSettings()
     resources: ResourceSettings = ResourceSettings()
     asset_providers: AssetProviderSettings = AssetProviderSettings()
     minimax_h3: MinimaxH3Settings = MinimaxH3Settings()
-    piper: PiperSettings = PiperSettings()
     indextts2: Indextts2Settings = Indextts2Settings()
     freesound: FreesoundSettings = FreesoundSettings()
     stable_audio: StableAudioSettings = StableAudioSettings()
     trellis: TrellisSettings = TrellisSettings()
     matfuse: MatfuseSettings = MatfuseSettings()
+    agy_review: AgyReviewSettings = AgyReviewSettings()
     qwen_review: QwenReviewSettings = QwenReviewSettings()
     setup: SetupSettings = SetupSettings()
     credentials: dict[str, str] = Field(
@@ -591,11 +625,6 @@ class Settings(_Section):
 
     @model_validator(mode="after")
     def _disk_thresholds_consistent(self) -> Settings:
-        if self.budget.min_free_disk_gb >= self.budget.disk_ceiling_gb:
-            raise ValueError(
-                "budget.min_free_disk_gb must be smaller than budget.disk_ceiling_gb "
-                f"(got {self.budget.min_free_disk_gb} >= {self.budget.disk_ceiling_gb})"
-            )
         if self.trellis.enabled and self.trellis.port == self.binaries.comfyui_port:
             raise ValueError("trellis.port must differ from binaries.comfyui_port")
         token_file = self.freesound.token_file
@@ -665,12 +694,96 @@ def _issues_from_validation_error(error: ValidationError) -> list[SettingIssue]:
     return issues
 
 
+_DEPRECATED_SECTION_KEYS: dict[str, tuple[str, ...]] = {
+    "budget": (
+        "gpu_minutes_per_shot",
+        "retries_per_shot",
+        "gpu_minutes_per_episode",
+        "disk_ceiling_gb",
+        "min_free_disk_gb",
+        "per_shot_wall_clock_seconds",
+        "cut_assembly_wall_clock_seconds",
+    ),
+    "resources": (
+        "throughput_floor_per_second",
+        "startup_allowance_seconds",
+    ),
+    "minimax_h3": (
+        "startup_allowance_seconds",
+        "execution_timeout_seconds",
+        "wall_clock_seconds",
+        "throughput_floor_per_second",
+    ),
+    "indextts2": (
+        "startup_allowance_seconds",
+        "execution_timeout_seconds",
+    ),
+    "stable_audio": (
+        "startup_allowance_seconds",
+        "execution_timeout_seconds",
+    ),
+    "trellis": (
+        "startup_allowance_seconds",
+        "execution_timeout_seconds",
+    ),
+    "matfuse": (
+        "execution_timeout_seconds",
+    ),
+    "qwen_review": (
+        "startup_allowance_seconds",
+        "wall_clock_seconds",
+    ),
+    "location_sandbox": (
+        "wall_clock_seconds",
+    ),
+    "agy_review": (
+        "timeout_sec",
+    ),
+}
+
+
+def _strip_deprecated_settings(raw: dict[str, object]) -> tuple[dict[str, object], tuple[str, ...]]:
+    cleaned = copy.deepcopy(raw)
+    deprecated: list[str] = []
+    budget_raw = cleaned.get("budget")
+    if isinstance(budget_raw, dict) and "min_free_disk_gb" in budget_raw:
+        resources_raw = cleaned.get("resources")
+        if resources_raw is None:
+            cleaned["resources"] = {"min_free_disk_gb": budget_raw["min_free_disk_gb"]}
+        elif isinstance(resources_raw, dict) and "min_free_disk_gb" not in resources_raw:
+            resources_raw["min_free_disk_gb"] = budget_raw["min_free_disk_gb"]
+    for section, keys in _DEPRECATED_SECTION_KEYS.items():
+        table = cleaned.get(section)
+        if not isinstance(table, dict):
+            continue
+        removed_here = False
+        for key in keys:
+            if key in table:
+                table.pop(key)
+                deprecated.append(f"{section}.{key}")
+                removed_here = True
+        if section == "budget" and not table:
+            cleaned.pop("budget")
+            if not removed_here:
+                deprecated.append("budget")
+    return cleaned, tuple(deprecated)
+
+
 def parse_settings(raw: dict[str, object], *, source: str = "settings") -> Settings:
     """Validate an already-parsed mapping. Pure: touches no filesystem."""
+    cleaned, deprecated = _strip_deprecated_settings(raw)
     try:
-        return Settings.model_validate(raw)
+        settings = Settings.model_validate(cleaned)
     except ValidationError as error:
         raise SettingsError(source, _issues_from_validation_error(error)) from error
+    settings._deprecated_keys = deprecated
+    if deprecated:
+        _log.warning(
+            "Deprecated settings key(s) in %s ignored (jobs run until done or cancelled): %s",
+            source,
+            ", ".join(deprecated),
+        )
+    return settings
 
 
 def check_paths_exist(settings: Settings) -> list[SettingIssue]:
@@ -717,11 +830,16 @@ def check_paths_exist(settings: Settings) -> list[SettingIssue]:
     if not settings.project_root.is_dir():
         issues.append(SettingIssue("project_root", f"{settings.project_root} is not a directory; create it or change the setting"))
     extra = settings.models.extra_model_paths_file
-    if extra is not None and not extra.is_file():
-        issues.append(SettingIssue("models.extra_model_paths_file", f"{extra} does not exist"))
-    for index, root in enumerate(settings.models.model_roots):
-        if not root.is_dir():
-            issues.append(SettingIssue(f"models.model_roots.{index}", f"{root} is not a directory"))
+    if extra is not None:
+        issues.append(SettingIssue(
+            "models.extra_model_paths_file",
+            "ambient extra_model_paths_file is forbidden under the pinned-weights policy; remove it",
+        ))
+    if settings.models.model_roots:
+        issues.append(SettingIssue(
+            "models.model_roots",
+            "ambient model_roots are forbidden under the pinned-weights policy; remove them",
+        ))
     return issues
 
 

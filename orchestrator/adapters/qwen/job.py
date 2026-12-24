@@ -67,7 +67,7 @@ def _exception_cleanup_is_verified(exc: BaseException) -> bool:
 
 
 class QwenAudioReviewWorkerControl:
-    """Expose the active supervisor to the production GPU lease and watchdog."""
+    """Expose the active supervisor to the production GPU lease and cancellation path."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -120,6 +120,16 @@ class QwenAudioReviewWorkerControl:
         with self._lock:
             return attempt.cleanup_verified
 
+    def confirm_stopped(self) -> bool:
+        """Confirm nonblockingly whether the active Qwen attempt finished with verified cleanup."""
+        with self._lock:
+            attempt = self._attempt
+            if attempt is None:
+                return self._last_cleanup_verified
+            if not attempt.finished.is_set():
+                return False
+            return attempt.cleanup_verified
+
     def unload(self) -> None:
         if not self.terminate():
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
@@ -143,7 +153,7 @@ class QwenAudioReviewAdapter:
         self.root = root
         self.settings = settings_for_audio_review(settings)
         self.repository_root = repository_root or ProjectRoot(ROOT)
-        self.qwen = QwenAdapter(self.repository_root, backend=backend)
+        self.qwen = QwenAdapter(self.repository_root, backend=backend, settings=self.settings)
         self._worker = QwenAudioReviewWorkerControl()
 
     @property

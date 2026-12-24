@@ -25,6 +25,7 @@ import io
 import json
 import shutil
 import subprocess
+import struct
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageStat
 
 from orchestrator.api import cli as cli_module
+from orchestrator.api.app import create_app
 from orchestrator.api import mcp
 from orchestrator.domain.entities import (
     Asset,
@@ -53,8 +55,8 @@ from orchestrator.platform.settings import Settings
 from orchestrator.service import perception
 from orchestrator.store.json_store import ProjectStore
 
-from .conftest import TOKEN, TOKEN_HEADER
-from .test_mcp_adapter import AppTransport, _rpc, _tool_result
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+from .test_mcp_adapter import AppTransport, _all_ready_setup_status, _rpc, _tool_result
 
 PID = "p1"
 EP = "ep1"
@@ -69,10 +71,6 @@ MIB = 1024 * 1024
 OPERATIONS = {
     "contact_sheet": (
         "get", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/contact-sheet"),
-    "rubric_sample": (
-        "get", "/projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-sample"),
-    "evaluate_rubric": (
-        "post", "/projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-evaluate"),
     "measure_output": (
         "get", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics"),
     "measure_asset": ("get", "/projects/{project_id}/assets/{asset_id}/metrics"),
@@ -105,11 +103,18 @@ class World:
 
 
 @pytest.fixture
+def app(settings: Settings):
+    return create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
+
+
+@pytest.fixture
 def world(settings: Settings) -> World:
     base = ProjectRoot(settings.project_root)
     base.make_dir(PID)
     store = ProjectStore(ProjectRoot(base.resolve(PID)))
-    store.save(Project(project_id=PID, title="Perception"), expected_version=0)
+    store.save(Project(project_id=PID, title="Perception", output_profile="dvr-2005"), expected_version=0)
     return World(settings, store)
 
 
@@ -137,14 +142,6 @@ def asset_metrics_url(asset_id: str) -> str:
     return f"/projects/{PID}/assets/{asset_id}/metrics"
 
 
-def sample_url(output_id: str) -> str:
-    return f"/projects/{PID}/episodes/{EP}/cuts/{output_id}/rubric-sample"
-
-
-def evaluate_url(output_id: str) -> str:
-    return f"/projects/{PID}/episodes/{EP}/cuts/{output_id}/rubric-evaluate"
-
-
 def ensure_episode(store: ProjectStore) -> None:
     if EP not in store.episode_ids():
         store.save(Episode(episode_id=EP, project_id=PID, number=1, duration_target_sec=30),
@@ -154,7 +151,7 @@ def ensure_episode(store: ProjectStore) -> None:
 def add_shot(store: ProjectStore, shot_id: str = "s1", **fields: Any) -> Shot:
     ensure_episode(store)
     shot = Shot(shot_id=shot_id, episode_id=EP, duration_sec=fields.pop("duration_sec", 4),
-                **fields)
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     return shot
 
@@ -178,6 +175,51 @@ def add_output(store: ProjectStore, output_id: str, kind: ShotOutputKind, relati
 def add_video(world: World, output_id: str, clip: bytes) -> ShotOutput:
     return add_output(world.store, output_id, ShotOutputKind.MASTER,
                       f"renders/{output_id}.mp4", clip)
+
+
+def build_cut(world: World, shots: list[dict[str, Any]], *, clip: bytes | None = None,
+              manifest: dict[str, int] | None = None, credit_sec: float = 0.0,
+              output_id: str = "cut-1") -> EpisodeOutput:
+    """A Timeline of shot entries and an EpisodeOutput bound to it."""
+    store = world.store
+    ensure_episode(store)
+    entries = []
+    for spec in shots:
+        has_anomaly = bool(spec.get("anomaly"))
+        add_shot(store, spec["id"], duration_sec=spec["dur"], event_sec=spec.get("event"),
+                 anomaly=ANOMALY if has_anomaly else None)
+        entries.append(TimelineEntry(type="shot", ref=spec["id"], start_sec=spec["start"],
+                                     duration_sec=spec["dur"]))
+    timeline = Timeline(episode_id=EP, entries=entries)
+    store.save(timeline, expected_version=0)
+    token = store.load_with_version(Timeline, EP)[1]
+    media = clip if clip is not None else b"cut media placeholder"
+    relative = f"episodes/{EP}/outputs/cuts/{output_id}.mp4"
+    store._root.write_bytes(relative, media)
+    values: dict[str, Any] = dict(
+        output_id=output_id, episode_id=EP, timeline_store_version=token,
+        timeline_sha256=timeline.content_sha256, relative_path=relative,
+        content_sha256=hashlib.sha256(media).hexdigest(), delivery_profile="test",
+        storage_resolution=(320, 240), output_fps=10, sample_aspect_ratio="1/1",
+        ffmpeg_identity="fixture")
+    if manifest is not None:
+        manifest_path = f"episodes/{EP}/outputs/cuts/{output_id}.credits.json"
+        snapshot = {
+            "schema_version": 1, "entries": [], "publication_blockers": [], "plain_text": "",
+            "shot_versions": [{"shot_id": sid, "shot_version": version, "asset_ids": []}
+                              for sid, version in manifest.items()],
+            "narrative_duration_sec": timeline.total_duration_sec,
+            "credit_duration_sec": credit_sec,
+            "total_duration_sec": timeline.total_duration_sec + credit_sec,
+            "generated_cards": [],
+        }
+        payload = (json.dumps(snapshot, sort_keys=True, indent=2) + "\n").encode()
+        store._root.write_bytes(manifest_path, payload)
+        values.update(credit_manifest_path=manifest_path,
+                      credit_manifest_sha256=hashlib.sha256(payload).hexdigest())
+    receipt = EpisodeOutput(**values)
+    store.append_episode_output(receipt, expected_version=0)
+    return receipt
 
 
 def png_bytes(size: tuple[int, int], colour: tuple[int, int, int] = (128, 128, 128)) -> bytes:
@@ -606,437 +648,6 @@ def test_r1_over_mcp_the_sheet_is_an_image_block(client: TestClient, world: Worl
 
 
 # --------------------------------------------------------------------------
-# R2 - the deterministic rubric sample
-# --------------------------------------------------------------------------
-
-
-def build_cut(world: World, shots: list[dict[str, Any]], *, clip: bytes | None = None,
-              manifest: dict[str, int] | None = None, credit_sec: float = 0.0,
-              output_id: str = "cut-1") -> EpisodeOutput:
-    """A Timeline of shot entries and an EpisodeOutput bound to it.
-
-    ``shots``: ``{"id", "start", "dur", "event"?, "anomaly"?}``. ``event`` alone sets
-    ``event_sec`` on a shot without an anomaly. ``manifest`` ({shot_id: version}) writes a
-    credit manifest pinning those Shot versions, plus ``credit_sec`` of credit cards.
-    """
-    store = world.store
-    ensure_episode(store)
-    entries = []
-    for spec in shots:
-        has_anomaly = bool(spec.get("anomaly"))
-        add_shot(store, spec["id"], duration_sec=spec["dur"], event_sec=spec.get("event"),
-                 anomaly=ANOMALY if has_anomaly else None)
-        entries.append(TimelineEntry(type="shot", ref=spec["id"], start_sec=spec["start"],
-                                     duration_sec=spec["dur"]))
-    timeline = Timeline(episode_id=EP, entries=entries)
-    store.save(timeline, expected_version=0)
-    token = store.load_with_version(Timeline, EP)[1]
-    media = clip if clip is not None else b"cut media placeholder"
-    relative = f"episodes/{EP}/outputs/cuts/{output_id}.mp4"
-    store._root.write_bytes(relative, media)
-    values: dict[str, Any] = dict(
-        output_id=output_id, episode_id=EP, timeline_store_version=token,
-        timeline_sha256=timeline.content_sha256, relative_path=relative,
-        content_sha256=hashlib.sha256(media).hexdigest(), delivery_profile="test",
-        storage_resolution=(320, 240), output_fps=10, sample_aspect_ratio="1/1",
-        ffmpeg_identity="fixture")
-    if manifest is not None:
-        manifest_path = f"episodes/{EP}/outputs/cuts/{output_id}.credits.json"
-        snapshot = {
-            "schema_version": 1, "entries": [], "publication_blockers": [], "plain_text": "",
-            "shot_versions": [{"shot_id": sid, "shot_version": version, "asset_ids": []}
-                              for sid, version in manifest.items()],
-            "narrative_duration_sec": timeline.total_duration_sec,
-            "credit_duration_sec": credit_sec,
-            "total_duration_sec": timeline.total_duration_sec + credit_sec,
-            "generated_cards": [],
-        }
-        payload = (json.dumps(snapshot, sort_keys=True, indent=2) + "\n").encode()
-        store._root.write_bytes(manifest_path, payload)
-        values.update(credit_manifest_path=manifest_path,
-                      credit_manifest_sha256=hashlib.sha256(payload).hexdigest())
-    receipt = EpisodeOutput(**values)
-    store.append_episode_output(receipt, expected_version=0)
-    return receipt
-
-
-#: 10 s narrative. s1 [0,4) has an event_sec but NO anomaly (must not count);
-#: s2 [4,7) anomaly moment 4 + 1.5 = 5.5; s3 [7,10) anomaly moment 7 + 1.0 = 8.0.
-TEN_SECONDS = [
-    {"id": "s1", "start": 0, "dur": 4, "event": 2.0},
-    {"id": "s2", "start": 4, "dur": 3, "event": 1.5, "anomaly": True},
-    {"id": "s3", "start": 7, "dur": 3, "event": 1.0, "anomaly": True},
-]
-
-
-def plan_of(client: TestClient, output_id: str = "cut-1") -> dict[str, Any]:
-    response = get(client, sample_url(output_id))
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-def times_by_reason(plan: dict[str, Any]) -> dict[str, list[float]]:
-    grouped: dict[str, list[float]] = {}
-    for sample in plan["samples"]:
-        grouped.setdefault(sample["reason"], []).append(sample["time_sec"])
-    return {reason: sorted(values) for reason, values in grouped.items()}
-
-
-def test_r2_every_three_seconds_while_before_the_narrative_end(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS)
-    plan = plan_of(client)
-    assert plan["output_id"] == "cut-1"
-    assert plan["narrative_duration_sec"] == pytest.approx(10.0)
-    assert times_by_reason(plan)["every_3s"] == pytest.approx([0, 3, 6, 9])
-
-
-@pytest.mark.parametrize(("narrative", "expected"), [
-    (9.0, [0, 3, 6]),           # t = 9 is the end, not before it
-    (13.0, [0, 3, 6, 9, 12]),
-    (3.5, [0, 3]),
-])
-def test_r2_every_three_seconds_boundaries(
-    client: TestClient, world: World, narrative: float, expected: list[float],
-) -> None:
-    build_cut(world, [{"id": "s1", "start": 0, "dur": narrative}])
-    assert times_by_reason(plan_of(client))["every_3s"] == pytest.approx(expected)
-
-
-def test_r2_first_anomaly_sequence_is_five_frames_half_a_second_apart_centred_on_the_event(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS)
-    plan = plan_of(client)
-    anomaly = [s for s in plan["samples"] if s["reason"] == "first_anomaly"]
-    assert sorted(s["time_sec"] for s in anomaly) == pytest.approx([4.5, 5.0, 5.5, 6.0, 6.5])
-    assert {s["shot_id"] for s in anomaly} == {"s2"}
-
-
-def test_r2_longest_neutral_interval_is_centred_on_the_longest_anomaly_free_span(
-    client: TestClient, world: World,
-) -> None:
-    """Anomaly moments 5.5 and 8.0 split [0,10] into 5.5, 2.5 and 2.0 s; the longest is
-    [0, 5.5], midpoint 2.75."""
-    build_cut(world, TEN_SECONDS)
-    plan = plan_of(client)
-    neutral = [s for s in plan["samples"] if s["reason"] == "longest_neutral"]
-    assert sorted(s["time_sec"] for s in neutral) == pytest.approx(
-        [1.75, 2.25, 2.75, 3.25, 3.75])
-    assert {s["shot_id"] for s in neutral} == {"s1"}
-
-
-def test_r2_event_sec_without_an_anomaly_is_not_an_anomaly_moment(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 10, "event": 5.0}])
-    plan = plan_of(client)
-    assert "first_anomaly" not in times_by_reason(plan)
-
-
-def test_r2_a_cut_without_an_anomaly_omits_the_sequence_and_says_so(
-    client: TestClient, world: World,
-) -> None:
-    """AMBIGUOUS: how the response says so is unspecified; ``interpretation`` is the
-    only prose field the contract names, so it must mention the missing anomaly. The
-    neutral interval is the whole narrative: centred at 5.0."""
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 10}])
-    plan = plan_of(client)
-    grouped = times_by_reason(plan)
-    assert "first_anomaly" not in grouped
-    assert grouped["longest_neutral"] == pytest.approx([4.0, 4.5, 5.0, 5.5, 6.0])
-    assert "anomal" in plan["interpretation"].lower()
-
-
-def test_r2_the_neutral_interval_uses_the_start_and_end_as_boundaries(
-    client: TestClient, world: World,
-) -> None:
-    """Anomaly at 8.5 in a 10 s shot: spans are [0, 8.5] and [8.5, 10]; midpoint 4.25."""
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 10, "event": 8.5, "anomaly": True}])
-    grouped = times_by_reason(plan_of(client))
-    assert grouped["first_anomaly"] == pytest.approx([7.5, 8.0, 8.5, 9.0, 9.5])
-    assert grouped["longest_neutral"] == pytest.approx([3.25, 3.75, 4.25, 4.75, 5.25])
-
-
-@pytest.mark.parametrize("event", [0.25, 9.9])
-def test_r2_sequences_are_clamped_inside_the_narrative(
-    client: TestClient, world: World, event: float,
-) -> None:
-    """AMBIGUOUS: "clamped inside" is read as every frame time in [0, narrative). Whether
-    the window shifts or the frames pile up on the edge is not asserted."""
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 10, "event": event, "anomaly": True}])
-    plan = plan_of(client)
-    anomaly = [s for s in plan["samples"] if s["reason"] == "first_anomaly"]
-    assert len(anomaly) == 5
-    assert all(0 <= s["time_sec"] < 10 for s in plan["samples"])
-
-
-def test_r2_first_anomaly_is_the_earliest_entry_not_the_latest(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, [
-        {"id": "late", "start": 6, "dur": 4, "event": 1.0, "anomaly": True},
-        {"id": "early", "start": 0, "dur": 6, "event": 2.0, "anomaly": True},
-    ])
-    grouped = times_by_reason(plan_of(client))
-    assert grouped["first_anomaly"] == pytest.approx([1.0, 1.5, 2.0, 2.5, 3.0])
-
-
-def test_r2_indices_are_dense_from_zero_and_each_sample_has_the_named_fields(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS)
-    plan = plan_of(client)
-    samples = plan["samples"]
-    assert len(samples) == 4 + 5 + 5
-    assert sorted(s["index"] for s in samples) == list(range(len(samples)))
-    assert {s["reason"] for s in samples} == {"every_3s", "first_anomaly", "longest_neutral"}
-    assert all(set(s) >= {"index", "time_sec", "reason", "shot_id"} for s in samples)
-    assert isinstance(plan["interpretation"], str) and plan["interpretation"].strip()
-    every = {s["time_sec"]: s["shot_id"] for s in samples if s["reason"] == "every_3s"}
-    assert every[0.0] == "s1" and every[6.0] == "s2" and every[9.0] == "s3"
-
-
-def test_r2_the_same_cut_always_yields_the_same_plan_and_nothing_is_written(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS)
-    before = tree_bytes(world.root)
-    first = get(client, sample_url("cut-1"))
-    second = get(client, sample_url("cut-1"))
-    assert first.status_code == second.status_code == 200
-    assert first.json() == second.json()
-    assert tree_bytes(world.root) == before
-
-
-def test_r2_credit_cards_are_excluded_from_the_narrative_duration(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS, manifest={"s1": 1, "s2": 1, "s3": 1}, credit_sec=6.0)
-    plan = plan_of(client)
-    assert plan["narrative_duration_sec"] == pytest.approx(10.0)
-    assert times_by_reason(plan)["every_3s"] == pytest.approx([0, 3, 6, 9])
-    assert all(s["time_sec"] < 10 for s in plan["samples"])
-
-
-def revise_shot(store: ProjectStore, shot_id: str, **changes: Any) -> Shot:
-    current, token = store.load_with_version(Shot, shot_id, episode_id=EP)
-    revised = current.model_copy(update={**current.next_version(), **changes})
-    store.revise(revised, expected_version=token)
-    return store.load(Shot, shot_id, episode_id=EP)
-
-
-def test_r2_pinned_shot_versions_come_from_the_credit_manifest(
-    client: TestClient, world: World,
-) -> None:
-    """The cut pinned s2 at v1 (event 1.5 -> moment 5.5); s2 has since been revised to v2
-    (event 0.5 -> moment 4.5). The plan follows the pin and says where it came from.
-    AMBIGUOUS: the value of ``shot_versions_source`` is unspecified; it must mention the
-    manifest."""
-    build_cut(world, TEN_SECONDS, manifest={"s1": 1, "s2": 1, "s3": 1})
-    assert revise_shot(world.store, "s2", event_sec=0.5).version == 2
-    plan = plan_of(client)
-    assert "manifest" in str(plan["shot_versions_source"]).lower()
-    assert times_by_reason(plan)["first_anomaly"] == pytest.approx([4.5, 5.0, 5.5, 6.0, 6.5])
-
-
-def test_r2_without_a_manifest_the_current_shot_version_is_used_and_reported(
-    client: TestClient, world: World,
-) -> None:
-    """AMBIGUOUS: the value of ``shot_versions_source`` must mention "current"."""
-    build_cut(world, TEN_SECONDS)
-    assert revise_shot(world.store, "s2", event_sec=0.5).version == 2
-    plan = plan_of(client)
-    assert "current" in str(plan["shot_versions_source"]).lower()
-    assert times_by_reason(plan)["first_anomaly"] == pytest.approx([3.5, 4.0, 4.5, 5.0, 5.5])
-
-
-def test_r2_unknown_cut_is_404(client: TestClient, world: World) -> None:
-    build_cut(world, TEN_SECONDS)
-    assert get(client, sample_url("no-such-cut")).status_code == 404
-    assert post(client, evaluate_url("no-such-cut"), {"scores": []}).status_code == 404
-
-
-# ---- evaluate_rubric -------------------------------------------------------
-
-
-ALL_TRUE = {"mount_inferable": True, "plausible_place": True, "no_unmotivated_movement": True,
-            "stable_light_and_geometry": True, "integrated_anomaly": True}
-
-
-def scores(**overrides: bool) -> dict[str, bool]:
-    return {**ALL_TRUE, **overrides}
-
-
-FOUR_OF_FIVE = scores(mount_inferable=False)             # passes: criterion 3 holds
-THREE_OF_FIVE = scores(mount_inferable=False, plausible_place=False)   # fails
-CRITERION_3_ONLY = scores(no_unmotivated_movement=False)  # 4 of 5, but criterion 3 fails
-
-
-def evaluate(client: TestClient, per_sample: list[dict[str, bool]],
-             output_id: str = "cut-1") -> Any:
-    body = {"scores": [{"index": i, "scores": s} for i, s in enumerate(per_sample)]}
-    return post(client, evaluate_url(output_id), body)
-
-
-@pytest.fixture
-def ten_samples(world: World) -> World:
-    """13 s of one shot, no anomaly: every-3s 0,3,6,9,12 plus a 5-frame neutral sequence
-    gives exactly 10 samples, so 80% is exactly 8."""
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 13}])
-    return world
-
-
-def test_r2_the_ten_sample_fixture_really_has_ten_samples(client: TestClient,
-                                                          ten_samples: World) -> None:
-    assert len(plan_of(client)["samples"]) == 10
-
-
-def test_r2_all_samples_passing_passes(client: TestClient, ten_samples: World) -> None:
-    response = evaluate(client, [scores()] * 10)
-    assert response.status_code == 200, response.text
-    verdict = response.json()
-    assert verdict["passed"] is True
-    assert verdict["samples"] == 10 and verdict["passing_samples"] == 10
-    assert verdict["pass_ratio"] == pytest.approx(1.0)
-    assert verdict["criterion_3_failures"] == []
-    assert [p["index"] for p in verdict["per_sample"]] == list(range(10))
-    assert all(p["passed"] is True for p in verdict["per_sample"])
-
-
-def test_r2_exactly_eighty_percent_passes(client: TestClient, ten_samples: World) -> None:
-    """Eight pass (one of them with only 4 of 5); two fail with 3 of 5 -> 0.8 exactly."""
-    per_sample = [scores()] * 7 + [FOUR_OF_FIVE] + [THREE_OF_FIVE] * 2
-    verdict = evaluate(client, per_sample).json()
-    assert verdict["passing_samples"] == 8
-    assert verdict["pass_ratio"] == pytest.approx(0.8)
-    assert verdict["passed"] is True
-    assert verdict["criterion_3_failures"] == []
-    assert [p["passed"] for p in verdict["per_sample"]] == [True] * 8 + [False] * 2
-
-
-def test_r2_just_below_eighty_percent_fails(client: TestClient, ten_samples: World) -> None:
-    per_sample = [scores()] * 6 + [FOUR_OF_FIVE] + [THREE_OF_FIVE] * 3
-    verdict = evaluate(client, per_sample).json()
-    assert verdict["passing_samples"] == 7
-    assert verdict["pass_ratio"] == pytest.approx(0.7)
-    assert verdict["passed"] is False
-    assert verdict["criterion_3_failures"] == []
-
-
-def test_r2_one_criterion_3_failure_fails_an_otherwise_passing_cut(
-    client: TestClient, ten_samples: World,
-) -> None:
-    """Nine of ten samples are perfect, the tenth has only criterion 3 wrong (4 of 5).
-    AMBIGUOUS: whether that sample counts in ``passing_samples`` (4 of 5 satisfied, or
-    not because criterion 3 is mandatory) is unspecified; both 9 and 10 are accepted. The
-    verdict must be a failure either way, and index 4 must be named."""
-    per_sample = [scores()] * 4 + [CRITERION_3_ONLY] + [scores()] * 5
-    verdict = evaluate(client, per_sample).json()
-    assert verdict["passed"] is False
-    assert verdict["criterion_3_failures"] == [4]
-    assert verdict["passing_samples"] in (9, 10)
-    assert verdict["samples"] == 10
-
-
-def test_r2_criterion_3_failures_are_listed_in_index_order(client: TestClient,
-                                                          ten_samples: World) -> None:
-    per_sample = [scores()] * 10
-    for index in (8, 1, 5):
-        per_sample[index] = CRITERION_3_ONLY
-    verdict = evaluate(client, per_sample).json()
-    assert verdict["criterion_3_failures"] == [1, 5, 8]
-    assert verdict["passed"] is False
-
-
-def test_r2_five_failing_criteria_fail_a_sample(client: TestClient, ten_samples: World) -> None:
-    nothing = {key: False for key in ALL_TRUE}
-    verdict = evaluate(client, [scores()] * 9 + [nothing]).json()
-    assert verdict["passing_samples"] == 9
-    assert verdict["pass_ratio"] == pytest.approx(0.9)
-    assert verdict["criterion_3_failures"] == [9]
-    assert verdict["passed"] is False
-
-
-def test_r2_just_below_eighty_percent_on_the_fourteen_sample_cut(
-    client: TestClient, world: World,
-) -> None:
-    """14 samples: 12 passing is 0.857 and passes; 11 is 0.786 and does not."""
-    build_cut(world, TEN_SECONDS)
-    assert len(plan_of(client)["samples"]) == 14
-    passing = evaluate(client, [scores()] * 12 + [THREE_OF_FIVE] * 2).json()
-    assert passing["passed"] is True
-    assert passing["pass_ratio"] == pytest.approx(12 / 14)
-    failing = evaluate(client, [scores()] * 11 + [THREE_OF_FIVE] * 3).json()
-    assert failing["passed"] is False
-    assert failing["pass_ratio"] == pytest.approx(11 / 14)
-
-
-def test_r2_the_entry_order_in_the_body_does_not_matter(client: TestClient,
-                                                         ten_samples: World) -> None:
-    body = {"scores": [{"index": i, "scores": THREE_OF_FIVE if i == 2 else scores()}
-                       for i in reversed(range(10))]}
-    verdict = post(client, evaluate_url("cut-1"), body).json()
-    assert verdict["per_sample"][2] == {"index": 2, "passed": False}
-    assert verdict["passing_samples"] == 9
-
-
-def test_r2_a_missing_index_is_422_and_named(client: TestClient, ten_samples: World) -> None:
-    body = {"scores": [{"index": i, "scores": scores()} for i in range(10) if i != 7]}
-    response = post(client, evaluate_url("cut-1"), body)
-    assert response.status_code == 422, response.text
-    assert "7" in response.text
-
-
-def test_r2_an_extra_index_is_422_and_named(client: TestClient, ten_samples: World) -> None:
-    body = {"scores": [{"index": i, "scores": scores()} for i in [*range(10), 99]]}
-    response = post(client, evaluate_url("cut-1"), body)
-    assert response.status_code == 422, response.text
-    assert "99" in response.text
-
-
-def test_r2_missing_and_extra_are_both_named(client: TestClient, ten_samples: World) -> None:
-    body = {"scores": [{"index": i, "scores": scores()} for i in [*range(7), 8, 9, 55]]}
-    response = post(client, evaluate_url("cut-1"), body)
-    assert response.status_code == 422, response.text
-    assert "7" in response.text and "55" in response.text
-
-
-def test_r2_a_duplicated_index_is_422(client: TestClient, ten_samples: World) -> None:
-    """AMBIGUOUS: "exactly one entry per sample index" is read as refusing a duplicate."""
-    body = {"scores": [{"index": i, "scores": scores()} for i in [*range(10), 3]]}
-    assert post(client, evaluate_url("cut-1"), body).status_code == 422
-
-
-@pytest.mark.parametrize("label", ["empty", "extra top-level field", "extra entry field",
-                                   "incomplete criteria", "non-boolean criterion"])
-def test_r2_malformed_bodies_are_422_and_nothing_is_stored(
-    client: TestClient, ten_samples: World, label: str,
-) -> None:
-    entries = [{"index": i, "scores": scores()} for i in range(10)]
-    bodies: dict[str, Any] = {
-        "empty": {"scores": []},
-        "extra top-level field": {"scores": entries, "passed": True},
-        "extra entry field": {"scores": [{**entries[0], "note": "x"}, *entries[1:]]},
-        "incomplete criteria": {"scores": [
-            {"index": 0, "scores": {"mount_inferable": True}}, *entries[1:]]},
-        "non-boolean criterion": {"scores": [
-            {"index": 0, "scores": {**ALL_TRUE, "plausible_place": "maybe"}}, *entries[1:]]},
-    }
-    before = tree_bytes(ten_samples.root)
-    assert post(client, evaluate_url("cut-1"), bodies[label]).status_code == 422, label
-    assert tree_bytes(ten_samples.root) == before
-
-
-def test_r2_evaluation_stores_nothing(client: TestClient, ten_samples: World) -> None:
-    before = tree_bytes(ten_samples.root)
-    assert evaluate(client, [scores()] * 10).status_code == 200
-    assert tree_bytes(ten_samples.root) == before
-    assert ten_samples.store.list_reviews() == []
-
-
-# --------------------------------------------------------------------------
 # R3 - measured metrics
 # --------------------------------------------------------------------------
 
@@ -1267,6 +878,41 @@ def add_audio_asset(store: ProjectStore, asset_id: str, data: bytes, relative: s
     return asset
 
 
+def _model_glb(*, accessor_bounds: bool = True) -> bytes:
+    vertices = (
+        (-1.0, -2.0, -3.0), (1.0, -2.0, -3.0), (1.0, 2.0, -3.0),
+        (-1.0, -2.0, 3.0), (1.0, 2.0, 3.0), (-1.0, 2.0, 3.0),
+    )
+    binary = b"".join(struct.pack("<3f", *vertex) for vertex in vertices)
+    position_accessor = {
+        "bufferView": 0,
+        "componentType": 5126,
+        "count": len(vertices),
+        "type": "VEC3",
+    }
+    if accessor_bounds:
+        position_accessor.update({"min": [-1.0, -2.0, -3.0], "max": [1.0, 2.0, 3.0]})
+    document = {
+        "asset": {"version": "2.0", "generator": "S1 measure_asset fixture"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(binary)}],
+        "accessors": [position_accessor],
+    }
+    json_chunk = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    json_chunk += b" " * ((-len(json_chunk)) % 4)
+    binary_chunk = binary + b"\0" * ((-len(binary)) % 4)
+    total_length = 12 + 8 + len(json_chunk) + 8 + len(binary_chunk)
+    return b"".join((
+        struct.pack("<4sII", b"glTF", 2, total_length),
+        struct.pack("<I4s", len(json_chunk), b"JSON"), json_chunk,
+        struct.pack("<I4s", len(binary_chunk), b"BIN\0"), binary_chunk,
+    ))
+
+
 @needs_ffmpeg
 def test_r3_measure_asset_gives_container_and_audio_for_a_wav(
     client: TestClient, world: World, clips: dict[str, bytes],
@@ -1283,9 +929,37 @@ def test_r3_measure_asset_gives_container_and_audio_for_a_wav(
     assert not body.get("video")
 
 
-def test_r3_measure_asset_refuses_a_non_audio_asset(client: TestClient, world: World) -> None:
-    add_audio_asset(world.store, "mdl", b"glTF fake", "assets/mdl.glb", type_="model")
-    assert get(client, asset_metrics_url("mdl")).status_code == 422
+def test_r3_measure_asset_measures_native_glb_geometry(client: TestClient, world: World) -> None:
+    add_audio_asset(world.store, "mdl", _model_glb(), "assets/mdl.glb", type_="model")
+    before = tree_bytes(world.root)
+
+    response = get(client, asset_metrics_url("mdl"))
+
+    assert response.status_code == 200, response.text
+    assert tree_bytes(world.root) == before
+    geometry = response.json()["model_geometry"]
+    assert geometry["bounds_min_m"] == [-1.0, -3.0, -2.0]
+    assert geometry["bounds_max_m"] == [1.0, 3.0, 2.0]
+    assert geometry["dimensions_m"] == [2.0, 6.0, 4.0]
+    assert geometry["up_axis"] == "+Z"
+    assert geometry["front_axis"] is None
+    assert response.json()["units"]["length"] == "metres"
+
+
+def test_r3_measure_asset_scans_vertices_when_glb_accessor_bounds_are_missing(
+    client: TestClient, world: World,
+) -> None:
+    add_audio_asset(
+        world.store, "mdl-scan", _model_glb(accessor_bounds=False),
+        "assets/mdl-scan.glb", type_="model",
+    )
+
+    response = get(client, asset_metrics_url("mdl-scan"))
+
+    assert response.status_code == 200, response.text
+    geometry = response.json()["model_geometry"]
+    assert geometry["dimensions_m"] == [2.0, 6.0, 4.0]
+    assert geometry["measurement_source"] == "GLB POSITION accessor vertex scan"
 
 
 def test_r3_measure_asset_refuses_an_audio_asset_without_a_file(client: TestClient,
@@ -1337,9 +1011,9 @@ def test_r4_every_operation_has_a_substantial_summary(app: Any, name: str) -> No
 
 
 @pytest.mark.parametrize(("name", "mentions"), [
-    ("rubric_sample", ["contact_sheet", "inspect_output", "evaluate_rubric"]),
-    ("contact_sheet", ["rubric_sample", "times", "inspect_output"]),
-    ("evaluate_rubric", ["rubric_sample", "record_review", "episode_cut"]),
+    ("contact_sheet", ["times", "inspect_output", "record_review"]),
+    ("measure_output", ["contact_sheet", "inspect_output", "record_review"]),
+    ("measure_asset", ["contact_sheet", "inspect_output", "record_review"]),
 ])
 def test_r4_summaries_name_their_place_in_the_workflow(app: Any, name: str,
                                                        mentions: list[str]) -> None:
@@ -1354,6 +1028,7 @@ def test_r4_summaries_for_the_measurement_tools_say_what_they_measure(app: Any) 
     assert "flicker" in out or "luma" in out
     asset = summary_of(app, "measure_asset").lower()
     assert "audio" in asset
+    assert "model" in asset
 
 
 @pytest.mark.parametrize("name", sorted(OPERATIONS))
@@ -1367,7 +1042,7 @@ def test_r4_summaries_reach_the_cli_help(name: str) -> None:
 def test_r4_operations_are_not_creator_only_so_the_manifest_lists_them(
     client: TestClient, name: str,
 ) -> None:
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers=AUTH)
     assert response.status_code == 200
     assert name in {tool["name"] for tool in response.json()["tools"]}
 
@@ -1379,7 +1054,7 @@ def test_r4_openapi_declares_only_image_png_for_contact_sheet(app: Any) -> None:
 
 
 def test_r4_the_other_operations_declare_json_not_png(app: Any) -> None:
-    for name in ("rubric_sample", "evaluate_rubric", "measure_output", "measure_asset"):
+    for name in ("measure_output", "measure_asset"):
         method, path = OPERATIONS[name]
         ok = app.openapi()["paths"][path][method]["responses"]["200"]
         assert "image/png" not in ok.get("content", {}), name
@@ -1402,13 +1077,13 @@ def test_r4_the_cli_returns_a_png_as_media_type_and_base64(
 
 def test_r4_the_cli_json_operations_return_json(world: World,
                                                 capsys: pytest.CaptureFixture[str]) -> None:
-    build_cut(world, [{"id": "s1", "start": 0, "dur": 10}])
-    code = cli_module.main(["rubric-sample", "--project-id", PID, "--episode-id", EP,
-                            "--output-id", "cut-1", "--data", "{}", "--json"],
+    add_output(world.store, "img", ShotOutputKind.PREVIEW, "previews/img.png", png_bytes((8, 8)))
+    code = cli_module.main(["measure-output", "--project-id", PID, "--episode-id", EP,
+                            "--output-id", "img", "--data", "{}", "--json"],
                            settings=world.settings)
     captured = capsys.readouterr()
     assert code == 0, captured.err
-    assert json.loads(captured.out)["output_id"] == "cut-1"
+    assert json.loads(captured.out)["output_id"] == "img"
 
 
 # --------------------------------------------------------------------------
@@ -1590,28 +1265,6 @@ def test_p6_ten_bit_luma_is_reported_in_8_bit_units_with_the_source_format(
 
 
 @needs_ffmpeg
-def test_p7_a_manifest_missing_a_selected_shot_is_refused_naming_it(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS, manifest={"s1": 1, "s2": 1})  # no row for s3
-    response = get(client, sample_url("cut-1"))
-    assert response.status_code == 422, response.text
-    assert "s3" in response.text
-
-
-def test_p7_the_source_is_credit_manifest_only_when_every_shot_came_from_it(
-    client: TestClient, world: World,
-) -> None:
-    build_cut(world, TEN_SECONDS, manifest={"s1": 1, "s2": 1, "s3": 1})
-    assert plan_of(client)["shot_versions_source"] == "credit_manifest"
-
-
-def test_p7_no_manifest_reports_current(client: TestClient, world: World) -> None:
-    build_cut(world, TEN_SECONDS)
-    assert plan_of(client)["shot_versions_source"] == "current"
-
-
-@needs_ffmpeg
 def test_p8_a_clip_with_no_cropdetect_detection_is_undetermined_not_no_bars(
     client: TestClient, world: World, clips: dict[str, bytes],
 ) -> None:
@@ -1671,37 +1324,6 @@ def test_p9_slow_image_verification_counts_against_the_budget(
 ) -> None:
     add_output(world.store, "img", ShotOutputKind.PREVIEW, "previews/img.png", png_bytes((8, 8)))
     assert error_kind(get(client, metrics_url("img"))) == "budget_exceeded"
-
-
-def test_p9_slow_manifest_verification_counts_against_the_budget(
-    client: TestClient, world: World, tiny_budget: None,
-) -> None:
-    build_cut(world, TEN_SECONDS, manifest={"s1": 1, "s2": 1, "s3": 1})
-    assert error_kind(get(client, sample_url("cut-1"))) == "budget_exceeded"
-
-
-def test_p10_each_sample_is_labelled_with_the_shot_on_screen_at_its_time(
-    client: TestClient, world: World,
-) -> None:
-    """Anomaly moment 4 + 2.0 = 6.0 in s2 [4,7): its sequence 5.0..7.0 ends in s3. The
-    neutral sequence (span [0,6] midpoint 3.0) is 2.0..4.0 and ends in s2."""
-    build_cut(world, [
-        {"id": "s1", "start": 0, "dur": 4},
-        {"id": "s2", "start": 4, "dur": 3, "event": 2.0, "anomaly": True},
-        {"id": "s3", "start": 7, "dur": 3},
-    ])
-    plan = plan_of(client)
-
-    def sequence(reason: str) -> list[tuple[float, str]]:
-        return sorted((s["time_sec"], s["shot_id"]) for s in plan["samples"]
-                      if s["reason"] == reason)
-
-    anomaly = sequence("first_anomaly")
-    assert [t for t, _ in anomaly] == pytest.approx([5.0, 5.5, 6.0, 6.5, 7.0])
-    assert [s for _, s in anomaly] == ["s2", "s2", "s2", "s2", "s3"]
-    neutral = sequence("longest_neutral")
-    assert [t for t, _ in neutral] == pytest.approx([2.0, 2.5, 3.0, 3.5, 4.0])
-    assert [s for _, s in neutral] == ["s1", "s1", "s1", "s1", "s2"]
 
 
 @needs_ffmpeg

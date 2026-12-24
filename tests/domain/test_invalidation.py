@@ -17,9 +17,6 @@ from orchestrator.domain.invalidation import (
 POST_ONLY_CHANGES = {
     "codec": "mpeg4",
     "bitrate_kbps": 400,
-    "storage_resolution": (320, 240),
-    "display_aspect_ratio": "16:9",
-    "fps": 8.0,
     "decimation_pattern": "3:2",
     "noise_model": {"luma": 4},
     "chroma_smearing": 0.5,
@@ -31,7 +28,11 @@ POST_ONLY_CHANGES = {
     "frame_drop_schedule": [{"type": "drop", "start_frame": 3, "count": 2}],
 }
 REBUILD_CHANGES = {
+    "render_semantics_version": 1,
     "camera_mode": "non_cctv",
+    "storage_resolution": (320, 240),
+    "display_aspect_ratio": "4:3",
+    "fps": 8.0,
     "field_of_view_mm": 24.0,
     "barrel_distortion": 0.2,
     "exposure_ev": -1.0,
@@ -39,19 +40,23 @@ REBUILD_CHANGES = {
     "practical_light_intensity": 2.0,
     "monochrome_night": True,
     "camera_position": (1.0, 2.0, 3.0),
+    "camera_target": (0.0, 1.0, 1.2),
     "camera_mount": "ceiling-corner",
     "depth_of_field": 0.4,
+    "focus_distance_m": 0.8,
 }
 
 
 def profile(**kw) -> CameraProfile:
-    return CameraProfile(camera_id="CAM-1", profile_name="dvr-2005", **kw)
+    return CameraProfile(camera_id="CAM-1", profile_name="dvr-2005",
+                         **({"camera_mode": "cctv"} | kw))
 
 
 def shot(shot_id, status=ShotStatus.APPROVED, deps=(), **kw) -> Shot:
     if status is ShotStatus.APPROVED:
         kw.setdefault("approval_review_id", "rev-1")
     kw.setdefault("camera_id", "CAM-1")
+    kw.setdefault("camera_profile", "CAM-1")
     return Shot(
         shot_id=shot_id, episode_id="EP1", duration_sec=5.0,
         status=status, dependencies=list(deps), **kw,
@@ -79,7 +84,10 @@ def test_post_only_field_change_does_not_require_rebuild(name, value):
 @pytest.mark.parametrize("name,value", REBUILD_CHANGES.items())
 def test_rebuild_field_change_requires_rebuild(name, value):
     d = diff_camera_profile(profile(), profile(**{name: value}))
-    assert d.rebuild == (name,)
+    # Legacy render-semantics-v1 profiles keep their 12 mm default lens, so selecting v1
+    # changes the lens as well as the version.
+    expected = (name, "field_of_view_mm") if name == "render_semantics_version" else (name,)
+    assert d.rebuild == expected
     assert d.requires_rebuild
     assert field_invalidation(CameraProfile, name) is Invalidation.REBUILD
 
@@ -102,8 +110,39 @@ def test_version_bump_alone_is_not_a_change():
     assert diff_camera_profile(profile(), after).changed == ()
 
 
+def test_profile_name_change_only_diffs_to_nothing_and_invalidates_nothing():
+    d = diff_camera_profile(profile(), profile().model_copy(update={"profile_name": "Renamed Camera"}))
+    assert d.changed == ()
+    assert not d.requires_rebuild
+    r = shots_invalidated_by_profile(d, [shot("A")])
+    assert r.shot_ids == ()
+    assert not r.revokes_cut_approval
+
+
+def test_profile_name_with_post_only_change_classifies_only_post_only():
+    d = diff_camera_profile(
+        profile(),
+        profile(codec="mpeg4").model_copy(update={"profile_name": "Renamed"}),
+    )
+    assert d.post_only == ("codec",)
+    assert d.rebuild == ()
+    assert d.untagged == ()
+    assert not d.requires_rebuild
+
+
+def test_profile_name_with_rebuild_change_classifies_only_rebuild():
+    d = diff_camera_profile(
+        profile(),
+        profile(exposure_ev=1.0).model_copy(update={"profile_name": "Renamed"}),
+    )
+    assert d.post_only == ()
+    assert d.rebuild == ("exposure_ev",)
+    assert d.untagged == ()
+    assert d.requires_rebuild
+
+
 def test_diffing_different_cameras_is_refused():
-    other = CameraProfile(camera_id="CAM-2", profile_name="dvr-2005")
+    other = CameraProfile(camera_id="CAM-2", profile_name="dvr-2005", camera_mode="cctv")
     with pytest.raises(ValueError):
         diff_camera_profile(profile(), other)
 
@@ -132,21 +171,26 @@ def test_post_only_profile_change_invalidates_nothing():
     assert not r.revokes_cut_approval
 
 
-def test_rebuild_profile_change_invalidates_only_approved_shots():
+def test_rebuild_profile_change_invalidates_approved_and_review_shots():
     d = diff_camera_profile(profile(), profile(field_of_view_mm=30.0))
     shots = [
         shot("A"), shot("B", ShotStatus.REVIEW), shot("C", ShotStatus.DRAFT),
         shot("D", ShotStatus.STALE), shot("E"),
     ]
     r = shots_invalidated_by_profile(d, shots)
-    assert r.shot_ids == ("A", "E")
+    assert r.shot_ids == ("A", "B", "E")
     assert r.revokes_cut_approval
     assert "field_of_view_mm" in r.reason
 
 
-def test_profile_change_only_invalidates_shots_on_that_camera():
+def test_profile_change_only_invalidates_shots_selecting_that_profile():
     d = diff_camera_profile(profile(), profile(field_of_view_mm=30.0))
-    shots = [shot("A"), shot("B", camera_id="CAM-2")]
+    shots = [
+        # A descriptive camera_id mismatch does not change the selected render profile.
+        shot("A", camera_id="CAM-2", camera_profile="CAM-1"),
+        # A matching descriptive camera_id cannot make another selected profile stale.
+        shot("B", camera_id="CAM-1", camera_profile="CAM-2"),
+    ]
     assert shots_invalidated_by_profile(d, shots).shot_ids == ("A",)
 
 

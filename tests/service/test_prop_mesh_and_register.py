@@ -18,6 +18,7 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.jobs.journal import append_job, read_job
 from orchestrator.platform.containment import ProjectRoot
+from tests.location_support import make_location
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 from tests.adapters.comfyui.test_trellis_contract import _synthetic_glb
 
@@ -34,7 +35,7 @@ def _store(tmp_path: Path) -> tuple[ProjectRoot, ProjectStore]:
     path.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Prop mesh tests"), expected_version=0)
+    store.save(Project(project_id="p1", title="Prop mesh tests", output_profile="dvr-2005"), expected_version=0)
     return root, store
 
 
@@ -336,14 +337,15 @@ def test_legacy_asset_location_and_job_load_without_amendment_fields_and_new_rec
     root.write_text("assets/registry/legacy-asset.json", json.dumps(asset_data))
     location_data = {
         "schema_version": 2, "location_id": "legacy-location", "version": 1, "supersedes": None,
-        "base_shell": "american_living_room", "scene_look": "bright",
+        "build_script": "import bpy\n",
         "placements": [{"asset_id": "legacy-model", "position": [0, 0, 0], "dimensions": [1, 1, 1]}],
-        "asset_ids": [], "material_overrides": {}, "environment": None, "camera_rigs": [],
+        "structure_asset_ids": [], "material_overrides": {}, "environment": None, "camera_rigs": [],
         "_mutation_token": 1, "_predecessor_token": 0,
     }
     root.write_text("locations/legacy-location/v0001.json", json.dumps(location_data))
     legacy_job = Job(job_id="legacy-job", type="render", state="queued").model_dump(mode="json")
-    root.write_text("state/jobs/legacy-job.json", json.dumps(legacy_job))
+    legacy_job.pop("target_id", None)
+    root.write_text("state/jobs/legacy-job.jsonl", json.dumps(legacy_job) + "\n")
 
     legacy_asset = store.load(Asset, "legacy-asset")
     legacy_location = store.load(Location, "legacy-location")
@@ -366,7 +368,7 @@ def test_legacy_asset_location_and_job_load_without_amendment_fields_and_new_rec
         checksum="b" * 64, reuse_scope="project", model_frame=model_frame,
     )
     store.save(new_asset, expected_version=0)
-    store.create(Location(
+    store.create(make_location(
         location_id="new-location", placements=[{
             "asset_id": "round-trip", "position": (0.0, 0.0, 0.0),
             "dimensions": (0.4, 0.3, 0.2), "surface_detail": None,
@@ -394,7 +396,7 @@ def test_credits_report_mesh_and_reference_output_as_publication_blockers(tmp_pa
     _save_reference(root, store)
     _save_mesh_and_turntable(root, store)
     prop = _register(root, store)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, asset_ids=["ref-1"])
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, asset_ids=["ref-1"], camera_profile="dvr-2005")
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=2.0),
                expected_version=0)
     store.create(shot)
@@ -432,7 +434,7 @@ def test_model_frame_reference_ancestry_is_not_traversed_by_credits(tmp_path: Pa
     _save_reference(root, store)
     _save_mesh_and_turntable(root, store)
     prop = _register(root, store)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=2.0),
                expected_version=0)
     store.create(shot)

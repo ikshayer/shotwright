@@ -764,14 +764,16 @@ def _position(
         return float(value)
     if not isinstance(value, str):
         raise OverlayFitError(f"position must be an integer or string, got {type(value).__name__}")
+    if len(value) > 128:
+        raise OverlayFitError("position expression exceeds maximum length of 128 characters")
     try:
         tree = ast.parse(value, mode="eval")
-    except SyntaxError as exc:
+        result = _eval_position_node(
+            tree.body,
+            {"w": w, "h": h, "text_w": text_w, "text_h": text_h},
+        )
+    except (SyntaxError, RecursionError) as exc:
         raise OverlayFitError(f"invalid position expression {value!r}") from exc
-    result = _eval_position_node(
-        tree.body,
-        {"w": w, "h": h, "text_w": text_w, "text_h": text_h},
-    )
     if not math.isfinite(result):
         raise OverlayFitError(f"position expression {value!r} is not finite")
     return result

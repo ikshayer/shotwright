@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
+from fractions import Fraction
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator, model_validator
 
 from orchestrator.domain.anomaly import (
     AnomalySpec,
@@ -20,10 +22,20 @@ from orchestrator.domain.anomaly import (
 )
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
+    BLENDER_RENDER_FRAME_LIMIT,
+    BLENDER_RENDER_MAX_FPS,
+    BLENDER_RENDER_DIMENSION_MAX,
+    BLENDER_RENDER_DIMENSION_MIN,
+    BLENDER_RENDER_PIXEL_LIMIT,
+    BLENDER_PREVIEW_PIXEL_LIMIT,
+    BLENDER_STILL_PIXEL_LIMIT,
     CAMERA_MOTION_MODEL_SEMVER,
     CameraProfile,
     EnvironmentBinding,
     PBRTextureSet,
+    PlacementMaterialBinding,
+    Weathering,
+    normalize_display_aspect_ratio,
 )
 from orchestrator.domain.seeds import INT32_MAX, derive_seed, jitter
 
@@ -88,6 +100,7 @@ class ObjectSpec(_FrozenModel):
     kind: Literal["box", "cylinder", "sphere", "cone", "torus"]
     asset_id: str | None = None
     fit_mode: Literal["exact", "contain"] = "exact"
+    anchor: Literal["bbox_center", "base_center", "origin"] = "bbox_center"
     location: Vec3
     dimensions: Vec3
     material: str | None = None
@@ -190,7 +203,7 @@ class SceneSpec(_FrozenModel):
     materials: tuple[MaterialSpec, ...]
     objects: tuple[ObjectSpec, ...]
     lights: tuple[LightSpec, ...]
-    camera_location: Vec3
+    camera_location: Vec3 | None = None
     camera_target: Vec3
     camera_keyframes: tuple[CameraKeyframeSpec, ...] = ()
     world_strength: float | None = Field(default=None, ge=0)
@@ -214,7 +227,7 @@ class SceneSpec(_FrozenModel):
         names = [o.name for o in self.objects] + [light.name for light in self.lights]
         if len(names) != len(set(names)):
             raise ValueError("object and light names must be globally unique")
-        if math.dist(self.camera_location, self.camera_target) <= 1e-9:
+        if self.camera_location is not None and math.dist(self.camera_location, self.camera_target) <= 1e-9:
             raise ValueError("camera location and target must not coincide")
         camera_frames = [item.frame for item in self.camera_keyframes]
         if len(camera_frames) != len(set(camera_frames)):
@@ -271,6 +284,17 @@ class AssetBinding(_FrozenModel):
     checksum: str
     front_yaw_deg: Literal[0, 90, 180, 270] | None = None
     surface_detail: SurfaceDetailBinding | None = None
+    # Typed as the subclass so the placement's shading overrides survive the
+    # RenderRequest dump/validate round trip every runner performs; a plain Weathering
+    # field would silently drop them there (build then disagrees with render identity).
+    weathering: PlacementMaterialBinding | None = None
+
+    @field_validator("weathering", mode="before")
+    @classmethod
+    def weathering_as_material_binding(cls, value: object) -> object:
+        if isinstance(value, Weathering) and not isinstance(value, PlacementMaterialBinding):
+            return PlacementMaterialBinding(**value.model_dump())
+        return value
 
     @field_validator("asset_id", "file_path")
     @classmethod
@@ -294,16 +318,31 @@ def placement_binding_key(asset_id: str, object_name: str) -> str:
     return f"{asset_id}::placement::{object_name}"
 
 
-class SharedLocation(_FrozenModel):
-    """The versioned room and camera rig this shot can reuse within an Episode."""
+class LocationStructureBinding(_FrozenModel):
+    """Hash-verified structure output for one exact Location build version."""
 
-    episode_id: str = Field(min_length=1)
+    blend_path: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     location_id: str = Field(min_length=1)
     location_version: int = Field(ge=1)
-    camera_id: str = Field(min_length=1)
-    object_names: tuple[str, ...]
-    light_names: tuple[str, ...]
-    material_names: tuple[str, ...]
+    build_run_id: str = Field(min_length=1)
+
+
+def structure_is_current(
+    bound: object, *, location_id: str, location_version: int, sha256: str,
+) -> bool:
+    """The one rule for a current scene: same Location version and structure bytes.
+
+    The build run id is provenance and locates the pinned files, so an identical rebuild
+    keeps a scene current.
+    """
+    return (
+        isinstance(bound, Mapping)
+        and bound.get("location_id") == location_id
+        and type(bound.get("location_version")) is int
+        and bound.get("location_version") == location_version
+        and bound.get("sha256") == sha256
+    )
 
 
 class RenderRequest(_FrozenModel):
@@ -313,18 +352,61 @@ class RenderRequest(_FrozenModel):
     degrade_seed: int = Field(ge=0)
     motion_seed: int = Field(default=0, ge=0)
     motion_model_semver: str = CAMERA_MOTION_MODEL_SEMVER
-    duration_sec: float = Field(gt=0)
-    master_resolution: tuple[StrictInt, StrictInt] = (1280, 960)
+    camera_motion: Literal["locked", "handheld"] | None = None
+    focus_distance_m: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, strict=True,
+    )
+    duration_sec: float = Field(
+        gt=0,
+        allow_inf_nan=False,
+        description=f"Shot duration in seconds. Masters may contain up to {BLENDER_RENDER_FRAME_LIMIT:,} frames.",
+    )
+    master_resolution: tuple[StrictInt, StrictInt] | None = Field(
+        default=None,
+        description=(
+            "Optional master width and height in pixels; each must be 4..65,536 and "
+            "the total must not exceed 100 million pixels."
+        ),
+    )
+    width: StrictInt | None = Field(
+        default=None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Render width in pixels (Blender 5.2 range 4..65,536).",
+    )
+    height: StrictInt | None = Field(
+        default=None, ge=BLENDER_RENDER_DIMENSION_MIN, le=BLENDER_RENDER_DIMENSION_MAX,
+        description="Render height in pixels (Blender 5.2 range 4..65,536).",
+    )
+    fps: StrictInt | StrictFloat | None = Field(
+        default=None, gt=0, le=BLENDER_RENDER_MAX_FPS, allow_inf_nan=False,
+    )
+    display_aspect_ratio: str | None = None
+    frame: StrictInt = Field(default=1, ge=1)
+    view_transform: Literal["AgX", "Filmic", "Standard"] | None = None
+    look: str | None = Field(default=None, min_length=1)
+    exposure: float | None = Field(default=None, ge=-10, le=10)
+    gamma: float | None = Field(default=None, gt=0, le=5)
     camera_profile: CameraProfile
     scene: SceneSpec
-    shared_location: SharedLocation | None = None
+    location_structure: LocationStructureBinding | None = None
+    location_material_overrides: dict[str, PBRTextureSet] = Field(default_factory=dict)
+    scene_blend_path: str | None = None
+    scene_blend_sha256: str | None = None
+    scene_receipt_path: str | None = None
+    scene_receipt_sha256: str | None = None
     asset_bindings: dict[str, AssetBinding] = Field(default_factory=dict)
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None
     anomaly_precomposed: bool = False
-    mode: Literal["master", "preview"] = "master"
-    engine: Literal["eevee", "cycles"] = "eevee"
-    samples: int = Field(default=32, ge=1)
+    mode: Literal["master", "preview", "still"] = "master"
+    engine: Literal["workbench", "eevee", "cycles"] | None = None
+    samples: int | None = Field(default=None, ge=1)
+    adaptive_sampling: bool = True
+    adaptive_threshold: float = Field(default=0.01, gt=0, le=1)
+    max_bounces: int = Field(default=12, ge=0, le=1024)
+    denoise: bool = True
+    denoiser: Literal["OPENIMAGEDENOISE", "OPTIX", "AUTO"] = "OPENIMAGEDENOISE"
+    eevee_raytracing: bool = True
+    eevee_denoise: bool = True
     gpu_device: str = "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
 
     @field_validator("shot_id", "run_id")
@@ -358,22 +440,68 @@ class RenderRequest(_FrozenModel):
 
     @field_validator("master_resolution")
     @classmethod
-    def valid_master_resolution(cls, value: tuple[int, int]) -> tuple[int, int]:
+    def valid_master_resolution(cls, value: tuple[int, int] | None) -> tuple[int, int] | None:
+        if value is None:
+            return None
         width, height = value
         if (
             not isinstance(width, int)
             or isinstance(width, bool)
             or not isinstance(height, int)
             or isinstance(height, bool)
-            or width < 1280
-            or height < 960
-            or width * 3 != height * 4
+            or width < BLENDER_RENDER_DIMENSION_MIN
+            or height < BLENDER_RENDER_DIMENSION_MIN
+            or width > BLENDER_RENDER_DIMENSION_MAX
+            or height > BLENDER_RENDER_DIMENSION_MAX
+            or width * height > BLENDER_RENDER_PIXEL_LIMIT
         ):
-            raise ValueError("master_resolution must be positive 4:3 and at least 1280x960")
+            raise ValueError(
+                "master_resolution dimensions must each be between 4 and 65,536 pixels "
+                "and total at most 100 million pixels (Blender 5.2 limits)"
+            )
         return value
+
+    @field_validator("display_aspect_ratio")
+    @classmethod
+    def valid_display_aspect_ratio(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_display_aspect_ratio(value)
 
     @model_validator(mode="after")
     def event_matches_anomaly(self) -> RenderRequest:
+        if (self.width is None) != (self.height is None):
+            raise ValueError("width and height must be supplied together")
+        if self.width is not None and (
+            self.width < BLENDER_RENDER_DIMENSION_MIN
+            or self.height < BLENDER_RENDER_DIMENSION_MIN
+            or self.width > BLENDER_RENDER_DIMENSION_MAX
+            or self.height > BLENDER_RENDER_DIMENSION_MAX
+        ):
+            raise ValueError(
+                "render width and height must each be between 4 and 65,536 pixels "
+                "(Blender 5.2 limits)"
+            )
+        if self.width is not None and self.width * self.height > BLENDER_RENDER_PIXEL_LIMIT:
+            raise ValueError("render resolution must not exceed 100 million pixels total")
+        if (
+            self.mode == "preview" and self.width is not None
+            and self.width * self.height > BLENDER_PREVIEW_PIXEL_LIMIT
+        ):
+            raise ValueError("preview resolution must not exceed 50 million pixels total for inspection")
+        if (
+            self.mode == "still" and self.width is not None
+            and self.width * self.height > BLENDER_STILL_PIXEL_LIMIT
+        ):
+            raise ValueError("still resolution must not exceed 50 million pixels total")
+        if self.mode == "still" and self.frame < 1:
+            raise ValueError("still frame must be one-based and positive")
+        if self.mode != "still" and self.frame != 1:
+            raise ValueError("frame selection is supported only for still renders")
+        if self.mode == "still" and self.engine == "workbench":
+            raise ValueError("render_still supports Cycles or EEVEE, not Workbench")
+        if self.mode == "master" and self.engine == "workbench":
+            raise ValueError("render_master supports Cycles or EEVEE, not Workbench")
         if self.event_sec is not None and (
             not math.isfinite(self.event_sec) or self.event_sec > self.duration_sec
         ):
@@ -395,28 +523,71 @@ _HANDHELD_MAX_PITCH_DEGREES = 0.25
 _HANDHELD_KEYFRAME_INTERVAL_SECONDS = (2.0, 4.0)
 
 
-def build_scene_plan(request: RenderRequest) -> dict[str, object]:
-    """Build one deterministic worker payload; animation is expressed as keyframes."""
+def build_scene_plan(request: RenderRequest, *, assembly_only: bool = False) -> dict[str, object]:
+    """Plan a render or assemble the full timeline without producing frame files."""
     profile = request.camera_profile
     if profile.camera_mode not in ("cctv", "non_cctv"):
         raise ValueError(f"unsupported camera_mode: {profile.camera_mode!r}")
+    if request.camera_motion == "handheld" and profile.camera_mode == "cctv":
+        raise ValueError(
+            "camera_motion='handheld' requires a non_cctv CameraProfile; fixed-mount "
+            "cctv cameras cannot be handheld"
+        )
     if request.scene.camera_keyframes:
         if profile.camera_mode == "cctv":
-            raise ValueError("CCTV camera profiles cannot receive camera motion keyframes")
+            raise ValueError("fixed-mount ('cctv') camera profiles cannot receive camera motion keyframes")
         raise ValueError(
             "handheld camera keyframes are profile-derived; caller-supplied camera keyframes are unsupported"
         )
-    width, height = (640, 480) if request.mode == "preview" else request.master_resolution
+    if request.location_structure is None:
+        raise ValueError("Location has no successful structure build for its current version; run build_location first")
+    if (request.scene_blend_path is None) != (request.scene_blend_sha256 is None):
+        raise ValueError("scene_blend_path and scene_blend_sha256 must be supplied together")
+    if request.scene_blend_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", request.scene_blend_sha256):
+        raise ValueError("scene_blend_sha256 must be a lowercase SHA-256 digest")
+    width, height = _render_dimensions(request)
+    fps = _render_fps(request)
+    fps_value = float(fps)
+    fps_integer = max(1, min(32767, round(fps_value)))
+    fps_base = float(Fraction(fps_integer, 1) / fps)
+    if not 0.00001 <= fps_base <= 1_000_000:
+        raise ValueError("frame rate is outside Blender's supported fps/fps_base range")
+    frame_end = _scene_frame_end(request, fps, assembly_only=assembly_only)
+    render_frame_start = request.frame if request.mode == "still" else 1
+    render_frame_count = frame_end if request.mode == "master" else 1
     camera = _rebuild_camera_fields(profile)
+    resolved_position = _resolved_camera_position(request, camera)
+    resolved_target = _resolved_camera_target(request)
     if (
         camera["camera_position"] is not None
-        and math.dist(camera["camera_position"], request.scene.camera_target) <= 1e-9
+        and math.dist(resolved_position, resolved_target) <= 1e-9
     ):
         raise ValueError("camera_position override must not coincide with scene camera target")
-    validate_camera_placement(request)
-    frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
+    target_distance = math.dist(resolved_position, resolved_target)
+    if target_distance <= 1e-9:
+        raise ValueError("camera position and camera target must not coincide")
+    if request.focus_distance_m is not None:
+        camera["focus_distance_m"] = request.focus_distance_m
+    elif camera["focus_distance_m"] is None:
+        if camera["depth_of_field"] is not None:
+            camera["focus_distance_m"] = target_distance
+        else:
+            # Keep the established plan shape for cameras without DOF or an
+            # explicit focus distance.
+            camera.pop("focus_distance_m")
+    validate_camera_placement(request, assembly_only=assembly_only)
+    selected_engine = request.engine or {
+        "master": "eevee", "preview": "workbench", "still": "cycles",
+    }[request.mode]
+    if selected_engine == "workbench" and request.samples is not None:
+        raise ValueError("Workbench previews do not have a path-sample setting; choose EEVEE or Cycles")
+    sample_count = request.samples if request.samples is not None else (
+        1 if selected_engine == "workbench"
+        else 384 if request.mode == "still"
+        else 32
+    )
     scene_data = _scene_payload(request, camera)
-    if profile.camera_mode == "non_cctv":
+    if profile.camera_mode == "non_cctv" and request.camera_motion != "locked":
         scene_data["camera_keyframes"] = [
             keyframe.model_dump(mode="json")
             for keyframe in _handheld_camera_keyframes(request, camera, frame_end)
@@ -427,18 +598,73 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
         "shot_version": request.shot_version,
         "run_id": request.run_id,
         "seed": derive_seed(request.shot_id, request.degrade_seed, "blender", INT32_MAX),
-        "engine": "workbench" if request.mode == "preview" else request.engine,
+        "engine": selected_engine,
         "mode": request.mode,
+        "render_semantics_version": request.camera_profile.render_semantics_version,
         "width": width,
         "height": height,
-        "fps": 60,
+        "pixel_aspect": _pixel_aspect(request, width, height),
+        "display_aspect_ratio": _display_aspect_ratio(request, width, height),
+        "fps": fps_value,
+        "fps_integer": fps_integer,
+        "fps_base": fps_base,
+        "fps_rational": f"{fps.numerator}/{fps.denominator}",
         "frame_start": 1,
         "frame_end": frame_end,
-        "samples": 1 if request.mode == "preview" else request.samples,
+        "render_frame_start": render_frame_start,
+        "render_frame_end": render_frame_start + render_frame_count - 1,
+        "frame_count": render_frame_count,
+        "samples": sample_count,
+        "render_settings": {
+            "adaptive_sampling": request.adaptive_sampling,
+            "adaptive_threshold": request.adaptive_threshold,
+            "max_bounces": request.max_bounces,
+            "denoise": request.denoise,
+            "denoiser": request.denoiser,
+            "eevee_raytracing": request.eevee_raytracing,
+            "eevee_denoise": request.eevee_denoise,
+            "view_transform": request.view_transform,
+            "look": request.look,
+            "exposure": request.exposure,
+            "gamma": request.gamma,
+        },
         "gpu_device": request.gpu_device,
         "scene": scene_data,
         "camera": camera,
+        "location_structure": request.location_structure.model_dump(mode="json"),
     }
+    # A one-frame compatibility field remains compact for preview/still callers;
+    # master frame sequences stay represented only by their start/count interval.
+    if request.mode != "master":
+        plan["render_frames"] = [render_frame_start]
+    # Keep legacy plans byte-identical when camera_motion is unset. Explicit choices
+    # are plan inputs even when 'locked' produces the same static camera as a CCTV profile.
+    if request.camera_motion is not None:
+        plan["camera_motion"] = request.camera_motion
+    location_overrides: dict[str, object] = {}
+    for material_name, texture_set in sorted(request.location_material_overrides.items()):
+        textures = texture_set.model_dump(mode="json")
+        bindings = {}
+        for role, asset_id in textures["maps"].items():
+            binding = request.asset_bindings.get(asset_id)
+            if binding is None or binding.asset_id != asset_id:
+                raise ValueError(
+                    f"Location material override {material_name!r} map {role!r} "
+                    f"references unregistered asset {asset_id!r}"
+                )
+            bindings[role] = {
+                "asset_id": asset_id,
+                "asset_checksum": binding.checksum,
+                "asset_file_path": binding.file_path,
+            }
+        textures["bindings"] = bindings
+        location_overrides[material_name] = textures
+    plan["location_material_overrides"] = location_overrides
+    if request.scene_blend_path is not None:
+        plan["scene_blend"] = {
+            "path": request.scene_blend_path,
+            "sha256": request.scene_blend_sha256,
+        }
     if request.anomaly is not None:
         assert request.event_sec is not None
         if not request.anomaly_precomposed:
@@ -446,14 +672,18 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
                 scene_data,
                 request=request,
                 camera=camera,
-                width=request.master_resolution[0],
-                height=request.master_resolution[1],
+                width=width,
+                height=height,
                 frame_end=frame_end,
             )
         plan["event_sec"] = request.event_sec
         plan["anomaly"] = request.anomaly.model_dump(mode="json")
 
-    referenced_bindings: set[str] = set()
+    referenced_bindings: set[str] = {
+        asset_id
+        for textures in location_overrides.values()
+        for asset_id in textures["maps"].values()
+    }
     for item in scene_data["objects"]:
         asset_id = item.get("asset_id")
         if asset_id is None:
@@ -481,6 +711,8 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
             item["front_yaw_deg"] = binding.front_yaw_deg
         if binding.surface_detail is not None:
             item["surface_detail"] = binding.surface_detail.model_dump(mode="json")
+        if binding.weathering is not None:
+            item["weathering"] = binding.weathering.model_dump(mode="json")
     for material in plan["scene"]["materials"]:
         textures = material.get("textures")
         if textures is None:
@@ -518,32 +750,138 @@ def build_scene_plan(request: RenderRequest) -> dict[str, object]:
     return plan
 
 
-def validate_camera_placement(request: RenderRequest) -> None:
-    """Reject a lens embedded in scene geometry or a view with no visible volume.
+def _master_display_aspect(request: RenderRequest) -> str:
+    if request.camera_profile.render_semantics_version == 1:
+        return "4:3"
+    return request.camera_profile.display_aspect_ratio
 
-    Primitive bounds are evaluated in their object-local coordinates. The room
-    shell is an inward-facing enclosure, so it is a valid visible surface but
-    does not count as solid geometry surrounding the camera.
-    """
+
+def _render_dimensions(request: RenderRequest) -> tuple[int, int]:
+    if request.width is not None and request.height is not None:
+        return request.width, request.height
+    if request.mode in ("preview", "still"):
+        long_edge = 640 if request.mode == "preview" else 1024
+        # Both request and v2 profile ratios are normalized to positive integers.
+        aspect_text = request.display_aspect_ratio or _master_display_aspect(request)
+        aspect = Fraction(*(int(part) for part in aspect_text.split(":")))
+        if aspect >= 1:
+            return long_edge, round(long_edge / aspect)
+        return round(long_edge * aspect), long_edge
+    if request.master_resolution is not None:
+        return request.master_resolution
+    if request.camera_profile.render_semantics_version == 1:
+        return 1280, 960
+    return request.camera_profile.storage_resolution
+
+
+def _render_fps(request: RenderRequest) -> Fraction:
+    value = request.fps
+    if value is None:
+        # Legacy profile fps describes only the degraded output, in every mode.
+        value = 60 if request.camera_profile.render_semantics_version == 1 else request.camera_profile.fps
+    try:
+        rate = Fraction(str(value)).limit_denominator(100_000)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"frame rate {value!r} is not a valid positive rate") from exc
+    if rate <= 0 or not math.isfinite(float(rate)):
+        raise ValueError("frame rate must be finite and positive")
+    if rate > BLENDER_RENDER_MAX_FPS:
+        raise ValueError(f"frame rate may not exceed {BLENDER_RENDER_MAX_FPS} fps")
+    return rate
+
+
+def _scene_frame_end(request: RenderRequest, fps: Fraction, *, assembly_only: bool) -> int:
+    """Bound master receipts before generating animation, independent of shot duration."""
+    if request.mode == "preview":
+        return 1
+    span = request.duration_sec * float(fps)
+    if not math.isfinite(span):
+        raise ValueError("shot duration and frame rate exceed the supported frame range")
+    frame_end = max(1, math.ceil(span))
+    if not assembly_only and request.mode == "master" and frame_end > BLENDER_RENDER_FRAME_LIMIT:
+        raise ValueError(
+            f"render frame count {frame_end} exceeds the limit of {BLENDER_RENDER_FRAME_LIMIT}"
+        )
+    if request.mode == "still" and request.frame > frame_end:
+        raise ValueError(
+            f"requested still frame {request.frame} exceeds the shot's final frame {frame_end}"
+        )
+    return frame_end
+
+
+def _pixel_aspect(request: RenderRequest, width: int, height: int) -> list[float]:
+    aspect_text = _display_aspect_ratio(request, width, height)
+    numerator, denominator = (int(value) for value in aspect_text.split(":"))
+    display_aspect = Fraction(numerator, denominator)
+    storage_aspect = Fraction(width, height)
+    pixel_y_over_x = storage_aspect / display_aspect
+    if pixel_y_over_x >= 1:
+        pixel_aspect_x, pixel_aspect_y = Fraction(1), pixel_y_over_x
+    else:
+        pixel_aspect_x, pixel_aspect_y = 1 / pixel_y_over_x, Fraction(1)
+    # Blender 5.2's pixel-aspect RNA properties are bounded to [1, 200].
+    # Keep both components legal while preserving the requested display ratio.
+    if pixel_aspect_x > 200 or pixel_aspect_y > 200:
+        raise ValueError(
+            f"display aspect ratio {aspect_text} cannot be represented by Blender's "
+            "pixel aspect bounds [1, 200] for this storage resolution"
+        )
+    return [float(pixel_aspect_x), float(pixel_aspect_y)]
+
+
+def _display_aspect_ratio(request: RenderRequest, width: int, height: int) -> str:
+    if request.display_aspect_ratio is not None:
+        return request.display_aspect_ratio
+    if request.mode == "master" or request.width is None:
+        return _master_display_aspect(request)
+    aspect = Fraction(width, height)
+    return f"{aspect.numerator}:{aspect.denominator}"
+
+
+def _resolved_camera_position(
+    request: RenderRequest,
+    camera: dict[str, object],
+) -> Vec3:
+    position = camera["camera_position"]
+    if position is not None:
+        return tuple(position)  # type: ignore[return-value]
+    if request.scene.camera_location is not None:
+        return request.scene.camera_location
+    raise ValueError(
+        "Shot has no camera placement (CameraProfile.camera_position is unset and "
+        "scene.camera_location is absent). Place the camera explicitly by setting "
+        "CameraProfile.camera_position via create_camera_profile or revise_camera_profile "
+        "before building or rendering the scene."
+    )
+
+
+def _resolved_camera_target(request: RenderRequest) -> Vec3:
+    target = request.camera_profile.camera_target
+    if target is not None:
+        if any(not math.isfinite(v) for v in target):
+            raise ValueError("camera_target must contain only finite coordinates")
+        return tuple(target)  # type: ignore[return-value]
+    return request.scene.camera_target
+
+
+def validate_camera_placement(request: RenderRequest, *, assembly_only: bool = False) -> None:
+    """Refuse only a camera pose with no view vector; geometry issues are reported later."""
     camera = _rebuild_camera_fields(request.camera_profile)
-    position = camera["camera_position"] or request.scene.camera_location
-    poses = [(position, request.scene.camera_target)]
-    if request.camera_profile.camera_mode == "non_cctv":
-        frame_end = 1 if request.mode == "preview" else max(1, math.ceil(request.duration_sec * 60))
+    position = _resolved_camera_position(request, camera)
+    target = _resolved_camera_target(request)
+    poses = [(position, target)]
+    if (
+        request.camera_profile.camera_mode == "non_cctv"
+        and request.camera_motion != "locked"
+    ):
+        frame_end = _scene_frame_end(request, _render_fps(request), assembly_only=assembly_only)
         poses.extend(
             (keyframe.location, keyframe.target)
             for keyframe in _handheld_camera_keyframes(request, camera, frame_end)
         )
-    width, height = (640, 480) if request.mode == "preview" else request.master_resolution
     for camera_position, target in poses:
-        _validate_camera_pose(
-            request.scene,
-            camera_position=camera_position,
-            camera_target=target,
-            lens_mm=float(camera["field_of_view_mm"]),
-            image_width=width,
-            image_height=height,
-        )
+        if math.dist(camera_position, target) <= 1e-9:
+            raise ValueError("camera placement has a degenerate view vector")
 
 
 _PLACEMENT_EPSILON_M = 1e-6
@@ -558,83 +896,8 @@ def _validate_camera_pose(
     image_width: int,
     image_height: int,
 ) -> None:
-    if math.dist(camera_position, camera_target) <= _PLACEMENT_EPSILON_M:
+    if math.dist(camera_position, camera_target) <= 1e-9:
         raise ValueError("camera placement has a degenerate view vector")
-    basis = _camera_basis(camera_position, camera_target)
-    forward = basis[0]
-    nearest_name: str | None = None
-    nearest_distance: float | None = None
-    visible_objects: list[str] = []
-
-    for obj in scene.objects:
-        local_position = _world_to_object_local(camera_position, obj)
-        if obj.name.casefold() != "roomshell" and _point_inside_object(local_position, obj):
-            interval = _ray_object_interval(
-                local_position,
-                _world_direction_to_object_local(forward, obj),
-                obj,
-            )
-            surface_distance = (
-                interval[1] if interval is not None and interval[1] > 0 else 0.0
-            )
-            raise ValueError(
-                f"camera is inside object {obj.name!r}; nearest surface along the view "
-                f"vector is {surface_distance:.3f} m away"
-            )
-
-        local_direction = _world_direction_to_object_local(forward, obj)
-        interval = _ray_object_interval(local_position, local_direction, obj)
-        if interval is not None:
-            entry, exit_distance = interval
-            surface_distance = entry if entry > _PLACEMENT_EPSILON_M else exit_distance
-            if surface_distance >= 0 and (
-                nearest_distance is None or surface_distance < nearest_distance
-            ):
-                nearest_name = obj.name
-                nearest_distance = surface_distance
-
-        surface_points = _object_world_surface_samples(obj)
-        projected = [
-            _project_camera_point(
-                point,
-                camera_position=camera_position,
-                basis=basis,
-                lens_mm=lens_mm,
-                image_width=image_width,
-                image_height=image_height,
-            )
-            for point in surface_points
-        ]
-        in_frame = [
-            point for point in projected
-            if point is not None
-            and 0 <= point[0] <= image_width
-            and 0 <= point[1] <= image_height
-        ]
-        if len(in_frame) < 3:
-            continue
-        left = min(point[0] for point in in_frame)
-        right = max(point[0] for point in in_frame)
-        top = min(point[1] for point in in_frame)
-        bottom = max(point[1] for point in in_frame)
-        if right - left > 1.0 and bottom - top > 1.0:
-            visible_objects.append(obj.name)
-
-    if nearest_distance is not None and nearest_distance <= _PLACEMENT_EPSILON_M:
-        raise ValueError(
-            f"camera is touching object {nearest_name!r}; nearest surface along the "
-            f"view vector is {nearest_distance:.6f} m away"
-        )
-    if not visible_objects:
-        nearest = (
-            f"{nearest_name!r} at {nearest_distance:.3f} m"
-            if nearest_name is not None and nearest_distance is not None
-            else "no scene surface"
-        )
-        raise ValueError(
-            "camera view has no non-degenerate visible object volume; nearest surface "
-            f"along the view vector is {nearest}"
-        )
 
 
 def _world_to_object_local(point: Vec3, obj: ObjectSpec) -> Vec3:
@@ -950,9 +1213,8 @@ def _handheld_camera_keyframes(
     frame_end: int,
 ) -> tuple[CameraKeyframeSpec, ...]:
     """Create seeded, low-amplitude standing sway for the handheld profile."""
-    override = camera["camera_position"]
-    base_position = tuple(override) if override is not None else request.scene.camera_location
-    base_target = request.scene.camera_target
+    base_position = _resolved_camera_position(request, camera)
+    base_target = _resolved_camera_target(request)
     base_forward, base_right, base_up = _camera_basis(base_position, base_target)
     target_distance = math.dist(base_position, base_target)
     interval_low, interval_high = _HANDHELD_KEYFRAME_INTERVAL_SECONDS
@@ -1013,10 +1275,14 @@ def _handheld_camera_keyframes(
         target = tuple(
             location[axis] + target_distance * direction[axis] for axis in range(3)
         )
+        # A still needs only the two linear keys bracketing its selected frame.
+        # Keep the same seeded intervals without building the whole animation.
+        if request.mode == "still" and frame < request.frame:
+            keyframes.clear()
         keyframes.append(
             CameraKeyframeSpec(frame=frame, location=location, target=target)
         )
-        if frame >= frame_end:
+        if frame >= frame_end or (request.mode == "still" and frame >= request.frame):
             return tuple(keyframes)
 
         interval = seeded(
@@ -1024,7 +1290,7 @@ def _handheld_camera_keyframes(
             interval_high,
             f"{keyframe_index}:interval_seconds",
         )
-        next_frame = frame + max(1, round(interval * 60))
+        next_frame = frame + max(1, round(interval * float(_render_fps(request))))
         if next_frame > frame_end:
             last_keyframe = keyframes[-1]
             keyframes.append(
@@ -1043,6 +1309,8 @@ def _scene_payload(request: RenderRequest, camera: dict[str, object]) -> dict[st
     """Serialize the scene while preserving the pre-animation static payload shape."""
     scene = request.scene
     payload = scene.model_dump(mode="json")
+    resolved_target = _resolved_camera_target(request)
+    payload["camera_target"] = list(resolved_target)
     if scene.camera_keyframes:
         frames = payload["camera_keyframes"]
         if not any(item["frame"] == 1 for item in frames):
@@ -1050,8 +1318,8 @@ def _scene_payload(request: RenderRequest, camera: dict[str, object]) -> dict[st
                 0,
                 {
                     "frame": 1,
-                    "location": camera["camera_position"] or list(scene.camera_location),
-                    "target": list(scene.camera_target),
+                    "location": list(_resolved_camera_position(request, camera)),
+                    "target": list(resolved_target),
                 },
             )
     else:
@@ -1107,8 +1375,9 @@ def _apply_anomaly(
 ) -> None:
     anomaly = request.anomaly
     assert anomaly is not None and request.event_sec is not None
-    event_frame = _frame_at(request.event_sec, frame_end)
-    end_frame = _frame_at(request.event_sec + anomaly.timing.duration_sec, frame_end)
+    fps = float(_render_fps(request))
+    event_frame = _frame_at(request.event_sec, frame_end, fps)
+    end_frame = _frame_at(request.event_sec + anomaly.timing.duration_sec, frame_end, fps)
 
     if isinstance(anomaly, (StaticSilhouette, LinearWalkPath, AppearDisappear, PartialOcclusion)):
         if isinstance(anomaly, LinearWalkPath):
@@ -1120,10 +1389,14 @@ def _apply_anomaly(
                     z_offset=anomaly.height_m / 2,
                     label="linear_walk_path",
                 )
+                # Framing checks for a still sample only its position on the path.
+                first, last = event_frame, end_frame
+                if request.mode == "still":
+                    first = last = min(end_frame, max(event_frame, request.frame))
                 positions = _sample_keyframe_positions(
                     figure_keys,
-                    event_frame,
-                    end_frame,
+                    first,
+                    last,
                     z_offset=anomaly.height_m / 2,
                 )
             else:
@@ -1132,7 +1405,7 @@ def _apply_anomaly(
         else:
             positions = (anomaly.position,)
             figure_keys = []
-        _validate_figure_geometry(
+        figure_framing_checks = _validate_figure_geometry(
             request,
             positions=positions,
             height_m=anomaly.height_m,
@@ -1144,8 +1417,7 @@ def _apply_anomaly(
             width=width,
             height=height,
         )
-        if isinstance(anomaly, PartialOcclusion):
-            _find_named_item(scene_data["objects"], anomaly.occluder, "occluder")
+        scene_data.setdefault("figure_framing_checks", []).extend(figure_framing_checks)
         if isinstance(anomaly, LinearWalkPath):
             visibility = _visibility_window(event_frame, frame_end, hide_at_end=False)
         else:
@@ -1163,39 +1435,17 @@ def _apply_anomaly(
         return
 
     if isinstance(anomaly, LightFlicker):
-        target = _find_named_item(scene_data["lights"], anomaly.light_name, "light")
-        base_energy = float(target["energy"])
-        if base_energy <= 0:
-            raise ValueError(f"light_flicker target {anomaly.light_name!r} has zero energy")
-        target["energy_keyframes"] = (
-            _flicker_keyframes(
-                base_energy=base_energy,
-                fraction=anomaly.flicker_fraction,
-                frequency_hz=anomaly.frequency_hz,
-                start_frame=event_frame,
-                end_frame=end_frame,
-            )
-            if frame_end > 1
-            else []
-        )
+        # A practical light may be authored inside the Blender structure, so its
+        # name and energy are checked against the opened .blend in the worker.
         return
 
     if isinstance(anomaly, DoorOrObjectMovement):
-        target = _find_named_item(scene_data["objects"], anomaly.target_object, "object")
-        keys = (
-            _path_keyframes(
-                anomaly.path, event_frame, end_frame, z_offset=0.0, label="door_or_object_movement"
-            )
-            if frame_end > 1
-            else [{"frame": 1, "location": list(anomaly.path[0])}]
-        )
-        _merge_keyframes(target, "keyframes", keys, anomaly.target_object)
+        # Structure objects are not present in SceneSpec; the worker validates and
+        # animates this target after loading the bound Location build.
         return
 
     if isinstance(anomaly, ObjectAppearingDisappearing):
-        target = _find_named_item(scene_data["objects"], anomaly.target_object, "object")
-        keys = _visibility_window(event_frame, end_frame, hide_at_end=True)
-        _merge_keyframes(target, "visibility_keyframes", keys, anomaly.target_object)
+        # The named target can be a structure object, so resolve it in Blender.
         return
 
     raise TypeError(f"unsupported anomaly type {type(anomaly).__name__}")
@@ -1313,13 +1563,13 @@ def _validate_figure_geometry(
     camera: dict[str, object],
     width: int,
     height: int,
-) -> None:
+) -> list[dict[str, object]]:
     lens_mm = float(camera["field_of_view_mm"])
-    camera_position = camera["camera_position"] or request.scene.camera_location
-    camera_target = request.scene.camera_target
+    camera_position = _resolved_camera_position(request, camera)
+    camera_target = _resolved_camera_target(request)
     basis = _camera_basis(camera_position, camera_target)
+    checks = []
     for index, base in enumerate(positions):
-        label = f"subject position {index}"
         distance_m = _distance_to_box(
             camera_position,
             base,
@@ -1327,12 +1577,18 @@ def _validate_figure_geometry(
             depth_m=depth_m,
             height_m=height_m,
         )
-        if distance_m + 1e-9 < minimum_distance_m:
-            raise ValueError(
-                f"minimum_distance_m violation at {label}: measured {distance_m:.3f} m, "
-                f"required at least {minimum_distance_m:.3f} m"
-            )
-        subject_height_px = _projected_box_height_px(
+        corners = [
+            (base[0] + x, base[1] + y, base[2] + z)
+            for x in (-width_m / 2, width_m / 2)
+            for y in (-depth_m / 2, depth_m / 2)
+            for z in (0.0, height_m)
+        ]
+        depths = [
+            _dot(tuple(point[axis] - camera_position[axis] for axis in range(3)), basis[0])
+            for point in corners
+        ]
+        behind_camera = min(depths) <= 1e-9
+        projected_height_px = None if behind_camera else _projected_box_height_px(
             base,
             width_m=width_m,
             depth_m=depth_m,
@@ -1343,11 +1599,23 @@ def _validate_figure_geometry(
             image_width=width,
             image_height=height,
         )
-        if subject_height_px > maximum_on_frame_height_px + 1e-9:
-            raise ValueError(
-                f"maximum_on_frame_height_px violation at {label}: projected height "
-                f"{subject_height_px:.2f} px exceeds {maximum_on_frame_height_px} px"
-            )
+        checks.append({
+            "subject_index": index,
+            "base_position_m": list(base),
+            "camera_distance_to_box_m": distance_m,
+            "minimum_distance_m": minimum_distance_m,
+            "minimum_distance_exceeded": distance_m + 1e-9 < minimum_distance_m,
+            "minimum_camera_depth_m": min(depths),
+            "maximum_camera_depth_m": max(depths),
+            "behind_camera": behind_camera,
+            "projected_height_px": projected_height_px,
+            "maximum_on_frame_height_px": maximum_on_frame_height_px,
+            "projected_height_exceeded": (
+                projected_height_px is not None
+                and projected_height_px > maximum_on_frame_height_px + 1e-9
+            ),
+        })
+    return checks
 
 
 def _camera_basis(
@@ -1550,8 +1818,8 @@ def _find_named_item(
     return None
 
 
-def _frame_at(seconds: float, frame_end: int) -> int:
-    return min(frame_end, max(1, math.ceil(seconds * 60 - 1e-9) + 1))
+def _frame_at(seconds: float, frame_end: int, fps: float = 60) -> int:
+    return min(frame_end, max(1, math.ceil(seconds * fps - 1e-9) + 1))
 
 
 def _dot(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
@@ -1580,9 +1848,14 @@ def _unit(vector: tuple[float, float, float]) -> Vec3:
 def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     result: dict[str, object] = {}
     for name, field in CameraProfile.model_fields.items():
-        # Mode changes the motion model, not the static Blender camera settings.
-        # Keep it out of the worker payload so existing locked-off plan hashes stay stable.
-        if name == "camera_mode":
+        # These fields are handled outside the physical camera settings: the semantics
+        # version is plan provenance, camera_mode selects motion, camera_target flows via
+        # scene.camera_target, and output format fields feed dedicated planners below.
+        # Keep them out of plan["camera"] so it remains physical-camera-only.
+        if name in {
+            "render_semantics_version", "camera_mode", "camera_target", "storage_resolution",
+            "display_aspect_ratio", "fps",
+        }:
             continue
         if (
             field.json_schema_extra
@@ -1599,6 +1872,7 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
         "camera_position",
         "camera_mount",
         "depth_of_field",
+        "focus_distance_m",
     }
     unsupported = set(result) - expected
     if unsupported:
@@ -1612,6 +1886,8 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
             raise ValueError(f"camera rebuild field {name} must be finite")
     if result["depth_of_field"] is not None and result["depth_of_field"] <= 0:
         raise ValueError("depth_of_field must be positive when specified")
+    if result["focus_distance_m"] is not None and result["focus_distance_m"] <= 0:
+        raise ValueError("focus_distance_m must be positive when specified")
     if not 1000 <= result["practical_light_color_k"] <= 40000:
         raise ValueError("practical_light_color_k must be in the supported [1000, 40000] range")
     if not -1 <= result["barrel_distortion"] <= 1:
@@ -1619,396 +1895,6 @@ def _rebuild_camera_fields(profile: CameraProfile) -> dict[str, object]:
     position = result["camera_position"]
     if position is not None and any(not math.isfinite(v) for v in position):
         raise ValueError("camera_position must contain only finite coordinates")
+    if profile.camera_target is not None and any(not math.isfinite(v) for v in profile.camera_target):
+        raise ValueError("camera_target must contain only finite coordinates")
     return result
-
-
-def synthetic_interior() -> SceneSpec:
-    """Measured spike-02 fixture, with the documented unit-cube half-size correction.
-
-    The spike scaled a size=1 cube by (W/2,D/2,H/2), yielding a room half the
-    stated 6x4x2.7m dimensions. Here explicit dimensions are full extents.
-    """
-    import random
-
-    rng = random.Random(1977)
-    mats = (
-        MaterialSpec(name="Plaster", color=(0.52, 0.5, 0.47, 1), roughness=0.78),
-        MaterialSpec(name="Lino", color=(0.3, 0.29, 0.28, 1), roughness=0.42),
-        MaterialSpec(name="Clutter", color=(0.36, 0.33, 0.3, 1), roughness=0.65),
-    )
-    objs: list[ObjectSpec] = [
-        ObjectSpec(name="RoomShell", kind="box", location=(0, 0, 1.35), dimensions=(6, 4, 2.7), material="Plaster"),
-        ObjectSpec(name="Floor", kind="box", location=(0, 0, -0.025), dimensions=(6, 4, 0.05), material="Lino"),
-    ]
-    cam = (-2.75, -1.75, 2.52)
-    count = 0
-    tries = 0
-    while count < 22 and tries < 400:
-        tries += 1
-        kind_idx = count % 3
-        x, y = rng.uniform(-2.5, 2.5), rng.uniform(-1.5, 1.5)
-        if math.dist((x, y, 0.5), cam) < 1.6:
-            continue
-        if kind_idx == 0:
-            side = rng.uniform(0.25, 0.7)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="box", location=(x, y, 0.3),
-                              dimensions=(side, side, side), material="Clutter")
-        elif kind_idx == 1:
-            radius, depth = rng.uniform(0.1, 0.25), rng.uniform(0.4, 1.1)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="cylinder", location=(x, y, 0.45),
-                              dimensions=(radius * 2, radius * 2, depth), material="Clutter")
-        else:
-            side = rng.uniform(0.4, 1.0)
-            item = ObjectSpec(name=f"Clutter{count:02d}", kind="box", location=(x, y, 0.5),
-                              dimensions=(side, side, side), material="Clutter")
-        objs.append(item)
-        count += 1
-    if count != 22:
-        raise ValueError("could not place all 22 seeded props with camera clearance")
-    lights = (
-        LightSpec(name="Panel0", location=(-1.6, 0.1, 2.62), energy=120, color=(1, 0.86, 0.68), size=1.1),
-        LightSpec(name="Panel1", location=(1.7, 0.1, 2.62), energy=120, color=(0.80, 0.88, 1), size=1.1),
-        LightSpec(name="PanelFar", location=(0.2, 1.1, 2.62), energy=110, color=(1, 0.9, 0.75), size=1.1),
-    )
-    return SceneSpec(materials=mats, objects=tuple(objs), lights=lights,
-                     camera_location=cam, camera_target=(0.3, 0.2, 1.15))
-
-
-def american_living_room(*, look: Literal["bright", "low_key"] = "bright") -> SceneSpec:
-    """Deterministic 5.4 x 4.2 m American timber-house living room."""
-    if look not in ("bright", "low_key"):
-        raise ValueError(f"unsupported living-room look {look!r}")
-    low_key = look == "low_key"
-    mats = (
-        MaterialSpec(
-            name="Warm drywall",
-            color=(0.70, 0.65, 0.57, 1),
-            roughness=0.88,
-            surface="plaster",
-            variation=0.06,
-            bump_strength=0.012,
-        ),
-        MaterialSpec(
-            name="Ceiling paint",
-            color=(0.77, 0.74, 0.67, 1),
-            roughness=0.9,
-            surface="plaster",
-            variation=0.03,
-            bump_strength=0.008,
-        ),
-        MaterialSpec(
-            name="Oak planks",
-            color=(0.30, 0.16, 0.075, 1),
-            roughness=0.4,
-            surface="wood",
-            texture_scale=(0.15, 7.0, 0.4),
-            variation=0.13,
-            bump_strength=0.025,
-        ),
-        MaterialSpec(name="Oak plank variation", color=(0.34, 0.19, 0.09, 1), roughness=0.42, surface="wood", texture_scale=(0.15, 7.0, 0.4), variation=0.1, bump_strength=0.02),
-        MaterialSpec(
-            name="Honey oak",
-            color=(0.34, 0.20, 0.10, 1),
-            roughness=0.43,
-            surface="wood",
-            texture_scale=(0.25, 5.0, 0.5),
-            variation=0.1,
-            bump_strength=0.02,
-        ),
-        MaterialSpec(
-            name="White trim",
-            color=(0.83, 0.80, 0.73, 1),
-            roughness=0.68,
-            surface="plaster",
-            variation=0.02,
-        ),
-        MaterialSpec(
-            name="Sofa fabric",
-            color=(0.12, 0.12, 0.12, 1) if low_key else (0.31, 0.32, 0.29, 1),
-            roughness=0.93,
-            surface="fabric",
-            texture_scale=(55, 55, 55),
-            variation=0.06,
-            bump_strength=0.07,
-        ),
-        MaterialSpec(
-            name="Pillow fabric",
-            color=(0.47, 0.39, 0.30, 1),
-            roughness=0.94,
-            surface="fabric",
-            texture_scale=(55, 55, 55),
-            variation=0.08,
-            bump_strength=0.07,
-        ),
-        MaterialSpec(
-            name="Rug weave",
-            color=(0.28, 0.18, 0.14, 1),
-            roughness=0.97,
-            surface="rug",
-            texture_scale=(24, 24, 24),
-            variation=0.12,
-            bump_strength=0.09,
-        ),
-        MaterialSpec(
-            name="Walnut",
-            color=(0.095, 0.056, 0.032, 1),
-            roughness=0.34,
-            surface="wood",
-            variation=0.08,
-            bump_strength=0.015,
-        ),
-        MaterialSpec(
-            name="Lamp shade",
-            color=(0.065, 0.055, 0.045, 1) if low_key else (1.0, 0.92, 0.8, 1),
-            roughness=0.86 if low_key else 0.8,
-            emission_strength=0.0 if low_key else 0.65,
-        ),
-        # Low key makes the window itself the second source rather than placing a lamp
-        # behind it: the rear wall is solid and the glass is opaque, so an exterior light
-        # is simply occluded -- the same trap that rendered spike 09's first iteration
-        # black. Reference 134126's window glows behind its blinds, so an emissive pane
-        # is also the faithful model.
-        MaterialSpec(
-            name="Window glass",
-            color=(0.46, 0.52, 0.68, 1) if low_key else (0.35, 0.6, 0.82, 1),
-            roughness=1.0 if low_key else 0.2,
-            emission_strength=0.28 if low_key else 0.0,
-        ),
-        MaterialSpec(name="TV screen", color=(0.008, 0.009, 0.012, 1), roughness=0.22),
-        MaterialSpec(name="Ceramic", color=(0.42, 0.38, 0.32, 1), roughness=0.3),
-    )
-    if low_key:
-        mats += (
-            MaterialSpec(name="Lamp bulb", color=(1.0, 0.92, 0.8, 1), roughness=0.25, emission_strength=4.0),
-            MaterialSpec(name="Dark wood panel", color=(0.16, 0.14, 0.12, 1), roughness=0.82, surface="wood_panel", panel_width=0.18, seam_width=0.003, texture_scale=(10.0, 10.0, 0.3), variation=0.12, bump_strength=0.025),
-            MaterialSpec(name="Silhouette", color=(0.002, 0.002, 0.002, 1), roughness=1.0),
-        )
-    o = []
-    names = {}
-
-    def unique(n):
-        names[n] = names.get(n, 0) + 1
-        return n if names[n] == 1 else f"{n} {names[n]:02d}"
-
-    def b(n, location, d, m, v=0, r=(0, 0, 0)):
-        o.append(
-            ObjectSpec(
-                name=unique(n),
-                kind="box",
-                location=location,
-                dimensions=d,
-                material=m,
-                bevel=v,
-                rotation=r,
-            )
-        )
-
-    def c(n, location, d, m):
-        o.append(ObjectSpec(name=unique(n), kind="cylinder", location=location, dimensions=d, material=m))
-
-    # Shell leaves a cased rear hall doorway and a framed window opening.
-    # Individual staggered oak boards, with small dark seams between runs.
-    for row in range(24):
-        y = -2.0125 + row * 0.175
-        offset = 0.0 if row % 2 == 0 else 0.9
-        for segment in range(-1, 4):
-            start = -2.7 + offset + segment * 1.8
-            end = start + 1.795
-            left, right = max(-2.7, start), min(2.7, end)
-            if right > left:
-                plank_material = "Oak plank variation" if (row + segment) % 4 == 0 else "Oak planks"
-                b("Floor plank", ((left + right) / 2, y, -0.024), (right - left, 0.1735, 0.048), plank_material, 0.001)
-    # Rear wall partitions leave exactly x=-1.62..0.08 for the window and
-    # x=0.20..1.12 for the hall opening.
-    b("Rear wall left", (-2.16, 2.07, 1.22), (1.08, 0.16, 2.44), "Warm drywall")
-    b("Rear wall between openings", (0.14, 2.07, 1.22), (0.12, 0.16, 2.44), "Warm drywall")
-    b("Rear wall right", (1.94, 2.07, 1.22), (1.52, 0.16, 2.44), "Warm drywall")
-    b("Wall below window", (-0.77, 2.07, 0.44), (1.70, 0.16, 0.88), "Warm drywall")
-    b("Wall above window", (-0.77, 2.07, 2.30), (1.70, 0.16, 0.28), "Warm drywall")
-    b("Hallway header", (0.66, 2.07, 2.18), (1.04, 0.16, 0.52), "Warm drywall")
-    b("Left wall", (-2.67, 0, 1.22), (0.16, 4.2, 2.44), "Warm drywall")
-    b("Right wall", (2.67, 0, 1.22), (0.16, 4.2, 2.44), "Warm drywall")
-    b("Ceiling", (0, 0, 2.43), (5.4, 4.2, 0.10), "Ceiling paint")
-    for x in (-2.57, 2.57):
-        b("Side baseboard", (x, 0, 0.075), (0.055, 4, 0.15), "White trim", 0.012)
-    for x, w in ((-2.16, 1.08), (-0.77, 1.70), (0.14, 0.12), (1.94, 1.52)):
-        b("Rear baseboard", (x, 1.975, 0.075), (w, 0.055, 0.15), "White trim", 0.012)
-    b("Window glass", (-0.77, 2, 1.48), (1.52, 0.025, 1.12), "Window glass")
-    for x in (-1.57, 0.03):
-        b("Window casing", (x, 1.91, 1.48), (0.09, 0.13, 1.30), "White trim", 0.015)
-    b("Window head casing", (-0.77, 1.91, 2.1), (1.69, 0.13, 0.1), "White trim", 0.015)
-    b("Window sill", (-0.77, 1.82, 0.89), (1.78, 0.28, 0.09), "Honey oak", 0.025)
-    b("Window muntin", (-0.77, 1.965, 1.48), (0.035, 0.04, 1.12), "White trim")
-    b("Window muntin", (-0.77, 1.965, 1.48), (1.52, 0.04, 0.035), "White trim")
-    for x in (-1.78, 0.24):
-        b("Curtain panel", (x, 1.82, 1.47), (0.34, 0.12, 1.34), "Pillow fabric", 0.06)
-        for pleat in range(4):
-            b("Curtain fold", (x - 0.12 + pleat * 0.08, 1.745, 1.47), (0.025, 0.035, 1.28), "Pillow fabric", 0.01)
-    o.append(ObjectSpec(name=unique("Curtain rod"), kind="cylinder", location=(-0.77, 1.78, 2.17), dimensions=(0.035, 0.035, 2.14), material="Walnut", rotation=(0, 1.5708, 0)))
-    for x in (0.17, 1.15):
-        b("Hall door casing", (x, 1.91, 1.04), (0.085, 0.13, 2.08), "White trim", 0.012)
-    b("Hall casing header", (0.66, 1.91, 2.11), (1.06, 0.13, 0.09), "White trim", 0.012)
-    b("Hall floor", (0.66, 2.82, 0.01), (0.92, 1.55, 0.04), "Honey oak")
-    b("Hall left return", (0.14, 2.78, 1.22), (0.12, 1.42, 2.44), "Warm drywall")
-    b("Hall right return", (1.18, 2.78, 1.22), (0.12, 1.42, 2.44), "Warm drywall")
-    b("Hall end wall", (0.66, 3.52, 1.22), (0.92, 0.12, 2.44), "Warm drywall")
-    # Sofa, rounded cushions, grounded feet.
-    for x in (-1.96, -0.43):
-        for y in (0.72, 1.68):
-            c("Sofa foot", (x, y, 0.05), (0.09, 0.09, 0.10), "Walnut")
-    b("Sofa frame", (-1.19, 1.2, 0.24), (1.95, 1.12, 0.28), "Walnut", 0.08)
-    for x in (-1.77, -1.19, -0.61):
-        b("Sofa seat cushion", (x, 1.06, 0.43), (0.56, 0.91, 0.18), "Sofa fabric", 0.07)
-        b("Sofa back cushion", (x, 1.68, 0.75), (0.56, 0.24, 0.72), "Sofa fabric", 0.09)
-    for x in (-1.96, -0.43):
-        b("Sofa arm", (x, 1.18, 0.57), (0.32, 1.12, 0.46), "Sofa fabric", 0.10)
-    b(
-        "Sofa throw pillow",
-        (-1.62, 1.36, 0.73),
-        (0.49, 0.24, 0.40),
-        "Pillow fabric",
-        0.12,
-        (0.08, -0.1, -0.08),
-    )
-    b(
-        "Sofa throw pillow",
-        (-0.91, 1.36, 0.73),
-        (0.49, 0.24, 0.40),
-        "Pillow fabric",
-        0.12,
-        (-0.05, 0.09, 0.05),
-    )
-    b("Living room rug", (0, -0.15, 0.025), (2.65, 1.85, 0.045), "Rug weave", 0.008)
-    b("Rug border long", (0, -1.0, 0.050), (2.58, 0.035, 0.005), "Pillow fabric", 0.001)
-    b("Rug border long", (0, 0.70, 0.050), (2.58, 0.035, 0.005), "Pillow fabric", 0.001)
-    b("Rug border short", (-1.28, -0.15, 0.050), (0.035, 1.70, 0.005), "Pillow fabric", 0.001)
-    b("Rug border short", (1.28, -0.15, 0.050), (0.035, 1.70, 0.005), "Pillow fabric", 0.001)
-    for x in (-0.60, 0.60):
-        for y in (-0.45, 0.15):
-            c("Coffee table leg", (x, y, 0.2975), (0.075, 0.075, 0.5), "Walnut")
-    b("Coffee table top", (0, -0.15, 0.55), (1.48, 0.92, 0.12), "Honey oak", 0.05)
-    b("Coffee table shelf", (0, -0.15, 0.32), (1.18, 0.7, 0.055), "Walnut", 0.02)
-    b("Remote control", (-0.42, -0.15, 0.6275), (0.2, 0.075, 0.035), "Walnut", 0.01)
-    for index in range(3):
-        b("Remote button", (-0.48 + index * 0.045, -0.15, 0.6495), (0.018, 0.035, 0.008), "Ceramic", 0.002)
-    c("Coffee mug", (0.35, -0.18, 0.68), (0.12, 0.12, 0.15), "Ceramic")
-    o.append(ObjectSpec(name=unique("Coffee mug handle"), kind="torus", location=(0.43, -0.18, 0.68), dimensions=(0.075, 0.06, 0.06), material="Ceramic", rotation=(1.5708, 0, 0)))
-    b("TV stand cabinet", (2.34, 0.48, 0.24), (0.48, 1.68, 0.48), "Walnut", 0.07)
-    b("TV console top", (2.30, 0.48, 0.49), (0.61, 1.78, 0.075), "Honey oak", 0.025)
-    b("Television foot", (2.39, 0.48, 0.72), (0.12, 0.30, 0.40), "Walnut", 0.035)
-    b("Television screen", (2.43, 0.48, 1.29), (0.10, 1.42, 0.82), "Walnut", 0.025, (0, 0, -0.07))
-    b(
-        "Television glass",
-        (2.365, 0.48, 1.29),
-        (0.018, 1.31, 0.70),
-        "TV screen",
-        0.008,
-        (0, 0, -0.07),
-    )
-    b("Side table pedestal", (0.10, 1.05, 0.31), (0.42, 0.42, 0.62), "Walnut", 0.04)
-    b("Side table top", (0.10, 1.05, 0.66), (0.54, 0.54, 0.08), "Honey oak", 0.03)
-    c("Lamp base", (0.10, 1.05, 0.73), (0.22, 0.22, 0.07), "Walnut")
-    c("Lamp stem", (0.10, 1.05, 0.94), (0.055, 0.055, 0.36), "Walnut")
-    o.append(
-        ObjectSpec(
-            name=unique("Lamp shade"),
-            kind="cone",
-            location=(0.10, 1.05, 1.18),
-            dimensions=(0.36, 0.36, 0.32),
-            material="Lamp shade",
-        )
-    )
-    o.append(ObjectSpec(name=unique("Lamp bulb"), kind="sphere", location=(0.17, 1.05, 0.99), dimensions=(0.055, 0.055, 0.055) if low_key else (0.085, 0.085, 0.085), material="Lamp bulb" if low_key else "Lamp shade"))
-    # Open-backed bookcase faces into the room from the rear-right wall.
-    for x in (1.35, 2.45):
-        b("Bookcase side panel", (x, 1.76, 1.01), (0.055, 0.36, 2.02), "Honey oak", 0.012)
-    b("Bookcase back", (1.90, 1.93, 1.01), (1.10, 0.045, 2.02), "Honey oak", 0.008)
-    b("Bookcase top", (1.90, 1.76, 2.01), (1.12, 0.36, 0.06), "Honey oak", 0.012)
-    b("Bookcase bottom", (1.90, 1.76, 0.03), (1.12, 0.36, 0.06), "Honey oak", 0.012)
-    for z in (0.43, 0.91, 1.39, 1.87):
-        b("Bookcase shelf", (1.90, 1.76, z), (1.04, 0.32, 0.055), "Walnut", 0.01)
-    for n in range(5):
-        b("Bookshelf book", (1.52 + n * 0.17, 1.69, 0.6075), (0.12, 0.15, 0.30), "Pillow fabric", 0.012, (0, 0, (n - 2) * 0.035))
-    b("Side table book", (-0.07, 0.86, 0.7125), (0.18, 0.14, 0.025), "Pillow fabric", 0.006, (0, 0, -0.08))
-    b("Picture frame", (-2.57, -0.15, 1.62), (0.05, 0.82, 0.58), "Honey oak", 0.025)
-    b("Framed picture", (-2.535, -0.15, 1.62), (0.012, 0.70, 0.46), "Pillow fabric", 0.008)
-    b("Wall outlet plate", (-2.57, 0.72, 0.30), (0.05, 0.12, 0.16), "White trim", 0.01)
-    b("Ceiling light canopy", (0, 0.1, 2.35), (0.2, 0.2, 0.035), "Walnut", 0.01)
-    c("Ceiling light stem", (0, 0.1, 2.28), (0.035, 0.035, 0.15), "Walnut")
-    c("Ceiling light diffuser", (0, 0.1, 2.20), (0.44, 0.44, 0.10), "Lamp shade")
-    lights = (
-        LightSpec(
-            name="Panel0",
-            location=(0.22, 1.05, 0.99),
-            energy=70,
-            color=(1.0, 0.92, 0.8),
-            size=0.08,
-            kind="point",
-        ),
-        LightSpec(
-            name="Panel1", location=(0, 0.1, 2.11), energy=75, color=(1.0, 0.92, 0.8), size=1.1
-        ),
-        LightSpec(
-            name="Window daylight",
-            location=(-0.77, 1.65, 1.65),
-            energy=38,
-            color=(0.35, 0.6, 1.0),
-            size=1.45,
-            target=(0, -0.3, 0.9),
-        ),
-    )
-    if low_key:
-        # Refinish the room-facing shell as boards. The same material evaluates its
-        # board axis from the surface normal, so the rear and side walls both run vertically.
-        panel_names = {"Rear wall left", "Rear wall between openings", "Rear wall right", "Wall below window", "Wall above window", "Hallway header", "Left wall", "Right wall", "Hall left return", "Hall right return", "Hall end wall"}
-        o = [item.model_copy(update={"material": "Dark wood panel"}) if item.name in panel_names else item for item in o]
-        # Hang the existing table lamp over the coffee table, where the bulb and pool
-        # are inside the camera's room-facing view. Remove both old fixture assemblies.
-        fixture_parts = {"Lamp base", "Lamp stem", "Ceiling light canopy", "Ceiling light stem", "Ceiling light diffuser"}
-        adjusted = []
-        for item in o:
-            if item.name in fixture_parts:
-                continue
-            if item.name == "Lamp shade":
-                item = item.model_copy(update={"location": (-0.55, 0.6, 1.85), "dimensions": (0.38, 0.38, 0.28)})
-            elif item.name == "Lamp bulb":
-                item = item.model_copy(update={"location": (-0.55, 0.6, 1.65)})
-            adjusted.append(item)
-        adjusted.extend((
-            ObjectSpec(name="Pendant canopy", kind="cylinder", location=(-0.55, 0.6, 2.37), dimensions=(0.16, 0.16, 0.03), material="Walnut"),
-            ObjectSpec(name="Pendant cord", kind="cylinder", location=(-0.55, 0.6, 2.1725), dimensions=(0.018, 0.018, 0.365), material="Walnut"),
-            ObjectSpec(name="Pendant bulb socket", kind="cylinder", location=(-0.55, 0.6, 1.735), dimensions=(0.022, 0.022, 0.16), material="Walnut"),
-        ))
-        o = adjusted
-        # A partial hunched figure stands inside the hall opening, just behind its right jamb.
-        o.extend((
-            ObjectSpec(name="Hall silhouette torso", kind="sphere", location=(0.93, 2.45, 1.22), dimensions=(0.28, 0.20, 0.80), material="Silhouette", rotation=(0, 0, -0.04)),
-            ObjectSpec(name="Hall silhouette head", kind="sphere", location=(0.94, 2.45, 1.72), dimensions=(0.22, 0.22, 0.22), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette left arm", kind="box", location=(0.78, 2.45, 1.20), dimensions=(0.10, 0.18, 0.62), material="Silhouette", rotation=(0, 0, -0.10)),
-            ObjectSpec(name="Hall silhouette right arm", kind="box", location=(1.05, 2.45, 1.20), dimensions=(0.10, 0.18, 0.62), material="Silhouette", rotation=(0, 0, 0.12)),
-            ObjectSpec(name="Hall silhouette left leg", kind="box", location=(0.87, 2.45, 0.45), dimensions=(0.11, 0.18, 0.84), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette right leg", kind="box", location=(0.98, 2.45, 0.45), dimensions=(0.11, 0.18, 0.84), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette left foot", kind="box", location=(0.87, 2.34, 0.06), dimensions=(0.16, 0.32, 0.06), material="Silhouette"),
-            ObjectSpec(name="Hall silhouette right foot", kind="box", location=(0.98, 2.34, 0.06), dimensions=(0.16, 0.32, 0.06), material="Silhouette"),
-        ))
-        # Two motivated sources, not one. Measured against reference 134126: a single
-        # practical with world_strength 0 crushed 54.8% of the delivered frame to black
-        # where the reference crushes 32.0%, so the room lost its readable midtones. The
-        # reference has a second source -- its window is brightly backlit behind the
-        # blinds -- and restoring that as a real practical lifts the midtones without the
-        # flattening that ambient fill would cause. Clipping was never the shortfall: the
-        # delivered frame already clipped 0.256% against the reference's 0.068%.
-        lights = (
-            LightSpec(name="Panel0", location=(-0.50, 0.6, 1.65), energy=145,
-                      color=(1.0, 0.92, 0.8), size=0.025, kind="point"),
-            LightSpec(name="Window spill", location=(-0.77, 1.65, 1.65), energy=40,
-                      color=(0.60, 0.72, 1.0), size=1.45, target=(0, -0.3, 0.9)),
-        )
-    return SceneSpec(
-        materials=mats,
-        objects=tuple(o),
-        lights=lights,
-        camera_location=(-1.8, -1.85, 1.95) if low_key else (-2.48, -1.85, 2.25),
-        camera_target=(0.15, 1.4, 1.0) if low_key else (0.2, 0.5, 0.2),
-        world_strength=0.0 if low_key else None,
-    )

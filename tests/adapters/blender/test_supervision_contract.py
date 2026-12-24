@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import errno
 import json
+import struct
 import subprocess
 import threading
-import time
+import zlib
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,9 +17,28 @@ from orchestrator.jobs.lease import GpuLease, MemoryReading
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.settings import Settings, parse_settings
+from orchestrator.platform.settings import parse_settings
 from orchestrator.store.json_store import ProjectStore
-from tests.adapters.blender.test_scene_contract import request
+from tests.adapters.blender.test_scene_contract import request as scene_request
+from tests.location_support import saved_scene_fields, seed_saved_scene
+
+
+def request(**changes: Any):
+    """A render request that opens the saved shot scene ``setup`` seeds."""
+    return scene_request(**{**saved_scene_fields(), **changes})
+
+
+def _fake_png_header(bit_depth: int) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, bit_depth, 6, 0, 0, 0)
+    chunk_type = b"IHDR"
+    checksum = zlib.crc32(chunk_type + ihdr) & 0xFFFFFFFF
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", len(ihdr))
+        + chunk_type
+        + ihdr
+        + struct.pack(">I", checksum)
+    )
 
 
 class Nvml:
@@ -36,14 +55,6 @@ class Host:
 
     def free_disk_gb(self, _path: Path) -> float:
         return 100.0
-
-
-class ManualClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
 
 
 class Child:
@@ -101,7 +112,11 @@ class FakePopen:
                     "eevee": "BLENDER_EEVEE",
                     "cycles": "CYCLES",
                 }[plan["engine"]], "width": plan["width"],
-                "height": plan["height"], "fps": plan["fps"], "samples": plan["samples"]},
+                "height": plan["height"], "pixel_aspect": plan["pixel_aspect"],
+                "display_aspect_ratio": plan["display_aspect_ratio"],
+                "fps": plan["fps"], "fps_integer": plan["fps_integer"],
+                "fps_base": plan["fps_base"], "samples": plan["samples"],
+                "render_semantics_version": plan["render_semantics_version"]},
             "geometry_fingerprint": "a" * 64, "child_pid": 8383,
             "elapsed_seconds": 0.01, "status": "completed",
         }
@@ -127,15 +142,18 @@ class FakePopen:
                 path.write_text(json.dumps(metadata), encoding="utf-8")
             else:
                 path.write_bytes(b"BLENDER-v300")
-        for index, path_text in enumerate(paths["frames"]):
-            if self.omit == "frame" and index == 0:
+        frames_dir = Path(paths["frames_dir"])
+        extension = paths["frame_extension"]
+        for ordinal in range(1, plan["frame_count"] + 1):
+            if self.omit == "frame" and ordinal == 1:
                 continue
-            path = Path(path_text)
+            path = frames_dir / f"frame_{ordinal:06d}.{extension}"
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.suffix.lower() == ".exr":
                 path.write_bytes(b"\x76\x2f\x31\x01" + b"frame")
             else:
-                path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"frame")
+                bit_depth = 16 if plan["mode"] == "still" else 8
+                path.write_bytes(_fake_png_header(bit_depth) + b"frame")
         self.calls.append((argv, kwargs, child))
         self.completed.set()
         return child
@@ -192,10 +210,10 @@ class SignalingHangPopen(FakePopen):
 
 
 def setup(tmp_path: Path, *, floor: float = 0.0, wall: float = 900.0,
-          popen: Any | None = None, ffmpeg_popen: Any | None = None,
-          queue_clock: Any | None = None):
+          popen: Any | None = None, ffmpeg_popen: Any | None = None):
     root = ProjectRoot(tmp_path)
     exe = root.write_bytes("fake-blender.exe", b"executable")
+    seed_saved_scene(root)
     settings = parse_settings({"resources": {"throughput_floor_per_second": floor,
                                                "vram_release_timeout_seconds": 0.05},
                                "budget": {"per_shot_wall_clock_seconds": wall},
@@ -207,17 +225,16 @@ def setup(tmp_path: Path, *, floor: float = 0.0, wall: float = 900.0,
     lease = GpuLease(root, settings, nvml=nvml, worker=adapter.worker,
                      pid_alive=lambda _pid: True, ttl_seconds=30)
     queue = JobQueue(root, settings, lease, ProjectStore(root), nvml=nvml,
-                     host=Host(), quarantine=ProjectQuarantine(root),
-                     clock=queue_clock or time.monotonic)
+                     host=Host(), quarantine=ProjectQuarantine(root))
     job = Job(job_id="job-1", type="blender_render", shot_id="shot-1", run_id="run-1")
     return root, settings, adapter, queue, job
 
 
-def test_render_accepts_positive_floor_and_forwards_measured_startup_allowance(
+def test_render_ignores_legacy_progress_and_startup_settings(
     tmp_path: Path,
 ) -> None:
     fake = FakePopen()
-    _root, _settings, adapter, queue, job = setup(tmp_path, floor=0.001, popen=fake)
+    _root, settings, adapter, queue, job = setup(tmp_path, floor=0.001, popen=fake)
     original_run = queue.run
     forwarded: list[float | None] = []
 
@@ -230,7 +247,8 @@ def test_render_accepts_positive_floor_and_forwards_measured_startup_allowance(
 
     assert result.generation_run.status == "completed"
     assert len(fake.calls) == 1
-    assert forwarded == [Settings().resources.startup_allowance_seconds]
+    assert forwarded == [None]
+    assert not hasattr(settings.resources, "throughput_floor_per_second")
 
 
 @pytest.mark.parametrize("mismatch", ["shot", "run"])
@@ -285,10 +303,14 @@ def test_render_uses_real_queue_and_authorized_paths_on_fake_process_success(tmp
     assert child.pid != adapter.worker.pid()
     assert kwargs["cwd"] is not None
     plan = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
-    assert set(plan["outputs"]) == {"metadata", "blend", "frames"}
+    outputs = plan["outputs"]
+    assert set(outputs) == {"metadata", "blend", "frames_dir", "frame_extension"}
+    assert plan["frame_count"] == len(result.frame_paths)
+    assert outputs["frame_extension"] in {"png", "exr"}
     assert all(Path(p).is_relative_to(root.path)
-               for p in [plan["outputs"]["metadata"], plan["outputs"]["blend"],
-                         *plan["outputs"]["frames"]])
+               for p in [outputs["metadata"], outputs["blend"], outputs["frames_dir"]])
+    assert all(Path(path).parent == Path(outputs["frames_dir"])
+               for path in (root.resolve(relative) for relative in result.frame_paths))
     assert result.blend_path.startswith("renders/shot-1/v0002/run-1/")
     assert result.frame_paths and result.metadata_path and result.log_path
     assert result.generation_run.status == "completed"
@@ -509,63 +531,37 @@ def test_master_encode_cancellation_supervises_child_and_retains_lease_if_it_sur
             queue.lease.release(0, 0.1)
 
 
-@pytest.mark.parametrize("finishes_late", [False, True])
-def test_master_encode_wait_uses_remaining_budget_and_stops_on_expiry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finishes_late: bool,
-) -> None:
-    import orchestrator.adapters.blender.runner as runner_module
-
-    clock = ManualClock()
-    clock.now = 104.98  # Rendering already consumed 4.98 of the five-second shot budget.
+def test_master_encode_runs_until_cancelled(tmp_path: Path) -> None:
     child = _LiveMasterEncode("terminate")
-    waits: list[float | None] = []
-
-    def wait(timeout: float | None = None) -> int:
-        waits.append(timeout)
-        if child.poll() is not None:
-            return child.returncode
-        assert timeout is not None and 0 < timeout <= 0.05, f"invalid encode wait: {timeout!r}"
-        clock.now += timeout
-        if finishes_late:
-            clock.now += 0.001
-            child.returncode = 0
-            child.exited.set()
-            _root.write_bytes("encode/master.mkv", b"late master")
-            return 0
-        raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout)
-
-    monkeypatch.setattr(child, "wait", wait)
     _root, _settings, adapter, _queue, job = setup(tmp_path, ffmpeg_popen=lambda *_a, **_k: child)
-    monkeypatch.setattr(runner_module, "time", SimpleNamespace(monotonic=clock))
     epoch = adapter._control.activate()
     try:
         with pytest.raises(JobError) as exc:
-            adapter._assemble_master(attempt_rel="encode", frame_rate=60, frame_count=900, job=job,
-                                     hard_deadline=105.0, cancel=None)
-        assert waits == [pytest.approx(0.02)], f"encode received a fresh budget: waits={waits!r}"
-        assert exc.value.kind is JobErrorKind.BUDGET_EXCEEDED, f"wrong deadline error: {exc.value}"
-        assert child.poll() is not None, "expired encode child was left alive"
-        assert child.terminated != finishes_late, f"wrong termination behavior for late exit={finishes_late}"
+            adapter._assemble_master(
+                attempt_rel="encode", frame_rate=60, frame_count=900,
+                display_aspect_ratio="4:3", job=job, cancel=child.waiting.is_set,
+            )
+        assert exc.value.kind is JobErrorKind.CANCELLED
+        assert child.waits and child.waits[0] == pytest.approx(0.05)
+        assert child.poll() is not None, "cancelled encode child was left alive"
+        assert child.terminated
     finally:
         adapter._control.deactivate(epoch)
 
 
-@pytest.mark.parametrize("reason", [JobErrorKind.CANCELLED, JobErrorKind.BUDGET_EXCEEDED])
-def test_master_encode_does_not_launch_after_stop_or_exhausted_budget(
-    tmp_path: Path, reason: JobErrorKind,
-) -> None:
+def test_master_encode_does_not_launch_after_cancellation(tmp_path: Path) -> None:
     calls: list[object] = []
     _root, _settings, adapter, _queue, job = setup(tmp_path, ffmpeg_popen=lambda *args, **_k: calls.append(args))
     epoch = adapter._control.activate()
-    if reason is JobErrorKind.CANCELLED:
-        adapter._control.stop_for(reason)
+    adapter._control.stop_for(JobErrorKind.CANCELLED)
     try:
         with pytest.raises(JobError) as exc:
-            adapter._assemble_master(attempt_rel="encode", frame_rate=60, frame_count=900, job=job,
-                                     hard_deadline=0 if reason is JobErrorKind.BUDGET_EXCEEDED else float("inf"),
-                                     cancel=None)
-        assert exc.value.kind is reason, f"prelaunch stop classified as {exc.value.kind}"
-        assert calls == [], f"FFmpeg launched after {reason.value}: {calls!r}"
+            adapter._assemble_master(
+                attempt_rel="encode", frame_rate=60, frame_count=900,
+                display_aspect_ratio="4:3", job=job, cancel=None,
+            )
+        assert exc.value.kind is JobErrorKind.CANCELLED
+        assert calls == [], f"FFmpeg launched after cancellation: {calls!r}"
     finally:
         adapter._control.deactivate(epoch)
 
@@ -605,21 +601,13 @@ def test_render_revalidates_invalid_rebuild_overrides_before_writing(
     assert not root.resolve("renders").exists()
 
 
-def test_preview_deadline_is_budget_exceeded_and_stops_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import orchestrator.adapters.blender.runner as runner_module
-
+def test_preview_stops_child_when_cancelled(tmp_path: Path) -> None:
     fake = SignalingHangPopen()
     _root, _settings, adapter, queue, job = setup(tmp_path, popen=fake)
-    monkeypatch.setattr(
-        runner_module.time,
-        "monotonic",
-        lambda: 111.0 if fake.started.is_set() else 100.0,
-    )
     with pytest.raises(JobError) as exc:
-        adapter.render(request(mode="preview"), job, queue=queue)
-    assert exc.value.kind is JobErrorKind.BUDGET_EXCEEDED
+        adapter.render(request(mode="preview"), job, queue=queue,
+                       cancel=fake.started.is_set)
+    assert exc.value.kind is JobErrorKind.CANCELLED
     assert fake.started.is_set()
     assert fake.calls[0][2].poll() is not None
 
@@ -695,15 +683,15 @@ def test_two_adapters_cannot_reserve_and_overwrite_the_same_run(
     assert first_outcome[0].kind is JobErrorKind.CANCELLED
 
 
-def test_queue_timeout_at_command_launch_barrier_prevents_late_process_start(
+def test_cancellation_at_command_launch_barrier_prevents_late_process_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import orchestrator.adapters.blender.runner as runner_module
 
     fake = FakePopen()
-    clock = ManualClock()
-    root, _settings, adapter, queue, job = setup(tmp_path, wall=5.0, popen=fake, queue_clock=clock)
+    root, _settings, adapter, queue, job = setup(tmp_path, popen=fake)
     command_ready, release_command, cleanup_started = threading.Event(), threading.Event(), threading.Event()
+    cancel = threading.Event()
     original_build = runner_module.build_command
     original_unload = adapter.worker.unload
 
@@ -723,7 +711,7 @@ def test_queue_timeout_at_command_launch_barrier_prevents_late_process_start(
 
     def render() -> None:
         try:
-            adapter.render(request(mode="preview"), job, queue=queue)
+            adapter.render(request(mode="preview"), job, queue=queue, cancel=cancel.is_set)
         except Exception as exc:  # noqa: BLE001  # propagated from render thread  # capture thread outcome for assertion in this thread
             outcomes.append(exc)
 
@@ -731,30 +719,32 @@ def test_queue_timeout_at_command_launch_barrier_prevents_late_process_start(
     thread.start()
     try:
         assert command_ready.wait(timeout=2)
-        clock.now = 6.0
-        assert cleanup_started.wait(timeout=2), "queue deadline did not enter worker cleanup"
+        cancel.set()
         release_command.set()
+        assert cleanup_started.wait(timeout=2), "cancellation did not enter worker cleanup"
     finally:
         release_command.set()
         thread.join(timeout=3)
     assert not thread.is_alive(), "render/lease cleanup returned before attempt supervisor stopped"
-    assert fake.calls == [], "a process launched after the queue timeout stop signal"
+    assert fake.calls == [], "a process launched after the cancellation stop signal"
     assert outcomes and isinstance(outcomes[0], JobError)
-    assert outcomes[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcomes[0].kind is JobErrorKind.CANCELLED
     assert root.resolve("renders").exists(), "failed attempt diagnostics must be retained"
-    assert list(root.resolve("renders").rglob("attempt-*"))
-    assert job.state == "failed" and job.error_kind == JobErrorKind.BUDGET_EXCEEDED.value
+    assert list(root.resolve("quarantine").rglob("attempt-*")), (
+        "cancelled attempt diagnostics must be retained in project quarantine"
+    )
+    assert job.state == "cancelled" and job.error_kind == JobErrorKind.CANCELLED.value
 
 
-def test_queue_timeout_during_final_metadata_validation_blocks_publication(
+def test_cancellation_during_final_metadata_validation_blocks_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = FakePopen()
-    clock = ManualClock()
-    root, _settings, adapter, queue, job = setup(tmp_path, wall=5.0, popen=fake, queue_clock=clock)
+    root, _settings, adapter, queue, job = setup(tmp_path, popen=fake)
     validation_started, release_validation, cleanup_started = (
         threading.Event(), threading.Event(), threading.Event()
     )
+    cancel = threading.Event()
     original_resolve = root.resolve
     original_unload = adapter.worker.unload
 
@@ -775,7 +765,7 @@ def test_queue_timeout_during_final_metadata_validation_blocks_publication(
 
     def render() -> None:
         try:
-            adapter.render(request(mode="preview"), job, queue=queue)
+            adapter.render(request(mode="preview"), job, queue=queue, cancel=cancel.is_set)
         except Exception as exc:  # noqa: BLE001  # propagated from render thread  # capture thread outcome for assertion in this thread
             outcomes.append(exc)
 
@@ -783,24 +773,23 @@ def test_queue_timeout_during_final_metadata_validation_blocks_publication(
     thread.start()
     try:
         assert validation_started.wait(timeout=2), "attempt did not reach its final verification phase"
-        clock.now = 6.0
-        assert cleanup_started.wait(timeout=2), "queue deadline did not stop the final attempt phase"
+        cancel.set()
         release_validation.set()
+        assert cleanup_started.wait(timeout=2), "cancellation did not enter worker cleanup"
     finally:
         release_validation.set()
         thread.join(timeout=3)
     assert not thread.is_alive()
     assert outcomes and isinstance(outcomes[0], JobError)
-    assert outcomes[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcomes[0].kind is JobErrorKind.CANCELLED
     assert not queue.lease._owned
 
 
-def test_timeout_before_queue_callable_body_prevents_late_attempt_and_writes(
+def test_cancellation_before_queue_callable_body_prevents_late_attempt(
     tmp_path: Path,
 ) -> None:
     fake = FakePopen()
-    clock = ManualClock()
-    root, _settings, adapter, queue, job = setup(tmp_path, wall=5.0, popen=fake, queue_clock=clock)
+    root, _settings, adapter, queue, job = setup(tmp_path, popen=fake)
     callable_entered = threading.Event()
     allow_callable = threading.Event()
     callable_finished = threading.Event()
@@ -812,7 +801,7 @@ def test_timeout_before_queue_callable_body_prevents_late_attempt_and_writes(
         cleanup_called.set()
         original_unload()
 
-    def delayed_watch(worker_fn: Any, watched_job: Job, deadline: float) -> Any:
+    def delayed_watch(worker_fn: Any, watched_job: Job) -> Any:
         def delayed_callable(current_job: Job) -> Any:
             callable_entered.set()
             assert allow_callable.wait(timeout=3)
@@ -821,7 +810,7 @@ def test_timeout_before_queue_callable_body_prevents_late_attempt_and_writes(
             finally:
                 callable_finished.set()
 
-        return original_watch(delayed_callable, watched_job, deadline)
+        return original_watch(delayed_callable, watched_job)
 
     queue._watch = delayed_watch  # type: ignore[method-assign]
     adapter.worker.unload = tracked_unload  # type: ignore[method-assign]
@@ -837,36 +826,27 @@ def test_timeout_before_queue_callable_body_prevents_late_attempt_and_writes(
     render_thread.start()
     try:
         assert callable_entered.wait(timeout=2), "queue did not start its worker callback"
-        clock.now = 6.0
-        render_thread.join(timeout=3)
-        assert not render_thread.is_alive(), "queue timeout did not return while callback was gated"
-        assert cleanup_called.is_set(), "queue timeout did not unload its supervisor worker"
-        assert outcomes and isinstance(outcomes[0], JobError)
-        assert outcomes[0].kind is JobErrorKind.BUDGET_EXCEEDED
-        assert not queue.lease._owned
-        before = {
-            p.relative_to(root.path).as_posix(): p.read_bytes()
-            for p in root.path.rglob("*") if p.is_file()
-        }
+        adapter.worker.request_queue_stop()
         allow_callable.set()
-        assert callable_finished.wait(timeout=3), "timed-out queue callback did not exit"
+        render_thread.join(timeout=3)
+        assert not render_thread.is_alive(), "cancelled callback did not return"
+        assert cleanup_called.is_set(), "cancellation did not unload its supervisor worker"
+        assert outcomes and isinstance(outcomes[0], JobError)
+        assert outcomes[0].kind is JobErrorKind.CANCELLED
+        assert not queue.lease._owned
+        assert callable_finished.wait(timeout=3), "cancelled queue callback did not exit"
     finally:
         allow_callable.set()
         render_thread.join(timeout=3)
-    after = {
-        p.relative_to(root.path).as_posix(): p.read_bytes()
-        for p in root.path.rglob("*") if p.is_file()
-    }
-    assert fake.calls == [], "a Blender process launched after queue timeout returned"
-    assert after == before, "the timed-out callback wrote or changed files after render returned"
+    assert fake.calls == [], "a Blender process launched after cancellation"
+    assert not root.resolve("renders/shot-1/v0002/run-1").exists()
 
 
 def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
     tmp_path: Path,
 ) -> None:
     fake = FakePopen()
-    clock = ManualClock()
-    root, _settings, adapter, queue, job = setup(tmp_path, wall=5.0, popen=fake, queue_clock=clock)
+    root, _settings, adapter, queue, job = setup(tmp_path, popen=fake)
     adapter.render(request(), job, queue=queue)
     assert len(fake.calls) == 1
     calls_after_warmup = len(fake.calls)
@@ -877,10 +857,11 @@ def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
     callable_finished = threading.Event()
     unload_done = threading.Event()
     allow_unload_return = threading.Event()
+    cancel = threading.Event()
     original_watch = queue._watch
     original_unload = adapter.worker.unload
 
-    def delayed_watch(worker_fn: Any, watched_job: Job, deadline: float) -> Any:
+    def delayed_watch(worker_fn: Any, watched_job: Job) -> Any:
         def delayed_callable(current_job: Job) -> Any:
             callable_entered.set()
             assert allow_callable.wait(timeout=3)
@@ -889,7 +870,7 @@ def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
             finally:
                 callable_finished.set()
 
-        return original_watch(delayed_callable, watched_job, deadline)
+        return original_watch(delayed_callable, watched_job)
 
     def held_unload() -> None:
         original_unload()
@@ -902,7 +883,8 @@ def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
 
     def render() -> None:
         try:
-            adapter.render(request(mode="preview", run_id="run-2"), job, queue=queue)
+            adapter.render(request(mode="preview", run_id="run-2"), job, queue=queue,
+                           cancel=cancel.is_set)
         except Exception as exc:  # noqa: BLE001  # propagated from render thread
             outcomes.append(exc)
 
@@ -910,23 +892,23 @@ def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
     render_thread.start()
     try:
         assert callable_entered.wait(timeout=2), "queue did not start its worker callback"
-        clock.now = 6.0
+        cancel.set()
+        allow_callable.set()
         assert unload_done.wait(timeout=3), "worker unload did not complete under the held lease"
         assert queue.lease._owned, "lease should remain owned until unload returns"
         before = {
             p.relative_to(root.path).as_posix(): p.read_bytes()
             for p in root.path.rglob("*") if p.is_file()
         }
-        allow_callable.set()
-        assert callable_finished.wait(timeout=3), "timed-out callback did not finish"
+        assert callable_finished.wait(timeout=3), "cancelled callback did not finish"
         during_release = {
             p.relative_to(root.path).as_posix(): p.read_bytes()
             for p in root.path.rglob("*") if p.is_file()
         }
         assert len(fake.calls) == calls_after_warmup, (
-            "callback relaunched Blender after worker unload while lease remained owned"
+            "callback launched Blender after cancellation while lease remained owned"
         )
-        assert during_release == before, "callback wrote files after worker unload while lease remained owned"
+        assert during_release == before, "callback wrote files after cancellation while lease remained owned"
         allow_unload_return.set()
     finally:
         allow_callable.set()
@@ -934,5 +916,5 @@ def test_stopped_queue_callback_cannot_rearm_while_lease_release_is_pending(
         render_thread.join(timeout=3)
     assert not render_thread.is_alive()
     assert outcomes and isinstance(outcomes[0], JobError)
-    assert outcomes[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcomes[0].kind is JobErrorKind.CANCELLED
     assert not queue.lease._owned

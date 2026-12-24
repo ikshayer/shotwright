@@ -133,7 +133,6 @@ class CutAssemblyAdapter:
                 encoder,
                 episode_id=episode_id,
                 run_id=job.run_id,
-                budget_seconds=self.settings.budget.cut_assembly_wall_clock_seconds,
                 credit_card_duration_sec=credit_card_duration_sec,
                 audio_tracks=audio_tracks,
                 # The cut is named after the job, so the CLI and callers can find

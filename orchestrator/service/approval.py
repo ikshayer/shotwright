@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -16,7 +15,6 @@ from orchestrator.domain.entities import (
     Location,
     Review,
     ReviewTargetKind,
-    RubricScores,
     Shot,
     ShotOutputKind,
     StyleBible,
@@ -90,8 +88,6 @@ def record_review(
     actor: Literal["creator", "agent"],
     approval_state: ShotStatus,
     comment: str = "",
-    rubric_scores: Sequence[RubricScores] = (),
-    waiver_text: str | None = None,
     review_id: str | None = None,
     now: datetime | None = None,
 ) -> Review:
@@ -107,8 +103,6 @@ def record_review(
             created_at=now if now is not None else datetime.now(timezone.utc),
             comment=comment,
             approval_state=approval_state,
-            rubric_scores=list(rubric_scores),
-            waiver_text=waiver_text,
         )
 
         def missing_target() -> JobError:
@@ -152,10 +146,13 @@ def record_review(
         return review
 
 
-def _fences(store: ProjectStore) -> tuple[tuple[str, str, int], ...]:
+def dependency_fences(store: ProjectStore) -> tuple[tuple[str, str, int], ...]:
     return tuple(sorted({(row["episode_id"], row["shot_id"], row["version"])
                          for plan in validated_cascades(store) for row in plan["affected"]
                          if row.get("scope", "rebuild") != "post"}))
+
+
+_fences = dependency_fences
 
 
 def _domain_error(exc: ReviewApprovalError | TransitionError) -> JobError:
@@ -356,7 +353,7 @@ def approve_framing(
             ) from exc
         rebuild_fields = {
             name for name in CameraProfile.model_fields
-            if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+            if field_invalidation(preview_camera, name) is Invalidation.REBUILD
         }
         changed = sorted(
             name for name in rebuild_fields
@@ -372,11 +369,7 @@ def approve_framing(
 
         authored = set(shot.creator_authored)
         authored.update({"camera_profile", "camera_profile_version"})
-        authored.update(
-            f"camera_profile.{name}"
-            for name in CameraProfile.model_fields
-            if field_invalidation(CameraProfile, name) is Invalidation.REBUILD
-        )
+        authored.update(f"camera_profile.{name}" for name in rebuild_fields)
         updated = shot.model_copy(update={
             "status": ShotStatus.BUILDING,
             "framing_status": FramingStatus.APPROVED,
@@ -443,6 +436,20 @@ def _current_cut_output(
     return cut, timeline, timeline_token, shots
 
 
+def _check_cut_shots(store: ProjectStore, episode_id: str, shots: tuple[Shot, ...]) -> None:
+    fences = dependency_fences(store)
+    episode_shots = _shot_snapshot(store, episode_id)
+    try:
+        check_cut_approval(pending=False, shots=shots)
+        check_episode_shots_for_cut(episode_shots)
+        for shot in shots:
+            check_dependency_freshness(shot, invalidated=fences)
+        for shot in episode_shots:
+            check_dependency_freshness(shot, invalidated=fences)
+    except ReviewApprovalError as exc:
+        raise _domain_error(exc) from exc
+
+
 def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
                     review_id: str, expected_version: int,
                     agent_may_approve: bool = False) -> Episode:
@@ -460,11 +467,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
             target_version=cut_version, episode_id=episode_id,
             agent_may_approve=agent_may_approve,
         )
-        try:
-            check_cut_approval(pending=False, shots=shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, shots)
         current, current_token = store.load_with_version(Episode, episode_id)
         if current_token != token or current != episode:
             raise VersionConflict(f"episodes/{episode_id}/episode.json", expected_version,
@@ -483,11 +486,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
             target_version=cut.timeline_store_version, episode_id=episode_id,
             agent_may_approve=agent_may_approve,
         )
-        try:
-            check_cut_approval(pending=False, shots=current_shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, current_shots)
         _blocked_pending(store)
         current_cut, _current_timeline, current_cut_version, current_shots = _current_cut_output(
             store, episode_id, cut_output_id,
@@ -497,11 +496,7 @@ def approve_episode(store: ProjectStore, episode_id: str, *, cut_output_id: str,
                 JobErrorKind.INVALID_MANIFEST,
                 f"cut {cut_output_id!r} is not of the current Timeline",
             )
-        try:
-            check_cut_approval(pending=False, shots=current_shots)
-            check_episode_shots_for_cut(_shot_snapshot(store, episode_id))
-        except ReviewApprovalError as exc:
-            raise _domain_error(exc) from exc
+        _check_cut_shots(store, episode_id, current_shots)
         updated = current.model_copy(update={
             "approved_cut_version": cut.timeline_store_version,
             "approved_cut_output_id": cut.output_id,

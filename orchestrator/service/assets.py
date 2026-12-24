@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from orchestrator.adapters.assets.gltf import GltfError, MAX_GLB_BYTES, inspect_glb
-from orchestrator.domain.entities import Asset, ModelFrame, VoiceConsent
+from orchestrator.domain.entities import Asset, ModelFrame, ModelGeometry, TextureMetadata, VoiceConsent
 from orchestrator.platform.containment import (
     MediaKind,
     ProjectRoot,
@@ -34,9 +34,11 @@ _ASSET_TYPES_BY_MEDIA_KIND: dict[MediaKind, frozenset[str]] = {
     "video": frozenset({"reference", "video"}),
     "audio": frozenset({"voice", "audio"}),
 }
-#: Where each media kind is stored. Only audio has its own directory; the rest predate
-#: this table and keep their original location.
-_STORAGE_DIRECTORY: dict[MediaKind, str] = {"audio": "assets/audio"}
+_STORAGE_DIRECTORY_BY_TYPE: dict[str, str] = {
+    "texture": "assets/textures",
+    "hdri": "assets/hdris",
+}
+_STORAGE_DIRECTORY_BY_MEDIA_KIND: dict[MediaKind, str] = {"audio": "assets/audio"}
 _DEFAULT_STORAGE_DIRECTORY = "assets/models"
 
 
@@ -58,6 +60,7 @@ def register_asset(
     expected_version: int = 0,
     voice_consent: VoiceConsent | None = None,
     voice_consent_basis: str | None = None,
+    model_geometry: ModelGeometry | None = None,
 ) -> Asset:
     """Copy one permitted upload into the project and append its provenance record.
 
@@ -98,7 +101,10 @@ def register_asset(
     if not _ASSET_ID.fullmatch(selected_id):
         raise AssetRegistrationInvalid("asset_id must match [A-Za-z0-9_-]{1,64}")
     clean_filename = sanitize_filename(filename)
-    storage = _STORAGE_DIRECTORY.get(media_kind, _DEFAULT_STORAGE_DIRECTORY)
+    storage = _STORAGE_DIRECTORY_BY_TYPE.get(
+        declared_type,
+        _STORAGE_DIRECTORY_BY_MEDIA_KIND.get(media_kind, _DEFAULT_STORAGE_DIRECTORY),
+    )
     relative_path = f"{storage}/{selected_id}/{clean_filename}"
     root = store._root
 
@@ -126,6 +132,7 @@ def register_asset(
             expected_version=expected_version,
             voice_consent=voice_consent,
             voice_consent_basis=clean_basis,
+            model_geometry=model_geometry,
         )
 
 
@@ -146,6 +153,8 @@ def register_asset_record(
     expected_version: int = 0,
     expected_checksum: str | None = None,
     model_frame: ModelFrame | None = None,
+    model_geometry: ModelGeometry | None = None,
+    texture_metadata: TextureMetadata | None = None,
     voice_consent: VoiceConsent | None = None,
     voice_consent_basis: str | None = None,
 ) -> Asset:
@@ -188,6 +197,10 @@ def register_asset_record(
     clean_basis = _validate_voice_consent(clean_type, voice_consent, voice_consent_basis)
     if model_frame is not None and clean_type != "model":
         raise AssetRegistrationInvalid("model_frame applies only to a model asset")
+    if model_geometry is not None and clean_type != "model":
+        raise AssetRegistrationInvalid("model_geometry applies only to a model asset")
+    if texture_metadata is not None and clean_type != "texture":
+        raise AssetRegistrationInvalid("texture_metadata applies only to a texture asset")
     active_roots = getattr(ProjectStore._commands_local, "roots", set())
     if store._root.path.resolve() not in active_roots:
         raise AssetRegistrationInvalid("register_asset_record must run inside store.command()")
@@ -228,6 +241,8 @@ def register_asset_record(
         voice_consent=voice_consent,
         voice_consent_basis=clean_basis,
         model_frame=model_frame,
+        model_geometry=model_geometry,
+        texture_metadata=texture_metadata,
     )
     store.save(record, expected_version=expected_version)
     return record

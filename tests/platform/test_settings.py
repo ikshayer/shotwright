@@ -34,7 +34,8 @@ def test_empty_file_yields_documented_defaults(tmp_path):
 def test_every_prd_listed_area_has_a_named_section():
     fields = set(Settings.model_fields)
     assert {"project_root", "hosted_video_tier", "binaries", "models", "upload",
-            "budget", "retention", "resources", "credentials", "server"} <= fields
+            "retention", "resources", "credentials", "server"} <= fields
+    assert "budget" not in fields
 
 
 def test_every_leaf_setting_has_a_default():
@@ -44,10 +45,10 @@ def test_every_leaf_setting_has_a_default():
 
 def test_overrides_are_applied(tmp_path):
     s = load_settings(
-        write(tmp_path, "hosted_video_tier = 2\n[upload]\nmax_image_bytes = 1000\n[budget]\nretries_per_shot = 5\n"),
+        write(tmp_path, "hosted_video_tier = 2\n[upload]\nmax_image_bytes = 1000\n[resources]\nmin_free_disk_gb = 15.0\n"),
         verify_paths=False,
     )
-    assert (s.hosted_video_tier, s.upload.max_image_bytes, s.budget.retries_per_shot) == (2, 1000, 5)
+    assert (s.hosted_video_tier, s.upload.max_image_bytes, s.resources.min_free_disk_gb) == (2, 1000, 15.0)
 
 
 def test_invalid_value_names_the_key(tmp_path):
@@ -85,8 +86,19 @@ def test_loopback_variants_accepted(tmp_path):
 
 
 def test_cross_field_rule(tmp_path):
-    with pytest.raises(SettingsError, match="min_free_disk_gb"):
-        load_settings(write(tmp_path, "[budget]\ndisk_ceiling_gb = 5\nmin_free_disk_gb = 9\n"), verify_paths=False)
+    with pytest.raises(SettingsError, match="trellis.port"):
+        load_settings(
+            write(
+                tmp_path,
+                "[binaries]\ncomfyui_port = 8188\n[trellis]\nenabled = true\n"
+                "comfyui_root = 'C:/trellis'\npython_exe = 'C:/trellis/python.exe'\n"
+                "rembg_model_path = 'C:/trellis/rembg.onnx'\nport = 8188\n"
+                "[trellis.required_vram_gb]\nclutter = 3\nstandard = 5\nhero = 7\n"
+                "[trellis.required_ram_gb]\nclutter = 6\nstandard = 8\nhero = 11\n"
+                "[trellis.required_disk_gb]\nclutter = 2\nstandard = 2\nhero = 2\n",
+            ),
+            verify_paths=False,
+        )
 
 
 def test_metadata_retention_cannot_exceed_30_days(tmp_path):

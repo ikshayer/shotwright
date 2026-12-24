@@ -17,7 +17,6 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,7 +24,6 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-import orchestrator.adapters.postprofile.runner as postprofile_runner
 from orchestrator.adapters.postprofile.profile import (
     EncodeSpec,
     OverlaySpec,
@@ -61,7 +59,7 @@ def _camera(
 ) -> CameraProfile:
     return CameraProfile(
         camera_id="CAM03", profile_name="analog-contract", fps=fps,
-        storage_resolution=resolution, display_aspect_ratio=display_aspect_ratio, **fields,
+        storage_resolution=resolution, display_aspect_ratio=display_aspect_ratio, **fields, camera_mode="cctv",
     )
 
 
@@ -856,14 +854,14 @@ def test_parent_cancellation_stops_all_three_children_without_partial_artifact(l
 
 
 @needs_ffmpeg
-def test_per_shot_deadline_stops_children_and_maps_to_budget_exceeded(lab: _Lab) -> None:
+def test_parent_cancellation_stops_children_and_maps_to_cancelled(lab: _Lab) -> None:
     executable = Path(sys.executable).resolve()
     pin = _sha_pin(executable)
     popen, started, children = _child_mode_popen("hang")
-    request = lab.request(_settings_camera(), run_id="deadline-run", pipe_pin=pin)
+    request = lab.request(_settings_camera(), run_id="cancelled-run", pipe_pin=pin)
     adapter = PostProfileAdapter(lab.root, _settings_with_pipe(lab.settings, executable), popen=popen)
-    # JobQueue hands its monotonic per-shot deadline to the adapter supervisor.
-    adapter.set_deadline(time.monotonic() + 1.0)
+    cancel = threading.Event()
+    adapter.set_cancel_check(cancel.is_set)
     outcome: list[BaseException] = []
 
     def invoke() -> None:
@@ -875,10 +873,11 @@ def test_per_shot_deadline_stops_children_and_maps_to_budget_exceeded(lab: _Lab)
     worker = threading.Thread(target=invoke, daemon=True)
     worker.start()
     assert started.wait(15), "the controllable ntsc-pipe child was never launched"
+    cancel.set()
     worker.join(20)
-    assert not worker.is_alive(), "adapter did not return after the per-shot deadline"
+    assert not worker.is_alive(), "adapter did not return after parent cancellation"
     assert len(outcome) == 1 and isinstance(outcome[0], JobError)
-    assert outcome[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcome[0].kind is JobErrorKind.CANCELLED
     _assert_failed_run_has_no_video(lab, request.run_id)
     _assert_failure_metadata_and_logs(lab, request.run_id)
     assert children and all(process.poll() is not None for _argv, process in children)
@@ -997,7 +996,7 @@ def test_ntsc_geometry_validation_rejects_one_row_interleaved_fields() -> None:
 @needs_ffmpeg
 def test_degrade_rejects_unsafe_ntsc_geometry_before_reserving_a_run(lab: _Lab) -> None:
     camera = _camera(
-        resolution=(4, 2), display_aspect_ratio="2:1",
+        resolution=(4, 2), display_aspect_ratio="2:1", render_semantics_version=1,
         analog_artifacts={"signal": {"vertical_chroma_blend": True}},
     )
     executable = Path(sys.executable).resolve()
@@ -1077,7 +1076,7 @@ def test_output_probe_diagnostic_write_failure_still_removes_partial_video(lab: 
 
 
 @needs_ffmpeg
-def test_per_shot_deadline_stops_a_stalled_source_and_cleans_partial_output(lab: _Lab) -> None:
+def test_parent_cancellation_stops_a_stalled_source_and_cleans_partial_output(lab: _Lab) -> None:
     executable = Path(sys.executable).resolve()
     pin = _sha_pin(executable)
     started = threading.Event()
@@ -1102,7 +1101,8 @@ def test_per_shot_deadline_stops_a_stalled_source_and_cleans_partial_output(lab:
     adapter = PostProfileAdapter(
         lab.root, _settings_with_pipe(lab.settings, executable), popen=popen,
     )
-    adapter.set_deadline(time.monotonic() + 1.0)
+    cancel = threading.Event()
+    adapter.set_cancel_check(cancel.is_set)
     outcome: list[BaseException] = []
 
     def invoke() -> None:
@@ -1114,11 +1114,12 @@ def test_per_shot_deadline_stops_a_stalled_source_and_cleans_partial_output(lab:
     worker = threading.Thread(target=invoke, daemon=True)
     worker.start()
     assert started.wait(15), "the controllable source child was never launched"
+    cancel.set()
     worker.join(20)
-    assert not worker.is_alive(), "per-shot deadline did not release the stalled source"
+    assert not worker.is_alive(), "parent cancellation did not release the stalled source"
     assert len(outcome) == 1 and isinstance(outcome[0], JobError)
-    assert outcome[0].kind is JobErrorKind.BUDGET_EXCEEDED
-    assert "deadline" in outcome[0].message.lower()
+    assert outcome[0].kind is JobErrorKind.CANCELLED
+    assert "cancel" in outcome[0].message.lower()
     _assert_failed_run_has_no_video(lab, request.run_id)
     _assert_failure_metadata_and_logs(lab, request.run_id)
     assert len(children) == 3

@@ -178,9 +178,9 @@ def audio_post_service(tmp_path: Path, audio_post_adapter_type):
     project_path = projects / "p1"
     project_path.mkdir(parents=True)
     env = Environment(project_path)
-    env.store.save(Project(project_id="p1", title="AudioPost service contract"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="AudioPost service contract", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005")
     env.store.create(shot)
     fake = FakeFFmpeg()
     adapter = audio_post_adapter_type(env.root, env.settings, popen=fake.popen)
@@ -557,7 +557,9 @@ def test_cancelled_before_dispatch_has_no_generation_run(
     env.runner.drain()
     job = app.state.context.job_runner.wait("p1", submitted.json()["job_id"])
 
-    assert cancellations and cancellations[0].state == "cancelled"
+    # cancel() may return the queued journal snapshot if the dispatcher already claimed
+    # the job; drain/wait below verifies the authoritative terminal outcome.
+    assert cancellations
     assert job.state == "cancelled"
     assert fake.calls == []
     assert job.run_id
@@ -627,9 +629,9 @@ def test_real_ffmpeg_applies_the_preset_twice_deterministically_at_target_loudne
     projects = tmp_path / "projects"
     project_path = projects / "p1"
     env = Environment(project_path)
-    env.store.save(Project(project_id="p1", title="Real AudioPost determinism"), expected_version=0)
+    env.store.save(Project(project_id="p1", title="Real AudioPost determinism", output_profile="dvr-2005"), expected_version=0)
     env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30), expected_version=0)
-    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+    env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
     env.settings.binaries.ffmpeg_exe = Path(ffmpeg)
 
     sample_rate = 22050

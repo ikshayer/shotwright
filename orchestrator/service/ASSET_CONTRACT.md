@@ -82,7 +82,7 @@ your report what a fetching adapter would need from what you built.
 ## Out of scope
 
 Poly Haven search/download; HDRI and texture application (this is geometry); the FR-10
-review surface; `Location`; the rubric scorer.
+review surface; `Location`.
 
 ## Test rules
 

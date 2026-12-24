@@ -50,7 +50,7 @@ from typing import Any
 
 import pytest
 
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.adapters.postprofile.runner import PostProfileAdapter
 from orchestrator.adapters.timeline.runner import TimelineAssembler
 from orchestrator.api.app import OperationContext, create_app
@@ -58,6 +58,8 @@ from orchestrator.api.routes import OPERATIONS
 from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import (
     ArtifactScheduleEntry,
+    Beat,
+    CameraOverlayModel,
     CameraProfile,
     Episode,
     PostProfile,
@@ -65,6 +67,7 @@ from orchestrator.domain.entities import (
     PostProfileOverlay,
     PostStage,
     Project,
+    Script,
     Shot,
     ShotOutput,
     ShotOutputKind,
@@ -73,18 +76,24 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.jobs.process import CpuProcessSupervisor
 from orchestrator.platform.containment import ProjectRoot
-from orchestrator.platform.errors import JobError
+from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
 from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import compose_degrade_request
 from orchestrator.service.dependencies import (
     create_camera_profile,
+    create_episode,
     create_project,
+    draft_script,
+    propose_shots,
     revise_camera_profile,
+    revise_script,
+    revise_shot,
 )
 from orchestrator.service.runner import postprofile_spec_from_camera
 from orchestrator.service.timeline import assemble_episode
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import primitive_scene, structure_binding
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -188,13 +197,14 @@ def _strip(frame: bytes, width: int, rows: int) -> bytes:
 
 
 def _camera(camera_id: str, resolution: tuple[int, int], *,
+            fps: float = float(FPS),
             schedule: Sequence[ArtifactScheduleEntry] = (),
             overlay: dict[str, Any] | None = None, **fields: Any) -> CameraProfile:
     width, height = resolution
     return CameraProfile(
-        camera_id=camera_id, profile_name=camera_id, fps=float(FPS), storage_resolution=resolution,
+        camera_id=camera_id, profile_name=camera_id, fps=fps, storage_resolution=resolution,
         display_aspect_ratio=f"{width}:{height}", frame_drop_schedule=list(schedule),
-        overlay_model=overlay or {}, **fields,
+        overlay_model=overlay or {}, **fields, camera_mode="cctv",
     )
 
 
@@ -276,7 +286,7 @@ def _add_scene(studio_root: ProjectRoot, store: ProjectStore, shot: Shot, camera
     request = RenderRequest(
         shot_id=shot.shot_id, shot_version=shot.version, run_id=f"scene-{shot.shot_id}",
         degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec, camera_profile=camera,
-        scene=synthetic_interior(),
+        scene=primitive_scene(), location_structure=structure_binding(),
     )
     relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/playback-fixture/scene.json"
     payload = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},
@@ -304,6 +314,7 @@ def _degrade(studio: _Studio, spec: _ShotSpec) -> ShotOutput:
         postprofile_spec_sha256=result.postprofile_spec_sha256,
         pinned_binaries=result.pinned_binaries, frame_count=result.frame_count,
         output_fps=result.output_fps,
+        source_master_output_id=f"master-{spec.shot_id}",
     )
     _append(studio.store, spec.shot_id, output)
     return output
@@ -320,7 +331,7 @@ def _build_studio(
     store = ProjectStore(root)
     settings = Settings(project_root=directory)
     pin = _ffmpeg_pin()
-    encode = PostProfileEncode(codec="libx264", preset="ultrafast", crf=0, pix_fmt="yuv420p", threads=1)
+    encode = PostProfileEncode(preset="ultrafast", crf=0, pix_fmt="yuv420p", threads=1)
     store.save(Project(project_id="p1", title="Playback overlay", output_profile="delivery"),
                expected_version=0)
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30,
@@ -330,14 +341,12 @@ def _build_studio(
     degrade_resolution = shots[0].camera.storage_resolution
     store.save(PostProfile(
         name="shotprof", semver="0.2.0", pinned_binaries={"ffmpeg": pin},
-        stages=_stages(degrade_resolution), output_fps=FPS, storage_resolution=degrade_resolution,
-        sample_aspect_ratio="1/1", artifact_schedule=list(schedule), overlay=overlay,
+        stages=_stages(degrade_resolution), overlay=overlay,
         encode=encode, provenance="playback overlay contract fixture",
     ), expected_version=0)
     if delivery_profile:
         store.save(PostProfile(
             name="delivery", semver="1.0.0", pinned_binaries={"ffmpeg": pin}, stages=[],
-            output_fps=FPS, storage_resolution=cut_resolution, sample_aspect_ratio="1/1",
             overlay=overlay, encode=encode, provenance="playback overlay contract delivery",
         ), expected_version=0)
     if font is not None:
@@ -353,7 +362,7 @@ def _build_studio(
         if stage == "shots":
             continue
         _add_scene(root, store, shot, spec.camera)
-        _add_master(root, store, spec, degrade_resolution)
+        _add_master(root, store, spec, spec.camera.storage_resolution)
         if stage == "degraded":
             studio.degraded[spec.shot_id] = _degrade(studio, spec)
             _advance_to_review(store, spec.shot_id)
@@ -414,10 +423,11 @@ def _degraded_frames(studio: _Studio, shot_id: str, size: tuple[int, int]) -> li
 @needs_mono
 def test_r1_the_clock_is_in_the_cut_at_cut_resolution_and_not_in_the_degraded_output(tmp_path):
     degrade_size, cut_size = (352, 288), (704, 576)
+    cut_driver = _camera("cam-cut", cut_size)
     camera = _camera("cam-a", degrade_size,
                      overlay=_overlay("on_playback", text="CAM 7", fontsize=16, x=8, y=8))
     studio = _build_studio(tmp_path / "p", cut_resolution=cut_size, font=MONO.read_bytes(),
-                           shots=[_ShotSpec("s1", camera)])
+                           shots=[_ShotSpec("s0", cut_driver, seconds=0.5), _ShotSpec("s1", camera)])
     spy = _SpyPopen()
     receipt = _assemble(studio, popen=spy)
 
@@ -429,9 +439,11 @@ def test_r1_the_clock_is_in_the_cut_at_cut_resolution_and_not_in_the_degraded_ou
     degraded = _degraded_frames(studio, "s1", degrade_size)
     assert max(max(frame) for frame in degraded) < 40, "the degraded output carries drawn text"
 
-    frames = _cut_frames(studio, receipt, cut_size)
+    lead_frames = studio.degraded["s0"].frame_count
+    assert lead_frames is not None
+    frames = _cut_frames(studio, receipt, cut_size)[lead_frames:]
     width = cut_size[0]
-    seen = _mask(frames[13])  # 13 / 12 fps = 1.08 s into the shot
+    seen = _mask(frames[13])  # 13 / 12 fps = 1.08 s into s1
     assert seen, "no on_playback clock reached the assembled cut"
     text = f"CAM 7  {_clock(EPOCH, 1, '%H:%M:%S')}"
     at_cut = _reference_mask(tmp_path / "ref", text, fontsize=16, x=8, y=8, size=cut_size)
@@ -644,9 +656,10 @@ _WIDE = _overlay("on_playback", text="CAM 07 STAIRWELL", fmt="%m/%d/%Y %I:%M:%S 
 @needs_ffmpeg
 @needs_mono
 def test_r3_an_overlay_that_fits_the_degrade_frame_but_not_the_cut_is_refused_before_any_encode(tmp_path):
+    cut_driver = _camera("cam-cut", (352, 288))
     camera = _camera("cam-a", (704, 576), overlay=_WIDE)  # 393 px fits 704, not 352
     studio = _build_studio(tmp_path / "p", cut_resolution=(352, 288), font=MONO.read_bytes(),
-                           shots=[_ShotSpec("s1", camera)])
+                           shots=[_ShotSpec("s0", cut_driver, seconds=0.5), _ShotSpec("s1", camera)])
     spy = _SpyPopen()
     with pytest.raises(REFUSED) as caught:
         _assemble(studio, popen=spy)
@@ -660,11 +673,14 @@ def test_r3_an_overlay_that_fits_the_degrade_frame_but_not_the_cut_is_refused_be
 @needs_ffmpeg
 @needs_mono
 def test_r3_an_overlay_that_overflows_the_degrade_frame_but_fits_the_cut_is_accepted(tmp_path):
+    cut_driver = _camera("cam-cut", (704, 576))
     camera = _camera("cam-a", (352, 288), overlay=_WIDE)  # on_playback: not drawn in the 352 clip
     studio = _build_studio(tmp_path / "p", cut_resolution=(704, 576), font=MONO.read_bytes(),
-                           shots=[_ShotSpec("s1", camera)])
+                           shots=[_ShotSpec("s0", cut_driver, seconds=0.5), _ShotSpec("s1", camera)])
     receipt = _assemble(studio)
-    assert _mask(_cut_frames(studio, receipt, (704, 576))[13])
+    lead_frames = studio.degraded["s0"].frame_count
+    assert lead_frames is not None
+    assert _mask(_cut_frames(studio, receipt, (704, 576))[lead_frames + 13])
 
 
 def _revision(store: ProjectStore, camera_id: str, **updates: Any) -> tuple[CameraProfile, int]:
@@ -675,9 +691,10 @@ def _revision(store: ProjectStore, camera_id: str, **updates: Any) -> tuple[Came
 @needs_ffmpeg
 @needs_mono
 def test_r3_revise_camera_profile_checks_on_playback_overlays_against_the_cut_resolution(tmp_path):
+    cut_driver = _camera("cam-cut", (352, 288))
     camera = _camera("cam-a", (704, 576))  # fits its own frame; the cut is 352x288
     studio = _build_studio(tmp_path / "p", cut_resolution=(352, 288), font=MONO.read_bytes(),
-                           shots=[_ShotSpec("s1", camera)], stage="shots")
+                           shots=[_ShotSpec("s0", cut_driver), _ShotSpec("s1", camera)], stage="shots")
     overflow, token = _revision(studio.store, "cam-a", overlay_model=_WIDE)
     with pytest.raises(REFUSED) as caught:
         revise_camera_profile(studio.store, overflow, expected_version=token)
@@ -695,9 +712,10 @@ def test_r3_revise_camera_profile_checks_on_playback_overlays_against_the_cut_re
 @needs_ffmpeg
 @needs_mono
 def test_r3_revise_accepts_an_overlay_that_only_overflows_the_degrade_frame(tmp_path):
+    cut_driver = _camera("cam-cut", (704, 576))
     camera = _camera("cam-a", (352, 288))
     studio = _build_studio(tmp_path / "p", cut_resolution=(704, 576), font=MONO.read_bytes(),
-                           shots=[_ShotSpec("s1", camera)], stage="shots")
+                           shots=[_ShotSpec("s0", cut_driver), _ShotSpec("s1", camera)], stage="shots")
     wide, token = _revision(studio.store, "cam-a", overlay_model=_WIDE)
     result = revise_camera_profile(studio.store, wide, expected_version=token)
     assert studio.store.versions(CameraProfile, "cam-a") == [1, 2]
@@ -727,12 +745,182 @@ def test_r3_camera_revision_reports_undecidable_when_the_fit_cannot_be_decided(t
     font = MONO.read_bytes() if case == "cut_resolution_unknown" and MONO.is_file() else None
     camera = _camera("cam-a", (704, 576))
     studio = _build_studio(tmp_path / "p", cut_resolution=(352, 288), font=font,
-                           shots=[_ShotSpec("s1", camera)], stage="shots",
-                           delivery_profile=case != "cut_resolution_unknown")
+                           shots=[_ShotSpec("s1", camera)], stage="shots")
+    if case == "cut_resolution_unknown":
+        episode, ep_token = studio.store.load_with_version(Episode, EPISODE)
+        studio.store.save(episode.model_copy(update={"shot_ids": []}), expected_version=ep_token)
     wide, token = _revision(studio.store, "cam-a", overlay_model=_WIDE)
     result = revise_camera_profile(studio.store, wide, expected_version=token)
     assert studio.store.versions(CameraProfile, "cam-a") == [1, 2], "an undecidable fit refused the revision"
     assert result.overlay_fit["status"] == "undecidable", result.overlay_fit
+
+
+@needs_ffmpeg
+@needs_mono
+def test_r3_preflight_follows_current_script_order_not_stale_persisted_timeline(tmp_path):
+    from orchestrator.domain.entities import Beat, Script
+    from orchestrator.service.dependencies import revise_camera_profile_fields
+    from orchestrator.service.timeline import first_cut_shot_id
+
+    cam_a = _camera("cam-a", (640, 480))
+    cam_b = _camera("cam-b", (320, 240))
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s-a", cam_a, seconds=0.5), _ShotSpec("s-b", cam_b, seconds=0.5)],
+        stage="degraded",
+    )
+    # Persist an initial A -> B timeline (640x480) via default assembly (timeline=None).
+    encoder = TimelineAssembler(studio.root, studio.settings, CpuProcessSupervisor())
+    initial = assemble_episode(
+        studio.store, encoder, episode_id=EPISODE, run_id="run-initial", output_id="cut-initial",
+    )
+    assert initial.storage_resolution == (640, 480)
+    assert [e.ref for e in studio.store.load(Timeline, EPISODE).entries] == ["s-a", "s-b"]
+
+    # Reorder current edit via Script to B -> A (320x240) without reassembling yet.
+    studio.store.create(Script(
+        script_id="script-b-first",
+        episode_id=EPISODE,
+        logline="B first",
+        beats=[
+            Beat(beat_id="b1", target_sec=1, subtlety=1),
+            Beat(beat_id="b2", target_sec=1, subtlety=2),
+        ],
+        beat_to_shot={"b1": "s-b", "b2": "s-a"},
+    ))
+    assert first_cut_shot_id(studio.store, EPISODE) == "s-b"
+
+    # Fits 640x480 (persisted A->B), overflows 320x240 (current B->A): preflight must refuse.
+    fits_640_only = _overlay("on_playback", text="CAM A", fmt="%H:%M:%S", fontsize=10, x=285, y=8)
+    _, token = studio.store.load_with_version(CameraProfile, "cam-a")
+    with pytest.raises(REFUSED) as caught:
+        revise_camera_profile_fields(
+            studio.store,
+            "cam-a",
+            changes={"overlay_model": fits_640_only},
+            expected_version=token,
+        )
+    message = str(caught.value)
+    assert "s-a" in message and "clock" in message.lower() and "320" in message and "240" in message
+    assert studio.store.versions(CameraProfile, "cam-a") == [1]
+
+    # Default assembly (timeline=None) agrees with preflight: current B -> A gives 320x240.
+    rebuilt = assemble_episode(
+        studio.store, encoder, episode_id=EPISODE, run_id="run-rebuilt", output_id="cut-rebuilt",
+    )
+    assert rebuilt.storage_resolution == (320, 240)
+    assert [e.ref for e in studio.store.load(Timeline, EPISODE).entries] == ["s-b", "s-a"]
+
+    # Control: an overlay that fits 320x240 passes preflight against the current B -> A cut.
+    fits_320 = _overlay("on_playback", text="CAM A", fmt="%H:%M:%S", fontsize=10, x=8, y=8)
+    result = revise_camera_profile_fields(
+        studio.store,
+        "cam-a",
+        changes={"overlay_model": fits_320},
+        expected_version=token,
+    )
+    assert result.overlay_fit["status"] == "checked"
+    assert "s-a" in result.overlay_fit["checked_shot_ids"]
+
+
+@needs_ffmpeg
+@needs_mono
+def test_r3_revising_first_shot_camera_checks_other_cameras_on_playback_overlays(tmp_path):
+    from orchestrator.service.dependencies import revise_camera_profile_fields
+
+    # Reproduced scenario: s1 uses cam-a (640x480), s2 uses cam-b with an on_playback
+    # clock ~87 px wide at x=285 (fits 640x480, overflows 320x240).
+    edge_overlay = _overlay("on_playback", text="CAM B", fmt="%H:%M:%S", fontsize=10, x=285, y=8)
+    cam_a = _camera("cam-a", (640, 480))
+    cam_b = _camera("cam-b", (640, 480), overlay=edge_overlay)
+    studio = _build_studio(
+        tmp_path / "shrink",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+
+    # Shrinking first camera cam-a to 320x240 must fail on s2's playback overlay.
+    shrunk, token = _revision(studio.store, "cam-a", storage_resolution=(320, 240),
+                              display_aspect_ratio="4:3")
+    with pytest.raises(REFUSED) as caught:
+        revise_camera_profile(studio.store, shrunk, expected_version=token)
+    message = str(caught.value)
+    assert "s2" in message and "clock" in message.lower() and "320" in message and "240" in message
+    assert studio.store.versions(CameraProfile, "cam-a") == [1]
+    assert studio.store.cascades() == ()
+
+    with pytest.raises(REFUSED) as field_caught:
+        revise_camera_profile_fields(
+            studio.store,
+            "cam-a",
+            changes={"storage_resolution": [320, 240], "display_aspect_ratio": "4:3"},
+            expected_version=token,
+        )
+    assert "s2" in str(field_caught.value) and "clock" in str(field_caught.value).lower()
+    assert studio.store.versions(CameraProfile, "cam-a") == [1]
+
+    # Control 1: when cam-b's overlay fits 320x240, shrinking cam-a passes and checks s2.
+    from orchestrator.domain.entities import CameraOverlayModel
+
+    cam_b_fit, b_token = _revision(
+        studio.store,
+        "cam-b",
+        overlay_model=CameraOverlayModel.model_validate(
+            _overlay("on_playback", text="CAM B", fmt="%H:%M:%S", fontsize=10, x=8, y=8)
+        ),
+    )
+    revise_camera_profile(studio.store, cam_b_fit, expected_version=b_token)
+    shrunk_ok, a_token = _revision(studio.store, "cam-a", storage_resolution=(320, 240),
+                                 display_aspect_ratio="4:3")
+    ok_result = revise_camera_profile(studio.store, shrunk_ok, expected_version=a_token)
+    assert ok_result.overlay_fit["status"] == "checked"
+    assert "s2" in ok_result.overlay_fit["checked_shot_ids"]
+    assert studio.store.versions(CameraProfile, "cam-a") == [1, 2]
+
+    # Control 2: when cam-a is NOT the first-shot camera, shrinking cam-a leaves cam-b's
+    # 640x480 playback overlay passing against the 640x480 cut.
+    non_first = _build_studio(
+        tmp_path / "non-first",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[
+            _ShotSpec("s1", _camera("cam-b", (640, 480), overlay=edge_overlay)),
+            _ShotSpec("s2", _camera("cam-a", (640, 480))),
+        ],
+        stage="shots",
+    )
+    shrunk_other, other_token = _revision(
+        non_first.store, "cam-a", storage_resolution=(320, 240), display_aspect_ratio="4:3",
+    )
+    non_first_res = revise_camera_profile(non_first.store, shrunk_other, expected_version=other_token)
+    assert non_first_res.overlay_fit["status"] == "checked"
+    assert non_first.store.versions(CameraProfile, "cam-a") == [1, 2]
+
+    # Control 3: creating a camera that becomes the first-shot camera also checks the cut.
+    creating = _build_studio(
+        tmp_path / "create-first",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s2", _camera("cam-b", (640, 480), overlay=edge_overlay))],
+        stage="shots",
+    )
+    creating.store.create(Shot(
+        shot_id="s1", episode_id=EPISODE, camera_id="cam-first",
+        camera_profile="cam-first", post_profile="shotprof", duration_sec=1.5,
+    ))
+    ep_rec, ep_tok = creating.store.load_with_version(Episode, EPISODE)
+    creating.store.save(
+        ep_rec.model_copy(update={"shot_ids": ["s1", "s2"]}),
+        expected_version=ep_tok,
+    )
+    with pytest.raises(REFUSED) as create_caught:
+        create_camera_profile(creating.store, _camera("cam-first", (320, 240)))
+    assert "s2" in str(create_caught.value) and "clock" in str(create_caught.value).lower()
+    assert creating.store.versions(CameraProfile, "cam-first") == []
 
 
 # ---------------------------------------------------------------------------------------
@@ -751,7 +939,7 @@ def _context(tmp_path: Path) -> tuple[OperationContext, Path]:
 
 
 def _new_project(context: OperationContext, root: Path, project_id: str = "p1") -> Path:
-    context.invoke("create_project", {"project_id": project_id, "title": "Font"})
+    context.invoke("create_project", {"project_id": project_id, "title": "Font", "output_profile": "dvr-2005"})
     return root / project_id
 
 
@@ -766,7 +954,7 @@ def test_r4_the_bundle_ships_the_pinned_font_and_its_licence_as_package_data():
 
 def test_r4_create_project_installs_the_font_and_licence_byte_identically(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     font = tmp_path / FONT_RELATIVE
     assert font.is_file()
     assert hashlib.sha256(font.read_bytes()).hexdigest() == MONO_SHA256
@@ -790,21 +978,65 @@ def test_r4_install_default_overlay_font_installs_into_a_project_without_one(tmp
     assert (project / LICENSE_RELATIVE).read_bytes() == FIXTURE_LICENSE.read_bytes()
 
 
-@pytest.mark.parametrize("existing", [b"a creator's own font bytes", MONO.read_bytes() if MONO.is_file() else b"x"])
-def test_r4_install_default_overlay_font_never_overwrites_and_names_the_existing_digest(tmp_path, existing):
-    context, root = _context(tmp_path)
-    project = _new_project(context, root)
-    (project / FONT_RELATIVE).write_bytes(existing)
-    licence_before = (project / LICENSE_RELATIVE).read_bytes() if (project / LICENSE_RELATIVE).exists() else None
+def test_r4_install_default_overlay_font_never_overwrites_a_creators_font_and_answers_409(tmp_path):
+    from fastapi.testclient import TestClient
 
-    with pytest.raises(Exception) as caught:  # noqa: B017, PT011 - the error type is not fixed by the contract
-        context.invoke(OPERATION, {"project_id": "p1"})
+    existing = b"a creator's own font bytes"
+    root = tmp_path / "projects"
+    root.mkdir()
+    app = create_app(settings=Settings(project_root=root), token="t0k3n-correct-horse-battery-staple")
+    headers = {"X-Loopback-Token": "t0k3n-correct-horse-battery-staple"}
+    with TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False) as client:
+        created = client.post("/projects", headers=headers,
+                              json={"project_id": "p1", "title": "Font", "output_profile": "dvr-2005"})
+        assert created.status_code < 300, created.text
+        project = root / "p1"
+        (project / FONT_RELATIVE).write_bytes(existing)
+        licence_before = (project / LICENSE_RELATIVE).read_bytes() if (project / LICENSE_RELATIVE).exists() else None
 
-    assert hashlib.sha256(existing).hexdigest() in str(caught.value), (
+        response = client.post("/projects/p1/assets/fonts/install-default", headers=headers, json={})
+
+    assert response.status_code == 409, response.text
+    assert hashlib.sha256(existing).hexdigest() in response.text, (
         "the refusal does not name the existing font's SHA-256")
+    assert MONO_SHA256 in response.text, "the refusal does not name the pinned SHA-256"
+    assert FONT_RELATIVE in response.text, "the refusal does not name the file"
     assert (project / FONT_RELATIVE).read_bytes() == existing
     if licence_before is not None:
         assert (project / LICENSE_RELATIVE).read_bytes() == licence_before
+
+
+def test_r4_install_default_overlay_font_is_idempotent_when_the_pinned_font_is_already_there(tmp_path):
+    context, root = _context(tmp_path)
+    project = _new_project(context, root)  # create_project already installs the pinned font
+    font, licence = project / FONT_RELATIVE, project / LICENSE_RELATIVE
+    font_bytes, licence_bytes = font.read_bytes(), licence.read_bytes()
+    font_mtime, licence_mtime = font.stat().st_mtime_ns, licence.stat().st_mtime_ns
+    assert hashlib.sha256(font_bytes).hexdigest() == MONO_SHA256
+
+    result = context.invoke(OPERATION, {"project_id": "p1"})
+
+    assert result["already_installed"] is True
+    assert "already installed" in result["message"].lower()
+    assert result["font_relative"] == FONT_RELATIVE
+    assert font.read_bytes() == font_bytes and licence.read_bytes() == licence_bytes
+    assert font.stat().st_mtime_ns == font_mtime, "the identical font was rewritten"
+    assert licence.stat().st_mtime_ns == licence_mtime, "the identical licence was rewritten"
+
+
+def test_r4_install_default_overlay_font_with_pinned_font_but_missing_licence_installs_only_the_licence(tmp_path):
+    context, root = _context(tmp_path)
+    project = _new_project(context, root)
+    font = project / FONT_RELATIVE
+    font_mtime = font.stat().st_mtime_ns
+    (project / LICENSE_RELATIVE).unlink()
+
+    result = context.invoke(OPERATION, {"project_id": "p1"})
+
+    assert result["already_installed"] is False
+    assert (project / LICENSE_RELATIVE).read_bytes() == FIXTURE_LICENSE.read_bytes()
+    assert hashlib.sha256(font.read_bytes()).hexdigest() == MONO_SHA256
+    assert font.stat().st_mtime_ns == font_mtime, "the existing pinned font was rewritten"
 
 
 def test_r4_the_operation_is_in_the_api_operation_table_and_routed(tmp_path):
@@ -854,7 +1086,7 @@ def test_r4_a_tampered_bundled_font_is_refused_and_never_copied(tmp_path, monkey
     assert not (project / FONT_RELATIVE).exists(), "a font failing the pinned digest was installed"
 
     with pytest.raises(Exception):  # noqa: B017, PT011
-        create_project(ProjectStore(ProjectRoot(tmp_path / "fresh")), Project(project_id="p2", title="T"))
+        create_project(ProjectStore(ProjectRoot(tmp_path / "fresh")), Project(project_id="p2", title="T", output_profile="dvr-2005"))
     assert not (tmp_path / "fresh" / FONT_RELATIVE).exists()
 
 
@@ -900,7 +1132,7 @@ def test_r4_an_export_snapshot_that_ships_the_font_ships_the_licence(tmp_path):
     from orchestrator.adapters.export.snapshot import plan_snapshot
 
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     shipped = {item.relative_path for item in plan_snapshot(store)}
     assert FONT_RELATIVE in shipped
     assert LICENSE_RELATIVE in shipped, "the snapshot ships the font without its licence"
@@ -940,7 +1172,9 @@ def test_r5_project_and_profile_operations_name_the_default_font_and_how_to_inst
 def test_r5_the_new_operation_describes_itself():
     text = _summary(OPERATION)
     assert "DejaVu Sans Mono" in text and "assets/fonts/overlay.ttf" in text
-    assert "overwrit" in text.lower() or "refus" in text.lower()
+    lowered = text.lower()
+    assert "differs" in lowered or "409" in lowered or "conflict" in lowered
+    assert "idempotent" in lowered or "already" in lowered
 
 
 # ---------------------------------------------------------------------------------------
@@ -954,30 +1188,27 @@ def test_r5_the_new_operation_describes_itself():
 def test_review_r2_ffmpeg_frame_selection_matches_the_playback_clock_through_eof(
     tmp_path, cut_fps,
 ):
+    cut_driver = _camera("cam-cut", PATTERN_SIZE, fps=float(cut_fps))
     camera_in = _camera("cam-a", PATTERN_SIZE, overlay=_overlay("in_recording", epoch=BOUNDARY_EPOCH))
     camera_on = _camera("cam-a", PATTERN_SIZE, overlay=_overlay("on_playback", epoch=BOUNDARY_EPOCH))
     recorded = _build_studio(
         tmp_path / f"recorded-{cut_fps}", cut_resolution=PATTERN_SIZE, font=MONO.read_bytes(),
-        shots=[_ShotSpec("s1", camera_in, source="pattern", seconds=2)],
+        shots=[
+            _ShotSpec("s0", cut_driver, source="black", seconds=0.5),
+            _ShotSpec("s1", camera_in, source="pattern", seconds=2),
+        ],
     )
     composited = _build_studio(
         tmp_path / f"composited-{cut_fps}", cut_resolution=PATTERN_SIZE, font=MONO.read_bytes(),
-        shots=[_ShotSpec("s1", camera_on, source="pattern", seconds=2)],
+        shots=[
+            _ShotSpec("s0", cut_driver, source="black", seconds=0.5),
+            _ShotSpec("s1", camera_on, source="pattern", seconds=2),
+        ],
     )
-    for studio in (recorded, composited):
-        delivery = studio.store.load(PostProfile, "delivery")
-        cut_profile = delivery.model_copy(update={
-            "name": f"delivery-{cut_fps}", "output_fps": cut_fps,
-        })
-        studio.store.save(cut_profile, expected_version=0)
-        project, token = studio.store.load_with_version(Project, "p1")
-        studio.store.save(
-            project.model_copy(update={"output_profile": cut_profile.name}),
-            expected_version=token,
-        )
 
-    cut_in = _cut_frames(recorded, _assemble(recorded), PATTERN_SIZE)
-    cut_on = _cut_frames(composited, _assemble(composited), PATTERN_SIZE)
+    lead_frames = int(0.5 * cut_fps)
+    cut_in = _cut_frames(recorded, _assemble(recorded), PATTERN_SIZE)[lead_frames:]
+    cut_on = _cut_frames(composited, _assemble(composited), PATTERN_SIZE)[lead_frames:]
     width = PATTERN_SIZE[0]
     strips_in = [_strip(frame, width, BOX_ROWS) for frame in cut_in]
     strips_on = [_strip(frame, width, BOX_ROWS) for frame in cut_on]
@@ -1104,3 +1335,866 @@ def test_review_r4_export_snapshot_embeds_default_font_licence_without_source_si
     _copy_file(studio.root, packaged, license_item)
     assert packaged.read_bytes(LICENSE_RELATIVE) == expected_license
     assert not studio.root.resolve(LICENSE_RELATIVE).exists(), "snapshot altered the source project"
+
+
+# ---------------------------------------------------------------------------------------
+# Fix round 2 (option B): cut-format mutations
+# ---------------------------------------------------------------------------------------
+
+_EDGE_320_OVERFLOW = _overlay("on_playback", text="CAM B", fmt="%H:%M:%S", fontsize=10, x=285, y=8)
+_FITS_320 = _overlay("on_playback", text="CAM B", fmt="%H:%M:%S", fontsize=10, x=8, y=8)
+
+
+@dataclass
+class _OverlayFitSpy:
+    popen_calls: int = 0
+    validate_calls: int = 0
+
+
+def _spy_overlay_fit(monkeypatch: pytest.MonkeyPatch) -> _OverlayFitSpy:
+    import orchestrator.adapters.postprofile.overlay_fit as overlay_fit
+
+    spy = _OverlayFitSpy()
+    real_popen = overlay_fit.FFMPEG_POPEN
+    real_validate = overlay_fit.validate_on_playback_overlays
+
+    def wrapped_popen(*args: Any, **kwargs: Any) -> Any:
+        spy.popen_calls += 1
+        return real_popen(*args, **kwargs)
+
+    def wrapped_validate(*args: Any, **kwargs: Any) -> Any:
+        spy.validate_calls += 1
+        return real_validate(*args, **kwargs)
+
+    monkeypatch.setattr(overlay_fit, "FFMPEG_POPEN", wrapped_popen)
+    monkeypatch.setattr(overlay_fit, "validate_on_playback_overlays", wrapped_validate)
+    return spy
+
+
+def _empty_episode_store(
+    directory: Path,
+    *,
+    cameras: Sequence[CameraProfile],
+    font: bytes | None,
+    create_ep: bool = True,
+) -> ProjectStore:
+    directory.mkdir(parents=True, exist_ok=True)
+    root = ProjectRoot(directory)
+    store = ProjectStore(root)
+    pin = _ffmpeg_pin()
+    encode = PostProfileEncode(preset="ultrafast", crf=0, pix_fmt="yuv420p", threads=1)
+    overlay = PostProfileOverlay(
+        camera_id="CAM 03",
+        clock_epoch=EPOCH,
+        fontsize=16,
+        font_relative=FONT_RELATIVE if font is not None else None,
+        x=8,
+        y=8,
+        placement="in_recording",
+    )
+    store.save(
+        Project(project_id="p1", title="Playback overlay", output_profile="delivery"),
+        expected_version=0,
+    )
+    if create_ep:
+        store.save(
+            Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30, shot_ids=[]),
+            expected_version=0,
+        )
+    store.save(
+        PostProfile(
+            name="shotprof",
+            semver="0.2.0",
+            pinned_binaries={"ffmpeg": pin},
+            stages=_stages((640, 480)),
+            overlay=overlay,
+            encode=encode,
+            provenance="playback overlay contract fixture",
+        ),
+        expected_version=0,
+    )
+    store.save(
+        PostProfile(
+            name="delivery",
+            semver="1.0.0",
+            pinned_binaries={"ffmpeg": pin},
+            stages=[],
+            overlay=overlay,
+            encode=encode,
+            provenance="playback overlay contract delivery",
+        ),
+        expected_version=0,
+    )
+    if font is not None:
+        root.write_bytes(FONT_RELATIVE, font)
+    for cam in cameras:
+        store.create(cam)
+    return store
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_revise_shot_repointing_first_shot_to_smaller_camera_checks_cut_overlays(tmp_path):
+    cam_a = _camera("cam-a", (640, 480))
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_b = _camera("cam-b", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+    create_camera_profile(studio.store, cam_320)
+
+    s1, s1_token = studio.store.load_with_version(Shot, "s1", episode_id=EPISODE)
+    repointed = s1.model_copy(
+        update={**s1.next_version(), "camera_id": "cam-320", "camera_profile": "cam-320"},
+    )
+    with pytest.raises(JobError) as caught:
+        revise_shot(studio.store, repointed, expected_version=s1_token)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s2" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Shot, "s1", episode_id=EPISODE) == [1]
+    assert studio.store.cascades() == ()
+
+    # Control: when s2's overlay fits 320x240, repointing s1 to cam-320 is accepted.
+    cam_b_fit, b_token = _revision(
+        studio.store, "cam-b", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(studio.store, cam_b_fit, expected_version=b_token)
+    revise_shot(studio.store, repointed, expected_version=s1_token)
+    assert studio.store.versions(Shot, "s1", episode_id=EPISODE) == [1, 2]
+    assert studio.store.load(Shot, "s1", episode_id=EPISODE).camera_profile == "cam-320"
+
+
+@needs_ffmpeg
+@needs_mono
+@pytest.mark.parametrize("mode", ["beats_order", "beat_to_shot_remap"])
+def test_fix2b_draft_script_order_changes_check_cut_overlays(tmp_path, mode):
+    cam_640 = _camera("cam-640", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    cam_320 = _camera("cam-320", (320, 240))
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_640), _ShotSpec("s2", cam_320)],
+        stage="shots",
+    )
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+    if mode == "beats_order":
+        script = Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="320 first by beats",
+            beats=[b2, b1],
+            beat_to_shot={"b1": "s1", "b2": "s2"},
+        )
+    else:
+        script = Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="320 first by beat_to_shot",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "s2", "b2": "s1"},
+        )
+
+    with pytest.raises(JobError) as caught:
+        draft_script(studio.store, script)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s1" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == []
+    assert studio.store.cascades() == ()
+
+    # Control: when s1's overlay fits 320x240, making s2 first is accepted.
+    cam_fit, cam_token = _revision(
+        studio.store, "cam-640", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(studio.store, cam_fit, expected_version=cam_token)
+    draft_script(studio.store, script)
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1]
+
+
+@needs_ffmpeg
+@needs_mono
+@pytest.mark.parametrize("mode", ["beats_reorder", "beat_to_shot_remap"])
+def test_fix2b_revise_script_order_changes_check_cut_overlays(tmp_path, mode):
+    cam_640 = _camera("cam-640", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    cam_320 = _camera("cam-320", (320, 240))
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_640), _ShotSpec("s2", cam_320)],
+        stage="shots",
+    )
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+    initial = Script(
+        script_id="sc",
+        episode_id=EPISODE,
+        logline="640 first",
+        beats=[b1, b2],
+        beat_to_shot={"b1": "s1", "b2": "s2"},
+    )
+    draft_script(studio.store, initial)
+    current, sc_token = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+
+    if mode == "beats_reorder":
+        revised = current.model_copy(update={**current.next_version(), "beats": [b2, b1]})
+    else:
+        revised = current.model_copy(
+            update={**current.next_version(), "beat_to_shot": {"b1": "s2", "b2": "s1"}},
+        )
+
+    with pytest.raises(JobError) as caught:
+        revise_script(studio.store, revised, expected_version=sc_token)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s1" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1]
+    assert studio.store.cascades() == ()
+
+    # Control: when s1's overlay fits 320x240, revising script order is accepted.
+    cam_fit, cam_token = _revision(
+        studio.store, "cam-640", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(studio.store, cam_fit, expected_version=cam_token)
+    revise_script(studio.store, revised, expected_version=sc_token)
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1, 2]
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_propose_shots_on_empty_episode_checks_cut_overlays_before_writes(tmp_path):
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_b = _camera("cam-b", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    store = _empty_episode_store(
+        tmp_path / "p", cameras=[cam_320, cam_b], font=MONO.read_bytes(),
+    )
+    s1 = Shot(
+        shot_id="s1",
+        episode_id=EPISODE,
+        camera_id="cam-320",
+        camera_profile="cam-320",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+    s2 = Shot(
+        shot_id="s2",
+        episode_id=EPISODE,
+        camera_id="cam-b",
+        camera_profile="cam-b",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+
+    with pytest.raises(JobError) as caught:
+        propose_shots(store, [s1, s2])
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s2" in message and EPISODE in message and "clock" in message.lower()
+    assert store.versions(Shot, "s1", episode_id=EPISODE) == []
+    assert store.versions(Shot, "s2", episode_id=EPISODE) == []
+    assert store.load(Episode, EPISODE).shot_ids == []
+    assert store.cascades() == ()
+
+    # Control: when s2 fits 320x240, proposing [s1, s2] succeeds.
+    cam_b_fit, b_token = _revision(
+        store, "cam-b", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(store, cam_b_fit, expected_version=b_token)
+    propose_shots(store, [s1, s2])
+    assert store.versions(Shot, "s1", episode_id=EPISODE) == [1]
+    assert store.versions(Shot, "s2", episode_id=EPISODE) == [1]
+    assert store.load(Episode, EPISODE).shot_ids == ["s1", "s2"]
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_create_episode_with_existing_shots_checks_cut_overlays(tmp_path):
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_b = _camera("cam-b", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    store = _empty_episode_store(
+        tmp_path / "p", cameras=[cam_320, cam_b], font=MONO.read_bytes(), create_ep=False,
+    )
+    store.create(Shot(
+        shot_id="s1", episode_id=EPISODE, camera_id="cam-320",
+        camera_profile="cam-320", post_profile="shotprof", duration_sec=1.5,
+    ))
+    store.create(Shot(
+        shot_id="s2", episode_id=EPISODE, camera_id="cam-b",
+        camera_profile="cam-b", post_profile="shotprof", duration_sec=1.5,
+    ))
+    ep = Episode(
+        episode_id=EPISODE, project_id="p1", number=1,
+        duration_target_sec=30, shot_ids=["s1", "s2"],
+    )
+    with pytest.raises(JobError) as caught:
+        create_episode(store, ep)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "s2" in str(caught.value) and EPISODE in str(caught.value)
+    assert EPISODE not in store.episode_ids()
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_unrelated_revise_shot_non_camera_field_on_first_shot_skips_check(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), overlay=_FITS_320)
+    cam_b = _camera("cam-b", (640, 480), overlay=_FITS_320)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+    spy = _spy_overlay_fit(monkeypatch)
+    s1, tok = studio.store.load_with_version(Shot, "s1", episode_id=EPISODE)
+    revise_shot(
+        studio.store,
+        s1.model_copy(update={
+            **s1.next_version(),
+            "framing": "tight",
+            "narrative_beat": "The static sharpens.",
+        }),
+        expected_version=tok,
+    )
+    assert studio.store.versions(Shot, "s1", episode_id=EPISODE) == [1, 2]
+    assert spy.popen_calls == 0
+    assert spy.validate_calls == 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_unrelated_revise_shot_camera_on_non_first_shot_skips_check(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), overlay=_FITS_320)
+    cam_b = _camera("cam-b", (640, 480), overlay=_FITS_320)
+    cam_320 = _camera("cam-320", (320, 240))
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+    create_camera_profile(studio.store, cam_320)
+
+    spy = _spy_overlay_fit(monkeypatch)
+    s2, tok = studio.store.load_with_version(Shot, "s2", episode_id=EPISODE)
+    revise_shot(
+        studio.store,
+        s2.model_copy(update={**s2.next_version(), "camera_id": "cam-320", "camera_profile": "cam-320"}),
+        expected_version=tok,
+    )
+    assert studio.store.versions(Shot, "s2", episode_id=EPISODE) == [1, 2]
+    assert spy.popen_calls == 0
+    assert spy.validate_calls == 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_unrelated_revise_script_text_or_same_camera_reorder_skips_check(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), overlay=_FITS_320)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_a)],
+        stage="shots",
+    )
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1, narration_text="initial one")
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2, narration_text="initial two")
+    draft_script(
+        studio.store,
+        Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="initial logline",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "s1", "b2": "s2"},
+        ),
+    )
+
+    spy = _spy_overlay_fit(monkeypatch)
+    cur, tok = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        studio.store,
+        cur.model_copy(update={
+            **cur.next_version(),
+            "logline": "updated logline",
+            "beats": [b1.model_copy(update={"narration_text": "revised one"}), b2],
+        }),
+        expected_version=tok,
+    )
+    cur2, tok2 = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        studio.store,
+        cur2.model_copy(update={**cur2.next_version(), "beats": [b2, cur2.beats[0]]}),
+        expected_version=tok2,
+    )
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1, 2, 3]
+    assert spy.popen_calls == 0
+    assert spy.validate_calls == 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_unrelated_propose_shots_appending_non_first_shot_skips_check(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), overlay=_FITS_320)
+    cam_b = _camera("cam-b", (640, 480))
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a)],
+        stage="shots",
+    )
+    studio.store.create(cam_b)
+
+    spy = _spy_overlay_fit(monkeypatch)
+    propose_shots(
+        studio.store,
+        [Shot(
+            shot_id="s2",
+            episode_id=EPISODE,
+            camera_id="cam-b",
+            camera_profile="cam-b",
+            post_profile="shotprof",
+            duration_sec=1.5,
+        )],
+    )
+    assert studio.store.load(Episode, EPISODE).shot_ids == ["s1", "s2"]
+    assert spy.popen_calls == 0
+    assert spy.validate_calls == 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_undecidable_empty_episode_draft_and_revise_script_skip_check(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), overlay=_FITS_320)
+    store = _empty_episode_store(
+        tmp_path / "p", cameras=[cam_a], font=MONO.read_bytes(),
+    )
+    spy = _spy_overlay_fit(monkeypatch)
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+    draft_script(
+        store,
+        Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="empty episode",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "s1", "b2": "s2"},
+        ),
+    )
+    cur, tok = store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        store,
+        cur.model_copy(update={**cur.next_version(), "beats": [b2, b1]}),
+        expected_version=tok,
+    )
+    assert store.versions(Script, "sc", episode_id=EPISODE) == [1, 2]
+    assert spy.popen_calls == 0
+    assert spy.validate_calls == 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix2b_undecidable_missing_first_camera_profile_skips_check_across_all_paths(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480))
+    cam_b = _camera("cam-b", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+
+    # 1. propose_shots with missing camera on proposed first shot s1
+    s_propose = _empty_episode_store(
+        tmp_path / "propose", cameras=[cam_b], font=MONO.read_bytes(),
+    )
+    spy_propose = _spy_overlay_fit(monkeypatch)
+    propose_shots(
+        s_propose,
+        [
+            Shot(
+                shot_id="s1", episode_id=EPISODE, camera_id="cam-missing",
+                camera_profile="cam-missing", post_profile="shotprof", duration_sec=1.5,
+            ),
+            Shot(
+                shot_id="s2", episode_id=EPISODE, camera_id="cam-b",
+                camera_profile="cam-b", post_profile="shotprof", duration_sec=1.5,
+            ),
+        ],
+    )
+    assert s_propose.load(Episode, EPISODE).shot_ids == ["s1", "s2"]
+    assert spy_propose.popen_calls == 0 and spy_propose.validate_calls == 0
+
+    # 2. draft_script making s1 (cam-missing) first ahead of s2 (cam-b)
+    s_draft = _empty_episode_store(
+        tmp_path / "draft", cameras=[cam_b], font=MONO.read_bytes(),
+    )
+    propose_shots(
+        s_draft,
+        [
+            Shot(
+                shot_id="s2", episode_id=EPISODE, camera_id="cam-b",
+                camera_profile="cam-b", post_profile="shotprof", duration_sec=1.5,
+            ),
+            Shot(
+                shot_id="s1", episode_id=EPISODE, camera_id="cam-missing",
+                camera_profile="cam-missing", post_profile="shotprof", duration_sec=1.5,
+            ),
+        ],
+    )
+    spy_draft = _spy_overlay_fit(monkeypatch)
+    draft_script(
+        s_draft,
+        Script(
+            script_id="sc", episode_id=EPISODE, logline="missing first cam",
+            beats=[b1, b2], beat_to_shot={"b1": "s1", "b2": "s2"},
+        ),
+    )
+    assert s_draft.versions(Script, "sc", episode_id=EPISODE) == [1]
+    assert spy_draft.popen_calls == 0 and spy_draft.validate_calls == 0
+
+    # 3. revise_script reordering s1 (cam-missing) ahead of s2 (cam-b)
+    s_revise_sc = _empty_episode_store(
+        tmp_path / "revise-script", cameras=[cam_b], font=MONO.read_bytes(),
+    )
+    propose_shots(
+        s_revise_sc,
+        [
+            Shot(
+                shot_id="s2", episode_id=EPISODE, camera_id="cam-b",
+                camera_profile="cam-b", post_profile="shotprof", duration_sec=1.5,
+            ),
+            Shot(
+                shot_id="s1", episode_id=EPISODE, camera_id="cam-missing",
+                camera_profile="cam-missing", post_profile="shotprof", duration_sec=1.5,
+            ),
+        ],
+    )
+    draft_script(
+        s_revise_sc,
+        Script(
+            script_id="sc", episode_id=EPISODE, logline="s2 first",
+            beats=[b1, b2], beat_to_shot={"b1": "s2", "b2": "s1"},
+        ),
+    )
+    spy_revise_sc = _spy_overlay_fit(monkeypatch)
+    cur_sc, sc_tok = s_revise_sc.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        s_revise_sc,
+        cur_sc.model_copy(update={**cur_sc.next_version(), "beat_to_shot": {"b1": "s1", "b2": "s2"}}),
+        expected_version=sc_tok,
+    )
+    assert s_revise_sc.versions(Script, "sc", episode_id=EPISODE) == [1, 2]
+    assert spy_revise_sc.popen_calls == 0 and spy_revise_sc.validate_calls == 0
+
+    # 4. revise_shot changing s1's camera_profile to cam-missing
+    s_revise_shot = _build_studio(
+        tmp_path / "revise-shot",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    ).store
+    spy_revise_shot = _spy_overlay_fit(monkeypatch)
+    s1_rec, s1_tok = s_revise_shot.load_with_version(Shot, "s1", episode_id=EPISODE)
+    revise_shot(
+        s_revise_shot,
+        s1_rec.model_copy(update={
+            **s1_rec.next_version(),
+            "camera_id": "cam-missing",
+            "camera_profile": "cam-missing",
+        }),
+        expected_version=s1_tok,
+    )
+    assert s_revise_shot.versions(Shot, "s1", episode_id=EPISODE) == [1, 2]
+    assert spy_revise_shot.popen_calls == 0 and spy_revise_shot.validate_calls == 0
+
+
+# ---------------------------------------------------------------------------------------
+# Fix round 3 (option B): duplicate batch shot IDs and same-resolution reorder gate
+# ---------------------------------------------------------------------------------------
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix3b_propose_shots_refuses_duplicate_shot_ids_before_preflight_or_save(
+    tmp_path, monkeypatch,
+):
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_640 = _camera("cam-640", (640, 480))
+    cam_overlay = _camera("cam-overlay", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    store = _empty_episode_store(
+        tmp_path / "p", cameras=[cam_320, cam_640, cam_overlay], font=MONO.read_bytes(),
+    )
+    spy = _spy_overlay_fit(monkeypatch)
+    s1_320 = Shot(
+        shot_id="s1",
+        episode_id=EPISODE,
+        camera_id="cam-320",
+        camera_profile="cam-320",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+    s2_overlay = Shot(
+        shot_id="s2",
+        episode_id=EPISODE,
+        camera_id="cam-overlay",
+        camera_profile="cam-overlay",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+    s1_640 = Shot(
+        shot_id="s1",
+        episode_id=EPISODE,
+        camera_id="cam-640",
+        camera_profile="cam-640",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+
+    with pytest.raises(JobError) as caught:
+        propose_shots(store, [s1_320, s2_overlay, s1_640])
+
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "s1" in str(caught.value)
+    assert spy.popen_calls == 0 and spy.validate_calls == 0
+    assert store.versions(Shot, "s1", episode_id=EPISODE) == []
+    assert store.versions(Shot, "s2", episode_id=EPISODE) == []
+    assert store.load(Episode, EPISODE).shot_ids == []
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix3b_same_resolution_different_camera_reorder_and_plain_repoint_run_no_ffmpeg(
+    tmp_path, monkeypatch,
+):
+    cam_a = _camera("cam-a", (640, 480), fps=12.0, overlay=_FITS_320)
+    cam_b = _camera("cam-b", (640, 480), fps=24.0, overlay=_FITS_320).model_copy(
+        update={"display_aspect_ratio": "16:9"},
+    )
+    cam_plain = _camera("cam-plain", (640, 480), fps=15.0)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+    create_camera_profile(studio.store, cam_plain)
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+    draft_script(
+        studio.store,
+        Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="cam-a first",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "s1", "b2": "s2"},
+        ),
+    )
+
+    spy = _spy_overlay_fit(monkeypatch)
+    cur_sc, sc_tok = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        studio.store,
+        cur_sc.model_copy(update={**cur_sc.next_version(), "beats": [b2, b1]}),
+        expected_version=sc_tok,
+    )
+    s2, s2_tok = studio.store.load_with_version(Shot, "s2", episode_id=EPISODE)
+    revise_shot(
+        studio.store,
+        s2.model_copy(update={
+            **s2.next_version(),
+            "camera_id": "cam-plain",
+            "camera_profile": "cam-plain",
+        }),
+        expected_version=s2_tok,
+    )
+    assert spy.popen_calls == 0 and spy.validate_calls == 0
+
+    # Repointing to a same-resolution camera WITH an active on_playback overlay checks only s2.
+    s2, s2_tok = studio.store.load_with_version(Shot, "s2", episode_id=EPISODE)
+    revise_shot(
+        studio.store,
+        s2.model_copy(update={**s2.next_version(), "camera_id": "cam-a", "camera_profile": "cam-a"}),
+        expected_version=s2_tok,
+    )
+
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1, 2]
+    assert studio.store.versions(Shot, "s2", episode_id=EPISODE) == [1, 2, 3]
+    assert spy.validate_calls == 1 and spy.popen_calls > 0
+
+
+# ---------------------------------------------------------------------------------------
+# Fix round 4 (option B): same-resolution camera repoints and new cut entrants
+# ---------------------------------------------------------------------------------------
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix4b_same_resolution_repoint_of_first_shot_to_misfitting_camera_is_refused(tmp_path):
+    cam_320_fit = _camera("cam-320-fit", (320, 240), overlay=_FITS_320)
+    cam_320_bad = _camera("cam-320-bad", (320, 240), overlay=_EDGE_320_OVERFLOW)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(320, 240),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_320_fit), _ShotSpec("s2", cam_320_fit)],
+        stage="shots",
+    )
+    create_camera_profile(studio.store, cam_320_bad)
+
+    s1, s1_token = studio.store.load_with_version(Shot, "s1", episode_id=EPISODE)
+    repointed = s1.model_copy(
+        update={**s1.next_version(), "camera_id": "cam-320-bad", "camera_profile": "cam-320-bad"},
+    )
+    with pytest.raises(JobError) as caught:
+        revise_shot(studio.store, repointed, expected_version=s1_token)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s1" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Shot, "s1", episode_id=EPISODE) == [1]
+    assert studio.store.cascades() == ()
+
+    # Control: when cam-320-bad's overlay fits 320x240, repointing s1 succeeds.
+    cam_fixed, cam_token = _revision(
+        studio.store, "cam-320-bad", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(studio.store, cam_fixed, expected_version=cam_token)
+    revise_shot(studio.store, repointed, expected_version=s1_token)
+    assert studio.store.versions(Shot, "s1", episode_id=EPISODE) == [1, 2]
+    assert studio.store.load(Shot, "s1", episode_id=EPISODE).camera_profile == "cam-320-bad"
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix4b_repoint_of_non_first_shot_to_misfitting_camera_is_refused(tmp_path, monkeypatch):
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_640_fit = _camera("cam-640-fit", (640, 480), overlay=_FITS_320)
+    cam_640_bad = _camera("cam-640-bad", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(320, 240),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_320), _ShotSpec("s2", cam_640_fit)],
+        stage="shots",
+    )
+    # Fits 640x480 at creation time, but overflows the 320x240 cut when assigned to s2.
+    create_camera_profile(studio.store, cam_640_bad)
+
+    s2, s2_token = studio.store.load_with_version(Shot, "s2", episode_id=EPISODE)
+    repointed = s2.model_copy(
+        update={**s2.next_version(), "camera_id": "cam-640-bad", "camera_profile": "cam-640-bad"},
+    )
+    with pytest.raises(JobError) as caught:
+        revise_shot(studio.store, repointed, expected_version=s2_token)
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s2" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Shot, "s2", episode_id=EPISODE) == [1]
+    assert studio.store.cascades() == ()
+
+    # Control: when cam-640-bad fits 320x240, repointing s2 succeeds and checks only s2.
+    cam_fixed, cam_token = _revision(
+        studio.store, "cam-640-bad", overlay_model=CameraOverlayModel.model_validate(_FITS_320),
+    )
+    revise_camera_profile(studio.store, cam_fixed, expected_version=cam_token)
+    spy = _spy_overlay_fit(monkeypatch)
+    revise_shot(studio.store, repointed, expected_version=s2_token)
+    assert studio.store.versions(Shot, "s2", episode_id=EPISODE) == [1, 2]
+    assert spy.validate_calls == 1 and spy.popen_calls > 0
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix4b_propose_shots_non_first_shot_with_misfitting_camera_is_refused(tmp_path):
+    cam_320 = _camera("cam-320", (320, 240))
+    cam_640_bad = _camera("cam-640-bad", (640, 480), overlay=_EDGE_320_OVERFLOW)
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(320, 240),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_320)],
+        stage="shots",
+    )
+    create_camera_profile(studio.store, cam_640_bad)
+
+    s2 = Shot(
+        shot_id="s2",
+        episode_id=EPISODE,
+        camera_id="cam-640-bad",
+        camera_profile="cam-640-bad",
+        post_profile="shotprof",
+        duration_sec=1.5,
+    )
+    with pytest.raises(JobError) as caught:
+        propose_shots(studio.store, [s2])
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "s2" in message and EPISODE in message and "clock" in message.lower()
+    assert studio.store.versions(Shot, "s2", episode_id=EPISODE) == []
+    assert studio.store.load(Episode, EPISODE).shot_ids == ["s1"]
+
+
+@needs_ffmpeg
+@needs_mono
+def test_fix4b_pure_reorder_between_same_format_cameras_runs_no_ffmpeg(tmp_path, monkeypatch):
+    cam_a = _camera("cam-a", (640, 480), fps=12.0, overlay=_FITS_320)
+    cam_b = _camera("cam-b", (640, 480), fps=24.0, overlay=_FITS_320).model_copy(
+        update={"display_aspect_ratio": "16:9"},
+    )
+    studio = _build_studio(
+        tmp_path / "p",
+        cut_resolution=(640, 480),
+        font=MONO.read_bytes(),
+        shots=[_ShotSpec("s1", cam_a), _ShotSpec("s2", cam_b)],
+        stage="shots",
+    )
+    b1 = Beat(beat_id="b1", target_sec=1, subtlety=1)
+    b2 = Beat(beat_id="b2", target_sec=1, subtlety=2)
+    draft_script(
+        studio.store,
+        Script(
+            script_id="sc",
+            episode_id=EPISODE,
+            logline="cam-a first",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "s1", "b2": "s2"},
+        ),
+    )
+
+    spy = _spy_overlay_fit(monkeypatch)
+    cur_sc, sc_tok = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        studio.store,
+        cur_sc.model_copy(update={**cur_sc.next_version(), "beats": [b2, b1]}),
+        expected_version=sc_tok,
+    )
+    cur_sc2, sc_tok2 = studio.store.load_with_version(Script, "sc", episode_id=EPISODE)
+    revise_script(
+        studio.store,
+        cur_sc2.model_copy(update={**cur_sc2.next_version(), "beat_to_shot": {"b1": "s2", "b2": "s1"}}),
+        expected_version=sc_tok2,
+    )
+    assert studio.store.versions(Script, "sc", episode_id=EPISODE) == [1, 2, 3]
+    assert spy.popen_calls == 0 and spy.validate_calls == 0

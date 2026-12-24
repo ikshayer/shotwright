@@ -15,7 +15,7 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     (tmp_path / "p1").mkdir()
     root = ProjectRoot(tmp_path)
     ProjectStore(ProjectRoot(tmp_path / "p1")).save(
-        Project(project_id="p1", title="reconcile API test"), expected_version=0,
+        Project(project_id="p1", title="reconcile API test", output_profile="dvr-2005"), expected_version=0,
     )
 
     class Runner:
@@ -47,6 +47,8 @@ def test_reconcile_jobs_is_shared_by_http_cli_and_reports_protected_owners(tmp_p
     assert runner.events == [], "a read must not reconcile"
     context.ensure_project_reconciled("cancel_job", {"project_id": "p1", "job_id": "j"})
     context.ensure_project_reconciled("cancel_job", {"project_id": "p1", "job_id": "j"})
+    assert runner.events == [], "cancellation must not wait on whole-project reconciliation"
+    context.ensure_project_reconciled("create_episode", {"project_id": "p1"})
     result = context.invoke("reconcile_jobs", {"project_id": "p1"})
 
     assert operation.method == "POST"
@@ -67,7 +69,7 @@ def test_http_reconciliation_needs_a_mutation_and_never_runs_on_the_event_loop(t
 
     (tmp_path / "p1").mkdir()
     ProjectStore(ProjectRoot(tmp_path / "p1")).save(
-        Project(project_id="p1", title="event loop test"), expected_version=0,
+        Project(project_id="p1", title="event loop test", output_profile="dvr-2005"), expected_version=0,
     )
 
     def on_event_loop() -> bool:
@@ -98,9 +100,15 @@ def test_http_reconciliation_needs_a_mutation_and_never_runs_on_the_event_loop(t
         assert client.get("/projects/p1").status_code == 200
         client.get("/projects/p1/jobs")
         assert runner.calls == []
-        # A mutating request reconciles first (the fake runner cannot cancel; only the
-        # reconciliation matters here), and the explicit operation reconciles too.
-        client.post("/projects/p1/jobs/missing/cancel", headers=headers, json={})
+        # Cancellation skips whole-project reconciliation. An ordinary mutation starts
+        # it off-loop; explicit reconciliation remains available separately.
+        episode = {"episode": {
+            "episode_id": "ep1", "project_id": "p1", "number": 1, "duration_target_sec": 30,
+        }}
+        assert client.post("/projects/p1/episodes", json=episode).status_code == 401
+        assert runner.calls == [], "an unauthenticated mutation must not reconcile"
+        response = client.post("/projects/p1/episodes", headers=headers, json=episode)
+        assert response.status_code == 200, response.text
         assert client.post("/projects/p1/jobs/reconcile", headers=headers, json={}).status_code == 200
 
     assert [name for name, _ in runner.calls] == ["startup", "explicit"]

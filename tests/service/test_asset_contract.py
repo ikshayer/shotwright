@@ -18,7 +18,6 @@ from orchestrator.adapters.blender.scene import (
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.api.app import create_app
 from orchestrator.domain.entities import (
@@ -33,8 +32,14 @@ from orchestrator.platform.settings import Settings
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
 from tests.api.asset_requests import create_asset_request_kwargs
+from tests.location_support import (
+    STATIC_PLAN_SHA256,
+    create_built_location,
+    inject_composed_scene,
+    primitive_scene,
+    structure_binding,
+)
 
-_STATIC_PLAN_SHA256 = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
 _ASSET_ID = "asset-figure-1"
 _SOURCE_URL = "https://assets.example.invalid/models/figure.glb"
 _API_TOKEN = "asset-contract-test-token"
@@ -217,16 +222,18 @@ def _project_store(path: Path, *, asset_ids: list[str] | None = None) -> tuple[P
     base.make_dir("p1")
     root = ProjectRoot(base.resolve("p1"))
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Asset fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="Asset fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
     )
-    store.create(CameraProfile(camera_id="cam-1", profile_name="Asset fixture camera"))
+    store.create(CameraProfile(camera_id="cam-1", profile_name="Asset fixture camera", camera_mode="cctv", camera_position=(0.0, -4.0, 1.5)))
+    create_built_location(store)
     store.create(Shot(
         shot_id="shot-1",
         episode_id="ep1",
         camera_profile="cam-1",
+        location_id="loc-test",
         duration_sec=4.0,
         asset_ids=list(asset_ids or []),
     ))
@@ -263,8 +270,7 @@ def _refuse_asset_geometry(
 
         monkeypatch.setattr(store, "load", load_with_fixture)
     scene = _asset_scene(asset_id)
-    compose_module = importlib.import_module("orchestrator.service.compose")
-    monkeypatch.setattr(compose_module, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, scene)
     try:
         request = compose_render_request(
             store,
@@ -299,7 +305,7 @@ def _asset_scene(
     *,
     dimensions: tuple[float, float, float] = (0.4, 0.7, 1.8),
 ) -> SceneSpec:
-    base = synthetic_interior()
+    base = primitive_scene()
     material_name = base.materials[0].name
     asset_object = ObjectSpec(
         name="ImportedFigure",
@@ -324,8 +330,7 @@ def _asset_plan(
     root.write_bytes(source_rel, raw)
     registered = _register_asset(root, _asset(), root.resolve(source_rel))
     scene = _asset_scene(_ASSET_ID)
-    compose_module = importlib.import_module("orchestrator.service.compose")
-    monkeypatch.setattr(compose_module, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, scene)
     request = compose_render_request(
         store,
         shot_id="shot-1",
@@ -344,14 +349,15 @@ def test_scene_without_assets_keeps_the_pinned_worker_plan_bytes() -> None:
         run_id="run-1",
         degrade_seed=9,
         duration_sec=1.01,
-        camera_profile=CameraProfile(camera_id="cam", profile_name="test"),
-        scene=synthetic_interior(),
+        camera_profile=CameraProfile(camera_id="cam", profile_name="test", camera_mode="cctv"),
+        scene=primitive_scene(),
+        location_structure=structure_binding(),
     )
     observed = hashlib.sha256(_canonical_plan_bytes(build_scene_plan(request))).hexdigest()
 
-    assert observed == _STATIC_PLAN_SHA256, (
+    assert observed == STATIC_PLAN_SHA256, (
         "assetless scene worker payload changed from the pinned plan; "
-        f"observed SHA-256 {observed}, expected {_STATIC_PLAN_SHA256}"
+        f"observed SHA-256 {observed}, expected {STATIC_PLAN_SHA256}"
     )
 
 
@@ -653,8 +659,7 @@ def test_same_asset_request_builds_identical_worker_bytes(
     root.write_bytes("incoming/figure.glb", _tiny_glb((0.5, 1.0, 2.0)))
     _register_asset(root, _asset(), root.resolve("incoming/figure.glb"))
     scene = _asset_scene(_ASSET_ID)
-    compose_module = importlib.import_module("orchestrator.service.compose")
-    monkeypatch.setattr(compose_module, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, scene)
 
     def make_plan() -> bytes:
         request = compose_render_request(
@@ -762,8 +767,7 @@ def test_checksum_mismatch_fails_at_asset_use_without_project_writes(
     )
     root.write_bytes(registered.file_path, b"tampered asset bytes")
     scene = _asset_scene(_ASSET_ID)
-    compose_module = importlib.import_module("orchestrator.service.compose")
-    monkeypatch.setattr(compose_module, "american_living_room", lambda **_kwargs: scene)
+    inject_composed_scene(monkeypatch, scene)
     before = _tree_snapshot(root.path)
 
     with pytest.raises(Exception) as caught:

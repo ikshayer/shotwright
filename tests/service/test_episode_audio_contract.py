@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.adapters.timeline.runner import TimelineAssembler
 from orchestrator.domain.entities import (
     Asset,
@@ -44,6 +44,7 @@ from orchestrator.service.compose import derive_postprofile_spec_for_shot, postp
 from orchestrator.service.timeline import assemble_episode, compose_timeline, validate_cut_input_manifest
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot, _fixture
+from tests.location_support import primitive_scene, structure_binding
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -179,15 +180,14 @@ def _real_project(directory: Path) -> tuple[ProjectStore, ProjectRoot, Settings]
         duration_target_sec=6, shot_ids=["s1"],
     ), expected_version=0)
     profile = PostProfile(
-        name="delivery", semver="1.0.0", output_fps=12, storage_resolution=(64, 48),
-        sample_aspect_ratio="1/1",
-        encode=PostProfileEncode(codec="libx264", preset="ultrafast", crf=24,
+        name="delivery", semver="1.0.0",
+        encode=PostProfileEncode(preset="ultrafast", crf=24,
                                  pix_fmt="yuv420p", threads=1),
     )
     store.save(profile, expected_version=0)
     camera = CameraProfile(
         camera_id="camera", profile_name="Audio fixture camera", fps=12,
-        storage_resolution=(64, 48), display_aspect_ratio="4:3",
+        storage_resolution=(64, 48), display_aspect_ratio="4:3", camera_mode="cctv",
     )
     store.create(camera)
     shot = Shot(
@@ -198,7 +198,8 @@ def _real_project(directory: Path) -> tuple[ProjectStore, ProjectRoot, Settings]
     shot = _approve_fixture_shot(store, shot)
     request = RenderRequest(
         shot_id="s1", shot_version=1, run_id="scene-audio", degrade_seed=shot.degrade_seed,
-        duration_sec=6, camera_profile=camera, scene=synthetic_interior(),
+        duration_sec=6, camera_profile=camera, scene=primitive_scene(),
+        location_structure=structure_binding(),
     )
     scene_path = "scenes/s1/v0001/audio-fixture/scene.json"
     scene = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},
@@ -242,7 +243,7 @@ def _encode(store: ProjectStore, root: ProjectRoot, settings: Settings, tracks: 
     )
     return assemble_episode(
         store, encoder, episode_id=EPISODE, timeline=timeline,
-        output_id=output_id, budget_seconds=90,
+        output_id=output_id,
     )
 
 

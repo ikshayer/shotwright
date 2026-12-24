@@ -6,12 +6,13 @@ import hashlib
 import json
 import math
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from orchestrator.domain.entities import Asset, ShotOutput, ShotOutputKind
-from orchestrator.platform.containment import ContainmentError, ProjectRoot
+from orchestrator.platform.containment import ContainmentError, ProjectRoot, is_symlink_or_junction
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service.perception import (
     PerceptionInvalid,
@@ -27,10 +28,31 @@ _NOTICE = (
     "Qwen responses are unverified model output. Check them against the measured metrics "
     "from measure_output or measure_asset and your own listening."
 )
+_AGY_NOTICE = (
+    "Model output is advisory; verify it against measured signal and source playback. "
+    "It never grants approval."
+)
 _LIMITATIONS = [
-    "Advisory text only; Qwen responses are unverified and never grant approval.",
-    "The staged input is a frozen copy; the native helper uses its own isolated runtime.",
+    "Advisory model output only; audio reviews never grant approval.",
+    "The staged input is a frozen copy and the selected backend's output remains unverified.",
 ]
+MAX_AGY_INTERVAL_SECONDS = 1800.0
+AGY_POLICY = (
+    "Trust agy for sound timing and its realism critique; verify sound identity and every "
+    "picture claim, especially on-screen text and numbers, because a misread can change the story."
+)
+AGY_COMPARISON_GUIDANCE = (
+    "Expected-event matching is temporal only; expected_not_heard is not evidence of absence "
+    "and must be checked by measurement."
+)
+AGY_RELIABILITY = {
+    "sound_events": {"timing": "high", "identity": "verify"},
+    "artificial_sounds": "high",
+    "picture": "verify",
+    "on_screen_text": "verify",
+    "sound_picture_links": "verify",
+}
+AGY_TEXT_NOTE = "Check on-screen text and numbers first; a misread can change the story."
 
 
 def _finite_number(value: Any) -> bool:
@@ -150,7 +172,7 @@ def resolve_audio_review_snapshot(
         raise PerceptionInvalid("requested interval must lie inside the media")
     if interval > max_interval_seconds:
         raise PerceptionInvalid(
-            f"requested interval is {interval:g} seconds; qwen_review.max_interval_seconds is "
+            f"requested interval is {interval:g} seconds; maximum supported interval is "
             f"{max_interval_seconds:g} seconds"
         )
     return {
@@ -173,6 +195,75 @@ def with_brief_actor(snapshot: dict[str, Any], actor: str) -> dict[str, Any]:
     return {**snapshot, "brief_actor": actor}
 
 
+
+def resolve_audio_review_source(store: ProjectStore, snapshot: dict[str, Any]) -> Path:
+    """Reverify target identity and return its contained source path without staging it."""
+    target = snapshot.get("target")
+    if not isinstance(target, dict):
+        raise JobError(JobErrorKind.INVALID_MANIFEST, "audio review target snapshot is invalid")
+    try:
+        if target.get("kind") == "output":
+            output = _find_output(store, target["episode_id"], target["output_id"])
+            relative_path, digest = output.relative_path, output.content_sha256
+        elif target.get("kind") == "asset":
+            asset = store.load(Asset, target["asset_id"])
+            if asset.type not in _AUDIO_ASSET_TYPES or not asset.file_path:
+                raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                               "audio Asset target changed since review submission")
+            verify_audio_review_asset(store, asset)
+            relative_path, digest = asset.file_path, asset.checksum
+        else:
+            raise JobError(JobErrorKind.INVALID_MANIFEST, "audio review target kind is invalid")
+    except RecordNotFound as exc:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       "audio review target no longer exists", cause=exc) from exc
+    except JobError as exc:
+        if target.get("kind") == "asset" and exc.kind is JobErrorKind.INVALID_MANIFEST:
+            raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                           f"audio review Asset could not be reverified: {exc.message}", cause=exc) from exc
+        raise
+    if relative_path != snapshot.get("source_path") or digest != target.get("sha256"):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       "audio review target identity or checksum changed since submission")
+    try:
+        source = store._root.resolve(relative_path)
+    except ContainmentError as exc:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       f"audio review source is outside the project: {exc}", cause=exc) from exc
+    if not source.is_file():
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       f"audio review source is missing: {relative_path}")
+    current = hashlib.sha256()
+    try:
+        with source.open("rb") as stream:
+            while block := stream.read(1024 * 1024):
+                current.update(block)
+    except OSError as exc:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       f"cannot read audio review source {relative_path}: {exc}", cause=exc) from exc
+    if current.hexdigest() != digest:
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
+                       "audio review source checksum changed since submission")
+    return source
+
+
+def remove_agy_staging_directory(repository_root: ProjectRoot, staged_rel: str) -> str | None:
+    """Remove one contained agy staging directory without following its root link."""
+    try:
+        candidate = repository_root.resolve(staged_rel)
+        raw_candidate = repository_root.path.joinpath(*staged_rel.replace("\\", "/").split("/"))
+        if is_symlink_or_junction(raw_candidate):
+            raise ContainmentError(staged_rel, "staging directory became a symlink or junction")
+        if candidate.exists():
+            if candidate.is_dir():
+                shutil.rmtree(candidate)
+            else:
+                candidate.unlink()
+        if candidate.exists():
+            raise OSError("staging path remained after cleanup")
+    except (ContainmentError, OSError) as exc:
+        return f"could not remove agy staging directory {staged_rel!r}: {type(exc).__name__}: {exc}"
+    return None
 def stage_audio_review_input(
     store: ProjectStore,
     repository_root: ProjectRoot,
@@ -254,6 +345,35 @@ def remove_staged_audio_review_input(repository_root: ProjectRoot, staged_rel: s
     return "; ".join(failures) if failures else None
 
 
+
+def _apply_backend_metadata(record: dict[str, Any], snapshot: dict[str, Any]) -> None:
+    backend = snapshot.get("backend", record.get("backend", "qwen"))
+    if backend not in {"agy", "qwen"}:
+        backend = "qwen"
+    record["backend"] = backend
+    requested = snapshot.get("requested_backend", record.get("requested_backend"))
+    if isinstance(requested, str):
+        record["requested_backend"] = requested
+    reason = snapshot.get("backend_selection_reason", record.get("backend_selection_reason"))
+    if isinstance(reason, str):
+        record["backend_selection_reason"] = reason
+    if backend == "agy":
+        if "expected_events" in snapshot:
+            record["expected_events"] = snapshot["expected_events"]
+        record.setdefault("policy", AGY_POLICY)
+        record.setdefault("comparison_guidance", AGY_COMPARISON_GUIDANCE)
+        record.setdefault("reliability", dict(AGY_RELIABILITY))
+        record.setdefault("on_screen_text_note", AGY_TEXT_NOTE)
+        record.setdefault("comparison", None)
+        if record.get("comparison") is None:
+            expected = record.get("expected_events")
+            record["comparison_reason"] = (
+                "No expected events were supplied." if not expected
+                else "No parsed agy result was available for comparison."
+            )
+        else:
+            record["comparison_reason"] = None
+
 def persist_audio_review_report(
     store: ProjectStore,
     *,
@@ -277,6 +397,7 @@ def persist_audio_review_report(
         helper_report_path=helper_report.get("report_path"),
         advisory=True,
     )
+    _apply_backend_metadata(record, snapshot)
     serialized = json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2)
     root.make_dir("audio_reviews")
 
@@ -300,8 +421,10 @@ def minimal_audio_review_report(
     status: str,
     errors: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Build the visible terminal record when the helper did not return a report."""
-    return {
+    """Build a visible terminal record when a helper did not return a report."""
+    start = snapshot["start_sec"]
+    end = start + snapshot["duration_sec"]
+    record = {
         "schema_version": 1,
         "report_id": audio_review_id,
         "version": 1,
@@ -310,15 +433,15 @@ def minimal_audio_review_report(
         "request": {
             "media": snapshot["source_path"], "purpose": "audio_review",
             "brief": snapshot["brief"], "modality": "audio" if snapshot["mode"] == "audio" else "joint",
-            "start_seconds": snapshot["start_sec"], "duration_seconds": snapshot["duration_sec"],
+            "start_seconds": start, "duration_seconds": snapshot["duration_sec"],
         },
         "media": {"path": snapshot["source_path"], "sha256": snapshot["target"]["sha256"]},
         "brief": {"text": snapshot["brief"], "sha256": snapshot["brief_sha256"]},
         "windows": [], "batches": [],
         "input_coverage": {
-            "requested_interval": [snapshot["start_sec"], snapshot["start_sec"] + snapshot["duration_sec"]],
+            "requested_interval": [start, end],
             "completed_intervals": [],
-            "uncovered_intervals": [[snapshot["start_sec"], snapshot["start_sec"] + snapshot["duration_sec"]]],
+            "uncovered_intervals": [[start, end]],
         },
         "has_truncated_responses": False,
         "errors": errors,
@@ -332,7 +455,17 @@ def minimal_audio_review_report(
         "helper_report_path": None,
         "advisory": True,
     }
-
+    if snapshot.get("backend") == "agy":
+        record.pop("analysis", None)
+        record.pop("provenance", None)
+        record["agy_provenance"] = {
+            "executable_path": None, "model": None, "exit_code": None,
+            "duration_seconds": 0.0, "staged_audio_duration_seconds": None,
+            "prompt_template_version": None, "prompt_template_sha256": None, "prompt_sha256": None,
+            "staged_audio_sha256": None, "frames": [], "raw_stdout": "", "raw_stderr": "",
+        }
+    _apply_backend_metadata(record, snapshot)
+    return record
 
 def persist_minimal_audio_review(
     store: ProjectStore,
@@ -399,7 +532,7 @@ def _read_record(store: ProjectStore, audio_review_id: str) -> dict[str, Any]:
             raise ValueError("record must be a JSON object")
         if value.get("audio_review_id") != audio_review_id:
             raise ValueError("record id does not match its filename")
-        if value.get("status") not in {"planned", "completed", "failed", "cancelled"}:
+        if value.get("status") not in {"planned", "completed", "unparsed", "failed", "cancelled"}:
             raise ValueError("record has an invalid status")
         target = value.get("target")
         if not isinstance(target, dict) or target.get("kind") not in {"output", "asset"}:
@@ -419,6 +552,8 @@ def _read_record(store: ProjectStore, audio_review_id: str) -> dict[str, Any]:
             raise ValueError("record brief or brief author is invalid")
         if value.get("mode") not in {"audio", "joint"}:
             raise ValueError("record mode is invalid")
+        if value.get("backend", "qwen") not in {"agy", "qwen"}:
+            raise ValueError("record backend is invalid")
         if (not isinstance(value.get("windows"), list) or not isinstance(value.get("errors"), list)
                 or not isinstance(value.get("limitations"), list)
                 or any(not isinstance(item, str) for item in value["limitations"])
@@ -436,6 +571,66 @@ def _read_record(store: ProjectStore, audio_review_id: str) -> dict[str, Any]:
                      isinstance(intervals, list) and all(_valid_interval(interval) for interval in intervals))
             if not valid:
                 raise ValueError(f"record {field_name} coverage is invalid")
+        frame_coverage = coverage.get("frame_coverage")
+        if frame_coverage is not None:
+            if not isinstance(frame_coverage, dict):
+                raise ValueError("record frame coverage is invalid")
+            for field_name in ("requested_interval", "completed_intervals", "uncovered_intervals"):
+                intervals = frame_coverage.get(field_name)
+                valid = (_valid_interval(intervals) if field_name == "requested_interval" else
+                         isinstance(intervals, list) and all(_valid_interval(interval) for interval in intervals))
+                if not valid:
+                    raise ValueError(f"record frame {field_name} coverage is invalid")
+            if type(frame_coverage.get("intervals_are_sample_envelope")) is not bool:
+                raise ValueError("record frame coverage basis is invalid")
+            for field_name in (
+                "requested_frame_times_clip_seconds", "completed_frame_times_clip_seconds",
+                "uncovered_frame_times_clip_seconds",
+            ):
+                times = frame_coverage.get(field_name)
+                if (not isinstance(times, list)
+                        or any(not _finite_number(item) or item < 0 for item in times)):
+                    raise ValueError(f"record {field_name} is invalid")
+        if value.get("backend", "qwen") == "agy":
+            provenance = value.get("agy_provenance")
+            required = {
+                "executable_path", "model", "exit_code", "duration_seconds",
+                "prompt_template_version", "prompt_template_sha256", "prompt_sha256",
+                "staged_audio_sha256", "frames", "raw_stdout", "raw_stderr",
+            }
+            if not isinstance(provenance, dict) or not required.issubset(provenance):
+                raise ValueError("agy provenance is missing required fields")
+            for name in ("executable_path", "model", "prompt_template_version",
+                         "prompt_template_sha256", "prompt_sha256", "staged_audio_sha256"):
+                if provenance[name] is not None and not isinstance(provenance[name], str):
+                    raise ValueError(f"agy provenance {name} is invalid")
+            if (provenance["exit_code"] is not None and type(provenance["exit_code"]) is not int
+                    or not _finite_number(provenance["duration_seconds"]) or provenance["duration_seconds"] < 0
+                    or not isinstance(provenance["frames"], list)
+                    or not isinstance(provenance["raw_stdout"], str)
+                    or not isinstance(provenance["raw_stderr"], str)):
+                raise ValueError("agy provenance values are invalid")
+            for frame in provenance["frames"]:
+                if (not isinstance(frame, dict)
+                        or not isinstance(frame.get("filename"), str)
+                        or not _finite_number(frame.get("time_s")) or frame["time_s"] < 0
+                        or not isinstance(frame.get("sha256"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", frame["sha256"])):
+                    raise ValueError("agy frame provenance is invalid")
+            for name in ("comparison_guidance", "policy", "on_screen_text_note"):
+                if name not in value or not isinstance(value[name], str):
+                    raise ValueError(f"agy record {name} is invalid")
+            if not isinstance(value.get("reliability"), dict):
+                raise ValueError("agy record reliability is invalid")
+            if value.get("comparison") is not None and not isinstance(value["comparison"], dict):
+                raise ValueError("agy record comparison is invalid")
+            if value.get("comparison_reason") is not None and not isinstance(value["comparison_reason"], str):
+                raise ValueError("agy record comparison_reason is invalid")
+            for name in ("sound_events", "artificial_sounds", "picture", "on_screen_text", "sound_picture_links"):
+                if name in value and not isinstance(value[name], list):
+                    raise ValueError(f"agy result field {name} is invalid")
+            if "overall_summary" in value and not isinstance(value["overall_summary"], str):
+                raise ValueError("agy result field overall_summary is invalid")
         for row in value["windows"]:
             if (not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] < 1
                     or row.get("status") not in {"planned", "completed", "truncated", "failed", "not_run"}
@@ -473,7 +668,7 @@ def _read_record(store: ProjectStore, audio_review_id: str) -> dict[str, Any]:
 
 
 def get_audio_review(store: ProjectStore, audio_review_id: str) -> dict[str, Any]:
-    """Return the bounded human/agent projection, excluding native telemetry."""
+    """Return the project-visible advisory review and backend provenance."""
     record = _read_record(store, audio_review_id)
     brief = record["brief"]
     if not isinstance(brief.get("text"), str) or not isinstance(record.get("brief_actor"), str):
@@ -497,30 +692,59 @@ def get_audio_review(store: ProjectStore, audio_review_id: str) -> dict[str, Any
         if "audio_interpretation_note" in row:
             projected["audio_interpretation_note"] = row["audio_interpretation_note"]
         projected_windows.append(projected)
+    error_fields = ("family", "kind", "message", "retryable", "remediation", "code", "reset_message")
     projected_errors = []
     for error in record["errors"]:
         if not isinstance(error, dict):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "audio review error projection is invalid")
-        projected_errors.append({key: error.get(key) for key in ("family", "kind", "message")})
-    return {
+        if record.get("backend", "qwen") == "agy":
+            projected_errors.append({key: error[key] for key in error_fields if key in error})
+        else:
+            projected_errors.append({key: error.get(key) for key in ("family", "kind", "message")})
+    projected_coverage = {
+        key: record["input_coverage"][key]
+        for key in ("requested_interval", "completed_intervals", "uncovered_intervals")
+    }
+    if (record.get("backend", "qwen") == "agy"
+            and "frame_coverage" in record["input_coverage"]):
+        projected_coverage["frame_coverage"] = record["input_coverage"]["frame_coverage"]
+    result: dict[str, Any] = {
         "audio_review_id": audio_review_id,
         "status": record["status"],
+        "backend": record.get("backend", "qwen"),
         "target": _project_target(record["target"]),
         "brief": {"text": brief["text"], "sha256": brief.get("sha256"), "actor": record["brief_actor"]},
         "mode": record.get("mode"),
-        "input_coverage": {
-            key: record["input_coverage"][key]
-            for key in ("requested_interval", "completed_intervals", "uncovered_intervals")
-        },
+        "input_coverage": projected_coverage,
         "has_truncated_responses": record.get("has_truncated_responses", False),
         "windows": projected_windows,
         "errors": projected_errors,
         "limitations": record.get("limitations", []),
         "advisory": True,
-        "notice": _NOTICE,
+        "notice": _AGY_NOTICE if record.get("backend", "qwen") == "agy" else _NOTICE,
     }
-
-
+    for name in ("requested_backend", "backend_selection_reason"):
+        if name in record:
+            result[name] = record[name]
+    if record.get("backend", "qwen") == "agy":
+        if "expected_events" in record:
+            result["expected_events"] = record["expected_events"]
+        result["comparison"] = record.get("comparison")
+        result["comparison_reason"] = record.get("comparison_reason")
+        result["comparison_guidance"] = record.get("comparison_guidance")
+        result["agy_provenance"] = record["agy_provenance"]
+        for name in (
+            "sound_events", "artificial_sounds", "picture", "on_screen_text",
+            "sound_picture_links", "overall_summary", "policy", "reliability",
+            "on_screen_text_note",
+        ):
+            if name in record:
+                result[name] = record[name]
+    else:
+        for name in ("comparison", "comparison_reason", "comparison_guidance"):
+            if name in record:
+                result[name] = record[name]
+    return result
 def list_audio_reviews(
     store: ProjectStore,
     *,
@@ -548,6 +772,7 @@ def list_audio_reviews(
         records.append({
             "audio_review_id": audio_review_id,
             "status": record["status"],
+            "backend": record.get("backend", "qwen"),
             "target": target,
             "created_at": record["created_at"],
             "_sort": datetime.fromisoformat(record["created_at"]).astimezone(UTC),
@@ -559,14 +784,5 @@ def list_audio_reviews(
 
 
 def settings_for_audio_review(settings: Any) -> Any:
-    """Apply one-attempt and Qwen-specific watchdog budgets to the queue settings."""
-    policy = settings.qwen_review
-    budget = settings.budget.model_copy(update={
-        "retries_per_shot": 0,
-        "per_shot_wall_clock_seconds": policy.wall_clock_seconds,
-    })
-    resources = settings.resources.model_copy(update={
-        "startup_allowance_seconds": policy.startup_allowance_seconds,
-        "throughput_floor_per_second": 0.0,
-    })
-    return settings.model_copy(update={"budget": budget, "resources": resources})
+    """Return validated settings for queued Qwen audio review execution."""
+    return settings.model_copy()

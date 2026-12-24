@@ -11,19 +11,21 @@ produces, and you decide what is approved.
 Behind the MCP server is a local FastAPI orchestrator. A resource-aware job queue guards every GPU
 stage, and everything the system produces carries a provenance receipt.
 
-**At a glance:** 5,700+ tests run in CI on every push · 63 design contracts beside the code they
-govern · 32 research spikes with measured findings · about 55,000 lines of Python.
+**At a glance:** 7,500+ tests, run in CI on every push · 56 design contracts beside the code they
+govern · 32 research spikes with measured findings · about 90,000 lines of Python, plus tests.
 
 ## What your AI gets
 
-- **85 tools, generated from the API's route table.** They cover projects, scripts, locations and
+- **About 90 tools, generated from the API's route table.** They cover projects, scripts, locations and
   shots; scene builds and renders; image, sound, speech and footage generation; prop meshes and
   surface materials; licensed asset
   sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
-  because they are derived from it.
+  because they are derived from it. Tools for a stage you have not set up (TRELLIS, Stable Audio, IndexTTS-2
+  and so on) stay hidden until `shotwright setup` makes it ready.
 - **Craft guidance it can read.** Five references are served as MCP resources under
   `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
-  preview review. They draw on the filmmaking research in `spikes/32_filmmaking_knowledge`.
+  preview review. They draw on the filmmaking research in `docs/filmmaking-knowledge`.
+  Field guides for camera profiles, scripts, location scripts and shots sit beside them.
 - **Guard rails.** A job starts only when the GPU, RAM and disk it needs are free. Sound is
   licence-checked before it downloads. Approvals stay with you.
 
@@ -41,7 +43,7 @@ flowchart LR
     Queue --> Comfy["ComfyUI<br/>images, TRELLIS.2 meshes,<br/>Stable Audio 3"]
     Queue --> MatFuse["MatFuse<br/>surface materials"]
     Queue --> H3["MiniMax H3<br/>audiovisual generation"]
-    Queue --> TTS["Speech<br/>Piper, IndexTTS-2"]
+    Queue --> TTS["Speech<br/>IndexTTS-2"]
     Queue --> Post["FFmpeg<br/>analog degrade, cut assembly"]
     Queue --> Qwen["Qwen2.5-Omni<br/>advisory review"]
     Services --> Store[("Project store<br/>versioned records, receipts")]
@@ -114,6 +116,11 @@ shotwright setup-status
 
 ## Connect your AI
 
+For jobs to keep running after the AI app closes, ask the user to run `shotwright start` in
+their own terminal before starting the AI app. It starts a persistent server and returns;
+use `shotwright stop` when you want to shut it down. The server and the MCP entry below must
+use the same settings file and project root, or the adapter refuses the server.
+
 Register the MCP adapter in your project `.mcp.json` (printed at the end of
 `shotwright setup`). It references `SHOTWRIGHT_TOKEN` by environment-variable expansion
 and never embeds the secret. On startup, `shotwright-mcp` checks if the orchestrator server
@@ -131,15 +138,36 @@ settings if not (pass `--no-auto-start` to disable auto-start):
 }
 ```
 
-Manual fallback (if you prefer managing the token, `settings.toml`, and server yourself):
-store a token in your user environment without displaying it (open a new terminal afterwards),
-then start `shotwright-serve --settings settings.toml --project-root <dir>` before connecting:
+Manual setup (if you prefer managing the token and `settings.toml` yourself): store a token
+in your user environment without displaying it:
 
 ```powershell
 $token = python -c "import secrets; print(secrets.token_hex(32))"
 if ([string]::IsNullOrWhiteSpace($token)) { throw "Failed to generate SHOTWRIGHT_TOKEN" }
 [Environment]::SetEnvironmentVariable("SHOTWRIGHT_TOKEN", $token, "User")
 Remove-Variable token
+```
+
+Then open a new terminal, so that it has the token, and start the persistent server before
+connecting:
+
+```powershell
+shotwright --settings "<dir>/settings.toml" --project-root "<projects>" start
+```
+
+Then give the MCP entry the same two values, as absolute paths (the AI app may start the
+adapter from another folder):
+
+```json
+{
+  "mcpServers": {
+    "shotwright": {
+      "command": "<repo>/.venv/Scripts/shotwright-mcp",
+      "args": ["--settings", "<dir>/settings.toml", "--project-root", "<projects>"],
+      "env": { "SHOTWRIGHT_TOKEN": "${SHOTWRIGHT_TOKEN}" }
+    }
+  }
+}
 ```
 
 Never commit the token. Tools are prefixed `pipeline_`. Uploads are CLI-only. The craft guidance
@@ -189,7 +217,7 @@ timings are in the `scene-realism` reference.
 | `orchestrator/adapters/qwen` | Local Qwen2.5-Omni review helper, standalone and advisory-only |
 | `orchestrator/jobs` | Job queue and journal |
 | `orchestrator/store` | On-disk project store |
-| `spikes/` | 32 research spikes recording what was tested and the measured findings |
+| `docs/` | `SPIKE_FINDINGS.md` (measured findings of the research spikes) and `filmmaking-knowledge/` (the craft research behind the references and skills) |
 | `tests/` | Contract and conformance tests |
 
 Adapter behaviour is pinned by `*_CONTRACT.md` files kept beside the code they constrain.

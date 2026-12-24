@@ -7,7 +7,6 @@ import json
 import math
 import re
 import subprocess
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -404,7 +403,6 @@ class TimelineAssembler:
         *,
         ffprobe_exe: Path | None = None,
         popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.root = root
         self.settings = settings
@@ -412,7 +410,6 @@ class TimelineAssembler:
         self.ffmpeg_exe = settings.binaries.ffmpeg_exe
         self.ffprobe_exe = ffprobe_exe or Path("ffprobe")
         self.popen = popen
-        self.clock = clock
 
     def run(
         self,
@@ -425,22 +422,14 @@ class TimelineAssembler:
         output_relative: str,
         log_relative: str,
         font_relative: str | None = None,
-        budget_seconds: float | None = None,
         card_text_files: Mapping[int, tuple[str, int]] | None = None,
         narrative_duration_sec: float | None = None,
         audio_sources: Sequence[str] = (),
     ) -> TimelineAssemblyResult:
         validated = Timeline.model_validate(timeline.model_dump(mode="python"))
         profile = PostProfileSpec.model_validate(profile.model_dump(mode="python"))
-        budget = (
-            self.settings.budget.per_shot_wall_clock_seconds
-            if budget_seconds is None else budget_seconds
-        )
-        if not math.isfinite(budget) or budget <= 0:
-            raise _invalid("timeline assembly budget must be a finite positive number")
         if not math.isfinite(clock_offset_seconds) or clock_offset_seconds < 0:
             raise _invalid("clock_offset_seconds must be finite and nonnegative")
-        deadline = self.clock() + budget
         output_path = self.root.resolve(output_relative)
         log_path = self.root.resolve(log_relative)
         if output_path.exists():
@@ -462,7 +451,7 @@ class TimelineAssembler:
             font_relative = overlay_record.font_relative if overlay_record is not None else None
             if not font_relative:
                 raise _invalid(
-                    f"Shot {entry.ref!r} on_playback clock has no project font; "
+                    f"Shot {shot_id!r} on_playback clock has no project font; "
                     "run install_default_overlay_font or set a licensed font_relative"
                 )
             try:
@@ -491,7 +480,12 @@ class TimelineAssembler:
                     clock_offset_seconds=clock_offset_seconds,
                 )
             except OverlayFitError as exc:
-                raise _invalid(str(exc)) from exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Shot {shot_id!r}: {exc}",
+                    shot_id=shot_id,
+                    cause=exc,
+                ) from exc
             except (OSError, ValueError) as exc:
                 raise _invalid(
                     f"Shot {shot_id!r} on_playback overlay fit is undecidable: {exc}"
@@ -518,7 +512,7 @@ class TimelineAssembler:
                 raise _invalid(f"Shot {entry.ref!r} has no delivered artifact; run degrade_media first")
             source_path = self.root.resolve(receipt.relative_path)
             source_paths[entry.ref] = source_path
-            media[entry.ref] = self._probe(source_path, deadline, entry.ref)
+            media[entry.ref] = self._probe(source_path, entry.ref)
 
         resolved_audio_sources: list[Path] = []
         for index, relative in enumerate(audio_sources):
@@ -528,10 +522,10 @@ class TimelineAssembler:
                 raise _invalid(f"audio source path escapes the project: {relative!r}") from exc
             if not source_path.is_file():
                 raise _invalid(f"registered audio source is missing: {relative!r}")
-            self._probe_audio(source_path, deadline, f"audio track {index + 1}")
+            self._probe_audio(source_path, f"audio track {index + 1}")
             resolved_audio_sources.append(source_path)
 
-        identity = self._ffmpeg_identity(deadline)
+        identity = self._ffmpeg_identity()
         pinned = profile.identity.pinned_binaries.get("ffmpeg")
         if pinned and normalize_ffmpeg_identity(pinned) != identity:
             raise _invalid(
@@ -539,7 +533,7 @@ class TimelineAssembler:
                 f"but the supervised executable reports {identity.splitlines()[0]!r}"
             )
         audio_loudnorm_filter = (
-            self._measure_loudnorm(resolved_audio_sources, timeline=validated, deadline=deadline)
+            self._measure_loudnorm(resolved_audio_sources, timeline=validated)
             if resolved_audio_sources else None
         )
         command_box: list[list[str]] = []
@@ -556,7 +550,7 @@ class TimelineAssembler:
             command_box.append(command)
 
             def write_log(log_target: Path) -> None:
-                self._encode(command, log_target, deadline, output_relative, log_relative)
+                self._encode(command, log_target, output_relative, log_relative)
 
             self.root.write_with(log_relative, write_log)
 
@@ -577,7 +571,7 @@ class TimelineAssembler:
         except OSError as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"cannot inspect the assembled episode cut: {exc}", cause=exc) from exc
-        final_info = self._probe(final_path, deadline, "episode cut")
+        final_info = self._probe(final_path, "episode cut")
         width, height = profile.storage_resolution
         target_sar = _parse_ratio(profile.sample_aspect_ratio, "delivery sample aspect ratio")
         target_dar = Fraction(width, height) * target_sar
@@ -597,7 +591,7 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"episode cut frame rate is {_ratio_text(final_info.frame_rate)}; expected {profile.output_fps}")
         if resolved_audio_sources:
-            audio_info = self._probe_audio(final_path, deadline, "assembled episode audio")
+            audio_info = self._probe_audio(final_path, "assembled episode audio")
             if audio_info["sample_rate"] != 48000 or audio_info["channels"] != 1:
                 raise JobError(
                     JobErrorKind.CORRUPT_ARTIFACT,
@@ -616,7 +610,7 @@ class TimelineAssembler:
                     "assembled episode audio is not synchronized to the delivered video "
                     f"within 40 ms (start {start_delta:.3f}s, end {end_delta:.3f}s)",
                 )
-            integrated, true_peak = self._measure_audio(final_path, deadline)
+            integrated, true_peak = self._measure_audio(final_path)
             if integrated is None and true_peak is not None:
                 raise JobError(
                     JobErrorKind.CORRUPT_ARTIFACT,
@@ -689,9 +683,9 @@ class TimelineAssembler:
             raise _invalid(f"PostProfile {profile.identity.name!r} font is missing: {font_relative}")
         return font
 
-    def _ffmpeg_identity(self, deadline: float) -> str:
+    def _ffmpeg_identity(self) -> str:
         raw = self._capture(
-            [str(self.ffmpeg_exe), "-hide_banner", "-version"], deadline,
+            [str(self.ffmpeg_exe), "-hide_banner", "-version"],
             failure_kind=JobErrorKind.WORKER_UNREACHABLE,
             context="FFmpeg identity probe",
         )
@@ -704,7 +698,7 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "FFmpeg returned an empty build identity")
         return identity
 
-    def _probe(self, path: Path, deadline: float, label: str) -> MediaInfo:
+    def _probe(self, path: Path, label: str) -> MediaInfo:
         command = [
             str(self.ffprobe_exe), "-v", "error", "-select_streams", "v:0",
             "-show_entries",
@@ -712,7 +706,7 @@ class TimelineAssembler:
             "-of", "json", str(path),
         ]
         raw = self._capture(
-            command, deadline, failure_kind=JobErrorKind.CORRUPT_ARTIFACT,
+            command, failure_kind=JobErrorKind.CORRUPT_ARTIFACT,
             context=f"ffprobe for {label}",
         )
         try:
@@ -737,14 +731,14 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            f"ffprobe returned invalid media metadata for {label}: {exc}", cause=exc) from exc
 
-    def _probe_audio(self, path: Path, deadline: float, label: str) -> dict[str, int | float]:
+    def _probe_audio(self, path: Path, label: str) -> dict[str, int | float]:
         command = [
             str(self.ffprobe_exe), "-v", "error", "-select_streams", "a:0",
             "-show_entries", "stream=sample_rate,channels,duration,start_time:format=duration,start_time",
             "-of", "json", str(path),
         ]
         raw = self._capture(
-            command, deadline, failure_kind=JobErrorKind.CORRUPT_ARTIFACT,
+            command, failure_kind=JobErrorKind.CORRUPT_ARTIFACT,
             context=f"ffprobe for {label}",
         )
         try:
@@ -772,13 +766,13 @@ class TimelineAssembler:
                 f"ffprobe returned invalid audio metadata for {label}: {exc}", cause=exc,
             ) from exc
 
-    def _measure_audio(self, path: Path, deadline: float) -> tuple[float | None, float | None]:
+    def _measure_audio(self, path: Path) -> tuple[float | None, float | None]:
         command = [
             str(self.ffmpeg_exe), "-hide_banner", "-nostdin", "-loglevel", "info",
             "-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet",
             "-f", "null", "-",
         ]
-        report = self._capture_stderr(command, deadline, "episode audio loudness measurement")
+        report = self._capture_stderr(command, "episode audio loudness measurement")
         summary = report.rsplit("Summary:", 1)[-1]
         integrated_token = re.search(
             r"\bI:\s*(-?inf|[-+]?[0-9.]+)\s+LUFS", summary,
@@ -797,7 +791,7 @@ class TimelineAssembler:
         return integrated, peak
 
     def _measure_loudnorm(
-        self, sources: Sequence[Path], *, timeline: Timeline, deadline: float,
+        self, sources: Sequence[Path], *, timeline: Timeline,
     ) -> str:
         inputs = [str(self.ffmpeg_exe), "-hide_banner", "-nostdin", "-loglevel", "info"]
         for source in sources:
@@ -808,7 +802,7 @@ class TimelineAssembler:
         command = [
             *inputs, "-filter_complex", graph, "-map", "[outa]", "-f", "null", "-",
         ]
-        report = self._capture_stderr(command, deadline, "episode audio loudness pass 1")
+        report = self._capture_stderr(command, "episode audio loudness pass 1")
         try:
             measurement = parse_loudnorm_report(report)
         except LoudnessMeasurementError as exc:
@@ -824,16 +818,16 @@ class TimelineAssembler:
             "linear=true"
         )
 
-    def _capture_stderr(self, command: list[str], deadline: float, context: str) -> str:
+    def _capture_stderr(self, command: list[str], context: str) -> str:
         process = self._launch(
-            command, deadline, context,
+            command, context,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
             while True:
-                self._check_running(deadline, context)
+                self._check_running(context)
                 try:
-                    _stdout, stderr = process.communicate(timeout=min(0.05, deadline - self.clock()))
+                    _stdout, stderr = process.communicate(timeout=0.05)
                     break
                 except subprocess.TimeoutExpired:
                     continue
@@ -843,7 +837,7 @@ class TimelineAssembler:
                 f"could not wait for {context}: {exc}", cause=exc,
             ) from exc
         self.control.clear_process(process)
-        self._check_running(deadline, context)
+        self._check_running(context)
         report = (stderr or b"").decode("utf-8", errors="replace")
         if process.returncode != 0:
             raise JobError(
@@ -855,17 +849,16 @@ class TimelineAssembler:
     def _capture(
         self,
         command: list[str],
-        deadline: float,
         *,
         failure_kind: JobErrorKind,
         context: str,
     ) -> bytes:
-        process = self._launch(command, deadline, context, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = self._launch(command, context, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             while True:
-                self._check_running(deadline, context)
+                self._check_running(context)
                 try:
-                    stdout, stderr = process.communicate(timeout=min(0.05, deadline - self.clock()))
+                    stdout, stderr = process.communicate(timeout=0.05)
                     break
                 except subprocess.TimeoutExpired:
                     continue
@@ -873,7 +866,7 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                            f"could not wait for {context}: {exc}", cause=exc) from exc
         self.control.clear_process(process)
-        self._check_running(deadline, context)
+        self._check_running(context)
         if process.returncode != 0:
             detail = (stderr or b"").decode("utf-8", errors="replace")[-3000:]
             raise JobError(failure_kind, f"{context} exited {process.returncode}: {detail}")
@@ -883,21 +876,19 @@ class TimelineAssembler:
         self,
         command: list[str],
         log_path: Path,
-        deadline: float,
         output_relative: str,
         log_relative: str,
     ) -> None:
         with log_path.open("wb") as log_stream:
             process = self._launch(
-                command, deadline, "FFmpeg episode assembly",
+                command, "FFmpeg episode assembly",
                 stdout=log_stream, stderr=subprocess.STDOUT,
             )
             try:
                 while True:
-                    self._check_running(deadline, "FFmpeg episode assembly")
-                    remaining = deadline - self.clock()
+                    self._check_running("FFmpeg episode assembly")
                     try:
-                        code = process.wait(timeout=min(0.05, remaining))
+                        code = process.wait(timeout=0.05)
                         break
                     except subprocess.TimeoutExpired:
                         continue
@@ -907,7 +898,7 @@ class TimelineAssembler:
         # Keep a live or indeterminate child registered. The supervisor must stop it
         # before the owning job can report quiescence or release resources.
         self.control.clear_process(process)
-        self._check_running(deadline, "FFmpeg episode assembly")
+        self._check_running("FFmpeg episode assembly")
         if code != 0:
             try:
                 detail = self.root.read_text(log_relative, encoding="utf-8")[-3000:]
@@ -925,8 +916,8 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            "FFmpeg episode assembly exited successfully without producing the cut")
 
-    def _launch(self, command: list[str], deadline: float, context: str, **streams: object) -> subprocess.Popen[bytes]:
-        self._check_running(deadline, context)
+    def _launch(self, command: list[str], context: str, **streams: object) -> subprocess.Popen[bytes]:
+        self._check_running(context)
         try:
             return self.control.launch(
                 command,
@@ -946,33 +937,15 @@ class TimelineAssembler:
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                            f"could not launch {context}: {exc}", cause=exc) from exc
 
-    def _check_running(self, deadline: float, context: str) -> None:
+    def _check_running(self, context: str) -> None:
         if self.control.stopped():
             self._raise_if_stopped(context)
-        remaining = deadline - self.clock()
-        if remaining <= 0:
-            try:
-                stopped_cleanly = self.control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
-            except Exception as exc:
-                raise JobError(
-                    JobErrorKind.WORKER_UNREACHABLE,
-                    f"supervisor could not stop {context} after its wall-clock budget: {exc}",
-                    cause=exc,
-                ) from exc
-            if not stopped_cleanly:
-                raise JobError(
-                    JobErrorKind.WORKER_UNREACHABLE,
-                    f"supervisor could not confirm {context} stopped after its wall-clock budget",
-                )
-            self._raise_if_stopped(context)
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, f"{context} exceeded its wall-clock budget")
 
     def _raise_if_stopped(self, context: str) -> None:
         if not self.control.stopped():
             return
         reason = getattr(self.control, "stop_reason", None) or JobErrorKind.CANCELLED
-        message = f"{context} exceeded its wall-clock budget" if reason is JobErrorKind.BUDGET_EXCEEDED else f"{context} was cancelled"
-        raise JobError(reason, message)
+        raise JobError(reason, f"{context} was cancelled or stopped")
 
 
 def _parse_ratio(value: object, name: str, *, default: Fraction | None = None) -> Fraction:

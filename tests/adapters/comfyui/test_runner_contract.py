@@ -13,10 +13,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from orchestrator.adapters.comfyui.runner import (
-    COMFYUI_STARTUP_ALLOWANCE_SECONDS,
-    ComfyAdapter,
-)
+from orchestrator.adapters.comfyui.runner import ComfyAdapter
 from orchestrator.adapters.comfyui.workflow import ImageRequest, ModelPin
 from orchestrator.domain.entities import GenerationRun, Job
 from orchestrator.jobs.lease import GpuLease, MemoryReading
@@ -153,7 +150,7 @@ class FakeTransport:
             self.submitted.set()
             self.active_prompt_id = f"prompt-{self.prompt_count}"
             if self.mode == "mutate_model":
-                self.root.write_bytes("weights/diffusion/flux-2-klein-4b.safetensors",
+                self.root.write_bytes("weights/diffusion/z_image_int8_convrot.safetensors",
                                       b"changed after pre-submit hashing")
             self.image_relative = f"{Path(prefix).as_posix()}_00001_.png"
             output_path = self.popen.output_dir / Path(self.image_relative)
@@ -211,9 +208,9 @@ def setup(tmp_path: Path, *, mode: str = "success", port: int = 8188,
     root.write_bytes("fake-comfy/python_embeded/python.exe", b"python shim")
     root.write_bytes("fake-comfy/ComfyUI/main.py", b"entry point")
     models: list[ModelPin] = []
-    for role, filename in (("diffusion", "flux-2-klein-4b.safetensors"),
+    for role, filename in (("diffusion", "z_image_int8_convrot.safetensors"),
                             ("text_encoder", "qwen_3_4b.safetensors"),
-                            ("vae", "flux2-vae.safetensors")):
+                            ("vae", "ae.safetensors")):
         relative = f"weights/{role}/{filename}"
         data = (role + " fixture weight bytes").encode()
         model_path = root.write_bytes(relative, data)
@@ -256,9 +253,7 @@ def test_positive_floor_forwards_measured_startup_allowance(tmp_path: Path) -> N
 
     assert result.generation_run.status == "completed"
     assert len(popen.calls) == 1
-    # Asserts the wiring, not the number: the allowance is a derived upper bound that
-    # changes when the pre-progress cost is finally measured directly.
-    assert forwarded == [COMFYUI_STARTUP_ALLOWANCE_SECONDS]
+    assert forwarded == [None]
 
 
 def test_success_retains_reopenable_png_graph_provenance_and_generation_run(tmp_path: Path) -> None:
@@ -442,26 +437,21 @@ def test_model_identity_is_rechecked_after_generation(tmp_path: Path) -> None:
     assert not queue.lease._owned
 
 
-def test_whole_generate_deadline_stops_child_and_does_not_publish_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    clock = ManualClock()
-    root, _settings, adapter, queue, job, req, popen, transport = setup(
-        tmp_path, wall_seconds=5.0, queue_clock=clock)
-    import orchestrator.adapters.comfyui.runner as runner_module
-    monkeypatch.setattr(runner_module.time, "monotonic", clock)
+def test_cancel_during_generate_stops_child_and_does_not_publish_success(tmp_path: Path) -> None:
+    root, _settings, adapter, queue, job, req, popen, transport = setup(tmp_path)
+    cancelled = [False]
     original = transport.request
 
     def slow_schema(method: str, path: str, payload: dict[str, object] | None = None,
                     *, timeout: float = 5.0) -> dict[str, object]:
         if method == "GET" and path == "/object_info":
-            clock.now = 6.0
+            cancelled[0] = True
         return original(method, path, payload, timeout=timeout)
 
     transport.request = slow_schema  # type: ignore[method-assign]
     with pytest.raises(JobError) as caught:
-        adapter.generate(req, job, queue=queue)
-    assert caught.value.kind is JobErrorKind.BUDGET_EXCEEDED
+        adapter.generate(req, job, queue=queue, cancel=lambda: cancelled[0])
+    assert caught.value.kind is JobErrorKind.CANCELLED
     assert popen.calls
     assert (popen.calls[0][2].poll() is not None
             or any(method == "POST" and path == "/free" for method, path, _payload, _timeout in transport.calls))
@@ -469,19 +459,18 @@ def test_whole_generate_deadline_stops_child_and_does_not_publish_success(
     assert not any(root.resolve("generated").rglob("generation-run.json"))
 
 
-def test_late_callable_cannot_begin_after_deadline_or_write_during_release(tmp_path: Path) -> None:
-    clock = ManualClock()
-    root, _settings, adapter, queue, job, req, popen, _transport = setup(
-        tmp_path, wall_seconds=5.0, queue_clock=clock)
+def test_late_callable_cannot_begin_after_cancellation_or_write_during_release(tmp_path: Path) -> None:
+    root, _settings, adapter, queue, job, req, popen, _transport = setup(tmp_path)
     entered = threading.Event()
     allow_begin = threading.Event()
     callable_finished = threading.Event()
     unload_entered = threading.Event()
     allow_unload = threading.Event()
+    cancel_flag = [False]
     original_watch = queue._watch
     original_unload = adapter.worker.unload
 
-    def delayed_watch(worker_fn: Any, watched_job: Job, deadline: float) -> Any:
+    def delayed_watch(worker_fn: Any, watched_job: Job) -> Any:
         def gated(current_job: Job) -> Any:
             entered.set()
             assert allow_begin.wait(timeout=3)
@@ -489,7 +478,7 @@ def test_late_callable_cannot_begin_after_deadline_or_write_during_release(tmp_p
                 return worker_fn(current_job)
             finally:
                 callable_finished.set()
-        return original_watch(gated, watched_job, deadline)
+        return original_watch(gated, watched_job)
 
     def held_unload() -> None:
         original_unload()
@@ -502,7 +491,7 @@ def test_late_callable_cannot_begin_after_deadline_or_write_during_release(tmp_p
 
     def run() -> None:
         try:
-            adapter.generate(req, job, queue=queue)
+            adapter.generate(req, job, queue=queue, cancel=lambda: cancel_flag[0])
         except JobError as exc:
             outcome.append(exc)
 
@@ -510,15 +499,15 @@ def test_late_callable_cannot_begin_after_deadline_or_write_during_release(tmp_p
     thread.start()
     try:
         assert entered.wait(timeout=2)
-        clock.now = 6.0
-        assert unload_entered.wait(timeout=3), "lease release did not reach worker unload after deadline"
+        cancel_flag[0] = True
+        allow_begin.set()
+        assert unload_entered.wait(timeout=3), "lease release did not reach worker unload after cancellation"
         before = {p.relative_to(root.path).as_posix(): p.read_bytes()
                   for p in root.path.rglob("*") if p.is_file()}
-        allow_begin.set()
         assert callable_finished.wait(timeout=3)
         during_release = {p.relative_to(root.path).as_posix(): p.read_bytes()
                           for p in root.path.rglob("*") if p.is_file()}
-        assert not popen.calls, "expired queue callback launched ComfyUI after the deadline"
+        assert not popen.calls, "cancelled queue callback launched ComfyUI"
         assert during_release == before, "late callback wrote artifacts while unload held the lease"
         allow_unload.set()
     finally:
@@ -527,21 +516,20 @@ def test_late_callable_cannot_begin_after_deadline_or_write_during_release(tmp_p
         thread.join(timeout=3)
     assert not thread.is_alive()
     assert outcome and isinstance(outcome[0], JobError)
-    assert outcome[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcome[0].kind is JobErrorKind.CANCELLED
     assert not queue.lease._owned
 
 
 def test_telemetry_write_tail_is_joined_before_lease_release_and_never_publishes_success(
     tmp_path: Path,
 ) -> None:
-    clock = ManualClock()
-    root, _settings, adapter, queue, job, req, _popen, _transport = setup(
-        tmp_path, wall_seconds=5.0, queue_clock=clock)
+    root, _settings, adapter, queue, job, req, _popen, _transport = setup(tmp_path)
     telemetry_entered = threading.Event()
     allow_write = threading.Event()
     unload_finished = threading.Event()
     release_finished = threading.Event()
     generation_returned = threading.Event()
+    cancel_flag = [False]
     original_write_text = root.write_text
     original_unload = adapter.worker.unload
     original_release = queue.lease.release
@@ -571,7 +559,7 @@ def test_telemetry_write_tail_is_joined_before_lease_release_and_never_publishes
 
     def run() -> None:
         try:
-            adapter.generate(req, job, queue=queue)
+            adapter.generate(req, job, queue=queue, cancel=lambda: cancel_flag[0])
         except JobError as exc:
             outcome.append(exc)
         finally:
@@ -581,7 +569,7 @@ def test_telemetry_write_tail_is_joined_before_lease_release_and_never_publishes
     thread.start()
     try:
         assert telemetry_entered.wait(timeout=3), "adapter did not persist measured worker telemetry"
-        clock.now = 6.0
+        cancel_flag[0] = True
         # Unload may begin while the callback is gated. The persisted lease must remain held
         # until the callback joins and release finishes.
         release_finished.wait(timeout=0.1)
@@ -595,7 +583,7 @@ def test_telemetry_write_tail_is_joined_before_lease_release_and_never_publishes
         thread.join(timeout=3)
     assert not thread.is_alive()
     assert outcome and isinstance(outcome[0], JobError)
-    assert outcome[0].kind is JobErrorKind.BUDGET_EXCEEDED
+    assert outcome[0].kind is JobErrorKind.CANCELLED
     assert not queue.lease._owned
     assert not any(root.resolve("generated").rglob("generation-run.json"))
 

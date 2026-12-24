@@ -94,6 +94,7 @@ from orchestrator.service.runner import (
 from orchestrator.store.json_store import ProjectStore
 from orchestrator.service.timeline import _shot_output_binding
 from tests.service.conftest import bind_cut_receipt
+from tests.location_support import make_location
 
 S = ShotStatus
 EPISODE = "ep1"
@@ -168,7 +169,7 @@ def _populate(
     for camera_id in camera_ids:
         store.create(CameraProfile(
             camera_id=camera_id, profile_name=camera_id, fps=12.0, storage_resolution=resolution,
-            display_aspect_ratio=f"{width}:{height}", **(camera_fields or {}),
+            display_aspect_ratio=f"{width}:{height}", **(camera_fields or {}), camera_mode="cctv",
         ))
     overlay_record = None
     if overlay:
@@ -182,9 +183,8 @@ def _populate(
     store.save(PostProfile(
         name="dvr-2005", semver="0.2.0", pinned_binaries={"ffmpeg": _ffmpeg_pin()},
         stages=_stages(width, height, overlay=overlay, indicator=indicator is not None),
-        output_fps=12, storage_resolution=resolution, sample_aspect_ratio="1/1",
         overlay=overlay_record,
-        encode=PostProfileEncode(codec="libx264", preset="medium", crf=30,
+        encode=PostProfileEncode(preset="medium", crf=30,
                                  pix_fmt="yuv420p", threads=1),
         provenance="post-stale contract fixture",
     ), expected_version=0)
@@ -263,12 +263,17 @@ def _add_master(root: ProjectRoot, store: ProjectStore, shot_id: str,
 
 def _add_degraded(root: ProjectRoot, store: ProjectStore, shot_id: str,
                   spec_sha: str | None) -> None:
-    n = len(store.list_shot_outputs(shot_id, episode_id=EPISODE))
+    existing = store.list_shot_outputs(shot_id, episode_id=EPISODE)
+    n = len(existing)
+    masters = [o for o in existing if o.kind is ShotOutputKind.MASTER]
+    # A DEGRADED output is bound to the MASTER it was made from (the latest one so far).
+    master_id = masters[-1].output_id if masters else None
     _append_output(
         root, store, shot_id, ShotOutputKind.DEGRADED,
         f"post/{shot_id}/v0001/seed-{n}/degraded.mp4", f"degraded {n}".encode(),
         profile_semver="0.2.0", filter_graph_hash="a" * 64, postprofile_spec_sha256=spec_sha,
         pinned_binaries={"ffmpeg": "fixture"}, frame_count=24, output_fps=12,
+        source_master_output_id=master_id,
     )
 
 
@@ -349,7 +354,7 @@ def test_a1_post_stale_is_a_status_with_the_contract_value() -> None:
 
 def test_a1_new_edges_exist_and_no_others() -> None:
     assert allowed_targets(S.APPROVED) == frozenset({S.STALE, S.POST_STALE})
-    assert allowed_targets(S.REVIEW) == frozenset({S.APPROVED, S.REJECTED, S.POST_STALE})
+    assert allowed_targets(S.REVIEW) == frozenset({S.APPROVED, S.REJECTED, S.POST_STALE, S.STALE})
     assert allowed_targets(S.POST_STALE) == frozenset({S.BUILDING, S.STALE})
     # Fix round 3: a DEGRADE that completes against an obsolete spec goes straight from
     # building to post_stale in one persisted transition.
@@ -374,7 +379,7 @@ def test_a1_post_stale_to_stale_and_building_and_entry_edges_are_legal() -> None
 
 
 def test_a1_cut_approval_is_blocked_by_a_post_stale_shot() -> None:
-    shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=S.POST_STALE)
+    shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=S.POST_STALE, camera_profile="dvr-2005")
     with pytest.raises(ReviewApprovalError) as caught:
         check_cut_approval(pending=False, shots=[shot])
     assert "s1" in str(caught.value) and "post_stale" in str(caught.value)
@@ -486,9 +491,9 @@ def test_a2_mixed_post_only_and_rebuild_diff_keeps_rebuild_behaviour(
     _add_shot(root, store, "s-approved", S.APPROVED)
     _add_shot(root, store, "s-review", S.REVIEW)
     marked = _revise(store, bitrate_kbps=900, field_of_view_mm=20.0)
-    assert marked == ("s-approved",)
+    assert marked == ("s-approved", "s-review")
     assert _status(store, "s-approved") is S.STALE
-    assert _status(store, "s-review") is S.REVIEW
+    assert _status(store, "s-review") is S.STALE
 
 
 def test_a2_cascade_plan_rows_carry_scope_post(lab: tuple[ProjectRoot, ProjectStore]) -> None:
@@ -1102,7 +1107,7 @@ def test_b3_create_camera_profile_refuses_an_overflowing_overlay_model(tmp_path:
     def camera(**fields: Any) -> CameraProfile:
         return CameraProfile(camera_id="cam-new", profile_name="new", fps=12.0,
                              storage_resolution=(352, 288), display_aspect_ratio="352:288",
-                             **fields)
+                             **fields, camera_mode="cctv")
 
     with pytest.raises((JobError, ValueError)) as caught:
         create_camera_profile(store, camera(**_REAL_RUN))
@@ -1124,7 +1129,7 @@ def test_b4_each_seeded_profile_fits_with_dejavu_sans_mono(tmp_path: Path, profi
     (tmp_path / "seeded").mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(tmp_path / "seeded")
     store = ProjectStore(root)
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     root.write_bytes(FONT_RELATIVE, MONO.read_bytes())
@@ -1268,7 +1273,7 @@ def test_fix2_item1_control_an_unrevised_degrade_job_still_ends_in_review(env: A
 
 def test_fix2_item2_pure_cut_guard_rejects_building_and_failed_shots() -> None:
     for status in (S.BUILDING, S.FAILED):
-        shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=status)
+        shot = Shot(shot_id="s1", episode_id=EPISODE, duration_sec=1, status=status, camera_profile="dvr-2005")
         with pytest.raises(ReviewApprovalError) as caught:
             check_cut_approval(pending=False, shots=[shot])
         assert "s1" in str(caught.value) and status.value in str(caught.value)
@@ -1503,7 +1508,7 @@ def test_fix2_item5_revise_and_create_camera_profile_fit_with_the_configured_ffm
     recorder.executables.clear()
     create_camera_profile(store, CameraProfile(
         camera_id="cam-new", profile_name="new", fps=12.0, storage_resolution=(640, 480),
-        display_aspect_ratio="640:480"), ffmpeg_exe=configured)
+        display_aspect_ratio="640:480", camera_mode="cctv"), ffmpeg_exe=configured)
     assert recorder.executables, "the create-time fit check must have launched FFmpeg"
     assert set(recorder.executables) == {str(configured)}
 
@@ -1546,7 +1551,7 @@ def test_fix2_item6_unchanged_script_derivation_leaves_a_post_staled_shot_alone(
     store.create(Script(
         script_id="script1", episode_id=EPISODE, logline="A quiet room",
         beats=[beat.model_copy(update={"narration_text": "The night clerk notices a shape."})],
-        beat_to_shot={"b1": "shot1"}, scenes=[Location(location_id="room1")],
+        beat_to_shot={"b1": "shot1"}, scenes=[make_location(location_id="room1")],
     ))
 
     def derive() -> dict[str, Any]:

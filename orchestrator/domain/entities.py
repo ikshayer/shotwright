@@ -23,6 +23,7 @@ import re
 import unicodedata
 from datetime import date, datetime
 from enum import StrEnum
+from fractions import Fraction
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -31,11 +32,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    PrivateAttr,
     StrictBool,
     StrictFloat,
     StrictInt,
-    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_serializer,
@@ -59,13 +58,60 @@ from .base import (
     rebuild_triggering,
 )
 
-# Motion is currently gated on non_cctv, but camera class and handheld mount are
-# separate axes: a tripod-mounted camcorder is non_cctv and should not sway. If
-# one is added, use a separate mount/motion attribute rather than redefining this mode.
+# camera_mode distinguishes fixed-mount ('cctv', never moves) from operated
+# ('non_cctv', may move). Camera class and mount are separate axes: a tripod-mounted
+# operated camera is 'non_cctv' and should not sway; use a separate mount/motion
+# attribute when adding one rather than redefining camera_mode.
 CameraMode = Literal["cctv", "non_cctv"]
 CAMERA_MOTION_MODEL_SEMVER = "0.1.0"
-CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION = 3
-CAMERA_PROFILE_SCHEMA_VERSION = 4
+SUPPORTED_CAMERA_MOTIONS = ("locked", "handheld")
+CAMERA_PROFILE_SCHEMA_VERSION = 5
+# Defaults that legacy (render semantics v1) profiles were written under; new profiles differ.
+LEGACY_V1_RENDER_DEFAULTS: dict[str, Any] = {
+    "field_of_view_mm": 12.0,
+    "storage_resolution": (640, 480),
+    "display_aspect_ratio": "4:3",
+    "fps": 12.0,
+}
+BLENDER_RENDER_MAX_FPS = 240
+BLENDER_RENDER_FRAME_LIMIT = 144_000
+BLENDER_RENDER_DIMENSION_MIN = 4
+BLENDER_RENDER_DIMENSION_MAX = 65_536
+BLENDER_RENDER_PIXEL_LIMIT = 100_000_000
+BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT = 50_000_000
+BLENDER_PREVIEW_PIXEL_LIMIT = BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT
+BLENDER_STILL_PIXEL_LIMIT = BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT
+
+_DISPLAY_ASPECT_RATIO = re.compile(
+    r"(0|[1-9][0-9]*)(?:\.([0-9]{1,6}))?:"
+    r"(0|[1-9][0-9]*)(?:\.([0-9]{1,6}))?"
+)
+
+
+def normalize_display_aspect_ratio(value: str) -> str:
+    """Normalize a bounded positive N:D ratio, accepting up to six decimal places."""
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("display_aspect_ratio must be a positive ratio such as '16:9' or '2.39:1'")
+    match = _DISPLAY_ASPECT_RATIO.fullmatch(value.strip())
+    if match is None:
+        raise ValueError("display_aspect_ratio must be a positive ratio such as '16:9' or '2.39:1'")
+
+    numerator_text = match.group(1) + (f".{match.group(2)}" if match.group(2) else "")
+    denominator_text = match.group(3) + (f".{match.group(4)}" if match.group(4) else "")
+    try:
+        numerator = Fraction(numerator_text)
+        denominator = Fraction(denominator_text)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError("display_aspect_ratio must be a positive ratio") from exc
+    if numerator <= 0 or denominator <= 0:
+        raise ValueError("display_aspect_ratio components must be positive")
+
+    ratio = numerator / denominator
+    if ratio < Fraction(1, 10) or ratio > 10:
+        raise ValueError("display_aspect_ratio must be between 0.1:1 and 10:1")
+    if ratio.numerator > 100_000 or ratio.denominator > 100_000:
+        raise ValueError("display_aspect_ratio is too precise; normalized components may not exceed 100,000")
+    return f"{ratio.numerator}:{ratio.denominator}"
 
 
 def _safe_clock_format(value: str) -> str:
@@ -290,27 +336,6 @@ class AnalogArtifacts(_AnalogArtifactsModel):
             "head_switching", "tracking_noise", "vhs", "signal", "noise", "ringing",
         ))
 
-    @property
-    def legacy_flat_values(self) -> dict[str, float] | None:
-        """Return preserved schema-3 controls, if this is a historical payload."""
-        return None
-
-
-class _LegacyAnalogArtifacts(AnalogArtifacts):
-    """Schema-3 flat settings retained until a caller replaces them explicitly."""
-
-    _flat_values: dict[str, float] = PrivateAttr(default_factory=dict)
-
-    @classmethod
-    def from_flat_values(cls, values: dict[str, float]) -> _LegacyAnalogArtifacts:
-        result = cls()
-        result.__pydantic_private__["_flat_values"] = dict(values)
-        return result
-
-    @property
-    def legacy_flat_values(self) -> dict[str, float] | None:
-        return dict(self._flat_values)
-
 # --------------------------------------------------------------------------
 # narrative
 # --------------------------------------------------------------------------
@@ -322,10 +347,32 @@ class BeatSceneDirection(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     location_id: str
-    camera_profile: str = "dvr-2005"
+    camera_profile: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Required CameraProfile.camera_id (no default; e.g. 'consumer-2002', "
+            "'dvr-2005', 'low-light-bw', or a profile created via create_camera_profile)."
+        ),
+    )
     framing: str = ""
     event_sec: float | None = Field(default=None, ge=0)
     anomaly: AnomalySpec | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_profile(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            profile = value.get("camera_profile")
+            if profile is None or (isinstance(profile, str) and not profile.strip()):
+                raise ValueError(
+                    "BeatSceneDirection.camera_profile is required (no default profile is assumed). "
+                    "Choose a project CameraProfile ID — create_project seeds 'consumer-2002', "
+                    "'dvr-2005', and 'low-light-bw' — or create one with create_camera_profile; "
+                    "see shotwright://references/camera-profile-fields and "
+                    "shotwright://references/script-fields."
+                )
+        return value
 
     @field_validator("location_id")
     @classmethod
@@ -351,13 +398,30 @@ class Beat(Entity):
     scene_direction: BeatSceneDirection | None = None
 
 
+class LocationReuseReference(BaseModel):
+    """An explicit reference to an existing Location owned outside this Script."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reuse_location_id: str
+
+    @field_validator("reuse_location_id")
+    @classmethod
+    def safe_reuse_location_id(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("reuse_location_id must be a safe Location id")
+        return value
+
+
 class Script(VersionedEntity):
     script_id: str
     episode_id: str
     logline: str
     beats: list[Beat] = Field(default_factory=list)
     beat_to_shot: dict[str, str] = Field(default_factory=dict)
-    scenes: list[Location] = Field(default_factory=list)
+    # Raw Location values are blueprints owned by this Script. A
+    # LocationReuseReference is an explicit, read-only reuse request.
+    scenes: list[Location | LocationReuseReference] = Field(default_factory=list)
     approval_review_id: str | None = None
 
     @model_validator(mode="after")
@@ -369,12 +433,21 @@ class Script(VersionedEntity):
             direction = beat.scene_direction
             if direction is not None and direction.event_sec is not None and direction.event_sec > beat.target_sec:
                 raise ValueError(f"beat {beat.beat_id!r} event_sec must not exceed target_sec")
-        scene_ids = [scene.location_id for scene in self.scenes]
+        scene_ids = [
+            scene.location_id if isinstance(scene, Location) else scene.reuse_location_id
+            for scene in self.scenes
+        ]
         if len(scene_ids) != len(set(scene_ids)):
-            raise ValueError("Location blueprints must have unique location_id values")
+            raise ValueError("Script.scenes Location IDs must be unique")
         for scene in self.scenes:
-            if scene.version != 1 or scene.supersedes is not None or scene.approval_review_id is not None:
-                raise ValueError("Script Location blueprints must be unapproved version 1 records")
+            if isinstance(scene, Location) and (
+                scene.version != 1 or scene.supersedes is not None
+                or scene.approval_review_id is not None
+                or scene.owner_script_id is not None or scene.owner_episode_id is not None
+            ):
+                raise ValueError(
+                    "Script Location blueprints must be unowned, unapproved version 1 records"
+                )
         return self
 
 
@@ -385,7 +458,21 @@ class Project(Entity):
     style_defaults: dict[str, str] = Field(default_factory=dict)
     default_duration_sec: float = Field(180.0, gt=0)
     location_ids: list[str] = Field(default_factory=list)
-    output_profile: str = "dvr-2005"
+    output_profile: str | None = Field(
+        None,
+        min_length=1,
+        description=(
+            "Optional PostProfile name for output degradation. Omit for a clean, undegraded "
+            "output; no profile is selected implicitly."
+        ),
+    )
+
+    @field_validator("output_profile")
+    @classmethod
+    def nonblank_optional_output_profile(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("output_profile must be omitted or a nonblank PostProfile name")
+        return value
 
 
 class Episode(Entity):
@@ -421,15 +508,34 @@ class Shot(VersionedEntity):
     episode_id: str
     location_id: str | None = None
     camera_id: str | None = None
-    camera_profile: str = "dvr-2005"
+    camera_profile: str = Field(
+        ...,
+        min_length=1,
+        description="Required CameraProfile.camera_id used for scene rendering and degradation (no default).",
+    )
     # FR-29 pins the rebuild-triggering values from this CameraProfile version
     # version whose rebuild-triggering values the creator accepted. Post-only
     # values still resolve from the latest profile for re-derivation.
     camera_profile_version: int | None = Field(None, ge=1)
     post_profile: str | None = None
-    # Legacy scene look applies only when no Location is bound; a Location owns its look.
-    scene_look: str | None = None
-    camera_motion: str | None = None  # FR-30, non-CCTV profiles only
+    camera_motion: Literal["locked", "handheld"] | None = Field(
+        None,
+        description=(
+            "Per-shot camera motion: 'locked' disables drift or 'handheld' enables it on "
+            "non_cctv CameraProfiles. 'handheld' is invalid for fixed-mount cctv profiles. "
+            "Null preserves the CameraProfile's existing default motion."
+        ),
+    )
+    focus_distance_m: float | None = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description=(
+            "Per-shot focus distance in metres when depth of field is enabled. "
+            "Null follows the CameraProfile's focus distance or camera target."
+        ),
+    )
     beat_id: str | None = None
     narrative_beat: str = ""
     duration_sec: float = Field(gt=0)
@@ -456,6 +562,34 @@ class Shot(VersionedEntity):
     creator_authored: set[str] = Field(default_factory=set)
     framing_panel_ref: str | None = None
     framing_status: FramingStatus = FramingStatus.NONE
+
+    @field_validator("camera_motion", mode="before")
+    @classmethod
+    def _validate_camera_motion(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in SUPPORTED_CAMERA_MOTIONS:
+            supported = ", ".join(repr(item) for item in SUPPORTED_CAMERA_MOTIONS)
+            raise ValueError(
+                f"unsupported camera_motion {value!r}; supported values are {supported} "
+                "(or null to follow CameraProfile.camera_mode)"
+            )
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_profile(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            profile = value.get("camera_profile")
+            if profile is None or (isinstance(profile, str) and not profile.strip()):
+                raise ValueError(
+                    "Shot.camera_profile is required (no default profile is assumed). "
+                    "Choose a project CameraProfile ID — create_project seeds 'consumer-2002', "
+                    "'dvr-2005', and 'low-light-bw' — or create one with create_camera_profile; "
+                    "see shotwright://references/camera-profile-fields and "
+                    "shotwright://references/shot-fields."
+                )
+        return value
 
     @model_validator(mode="after")
     def _event_within_duration(self) -> Shot:
@@ -540,9 +674,11 @@ class ShotOutput(Entity):
     camera_profile_version: int | None = Field(None, ge=1, strict=True)
     engine_id: str | None = None
     engine_build: str | None = None
+    render_settings: dict[str, Any] | None = None
     profile_semver: str | None = None
     filter_graph_hash: str | None = None
     postprofile_spec_sha256: str | None = None
+    source_master_output_id: str | None = Field(None, min_length=1, pattern=r"^[A-Za-z0-9_-]+$")
     pinned_binaries: dict[str, str] | None = None
     frame_count: StrictInt | None = Field(None, gt=0)
     output_fps: StrictInt | None = Field(None, gt=0)
@@ -568,6 +704,16 @@ class ShotOutput(Entity):
             raise ValueError("hash must be 64 lowercase hexadecimal characters")
         return value
 
+    @field_validator("render_settings")
+    @classmethod
+    def _render_settings_are_json_safe(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            try:
+                json.dumps(value, sort_keys=True, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("render_settings must contain only finite JSON values") from exc
+        return value
+
     @model_validator(mode="after")
     def _provenance_matches_kind(self) -> ShotOutput:
         if not re.fullmatch(r"[0-9a-f]{64}", self.content_sha256):
@@ -577,13 +723,20 @@ class ShotOutput(Entity):
         if (self.frame_count is None) != (self.output_fps is None):
             raise ValueError("degraded output timing must provide both frame_count and output_fps or neither")
         if self.kind is not ShotOutputKind.DEGRADED and (
-            self.frame_count is not None or self.output_fps is not None
+            self.frame_count is not None
+            or self.output_fps is not None
+            or self.source_master_output_id is not None
         ):
-            raise ValueError(f"{self.kind.value} output may not carry degraded output timing")
+            raise ValueError(f"{self.kind.value} output may not carry degraded output timing or master binding")
         if self.kind not in {
             ShotOutputKind.SCENE, ShotOutputKind.MASTER, ShotOutputKind.PREVIEW,
+            ShotOutputKind.STILL,
         } and self.camera_profile_id is not None:
             raise ValueError(f"{self.kind.value} output may not carry CameraProfile provenance")
+        if self.kind not in {
+            ShotOutputKind.MASTER, ShotOutputKind.PREVIEW, ShotOutputKind.STILL,
+        } and self.render_settings is not None:
+            raise ValueError(f"{self.kind.value} output may not carry render settings")
         if self.external_master is not None:
             if self.kind is not ShotOutputKind.MASTER or self.engine_id != "blender-external":
                 raise ValueError("external master provenance requires a Blender external MASTER output")
@@ -615,6 +768,27 @@ class ShotOutput(Entity):
                    (self.profile_semver, self.filter_graph_hash, self.postprofile_spec_sha256,
                     self.pinned_binaries)):
                 raise ValueError("preview outputs may not carry degradation or master conversion provenance")
+        elif self.kind is ShotOutputKind.STILL:
+            if (self.engine_id is None) != (self.engine_build is None):
+                raise ValueError("still output must provide both engine_id and engine_build or neither")
+            if self.engine_id is not None and (not self.engine_id or not self.engine_build):
+                raise ValueError("still engine provenance fields must be non-empty when provided")
+            if any(value is not None for value in
+                   (self.profile_semver, self.filter_graph_hash, self.postprofile_spec_sha256,
+                    self.pinned_binaries)):
+                raise ValueError("still outputs may not carry degradation provenance")
+            if self.render_settings is not None:
+                required = {"engine", "width", "height", "output_frame", "samples"}
+                if not required.issubset(self.render_settings):
+                    raise ValueError(
+                        "rendered still settings must include engine, width, height, output_frame, and samples"
+                    )
+                if self.engine_id is None or self.render_settings.get("engine") != self.engine_id:
+                    raise ValueError("rendered still settings must match engine provenance")
+                for name in ("width", "height", "output_frame", "samples"):
+                    item = self.render_settings.get(name)
+                    if type(item) is not int or item <= 0:
+                        raise ValueError(f"rendered still setting {name!r} must be a positive integer")
         elif self.kind is ShotOutputKind.DEGRADED:
             if not self.profile_semver or not self.filter_graph_hash or not self.pinned_binaries:
                 raise ValueError("degraded output requires profile_semver, filter_graph_hash, and pinned_binaries")
@@ -684,17 +858,175 @@ class SurfaceDetail(BaseModel):
         return value
 
 
+class ShadingOverrides(BaseModel):
+    """Constant metallic/roughness values forced onto a placed model's Principled BSDFs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    metallic: float | None = Field(default=None, ge=0, le=1)
+    roughness: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("metallic", "roughness", mode="before")
+    @classmethod
+    def finite_override(cls, value: object) -> object:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+        ):
+            raise ValueError("material override values must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def at_least_one_override(self) -> ShadingOverrides:
+        if self.metallic is None and self.roughness is None:
+            raise ValueError("shading_overrides must set metallic or roughness")
+        return self
+
+
+class Weathering(BaseModel):
+    """Per-placement procedural wear applied to imported material graphs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+    dust: float = Field(default=0.0, ge=0, le=1)
+    grime: float = Field(default=0.0, ge=0, le=1)
+    wear: float = Field(default=0.0, ge=0, le=1)
+    rust: float = Field(default=0.0, ge=0, le=1)
+    stains: float = Field(default=0.0, ge=0, le=1)
+    tint: tuple[float, float, float] | None = Field(
+        default=None,
+        description="Optional linear RGB multiply tint; each channel is 0..2.",
+    )
+    saturation: float = Field(default=1.0, ge=0, le=2)
+    seed: StrictInt = 0
+
+    @field_validator("dust", "grime", "wear", "rust", "stains", "saturation", mode="before")
+    @classmethod
+    def finite_weathering_amount(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("weathering amounts must be finite numbers")
+        return value
+
+    @field_validator("tint", mode="before")
+    @classmethod
+    def valid_weathering_tint(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, (tuple, list)) or len(value) != 3:
+            raise ValueError("weathering tint must have three RGB channels")
+        if any(
+            isinstance(channel, bool) or not isinstance(channel, (int, float))
+            or not math.isfinite(channel) or not 0 <= channel <= 2
+            for channel in value
+        ):
+            raise ValueError("weathering tint channels must be finite numbers in [0, 2]")
+        return value
+
+
+class PlacementMaterialBinding(Weathering):
+    """Internal worker binding: a placement's weathering plus its shading overrides.
+
+    Built by compose from `AssetPlacement.weathering` and `AssetPlacement.shading_overrides`;
+    never accepted from users. `shading_overrides` is left out of the serialised form when
+    unset so existing binding fingerprints do not change.
+    """
+
+    shading_overrides: ShadingOverrides | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
 class AssetPlacement(BaseModel):
     """A registered geometry asset's declared metre envelope and Location transform."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     asset_id: str
-    position: tuple[float, float, float]
-    dimensions: tuple[float, float, float]
-    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    fit_mode: Literal["exact", "contain"] = "exact"
+    position: tuple[float, float, float] = Field(
+        description=(
+            "Anchor position [x, y, z] in metres in Location coordinates (+Z up). "
+            "anchor='bbox_center' (default, preserving legacy projects) places the "
+            "post-front-correction native bounding-box centre here; 'base_center' places "
+            "its bottom-face centre here; 'origin' places the imported model origin here. "
+            "The registered front faces Location -Y when known; otherwise use the asset's "
+            "model_geometry.front_axis/provider preview because semantic front may be unknown."
+        ),
+    )
+    dimensions: tuple[float, float, float] = Field(
+        description=(
+            "Target [width, depth, height] envelope in metres, measured after the acquired GLB's "
+            "registered front correction. model_geometry.dimensions_m is measured in native GLB "
+            "axes; if front_yaw_deg is 90 or 270, swap its first two values when using exact to "
+            "preserve native scale. 'exact' scales each corrected axis independently to fill this "
+            "envelope and can distort proportions; 'contain' scales uniformly to fit inside it and "
+            "may leave gaps."
+        ),
+    )
+    anchor: Literal["bbox_center", "base_center", "origin"] = Field(
+        "bbox_center",
+        description=(
+            "Meaning of position. bbox_center is the legacy default and keeps existing project "
+            "placement unchanged; base_center uses the native fitted bounds' bottom-face centre; "
+            "origin uses the imported model origin."
+        ),
+    )
+    rotation: tuple[float, float, float] = Field(
+        (0.0, 0.0, 0.0),
+        description=(
+            "Legacy XYZ Euler rotation in radians, applied after native front correction about "
+            "the selected anchor. Axes are Location X, Y, Z (+Z up); semantic front is -Y when "
+            "known, otherwise follows the acquired asset metadata/preview. Prefer rotation_degrees "
+            "for new requests."
+        ),
+    )
+    rotation_degrees: tuple[float, float, float] | None = Field(
+        None,
+        description=(
+            "Optional XYZ Euler rotation in degrees, applied after native front correction about "
+            "the selected anchor (X then Y then Z, Blender XYZ order). Axes are Location X, Y, Z "
+            "(+Z up); semantic front is -Y when known, otherwise follows acquired asset metadata. "
+            "When set, legacy rotation must remain at its default zero value."
+        ),
+    )
+    fit_mode: Literal["exact", "contain"] = Field(
+        "exact",
+        description=(
+            "'exact' scales each axis independently to fill dimensions and can distort proportions; "
+            "'contain' scales uniformly to fit inside dimensions and may leave gaps."
+        ),
+    )
     surface_detail: SurfaceDetail | None = None
+    weathering: Weathering | None = Field(
+        default=None,
+        description=(
+            "Optional per-placement material weathering; downloaded/generated model files are "
+            "unchanged. Every colour layer works from the model's own colour. dust (upward-facing "
+            "areas) drifts it toward a mid grey film and raises roughness; grime (lower parts "
+            "and concavities) and stains (broad discoloration) darken it; wear (exposed edges) "
+            "desaturates it and reduces gloss; rust tints metallic areas. Each amount is "
+            "0..1; tint multiplies linear RGB channels (0..2), saturation is a 0..2 multiplier "
+            "(below 1 mutes toward the colour's luminance), and seed changes the repeatable "
+            "pattern. Downloaded assets look new unless this is set."
+        ),
+    )
+    shading_overrides: ShadingOverrides | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "Optional constant {metallic, roughness} (each 0..1) forced onto this placement's "
+            "model materials. TRELLIS often marks painted bodies as bare metal (metallic about "
+            "0.9, rendering silver); {metallic: 0} makes them paint. Overrides replace any "
+            "texture-driven value for that channel; the model file is unchanged."
+        ),
+    )
+
+    @field_validator("shading_overrides", mode="before")
+    @classmethod
+    def empty_shading_overrides_are_absent(cls, value: object) -> object:
+        if isinstance(value, dict) and set(value) <= {"metallic", "roughness"}:
+            if not value or all(item is None for item in value.values()):
+                return None
+        if isinstance(value, ShadingOverrides) and value.metallic is None and value.roughness is None:
+            return None
+        return value
 
     @field_validator("asset_id")
     @classmethod
@@ -703,20 +1035,28 @@ class AssetPlacement(BaseModel):
             raise ValueError("asset_id must not be empty")
         return value
 
-    @field_validator("position", "dimensions", "rotation")
+    @field_validator("position", "dimensions", "rotation", "rotation_degrees")
     @classmethod
     def finite_transform(
-        cls, value: tuple[float, float, float], info: Any,
-    ) -> tuple[float, float, float]:
+        cls, value: tuple[float, float, float] | None, info: Any,
+    ) -> tuple[float, float, float] | None:
+        if value is None:
+            return None
         if any(not math.isfinite(component) for component in value):
             raise ValueError(f"{info.field_name} values must be finite")
         if info.field_name == "dimensions" and any(component <= 0 for component in value):
             raise ValueError("dimensions must be finite and strictly positive")
         return value
 
+    @model_validator(mode="after")
+    def unambiguous_rotation_units(self) -> AssetPlacement:
+        if self.rotation_degrees is not None and self.rotation != (0.0, 0.0, 0.0):
+            raise ValueError("set rotation_degrees or non-zero legacy rotation, not both")
+        return self
+
 
 class PBRTextureSet(BaseModel):
-    """Explicit map roles and scalar settings for an existing room material."""
+    """Explicit map roles and scalar settings for a named structure material."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -746,79 +1086,197 @@ class PBRTextureSet(BaseModel):
         return value
 
 
+class LocationSchemaError(ValueError):
+    """A persisted Location uses the removed built-in-scene schema."""
+
+
 class Location(VersionedEntity):
     location_id: str
-    blend_path: str | None = None
-    geometry_provenance: str = ""
-    # Reserved for non-geometry resources such as textures or HDRIs.
-    asset_ids: list[str] = Field(default_factory=list)
-    base_shell: Literal["american_living_room"] = rebuild_triggering(
-        "american_living_room"
-    )
-    scene_look: Literal["bright", "low_key"] = rebuild_triggering("bright")
+    build_script: str = rebuild_triggering(...)
+    structure_asset_ids: list[str] = rebuild_triggering(default_factory=list)
+    owner_script_id: str | None = None
+    owner_episode_id: str | None = None
     placements: list[AssetPlacement] = rebuild_triggering(default_factory=list)
     material_overrides: dict[str, PBRTextureSet] = rebuild_triggering(default_factory=dict)
     environment: EnvironmentBinding | None = rebuild_triggering(None)
     camera_rigs: list[str] = Field(default_factory=list)
     approval_review_id: str | None = None
 
-    @field_validator("asset_ids")
+    @model_validator(mode="before")
     @classmethod
-    def unique_nonempty_asset_ids(cls, value: list[str]) -> list[str]:
-        if any(not asset_id.strip() for asset_id in value):
-            raise ValueError("asset_ids must contain nonempty ids")
+    def reject_removed_scene_fields(cls, value: object) -> object:
+        if isinstance(value, dict):
+            removed = sorted({"base_shell", "scene_look"} & set(value))
+            if removed:
+                raise LocationSchemaError(
+                    "Location uses removed built-in room american_living_room fields "
+                    f"{removed}; replace them with build_script and structure_asset_ids. "
+                    "For a stored Location, create a new Location ID and relink its "
+                    "Script and Shots; legacy Location records are not migrated."
+                )
+        return value
+
+    @field_validator("location_id")
+    @classmethod
+    def safe_location_id(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("location_id must be a safe id")
+        return value
+
+    @field_validator("build_script")
+    @classmethod
+    def valid_build_script(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("build_script must not be blank")
+        if len(value.encode("utf-8")) > 256 * 1024:
+            raise ValueError("build_script must be at most 256 KiB encoded as UTF-8")
+        return value
+
+    @field_validator("structure_asset_ids")
+    @classmethod
+    def unique_registered_asset_ids(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", asset_id) for asset_id in value):
+            raise ValueError("structure_asset_ids must contain safe registered asset ids")
         if len(value) != len(set(value)):
-            raise ValueError("asset_ids must be unique")
+            raise ValueError("structure_asset_ids must be unique")
+        return value
+
+    @field_validator("owner_script_id")
+    @classmethod
+    def safe_owner_script_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("owner_script_id must be a safe Script id")
+        return value
+
+    @field_validator("owner_episode_id")
+    @classmethod
+    def safe_owner_episode_id(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("owner_episode_id must be a safe Episode id")
         return value
 
     @model_validator(mode="after")
-    def _asset_ids_exclude_placed_geometry(self) -> Location:
-        """Keep texture/HDRI references separate from geometry placements."""
-        map_ids = {
-            asset_id
-            for texture_set in self.material_overrides.values()
-            for asset_id in texture_set.maps.values()
-        }
+    def validate_material_override_names(self) -> Location:
+        if (self.owner_script_id is None) != (self.owner_episode_id is None):
+            raise ValueError("owner_script_id and owner_episode_id must be provided together")
         if any(not name.strip() for name in self.material_overrides):
             raise ValueError("material_overrides keys must be nonblank material names")
-        geometry_ids = {item.asset_id for item in self.placements}
-        overlaps = sorted(
-            (set(self.asset_ids) & geometry_ids)
-            | (set(self.asset_ids) & map_ids)
-            | (geometry_ids & map_ids)
-        )
-        if self.environment is not None:
-            overlaps = sorted(set(overlaps) | ({self.environment.asset_id} & (set(self.asset_ids) | geometry_ids | map_ids)))
-        if overlaps:
-            raise ValueError(
-                "asset_ids and material map bindings must not overlap each other or geometry "
-                f"placement ids: {overlaps}"
-            )
         return self
 
-
 class CameraProfile(VersionedEntity):
-    """4.4's split is encoded in the field tags, not in prose.
+    """Field tags distinguish post-only settings from values that trigger a rebuild.
 
-    FR-07 may only promise "no re-render" for post-only fields; FR-11's
-    dependency graph keys invalidation off these tags.
+    The dependency graph uses those tags to invalidate affected outputs.
     """
 
     schema_version: int = CAMERA_PROFILE_SCHEMA_VERSION
     camera_id: str
     profile_name: str
-    camera_mode: CameraMode = rebuild_triggering("cctv")
+    render_semantics_version: StrictInt = rebuild_triggering(
+        2,
+        ge=1,
+        le=2,
+        description=(
+            "Shotwright-managed master-render interpretation version. Version 1 preserves "
+            "the legacy 1280x960, 4:3, 60 fps master defaults and post-only format fields. "
+            "Version 2 renders at the profile's storage_resolution, display_aspect_ratio and fps."
+        ),
+    )
+    camera_mode: CameraMode = rebuild_triggering(
+        ...,
+        description=(
+            "Required camera class: 'cctv' (fixed-mount camera that never moves) or "
+            "'non_cctv' (operated camera that may move)."
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_camera_mode(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            mode = value.get("camera_mode")
+            if mode is None or (isinstance(mode, str) and not mode.strip()):
+                raise ValueError(
+                    "CameraProfile.camera_mode is required (no default is assumed). "
+                    "Choose 'cctv' (fixed-mount camera that never moves) or 'non_cctv' "
+                    "(operated camera that may move), or clone a seeded base via "
+                    "create_camera_profile ('consumer-2002', 'dvr-2005', or 'low-light-bw'); "
+                    "see shotwright://references/camera-profile-fields."
+                )
+            if value.get("render_semantics_version") == 1:
+                # Legacy v1 records were written under the old CCTV-era defaults.
+                value = {**LEGACY_V1_RENDER_DEFAULTS, **value}
+        return value
 
     # --- rebuild-triggering: requires a Blender re-render ---
-    field_of_view_mm: float = rebuild_triggering(12.0, gt=0)
+    field_of_view_mm: float = rebuild_triggering(
+        35.0,
+        gt=0,
+        description=(
+            "Camera focal length in millimetres (not a field-of-view angle). The render uses a "
+            "36 mm horizontal sensor, so 35 mm is the default normal full-frame-equivalent lens. "
+            "Legacy render-semantics-v1 profiles retain their 12 mm default."
+        ),
+    )
     barrel_distortion: float = rebuild_triggering(0.0)
     exposure_ev: float = rebuild_triggering(0.0)
     practical_light_color_k: int = rebuild_triggering(3200, gt=0)
     practical_light_intensity: float = rebuild_triggering(1.0, ge=0)
     monochrome_night: bool = rebuild_triggering(False)
-    camera_position: tuple[float, float, float] | None = rebuild_triggering(None)
+    storage_resolution: tuple[int, int] = rebuild_triggering(
+        (1920, 1080),
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        description=(
+            "Rendered storage width and height in pixels (default 1920x1080). Each dimension must be between "
+            "4 and 65,536 and the total must not exceed 100 million pixels, matching "
+            "Blender's 5.2 resolution limits. Changing either dimension requires a new render."
+        ),
+    )
+    display_aspect_ratio: str = rebuild_triggering(
+        "16:9",
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        description=(
+            "Rendered display aspect ratio (default 16:9). It determines Blender pixel aspect for the "
+            "requested storage resolution; changing it requires a new render."
+        ),
+    )
+    fps: float = rebuild_triggering(
+        24.0,
+        gt=0,
+        json_schema_extra={"v1_invalidation": Invalidation.POST_ONLY.value},
+        allow_inf_nan=False,
+        description=(
+            "Master render frame rate in frames per second (default 24, maximum 240). Changing it changes the "
+            "rendered frame timing and requires a new render."
+        ),
+    )
+    camera_position: tuple[float, float, float] | None = rebuild_triggering(
+        None,
+        description="Camera position [x, y, z] in metres in the Location's coordinates.",
+    )
+    camera_target: tuple[float, float, float] | None = rebuild_triggering(
+        None,
+        description=(
+            "Optional camera aim target [x, y, z] in metres in the Location's coordinates "
+            "(rebuild-triggering like camera_position). When unset, aims at the centre of "
+            "the Location's built bounds."
+        ),
+    )
     camera_mount: str | None = rebuild_triggering(None)
-    depth_of_field: float | None = rebuild_triggering(None)
+    depth_of_field: float | None = rebuild_triggering(
+        None,
+        description="Lens aperture f-stop (positive); null disables depth of field.",
+    )
+    focus_distance_m: float | None = rebuild_triggering(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description=(
+            "Focus distance in metres. Null focuses on the resolved camera target. "
+            "A Shot's focus_distance_m takes precedence when supplied."
+        ),
+    )
 
     # --- post-only: re-derived from the existing master ---
     codec: str = post_only("libx264")
@@ -826,9 +1284,6 @@ class CameraProfile(VersionedEntity):
         None, ge=16, le=20000,
         description="Optional target bitrate in kbps (16-20000); None disables rate control.",
     )
-    storage_resolution: tuple[int, int] = post_only((640, 480))
-    display_aspect_ratio: str = post_only("4:3")
-    fps: float = post_only(12.0, gt=0)
     decimation_pattern: str | None = post_only(
         None,
         description="Optional colon-separated source-frame spans (1-16 positive terms); None uses uniform fps decimation.",
@@ -866,17 +1321,49 @@ class CameraProfile(VersionedEntity):
     )
     frame_drop_schedule: list[ArtifactScheduleEntry] = post_only(default_factory=list)
 
-    # The legacy bitrate_kbps migration (pre-v3 records read as None) lives in the store's
-    # record read, not here: a request that merely carries an old schema_version must keep
-    # the bitrate it explicitly asks for.
     @field_validator("schema_version", mode="before")
     @classmethod
     def _migrate_schema_version(cls, value: Any) -> int:
-        if type(value) is not int or value not in {
-            1, 2, CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION, CAMERA_PROFILE_SCHEMA_VERSION,
-        }:
-            raise ValueError(f"CameraProfile schema_version {value!r} has no migration to {CAMERA_PROFILE_SCHEMA_VERSION}")
+        if type(value) is not int or value != CAMERA_PROFILE_SCHEMA_VERSION:
+            raise ValueError(
+                f"CameraProfile schema_version {value!r} is not supported (expected {CAMERA_PROFILE_SCHEMA_VERSION})"
+            )
         return CAMERA_PROFILE_SCHEMA_VERSION
+
+    @field_validator("storage_resolution")
+    @classmethod
+    def _valid_storage_resolution(
+        cls, value: tuple[int, int], info: ValidationInfo,
+    ) -> tuple[int, int]:
+        if info.data.get("render_semantics_version") == 1:
+            return value
+        width, height = value
+        if (
+            width < BLENDER_RENDER_DIMENSION_MIN
+            or height < BLENDER_RENDER_DIMENSION_MIN
+            or width > BLENDER_RENDER_DIMENSION_MAX
+            or height > BLENDER_RENDER_DIMENSION_MAX
+            or width * height > BLENDER_RENDER_PIXEL_LIMIT
+        ):
+            raise ValueError(
+                "storage_resolution dimensions must each be between 4 and 65,536 pixels "
+                "and total at most 100 million pixels (Blender 5.2 limits)"
+            )
+        return value
+
+    @field_validator("display_aspect_ratio")
+    @classmethod
+    def _normalize_display_aspect_ratio(cls, value: str, info: ValidationInfo) -> str:
+        if info.data.get("render_semantics_version") == 1:
+            return value
+        return normalize_display_aspect_ratio(value)
+
+    @field_validator("fps")
+    @classmethod
+    def _valid_render_fps(cls, value: float, info: ValidationInfo) -> float:
+        if info.data.get("render_semantics_version") != 1 and value > BLENDER_RENDER_MAX_FPS:
+            raise ValueError(f"render fps may not exceed {BLENDER_RENDER_MAX_FPS}")
+        return value
 
     @field_validator("decimation_pattern")
     @classmethod
@@ -890,53 +1377,41 @@ class CameraProfile(VersionedEntity):
 
     @field_validator("analog_artifacts", mode="before")
     @classmethod
-    def _parse_legacy_analog_artifacts(
-        cls, value: Any, info: ValidationInfo,
-    ) -> Any:
-        # Only persisted schema-3 records and their journals may use the former
-        # arbitrary flat dict. Current API payloads must use the typed groups.
-        legacy_schema = (
-            info.context.get("legacy_camera_profile_schema")
-            if isinstance(info.context, dict) else None
-        )
-        if isinstance(value, _LegacyAnalogArtifacts):
-            if legacy_schema != CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-                raise ValueError("legacy analog_artifacts are valid only in schema-3 history")
-            return value
-        if isinstance(value, dict) and value:
-            if legacy_schema == CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION:
-                try:
-                    flat_values = TypeAdapter(dict[str, float]).validate_python(value)
-                except ValidationError as exc:
-                    raise ValueError(
-                        "schema-3 analog_artifacts must retain the historical flat numeric shape"
-                    ) from exc
-                return _LegacyAnalogArtifacts.from_flat_values(flat_values)
-            if any(
-                name != "ntsc_pipe_sha256" and item is not None and not isinstance(item, dict)
-                for name, item in value.items()
-            ):
-                raise ValueError(
-                    "non-empty legacy analog_artifacts dictionaries cannot be used in current payloads; "
-                    "replace them with typed head_switching, tracking_noise, vhs, signal, noise or ringing groups"
-                )
+    def _reject_flat_analog_artifacts(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value and any(
+            name != "ntsc_pipe_sha256" and item is not None and not isinstance(item, dict)
+            for name, item in value.items()
+        ):
+            raise ValueError(
+                "non-empty legacy analog_artifacts dictionaries cannot be used in current payloads; "
+                "replace them with typed head_switching, tracking_noise, vhs, signal, noise or ringing groups"
+            )
         return value
 
-    @model_serializer(mode="wrap")
-    def _serialize_camera_schema(self, handler: Any) -> dict[str, Any]:
-        data = handler(self)
-        legacy_values = self.analog_artifacts.legacy_flat_values
-        if legacy_values is not None:
-            # Keep the old entity in the schema it was written in until its
-            # analog_artifacts field is explicitly replaced with typed settings.
-            data["schema_version"] = CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION
-            data["analog_artifacts"] = legacy_values
-        return data
+    @field_validator("camera_position", "camera_target")
+    @classmethod
+    def _finite_camera_coordinates(
+        cls, value: tuple[float, float, float] | None
+    ) -> tuple[float, float, float] | None:
+        if value is not None and any(not math.isfinite(coord) for coord in value):
+            raise ValueError("camera coordinates must be finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def _camera_target_not_equal_position(self) -> CameraProfile:
+        if (
+            self.camera_position is not None
+            and self.camera_target is not None
+            and math.dist(self.camera_position, self.camera_target) <= 1e-9
+        ):
+            raise ValueError("camera_target must not coincide with camera_position")
+        return self
+
 
 
 
 class PostStage(Entity):
-    """One ordered stage of the degradation chain (FR-21)."""
+    """One ordered stage of the deterministic picture degradation chain."""
 
     name: str
     filter: str
@@ -989,9 +1464,8 @@ class PostProfileOverlay(Entity):
 
 
 class PostProfileEncode(Entity):
-    """Persisted encoder settings used to compose the PostProfile adapter request."""
+    """Persisted encoder quality settings used to compose the PostProfile adapter request."""
 
-    codec: str = Field(min_length=1)
     preset: str = "medium"
     crf: StrictInt = Field(ge=0, le=51)
     pix_fmt: str = Field(min_length=1)
@@ -1005,12 +1479,9 @@ class PostProfile(Entity):
     #: pinned identities of the binaries this profile was authored against
     pinned_binaries: dict[str, str] = Field(default_factory=dict)
     filter_graph_hash: str | None = None
-    #: Adapter configuration is persisted with this ordinary project-local record.
-    #: None means an authored record is incomplete and cannot yet be composed.
-    output_fps: StrictInt | None = Field(None, gt=0)
-    storage_resolution: tuple[StrictInt, StrictInt] | None = None
-    sample_aspect_ratio: str | None = None
-    artifact_schedule: list[ArtifactScheduleEntry] = Field(default_factory=list)
+    #: Encoder quality and overlay configuration persisted with this ordinary project-local
+    #: record; frame rate, resolution, aspect ratio, schedule, and codec live on CameraProfile.
+    #: None means an authored record lacks encode quality settings and cannot yet be composed.
     overlay: PostProfileOverlay | None = None
     encode: PostProfileEncode | None = None
     provenance: str = ""
@@ -1147,7 +1618,7 @@ class AudioHum(Entity):
 
 
 class AudioEncode(Entity):
-    """The delivery encoding. Always mono; loudness is not a field (it is FR-08's -18 LUFS)."""
+    """The delivery encoding. Always mono; loudness is fixed at -18 LUFS and is not configurable here."""
 
     codec: Literal["pcm_s16le", "pcm_mulaw"]
     sample_rate: Literal[8000, 16000, 22050, 44100, 48000]
@@ -1160,7 +1631,7 @@ class AudioEncode(Entity):
 
 
 class AudioPostProfile(Entity):
-    """A versioned, seeded degradation chain for one voice take (FR-32).
+    """A versioned, seeded degradation chain for one voice take.
 
     Immutable once written: a changed chain is a new name, never an edit.
     """
@@ -1385,6 +1856,94 @@ class ModelFrame(BaseModel):
         return value
 
 
+class ModelGeometry(BaseModel):
+    """Measured native bounds for a downloaded model, expressed in Location axes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    bounds_min_m: tuple[float, float, float]
+    bounds_max_m: tuple[float, float, float]
+    dimensions_m: tuple[float, float, float]
+    up_axis: Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"] | None = "+Z"
+    front_axis: Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"] | None = None
+    forward_axis_convention: str = (
+        "glTF +Z maps to Location -Y by the Blender glTF import convention; semantic front unknown"
+    )
+    coordinate_system: str = "Shotwright Location axes (Blender Z-up)"
+    measurement_source: str = "glTF POSITION accessor bounds"
+
+    @field_validator("bounds_min_m", "bounds_max_m", "dimensions_m", mode="before")
+    @classmethod
+    def finite_model_vectors(cls, value: object) -> object:
+        if not isinstance(value, (tuple, list)) or len(value) != 3:
+            raise ValueError("model geometry vectors must contain three values")
+        if any(
+            isinstance(item, bool) or not isinstance(item, (int, float))
+            or not math.isfinite(item)
+            for item in value
+        ):
+            raise ValueError("model geometry vectors must contain only finite numbers")
+        return tuple(float(item) for item in value)
+
+    @model_validator(mode="after")
+    def ordered_bounds(self) -> ModelGeometry:
+        expected = tuple(high - low for low, high in zip(self.bounds_min_m, self.bounds_max_m))
+        if any(value < 0 for value in expected) or any(value < 0 for value in self.dimensions_m):
+            raise ValueError("model geometry bounds and dimensions must be nonnegative and ordered")
+        if not any(value > 0 for value in self.dimensions_m):
+            raise ValueError("model geometry must have at least one nonzero dimension")
+        if any(abs(actual - bound) > 1e-5 for actual, bound in zip(self.dimensions_m, expected)):
+            raise ValueError("model geometry dimensions_m must match its bounds")
+        return self
+
+
+class TextureIntent(BaseModel):
+    """Intended size and image framing of a texture surface."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    physical_size_m: tuple[StrictFloat, StrictFloat] = Field(
+        description="Intended surface width and height in metres (both positive).",
+    )
+    crop_rect: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat] | None = Field(
+        default=None,
+        description=(
+            "Normalized crop [left, top, right, bottom] in [0, 1], with the origin at "
+            "the top-left. Null uses the entire source image."
+        ),
+    )
+    tiling_intent: Literal["single_use", "repeat", "seamless"] = Field(
+        default="single_use",
+        description="Intended texture use only; does not change pixels or repair seams.",
+    )
+
+    @field_validator("physical_size_m")
+    @classmethod
+    def valid_size(cls, value: tuple[float, float]) -> tuple[float, float]:
+        if any(not math.isfinite(item) or item <= 0 for item in value):
+            raise ValueError("physical_size_m must contain two finite positive lengths")
+        return value
+
+    @field_validator("crop_rect")
+    @classmethod
+    def valid_crop(
+        cls, value: tuple[float, float, float, float] | None,
+    ) -> tuple[float, float, float, float] | None:
+        if value is not None:
+            left, top, right, bottom = value
+            if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+                raise ValueError("crop_rect must have positive area within normalized image bounds [0, 1]")
+        return value
+
+
+class TextureMetadata(TextureIntent):
+    """Provenance and intended surface scale of a texture derived from a generated image."""
+
+    source_reference_asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    source_reference_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_generation_run_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
 class Asset(Entity):
     asset_id: str
     type: str
@@ -1407,6 +1966,14 @@ class Asset(Entity):
     #: consent value except `synthetic`, where no person's voice is involved.
     voice_consent_basis: str | None = None
     model_frame: ModelFrame | None = None
+    model_geometry: ModelGeometry | None = None
+    texture_metadata: TextureMetadata | None = None
+
+    @model_validator(mode="after")
+    def _texture_metadata_matches_type(self) -> Asset:
+        if self.texture_metadata is not None and self.type != "texture":
+            raise ValueError("texture_metadata applies only to a texture asset")
+        return self
 
     @model_validator(mode="after")
     def _human_voice_consent_needs_a_basis(self) -> Asset:
@@ -1503,16 +2070,20 @@ class Job(Entity):
     type: str
     #: The orchestrator process that submitted this job.  The creation time prevents a
     #: recycled PID from being mistaken for the original owner during restart recovery.
-    #: Optional for schema compatibility with project-local journals written by older builds.
     owner_pid: int | None = None
     owner_create_time: float | None = None
     required_vram_gb: float = Field(0.0, ge=0)
     required_ram_gb: float = Field(0.0, ge=0)
     required_disk_gb: float = Field(0.0, ge=0)
     lease_holder_pid: int | None = None
+    gpu_slot_retained: bool = False
     state: str = "queued"
+    current_phase: str | None = None
     progress: float = Field(0.0, ge=0, le=1)
     attempts: int = Field(0, ge=0)
+    warnings: list[str] = Field(default_factory=list)
+    #: Completed jobs can return project-relative receipts via the existing journal.
+    result: dict[str, object] | None = None
     error_kind: str | None = None
     error_message: str | None = None
     error_cause: dict[str, str] | None = None
@@ -1527,6 +2098,13 @@ class Job(Entity):
     episode_id: str | None = None
     run_id: str | None = None
     target_id: str | None = None
+    created_at: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    #: Why a queued job is not yet running, e.g. "RAM: 10.5 of 11.0 GB free; waiting for it to clear".
+    waiting_for: str | None = None
+    #: The job was refused at admission (no work ran), so a retry cannot help.
+    admission_refused: bool = False
 
 
 class GenerationRun(Entity):
@@ -1548,6 +2126,50 @@ class GenerationRun(Entity):
     #: Optional because FFmpeg and Blender runs share this entity and may have
     #: nothing to receipt, but never free-form: see the validators below.
     output_hashes: dict[str, str] = Field(default_factory=dict)
+    # Optional typed source identity for version-bound project artifact receipts.
+    target_kind: Literal["location"] | None = None
+    target_id: str | None = None
+    target_version: StrictInt | None = Field(None, ge=1)
+    input_hashes: dict[str, str] = Field(default_factory=dict)
+    #: Persisted monotonic order used when several successful Location builds share
+    #: one content version. UUID filenames do not encode completion order.
+    completion_order: StrictInt | None = Field(None, ge=1)
+
+    @field_validator("input_hashes")
+    @classmethod
+    def _run_input_hashes(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, digest in value.items():
+            if not isinstance(name, str) or not (
+                name == "script" or re.fullmatch(r"asset:[A-Za-z0-9_-]{1,64}", name)
+            ):
+                raise ValueError("GenerationRun input hash keys must be 'script' or 'asset:<safe-id>'")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(
+                    f"GenerationRun input hash for {name!r} must be 64 lowercase hexadecimal characters"
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _location_target_is_complete(self) -> GenerationRun:
+        identity = (self.target_kind, self.target_id, self.target_version)
+        present = tuple(value is not None for value in identity)
+        if any(present) and not all(present):
+            raise ValueError(
+                "GenerationRun target_kind, target_id, and target_version must be provided together"
+            )
+        if not any(present):
+            if self.input_hashes:
+                raise ValueError("GenerationRun input_hashes require a typed target identity")
+            return self
+        if self.target_kind != "location":
+            raise ValueError("GenerationRun target_kind must be 'location'")
+        if not isinstance(self.target_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.target_id):
+            raise ValueError("GenerationRun target_id must be a safe Location id")
+        if self.target_version is None:
+            raise ValueError("Location GenerationRun target_version is required")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.input_hashes.get("script", "")):
+            raise ValueError("Location GenerationRun input_hashes require the script SHA-256 under key 'script'")
+        return self
 
     @field_validator("output_hashes")
     @classmethod
@@ -1633,46 +2255,6 @@ class H3Candidate(Entity):
         return value
 
 
-class RubricScores(Entity):
-    """4.3's five binary criteria, scored per sample.
-
-    The names are 4.3's verbatim, in its order. They are not interchangeable
-    with similar-sounding ones: criterion 2 is about the *place* reading as
-    real, 4 is about stability *across the sequence*, and 5 is about the
-    anomaly sitting inside the recording rather than over it.
-    """
-
-    #: 1 - a reviewer can state where the camera is mounted
-    mount_inferable: bool
-    #: 2 - the room reads as an everyday real location, not a set
-    plausible_place: bool
-    #: 3 - no dolly, rack focus, shake or zoom the profile does not explain
-    no_unmotivated_movement: bool
-    #: 4 - no flicker, swimming surfaces or warping across the sequence
-    stable_light_and_geometry: bool
-    #: 5 - the horror element sits inside the recording, not pasted over it
-    integrated_anomaly: bool
-
-    def passed(self) -> bool:
-        """One sample passes at >=4 of 5, with criterion 3 mandatory (4.3).
-
-        This is the per-sample half of the rule. The cut-level rule - >=80% of
-        sampled frames passing - is aggregation and belongs to FR-22's scorer,
-        which consumes these.
-        """
-        if not self.no_unmotivated_movement:
-            return False
-        return sum(
-            (
-                self.mount_inferable,
-                self.plausible_place,
-                self.no_unmotivated_movement,
-                self.stable_light_and_geometry,
-                self.integrated_anomaly,
-            )
-        ) >= 4
-
-
 ReviewTargetKind = Literal["shot", "framing", "episode_cut", "style_bible", "h3_candidate", "location"]
 
 
@@ -1682,32 +2264,30 @@ class Review(Entity):
     review_id: str
     target_id: str
     target_version: int = Field(ge=1)
-    target_kind: ReviewTargetKind | None = None
+    target_kind: ReviewTargetKind
     episode_id: str | None = Field(None, min_length=1)
-    actor: Literal["creator", "agent"] | None = None
+    actor: Literal["creator", "agent"]
     created_at: datetime
     comment: str = ""
     approval_state: ShotStatus
-    rubric_scores: list[RubricScores] = Field(default_factory=list)
-    waiver_text: str | None = None
     created_revision: int | None = Field(None, ge=1)
+
+    @field_validator("created_at")
+    @classmethod
+    def _require_aware_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Review.created_at must be timezone-aware")
+        return value
 
     @model_validator(mode="after")
     def _only_terminal_opinions(self) -> Review:
-        scoped = self.target_kind is not None and self.actor is not None
-        legacy = self.target_kind is None and self.actor is None and self.episode_id is None
-        if not scoped and not legacy:
-            raise ValueError(
-                "a Review must be fully scoped with target_kind and actor, or be a legacy record"
-            )
-        if scoped:
-            if self.target_kind in {"shot", "framing", "episode_cut", "h3_candidate"}:
-                if self.episode_id is None:
-                    raise ValueError(f"a {self.target_kind} Review requires episode_id")
-            elif self.target_kind in {"style_bible", "location"} and self.episode_id is not None:
-                raise ValueError(f"a {self.target_kind} Review must not have episode_id")
-            if self.target_kind == "episode_cut" and self.episode_id != self.target_id:
-                raise ValueError("an episode_cut Review requires episode_id to equal target_id")
+        if self.target_kind in {"shot", "framing", "episode_cut", "h3_candidate"}:
+            if self.episode_id is None:
+                raise ValueError(f"a {self.target_kind} Review requires episode_id")
+        elif self.target_kind in {"style_bible", "location"} and self.episode_id is not None:
+            raise ValueError(f"a {self.target_kind} Review must not have episode_id")
+        if self.target_kind == "episode_cut" and self.episode_id != self.target_id:
+            raise ValueError("an episode_cut Review requires episode_id to equal target_id")
         allowed = {ShotStatus.APPROVED, ShotStatus.REJECTED}
         if self.approval_state not in allowed:
             raise ValueError(
@@ -1783,13 +2363,14 @@ __all__ = [
     "Project",
     "Reference",
     "Review",
-    "RubricScores",
     "Script",
     "Shot",
     "ShotOutput",
     "ShotOutputKind",
     "StyleBible",
     "StyleClaim",
+    "TextureIntent",
+    "TextureMetadata",
     "Timeline",
     "TimelineEntry",
 ]

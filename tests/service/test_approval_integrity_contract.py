@@ -2,10 +2,6 @@
 
 Authored from ``orchestrator/service/APPROVAL_INTEGRITY_CONTRACT.md`` alone. R6's store
 behaviour lives in ``tests/store/test_timeline_history_contract.py``.
-
-Fixtures that are not about Review semantics deliberately use *legacy* (unscoped) Review
-records: the contract guarantees every existing Review file still loads, and a legacy
-record is enough to carry ``approval_review_id`` on a shot that is merely "approved".
 """
 
 from __future__ import annotations
@@ -34,7 +30,6 @@ from orchestrator.domain.entities import (
     Project,
     Review,
     ReviewTargetKind,
-    RubricScores,
     Shot,
     ShotOutput,
     ShotOutputKind,
@@ -66,6 +61,7 @@ from tests.adapters.export.test_portable_package import _setup as _export_setup
 from tests.service.test_h3_promotion import RUN as H3_RUN
 from tests.service.test_h3_promotion import _setup as _h3_setup
 from tests.service.test_timeline_assembly_contract import _assemble, _fixture as _assembly_fixture
+from tests.location_support import make_location
 
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 
@@ -88,13 +84,6 @@ def scoped(
     return Review(
         review_id=review_id, target_kind=kind, target_id=target, target_version=version,
         episode_id=episode, actor=actor, created_at=_NOW, approval_state=state,
-    )
-
-
-def legacy(review_id: str = "r1", *, target: str = "s1", version: int = 1) -> Review:
-    return Review(
-        review_id=review_id, target_id=target, target_version=version,
-        created_at=_NOW, approval_state=ShotStatus.APPROVED,
     )
 
 
@@ -142,7 +131,8 @@ def token(store: ProjectStore, shot_id: str, episode_id: str = "ep1") -> int:
 
 def shot_in_review(store: ProjectStore, shot_id: str = "s1", episode_id: str = "ep1",
                    **fields) -> Shot:
-    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields)
+    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4,
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING, ShotStatus.REVIEW):
         update: dict[str, object] = {"status": status}
@@ -161,11 +151,12 @@ def approve(store: ProjectStore, review_id: str = "r1", shot_id: str = "s1",
 
 def approved_shot(store: ProjectStore, shot_id: str, *, episode_id: str = "ep1",
                   dependencies: tuple[str, ...] = (), camera_id: str = "cam1") -> None:
-    """An approved shot, built without exercising Review semantics (legacy Review)."""
+    """An approved shot fixture backed by a scoped Review."""
+    # Camera invalidation selects by Shot.camera_profile (the profile rendered).
     shot_in_review(store, shot_id, episode_id, dependencies=list(dependencies),
-                   camera_id=camera_id)
+                   camera_id=camera_id, camera_profile=camera_id)
     review_id = f"review-{episode_id}-{shot_id}"
-    store.save(legacy(review_id, target=shot_id), expected_version=0)
+    store.save(scoped(review_id, target=shot_id, episode=episode_id), expected_version=0)
     shot = store.load(Shot, shot_id, episode_id=episode_id)
     store.update(
         shot.model_copy(update={"status": ShotStatus.APPROVED, "approval_review_id": review_id}),
@@ -211,22 +202,6 @@ def test_r1_valid_scoped_records_are_accepted(kind, target, episode) -> None:
     assert (review.target_kind, review.episode_id, review.actor) == (kind, episode, "creator")
 
 
-def test_r1_legacy_record_has_all_three_new_fields_none() -> None:
-    review = legacy()
-    assert (review.target_kind, review.episode_id, review.actor) == (None, None, None)
-
-
-def test_r1_every_existing_review_file_still_loads(store: ProjectStore) -> None:
-    store.save(legacy("old"), expected_version=0)
-    path = store._root.resolve("reviews/old.json")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    for name in ("target_kind", "episode_id", "actor"):
-        payload.pop(name, None)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    loaded = store.load(Review, "old")
-    assert loaded.target_kind is None and loaded.actor is None and loaded.episode_id is None
-
-
 def _base(**extra) -> dict:
     return {"review_id": "r", "target_id": "s1", "target_version": 1, "created_at": _NOW,
             "approval_state": ShotStatus.APPROVED, **extra}
@@ -235,7 +210,7 @@ def _base(**extra) -> dict:
 @pytest.mark.parametrize("extra", [
     {"target_kind": "shot", "episode_id": "ep1"},                   # kind without actor
     {"actor": "creator"},                                            # actor without kind
-    {"episode_id": "ep1"},                                           # episode on a legacy record
+    {"episode_id": "ep1"},                                           # missing target_kind and actor
     {"target_kind": "shot", "actor": "creator"},                     # shot needs episode
     {"target_kind": "framing", "actor": "creator"},
     {"target_kind": "h3_candidate", "actor": "creator"},
@@ -279,14 +254,6 @@ def test_r2_matching_creator_review_passes() -> None:
     _check(scoped())
 
 
-def test_r2_legacy_review_never_approves_even_if_ids_match() -> None:
-    with pytest.raises(ReviewApprovalError, match="legacy") as error:
-        _check(legacy("old-1"))
-    assert "old-1" in str(error.value)
-    with pytest.raises(ReviewApprovalError, match="legacy"):
-        _check(legacy("old-1"), agent_may_approve=True)
-
-
 @pytest.mark.parametrize("override", [
     {"target_kind": "framing"}, {"target_id": "s2"}, {"target_version": 2},
     {"episode_id": "ep2"}, {"episode_id": None},
@@ -312,7 +279,7 @@ def test_r2_agent_review_is_an_opinion_unless_the_setting_is_on() -> None:
     _check(scoped("rev-a", actor="agent"), agent_may_approve=True)
 
 
-def test_r2_checks_run_in_order_legacy_then_mismatch_then_state_then_agent() -> None:
+def test_r2_checks_run_in_order_mismatch_then_state_then_agent() -> None:
     # A mismatching agent review reports the mismatch, not the agent rule.
     with pytest.raises(ReviewApprovalError) as mismatch:
         _check(scoped(actor="agent"), target_id="other")
@@ -332,16 +299,6 @@ def test_r2_approve_shot_accepts_scoped_creator_review(store: ProjectStore) -> N
     store.save(scoped(), expected_version=0)
     result = approve(store)
     assert result.status is ShotStatus.APPROVED and result.approval_review_id == "r1"
-
-
-def test_r2_approve_shot_refuses_legacy_review(store: ProjectStore) -> None:
-    add_episode(store)
-    shot_in_review(store)
-    store.save(legacy(), expected_version=0)
-    with pytest.raises(JobError) as error:
-        approve(store)
-    assert error.value.kind is JobErrorKind.INVALID_MANIFEST
-    assert store.load(Shot, "s1", episode_id="ep1").status is ShotStatus.REVIEW
 
 
 @pytest.mark.parametrize("make_review", [
@@ -410,13 +367,12 @@ def test_r2_approve_episode_binds_episode_cut_kind_id_version_and_episode(
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("gate", target="ep1", version=3),
     lambda: scoped("gate", kind="shot", target="ep1", version=3, episode="ep1"),   # id collision
     lambda: scoped("gate", kind="episode_cut", target="ep1", version=2, episode="ep1"),
     lambda: scoped("gate", kind="episode_cut", target="ep1", version=3, episode="ep1",
            actor="agent"),
 ])
-def test_r2_approve_episode_refuses_wrong_or_legacy_or_agent_reviews(
+def test_r2_approve_episode_refuses_wrong_or_agent_reviews(
     store: ProjectStore, make_review,
 ) -> None:
     add_episode(store)
@@ -447,13 +403,12 @@ def test_r2_approve_style_bible_binds_kind_id_and_version(store: ProjectStore) -
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("style", target="p1"),
     lambda: scoped("style", kind="location", target="p1", episode=None),
     lambda: scoped("style", kind="style_bible", target="other", episode=None),
     lambda: scoped("style", kind="style_bible", target="p1", version=2, episode=None),
     lambda: scoped("style", kind="style_bible", target="p1", episode=None, actor="agent"),
 ])
-def test_r2_approve_style_bible_refuses_mismatched_legacy_or_agent_reviews(
+def test_r2_approve_style_bible_refuses_mismatched_or_agent_reviews(
     store: ProjectStore, make_review,
 ) -> None:
     store.create(StyleBible(project_id="p1"))
@@ -489,13 +444,12 @@ def test_r2_h3_promotion_accepts_a_scoped_candidate_review(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("h3r", target=H3_RUN),
     lambda: _h3_review(kind="shot"),
     lambda: _h3_review(episode="ep2"),
     lambda: _h3_review(version=2),
     lambda: _h3_review(actor="agent"),
 ])
-def test_r2_h3_promotion_refuses_legacy_mismatched_and_agent_reviews(
+def test_r2_h3_promotion_refuses_mismatched_and_agent_reviews(
     tmp_path: Path, make_review,
 ) -> None:
     store, _root, _candidate = _h3_setup(tmp_path)
@@ -532,13 +486,18 @@ def _cut_review(review_id: str, fixture, **overrides) -> Review:
     return scoped(review_id, **{**fields, **overrides})
 
 
-def test_r2_export_refuses_a_legacy_cut_review(tmp_path: Path) -> None:
+def test_r2_export_refuses_a_mismatched_cut_review(tmp_path: Path) -> None:
     fixture = _export_setup(tmp_path, b"registered local cut fixture")
     episode = fixture.store.load(Episode, "ep1")
-    _reapprove_cut_with(fixture, legacy("old-gate", target="ep1",
-                                        version=episode.approved_cut_version))
+    _reapprove_cut_with(
+        fixture,
+        scoped("wrong-kind", kind="shot", target="ep1", episode="ep1",
+               version=episode.approved_cut_version),
+    )
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
 
 
@@ -546,7 +505,9 @@ def test_r2_export_refuses_an_agent_cut_review_while_the_setting_is_off(tmp_path
     fixture = _export_setup(tmp_path, b"registered local cut fixture")
     _reapprove_cut_with(fixture, _cut_review("agent-gate", fixture, actor="agent"))
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "agent_may_approve" in response.text
     assert not list(fixture.root.path.glob("exports/*/export.json"))
 
@@ -560,12 +521,15 @@ def test_r2_export_accepts_an_agent_cut_review_only_while_the_setting_is_on(
     _reapprove_cut_with(fixture, _cut_review("agent-gate", fixture, actor="agent"))
 
     refused = fixture.export()
-    assert refused.status_code in {400, 409, 422}, refused.text
+    assert refused.status_code == 200, refused.text
+    assert refused.json()["state"] == "failed", refused.text
+    assert refused.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, refused.text
 
     fixture.settings = Settings(project_root=tmp_path,
                                 approvals=ApprovalSettings(agent_may_approve=True))
     accepted = fixture.export()
     assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "completed", accepted.text
 
 
 # --------------------------------------------------------------------------
@@ -600,23 +564,6 @@ def test_r3_defaults_are_a_uuid4_hex_id_and_a_utc_timestamp(store: ProjectStore)
     assert review.created_at.tzinfo is not None
     assert before <= review.created_at <= after
     assert _record(store).review_id != review.review_id
-
-
-def test_r3_passes_rubric_scores_and_waiver_text_through(store: ProjectStore) -> None:
-    add_episode(store)
-    shot_in_review(store)
-    scores = [
-        RubricScores(mount_inferable=True, plausible_place=True, no_unmotivated_movement=True,
-                     stable_light_and_geometry=False, integrated_anomaly=True),
-        RubricScores(mount_inferable=False, plausible_place=True, no_unmotivated_movement=False,
-                     stable_light_and_geometry=True, integrated_anomaly=True),
-    ]
-    review = _record(store, waiver_text="accepted despite flicker", review_id="w",
-                     rubric_scores=scores)
-    stored = store.load(Review, "w")
-    assert stored.waiver_text == "accepted despite flicker"
-    assert stored.rubric_scores == scores
-    assert review.rubric_scores == scores
 
 
 def test_r3_agent_actor_is_recorded_even_while_agents_may_not_approve(
@@ -733,7 +680,7 @@ def test_r3_location_target_must_exist_at_that_content_version(store: ProjectSto
     kwargs = dict(target_kind="location", target_id="loc1", episode_id=None)
     with pytest.raises(JobError):
         _record(store, target_version=1, **kwargs)
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     assert _record(store, target_version=1, **kwargs).target_kind == "location"
     with pytest.raises(JobError):
         _record(store, target_version=2, **kwargs)
@@ -838,7 +785,7 @@ def _framing_fixture(store: ProjectStore, shot_id: str = "s1", episode_id: str =
 
     add_episode(store, episode_id)
     if not store.versions(CameraProfile, "cam1"):
-        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     panel = f"previews/{episode_id}/{shot_id}/panel.png"
     data = f"panel for {episode_id}/{shot_id}".encode()
     store._root.write_bytes(panel, data)
@@ -879,7 +826,6 @@ def test_r5_approve_framing_without_a_review_is_refused(store: ProjectStore) -> 
 
 
 @pytest.mark.parametrize("make_review", [
-    lambda: legacy("f1"),
     lambda: scoped("f1", kind="shot"),                          # a shot Review is not a framing Review
     lambda: scoped("f1", kind="framing", target="other"),
     lambda: scoped("f1", kind="framing", version=2),
@@ -1078,7 +1024,7 @@ def test_r7_propose_shots_on_an_approved_episode_clears_all_approval_fields(
     store: ProjectStore,
 ) -> None:
     add_episode(store, approved_cut_version=2, approval_review_id="gate")
-    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     episode = store.load(Episode, "ep1")
     assert episode.shot_ids == ["new"]
     assert_cut_revoked(store)
@@ -1087,7 +1033,7 @@ def test_r7_propose_shots_on_an_approved_episode_clears_all_approval_fields(
 def test_r7_propose_shots_leaves_other_episodes_approval_alone(store: ProjectStore) -> None:
     add_episode(store, "ep1", approved_cut_version=2, approval_review_id="gate")
     add_episode(store, "ep2", approved_cut_version=3, approval_review_id="gate2")
-    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="new", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     assert_cut_revoked(store, "ep1")
     other = store.load(Episode, "ep2")
     assert (other.approved_cut_version, other.approved_cut_output_id,
@@ -1096,8 +1042,8 @@ def test_r7_propose_shots_leaves_other_episodes_approval_alone(store: ProjectSto
 
 def test_r7_propose_shots_on_an_unapproved_episode_still_appends(store: ProjectStore) -> None:
     add_episode(store)
-    propose_shots(store, [Shot(shot_id="a", episode_id="ep1", duration_sec=3),
-                          Shot(shot_id="b", episode_id="ep1", duration_sec=3)])
+    propose_shots(store, [Shot(shot_id="a", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005"),
+                          Shot(shot_id="b", episode_id="ep1", duration_sec=3, camera_profile="dvr-2005")])
     assert store.load(Episode, "ep1").shot_ids == ["a", "b"]
 
 
@@ -1125,10 +1071,10 @@ def test_r8_revise_location_stales_shots_in_every_episode_without_being_told(
     approved_shot(store, "other", episode_id="ep3", dependencies=("loc-other",))
     for episode_id in ("ep1", "ep2", "ep3"):
         approve_cut_directly(store, episode_id)
-    location = Location(location_id="loc1", geometry_provenance="initial")
+    location = make_location(location_id="loc1", build_script="initial")
     store.create(location)
     revised = location.model_copy(update={**location.next_version(),
-                                          "geometry_provenance": "revised"})
+                                          "build_script": "revised"})
 
     changed = revise_location(store, revised, expected_version=1)
 
@@ -1148,10 +1094,10 @@ def test_r8_an_episode_not_named_anywhere_is_still_invalidated(store: ProjectSto
     approved_shot(store, "mine", episode_id="named", dependencies=("shared-loc",))
     approved_shot(store, "theirs", episode_id="unnamed", dependencies=("shared-loc",))
     approve_cut_directly(store, "unnamed")
-    location = Location(location_id="shared-loc", geometry_provenance="initial")
+    location = make_location(location_id="shared-loc", build_script="initial")
     store.create(location)
     revised = location.model_copy(update={**location.next_version(),
-                                          "geometry_provenance": "revised"})
+                                          "build_script": "revised"})
 
     changed = revise_location(store, revised, expected_version=1)
 
@@ -1162,7 +1108,7 @@ def test_r8_an_episode_not_named_anywhere_is_still_invalidated(store: ProjectSto
 
 def test_r8_revise_location_no_longer_accepts_episode_ids(store: ProjectStore) -> None:
     add_episode(store)
-    location = Location(location_id="loc1")
+    location = make_location(location_id="loc1")
     store.create(location)
     with pytest.raises(TypeError):
         revise_location(store, location.model_copy(update=location.next_version()),
@@ -1178,7 +1124,7 @@ def test_r8_revise_camera_profile_scans_every_episode_without_being_told(
     approved_shot(store, "hit2", episode_id="ep2", camera_id="cam1")
     approved_shot(store, "miss", episode_id="ep2", camera_id="cam2")
     approve_cut_directly(store, "ep2")
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before = store.load(CameraProfile, "cam1")
     revised = before.model_copy(update={**before.next_version(), "field_of_view_mm": 16})
 
@@ -1191,7 +1137,7 @@ def test_r8_revise_camera_profile_scans_every_episode_without_being_told(
 
 def test_r8_revise_camera_profile_no_longer_accepts_episode_ids(store: ProjectStore) -> None:
     add_episode(store)
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before = store.load(CameraProfile, "cam1")
     with pytest.raises(TypeError):
         revise_camera_profile(store, before.model_copy(update=before.next_version()),
@@ -1209,7 +1155,7 @@ def test_r8_revise_camera_profile_refuses_before_recording_a_plan_for_a_folder_w
 ) -> None:
     add_episode(store, "ep1")
     _orphan_shot_folder(store)
-    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     before_profile = store.load(CameraProfile, "cam1")
     revised = before_profile.model_copy(update={**before_profile.next_version(),
                                                 "field_of_view_mm": 16})
@@ -1229,16 +1175,16 @@ def test_r8a_derive_script_scene_plan_refuses_before_any_write_for_a_folder_with
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Script
     from orchestrator.service.script_authoring import derive_script_scene_plan
 
-    store.save(Project(project_id="p1", title="fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="fixture", output_profile="dvr-2005"), expected_version=0)
     add_episode(store, "ep1")
-    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV", camera_mode="cctv"))
     beat = Beat(beat_id="b1", target_sec=4, subtlety=2, narration_text="A shape.",
                 scene_direction=BeatSceneDirection(location_id="room1", camera_profile="cam1",
                                                    framing="wide", event_sec=2))
     store.create(Script(script_id="script1", episode_id="ep1", logline="A quiet room",
                         beats=[beat], beat_to_shot={"b1": "shot1"},
-                        scenes=[Location(location_id="room1")]))
-    store.create(Shot(shot_id="stray", episode_id="ghost-ep", duration_sec=3))
+                        scenes=[make_location(location_id="room1")]))
+    store.create(Shot(shot_id="stray", episode_id="ghost-ep", duration_sec=3, camera_profile="dvr-2005"))
     assert "ghost-ep" not in store.episode_ids()
     before = tree(store)
 
@@ -1261,7 +1207,7 @@ def _location_client(tmp_path: Path) -> tuple[TestClient, ProjectStore]:
     project_dir = tmp_path / "p1"
     project_dir.mkdir()
     store = ProjectStore(ProjectRoot(project_dir))
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     app = create_app(settings=Settings(project_root=tmp_path), token=_TOKEN)
     client = TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
     return client, store
@@ -1269,13 +1215,13 @@ def _location_client(tmp_path: Path) -> tuple[TestClient, ProjectStore]:
 
 def _location_revision_body(**extra) -> dict:
     revised = {"location_id": "loc1", "version": 2, "supersedes": 1,
-               "geometry_provenance": "revised"}
+               "build_script": "revised"}
     return {"location": revised, "expected_version": 1, **extra}
 
 
 def test_r8_http_revision_with_episode_ids_is_a_422(tmp_path: Path) -> None:
     client, store = _location_client(tmp_path)
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     body = _location_revision_body(episode_ids=["ep1"])
     response = client.post("/projects/p1/locations/loc1/revise", headers=_HEADERS, json=body)
     assert response.status_code == 422, response.text
@@ -1289,7 +1235,7 @@ def test_r8_http_revision_without_episode_ids_invalidates_every_episode(
     add_episode(store, "ep1")
     approved_shot(store, "dependent", episode_id="ep1", dependencies=("loc1",))
     approve_cut_directly(store, "ep1")
-    store.create(Location(location_id="loc1"))
+    store.create(make_location(location_id="loc1"))
     body = _location_revision_body()
     response = client.post("/projects/p1/locations/loc1/revise", headers=_HEADERS, json=body)
     assert response.status_code == 200, response.text
@@ -1302,7 +1248,7 @@ def test_r8_http_revise_location_summary_describes_the_new_scope() -> None:
 
     operation = next(op for op in OPERATIONS if op.name == "revise_location")
     assert "episode_ids" not in operation.summary
-    assert "every episode in the project is checked" in operation.summary
+    assert "every episode" in operation.summary.casefold()
 
 
 # --------------------------------------------------------------------------

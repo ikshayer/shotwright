@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -31,6 +32,8 @@ from orchestrator.adapters.comfyui.profiles import (
 from orchestrator.adapters.comfyui.runtime import (
     COMFYUI_VERSION,
     ComfyUIProfile,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
     HttpTransport,
     OwnedComfyWorker,
     build_command,
@@ -45,6 +48,9 @@ from orchestrator.jobs.runtime_ownership import record_runtime_owner, remove_con
 from orchestrator.platform.containment import ContainmentError, ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+
+#: Typical TRELLIS generation phase length (observed 6-13 min per mesh; ~5 min benchmark).
+TYPICAL_GENERATION_SECONDS = 360.0
 
 MAX_CUSTOM_NODE_COPY_BYTES = 200 * 1024 * 1024
 RUNTIME_REMOVAL_RETRY_SECONDS = 30.0
@@ -185,7 +191,6 @@ class TrellisAdapter:
         self._queue: JobQueue | None = None
         self._token: str | None = None
         self._epoch = 0
-        self._deadline = 0.0
         self.transport = transport if transport is not None else HttpTransport(policy.port)
         self.profile = ComfyUIProfile(
             root=policy.comfyui_root,
@@ -198,12 +203,12 @@ class TrellisAdapter:
                 "U2NET_HOME": str(root.resolve(f"{self._runtime_rel}/rembg/models/bria-rmbg")),
             },
             custom_nodes_enabled=True,
-            startup_allowance_seconds=policy.startup_allowance_seconds,
         )
         self._control = OwnedComfyWorker(
             self._command, self.transport, popen=popen, profile=self.profile,
             runtime_dir=root.resolve(self._runtime_rel),
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            sensitive_names=settings.credentials.values(),
             runtime_process_state=self._runtime_process_state,
         )
 
@@ -231,7 +236,6 @@ class TrellisAdapter:
                 raise ValueError("queue must share the TRELLIS ProjectRoot and owned worker")
             self._queue = queue
             self._cancel = cancel
-            self._deadline = time.monotonic() + self.settings.trellis.execution_timeout_seconds
             run_rel = f"props/meshes/{request.run_id}"
             self.root.make_dir(run_rel)
             for name in ("logs",):
@@ -260,7 +264,7 @@ class TrellisAdapter:
             self._fence(job)
             identity = (tuple(sorted((name, digest) for name, digest in pins.items())),
                         tuple(sorted(node_heads.items())), request.seed, request.detail)
-            stats = self._control.ensure_ready(identity, self._deadline, guard=lambda: self._fence(job))
+            stats = self._control.ensure_ready(identity, guard=lambda: self._fence(job))
             version = str(stats.get("system", {}).get("comfyui_version", ""))
             if version != COMFYUI_VERSION:
                 raise self._error(JobErrorKind.WORKER_UNREACHABLE,
@@ -302,6 +306,9 @@ class TrellisAdapter:
             self._active_prompt = prompt_id
             job.progress = max(job.progress, 0.1)
             history = self._wait_history(prompt_id, job)
+            for stale in ("phase_started_epoch", "typical_phase_sec"):
+                job.resource_metrics.pop(stale, None)
+            job.current_phase = "checking_mesh"
             self._fence(job)
             out_dir = self.root.resolve(f"{self._runtime_rel}/output")
             outputs = list(out_dir.rglob("*.glb"))
@@ -673,9 +680,19 @@ class TrellisAdapter:
         return name
 
     def _wait_history(self, prompt_id: str, job: Job) -> dict[str, Any]:
-        while time.monotonic() < self._deadline:
+        guard = HistoryPollGuard(self.transport, self._control)
+        # ComfyUI's history gives no mid-run progress, so report time in this phase against
+        # its typical length and let progress approach (never reach) 0.9 along that curve.
+        phase_started = time.monotonic()
+        job.current_phase = "generating_mesh"
+        job.resource_metrics["phase_started_epoch"] = time.time()
+        job.resource_metrics["typical_phase_sec"] = TYPICAL_GENERATION_SECONDS
+        while True:
             self._fence(job)
-            response = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining(job))
+            response = guard.poll(prompt_id)
+            if response is None:
+                self._backoff(job)
+                continue
             if not isinstance(response, dict):
                 raise self._error(JobErrorKind.CORRUPT_ARTIFACT, "TRELLIS history response is malformed", job)
             history = response.get(prompt_id)
@@ -687,9 +704,11 @@ class TrellisAdapter:
                     raise self._error(JobErrorKind.WORKER_UNREACHABLE,
                                       "TRELLIS ComfyUI reports a failed generation", job)
                 return history
-            job.progress = min(0.85, max(job.progress, 0.1) + 0.01)
-            time.sleep(min(0.5, self._remaining(job)))
-        raise self._error(JobErrorKind.BUDGET_EXCEEDED, "TRELLIS execution deadline exceeded", job)
+            waited = time.monotonic() - phase_started
+            job.progress = max(
+                job.progress, 0.1 + 0.8 * (1.0 - math.exp(-waited / TYPICAL_GENERATION_SECONDS)),
+            )
+            time.sleep(0.5)
 
     def _fence(self, job: Job) -> None:
         if self._cancel is not None and self._cancel():
@@ -703,12 +722,16 @@ class TrellisAdapter:
             record = self._queue.lease._record
             if not self._queue.lease._owned or not isinstance(record, dict) or record.get("token") != self._token:
                 raise self._error(JobErrorKind.CANCELLED, "TRELLIS GPU lease was lost", job)
-        if time.monotonic() >= self._deadline:
-            raise self._error(JobErrorKind.BUDGET_EXCEEDED, "TRELLIS execution deadline exceeded", job)
+
+    def _backoff(self, job: Job) -> None:
+        deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+        while time.monotonic() < deadline:
+            self._fence(job)
+            time.sleep(0.25)
 
     def _remaining(self, job: Job) -> float:
         self._fence(job)
-        return max(0.1, self._deadline - time.monotonic())
+        return 5.0
 
     def _interrupt(self) -> None:
         if self._active_prompt:

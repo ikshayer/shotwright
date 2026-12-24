@@ -2,8 +2,8 @@
 
 The step after cut assembly in `docs/history/GAP_REVIEW.md`'s fix order, agreed with the creator on
 2026-11-21. `inspect_output` (`FINISHING_STEPS_CONTRACT.md` R6) lets an agent see one
-frame. One frame cannot show motion, flicker or loudness, which are exactly what the
-§4.3 rubric (criteria 3 and 4) and FR-08's audio targets test. This contract adds
+frame. One frame cannot show motion, flicker or loudness, which temporal
+stability and FR-08's audio targets require. This contract adds
 read-only operations that give an agent pictures across time and measured numbers.
 
 All operations here are **read-only** (they write nothing to the project), are not
@@ -35,53 +35,12 @@ probing, fixed-point timestamps, timeouts with kill. Shared helpers may be moved
 - The sheet's long edge is at most 1536 px and its PNG at most 4 MiB (else
   `CORRUPT_ARTIFACT`). Tiles are downscaled, never upscaled.
 
-## R2 — The deterministic rubric sample (FR-22, AT-03)
-
-| Operation | Method and path | Returns |
-|---|---|---|
-| `rubric_sample` | `GET /projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-sample` | JSON sample plan |
-
-For one cut (EpisodeOutput), the §4.3 sample: **one frame every 3 seconds** of the cut,
-plus **two fixed sequences**, the first anomaly beat and the longest neutral interval.
-
-- **Every 3 s:** `t = 0, 3, 6, …` while `t` is before the narrative end (credit cards
-  are excluded; the narrative duration is the Timeline's `total_duration_sec`).
-- **Interpretation (flagged for the creator; the PRD does not define "sequence"):** a
-  fixed sequence is **5 frames 0.5 s apart, centred on its moment**, clamped inside the
-  narrative.
-  - *First anomaly beat:* the earliest Timeline shot entry whose Shot has an `anomaly`
-    and an `event_sec`; its moment is `entry.start_sec + shot.event_sec`. The Shot
-    version is the one the cut pinned (from the cut's credit manifest `shot_versions`
-    when present, else the current version, and the response says which).
-  - *Longest neutral interval:* the longest span of the narrative between anomaly
-    moments (and the start and end), centred at its midpoint. With no anomalies, it is
-    the whole narrative.
-  - If the cut has no anomaly, the anomaly sequence is omitted and the response says so.
-- Response: `{output_id, narrative_duration_sec, shot_versions_source, samples: [{index,
-  time_sec, reason: "every_3s" | "first_anomaly" | "longest_neutral", shot_id}],
-  interpretation}`. `index` is stable and dense from 0. The same cut always yields the
-  same plan.
-
-| Operation | Method and path | Body | Returns |
-|---|---|---|---|
-| `evaluate_rubric` | `POST /projects/{project_id}/episodes/{episode_id}/cuts/{output_id}/rubric-evaluate` | `{scores: [{index, scores: RubricScores}]}` (extra forbidden) | verdict JSON |
-
-- `scores` must contain exactly one entry per sample index of that cut's plan (else 422
-  naming the missing or extra indices).
-- Verdict, per §4.3: `passed` is true when at least 80% of samples satisfy at least 4 of
-  the 5 criteria **and** `no_unmotivated_movement` holds on **every** sample. Return
-  `{passed, samples, passing_samples, pass_ratio, criterion_3_failures: [index…],
-  per_sample: [{index, passed}]}`.
-- Nothing is stored. The summary tells the agent to record the outcome with
-  `record_review` (kind `episode_cut`, with `rubric_scores` and, for a failing cut, the
-  creator's `waiver_text`).
-
 ## R3 — Measured metrics
 
 | Operation | Method and path | Query | Returns |
 |---|---|---|---|
 | `measure_output` | `GET /projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/metrics` | `samples: int = 12` (1–60) | metrics JSON |
-| `measure_asset` | `GET /projects/{project_id}/assets/{asset_id}/metrics` | none | metrics JSON (audio assets) |
+| `measure_asset` | `GET /projects/{project_id}/assets/{asset_id}/metrics` | none | metrics JSON (local GLB models or audio assets) |
 
 `measure_output` (video outputs; image outputs get only the `image` block below):
 
@@ -98,11 +57,15 @@ plus **two fixed sequences**, the first anomaly beat and the longest neutral int
 - `image` (image outputs): width, height, mode, and the same luma/saturation/edge
   numbers computed with Pillow.
 
-`measure_asset` accepts only Assets of an audio type with a local `file_path` (else
-422), verifies the Asset's bytes (`store.verify_asset` or the equivalent checksum
-check), and returns `container` and `audio` as above. Accepted audio extensions and
-demuxers: `.wav` → `wav`, `.flac` → `flac`, `.mp3` → `mp3`, `.m4a` → `mov`,
-`.ogg` → `ogg`.
+`measure_asset` verifies the Asset's bytes (`store.verify_asset` or the equivalent
+checksum check). For a model Asset with a local `.glb` `file_path`, it returns measured
+native bounds and dimensions in Shotwright Location metres with the `+Z` up axis.
+Semantic front remains unknown because GLB geometry bounds do not identify which side
+is the front. It reads accessor bounds first and scans validated POSITION vertices when
+needed. For an audio
+Asset with a local `file_path`, it returns `container` and `audio` as above. Accepted
+audio extensions and demuxers: `.wav` → `wav`, `.flac` → `flac`, `.mp3` → `mp3`,
+`.m4a` → `mov`, `.ogg` → `ogg`.
 
 - Every number states its unit in its key or a sibling `units` map.
 - One FFmpeg pass per filter family is fine; the whole call must finish within 120 s
@@ -111,8 +74,8 @@ demuxers: `.wav` → `wav`, `.flac` → `flac`, `.mp3` → `mp3`, `.m4a` → `mo
 ## R4 — Descriptions and CLI
 
 Every new operation's summary meets the description standard and says how it fits the
-workflow (`rubric_sample` → `contact_sheet` with `times` or `inspect_output` per sample →
-`evaluate_rubric` → `record_review`). PNG-returning operations use the same CLI JSON
+workflow (`contact_sheet` / `inspect_output` / `measure_output` / `measure_asset` →
+`record_review`). PNG-returning operations use the same CLI JSON
 representation as `inspect_output` (`{media_type, data_base64}`) and declare
 `image/png` only in OpenAPI.
 
@@ -138,17 +101,12 @@ The Codex review reproduced these against real media; each is a requirement now.
 - **P6 — 8-bit units.** Convert frames to 8-bit before `signalstats`/`edgedetect` (e.g.
   `format=yuv420p` or `gray`), so the 0–255 units hold for higher-bit-depth sources; also
   report the source pixel format.
-- **P7 — No silent fallback in version pinning.** If a verified credit manifest exists
-  but lacks a row for a selected shot, refuse with `INVALID_MANIFEST` naming the shot.
-  `shot_versions_source` is `credit_manifest` only when every shot came from it.
 - **P8 — Undetermined is not "no bars".** When cropdetect yields no detection, report the
   letterbox estimate as `null` with `"letterbox_determined": false`.
 - **P9 — One budget for the whole call.** The 120 s deadline starts when the operation
   starts and covers verification, hashing, subprocesses and Pillow work.
-- **P10 — Per-frame shot ids.** Each sample's `shot_id` is the shot on screen at that
-  sample's time, not the shot that defined the sequence.
 
-**Second review (2026-11-21).** P1, P3–P8 and P10 confirmed closed. Further:
+**Second review (2026-11-21).** P1, P3–P6 and P8 confirmed closed. Further:
 
 - **P2b — Sparse VFR.** The frame "visible at t" is the last frame whose presentation
   time is at or before `t`, however long ago it started. Find it without decoding or

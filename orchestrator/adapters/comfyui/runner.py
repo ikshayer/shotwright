@@ -24,33 +24,14 @@ from orchestrator.platform.settings import Settings
 
 from .runtime import (
     COMFYUI_VERSION,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
     HttpTransport,
     OwnedComfyWorker,
     build_command,
     main_comfyui_profile,
 )
 from .workflow import ImageRequest, PropImageRequest, build_prop_workflow, build_workflow, family_sampler, graph_seed
-
-#: The watchdog's startup clock runs until the first progress update, and this adapter
-#: does considerably more than boot a server before then: it verifies the hash of every
-#: pinned multi-GB safetensors file, launches and awaits ComfyUI, fetches /object_info,
-#: builds the graph and submits the prompt. Progress only reaches 0.1 after submission.
-#:
-#: So §8.4's 33.5 s clean-boot figure is NOT the right bound, and using it would kill
-#: healthy jobs with a terminal BUDGET_EXCEEDED. The pre-progress cost has never been
-#: measured on its own. What IS recorded, from FR-06's retained hardware probe, is a
-#: 189.391 s total adapter run containing 60.95 s of prompt execution, so pre-progress
-#: work cannot have exceeded their difference. That upper bound is used here.
-#:
-#: This is a DERIVED UPPER BOUND, not a measurement, and it is deliberately generous:
-#: an over-long allowance only delays stall detection, while a short one fails working
-#: jobs. Replace it with a direct measurement of pre-progress cost when one exists.
-COMFYUI_STARTUP_ALLOWANCE_SECONDS = 128.4
-
-# DERIVED UPPER BOUND for Z-Image's pre-progress pin hashing: 128.4 x 14.90 / 11.94
-# rounds up to 161 s for the measured 14.90 GB pin set (including RealGen), scaled
-# from FLUX's 11.94 GB bound. This is not a measurement; A4.8 replaces it.
-COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS = 161
 
 
 @dataclass(frozen=True)
@@ -68,9 +49,7 @@ class ComfyAdapter:
         self.transport = transport if transport is not None else HttpTransport(settings.binaries.comfyui_port)
         self._lock = threading.Lock()
         self._epoch = 0
-        self._deadline = 0.0
-        self._queue_deadline = 0.0
-        self._queue_clock: Callable[[], float] = time.monotonic
+        self._attempt_started = 0.0
         self._cancel: Callable[[], bool] | None = None
         self._active_prompt: str | None = None
         self._submitting = False
@@ -86,6 +65,7 @@ class ComfyAdapter:
             lambda: self._command(), self.transport, popen=popen,
             profile=self.profile, runtime_dir=root.resolve(self._runtime_rel),
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            sensitive_names=settings.credentials.values(),
             runtime_process_state=self._runtime_process_state,
         )
 
@@ -120,25 +100,15 @@ class ComfyAdapter:
             if self.root.resolve(run_rel).exists():
                 raise FileExistsError(f"generation run already exists: {run_rel}")
             partial_paths: list[Path] = []
-            deadlines = (
-                time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds,
-                queue.clock,
-                queue.clock() + self.settings.budget.per_shot_wall_clock_seconds,
-            )
-            startup_allowance = (COMFYUI_Z_IMAGE_STARTUP_ALLOWANCE_SECONDS
-                                 if request.family == "z_image"
-                                 else COMFYUI_STARTUP_ALLOWANCE_SECONDS)
             return queue.run(
                 job,
                 lambda active: self.generate_managed(
                     request, active, queue=queue, cancel=cancel,
                     _partial_artifacts=partial_paths,
-                    _deadlines=deadlines,
                     _lock_reserved=True,
                     _lock_safe=lock_safe,
                 ),
                 partial_artifacts=partial_paths,
-                startup_allowance_seconds=startup_allowance,
             )
         finally:
             if lock_safe[0] and self._lock.locked():
@@ -147,10 +117,9 @@ class ComfyAdapter:
     def generate_managed(self, request: ImageRequest | PropImageRequest, job: Job, *,
                          queue: JobQueue, cancel: Callable[[], bool] | None = None,
                          _partial_artifacts: list[Path] | None = None,
-                         _deadlines: tuple[float, Callable[[], float], float] | None = None,
                          _lock_reserved: bool = False,
                          _lock_safe: list[bool] | None = None) -> ImageResult:
-        """Run ComfyUI beneath a runner-owned queue lease, budget and retry loop."""
+        """Run ComfyUI beneath a runner-owned queue lease and retry loop."""
         if not queue.lease._owned:
             raise ValueError("generate_managed requires an owned GPU lease")
 
@@ -165,7 +134,7 @@ class ComfyAdapter:
         try:
             result = self._generate(
                 request, job, queue=queue, cancel=cancel,
-                partial_paths=partial_paths, deadlines=_deadlines,
+                partial_paths=partial_paths,
                 lock_reserved=_lock_reserved, lock_safe=_lock_safe,
             )
         except Exception as exc:
@@ -207,17 +176,16 @@ class ComfyAdapter:
         policy = error.kind.policy.retry
         if not error.retryable or policy is None:
             return False
-        budget_attempt_limit = self.settings.budget.retries_per_shot + 1
-        effective_limit = min(
-            queue.attempt_limit or budget_attempt_limit,
-            policy.max_attempts,
+        effective_limit = (
+            min(queue.attempt_limit, policy.max_attempts)
+            if queue.attempt_limit is not None
+            else policy.max_attempts
         )
         return job.attempts < effective_limit
 
     def _generate(self, request: ImageRequest | PropImageRequest, job: Job, *, queue: JobQueue,
                   cancel: Callable[[], bool] | None,
                   partial_paths: list[Path],
-                  deadlines: tuple[float, Callable[[], float], float] | None = None,
                   lock_reserved: bool = False,
                   lock_safe: list[bool] | None = None) -> ImageResult:
         if lock_reserved and not self._lock.locked():
@@ -240,16 +208,7 @@ class ComfyAdapter:
                 if (job.shot_id, job.run_id) != (request.shot_id, request.run_id):
                     raise ValueError("job IDs must match request")
             run_rel = self._run_relative_path(request)
-            if deadlines is None:
-                self._deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
-                self._queue_clock = queue.clock
-                self._queue_deadline = queue.clock() + self.settings.budget.per_shot_wall_clock_seconds
-            else:
-                self._deadline, self._queue_clock, self._queue_deadline = deadlines
-            if (time.monotonic() >= self._deadline
-                    or self._queue_clock() >= self._queue_deadline):
-                raise JobError(JobErrorKind.BUDGET_EXCEEDED,
-                               "ComfyUI generation deadline exceeded before worker activation")
+            self._attempt_started = time.monotonic()
             self._control.activate(epoch, lambda: queue.lease, self._interrupt)
             run_path = self.root.resolve(run_rel)
             if run_path not in partial_paths:
@@ -305,8 +264,6 @@ class ComfyAdapter:
                             self._interrupt()
                             break
                         if cancel is not None and cancel():
-                            self._control.request_stop(epoch, token); self._interrupt()
-                        if time.monotonic() >= self._deadline:
                             self._control.request_stop(epoch, token); self._interrupt()
                 except Exception as exc:  # noqa: BLE001 - supervisor callbacks cannot escape without cleanup.
                     loop_error = exc
@@ -383,7 +340,7 @@ class ComfyAdapter:
         model_manifest_rel = f"{attempt_rel}/model-manifest.json"
         self._write_model_config(pins, model_manifest_rel)
         identity = tuple((k, str(p.path.resolve(strict=True)), p.sha256) for k, p in sorted(pins.items())) + (request.gpu_device, request.memory_mode)
-        stats = self._control.ensure_ready(identity, self._deadline,
+        stats = self._control.ensure_ready(identity,
                                            guard=lambda: self._fence(epoch, queue, token, stop))
         self._fence(epoch, queue, token, stop)
         object_info = self.transport.request("GET", "/object_info", timeout=self._remaining())
@@ -418,15 +375,21 @@ class ComfyAdapter:
             self._active_prompt = prompt_id
             job.progress = max(job.progress, .1)
             history = None
-            while time.monotonic() < self._deadline:
+            guard = HistoryPollGuard(self.transport, self._control)
+            while True:
                 self._fence(epoch, queue, token, stop)
-                data = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining())
+                data = guard.poll(prompt_id)
+                if data is None:
+                    deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+                    while time.monotonic() < deadline:
+                        self._fence(epoch, queue, token, stop)
+                        time.sleep(0.25)
+                    continue
                 if not isinstance(data, dict):
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history response is malformed")
                 history = data.get(prompt_id)
                 if history is not None: break
-                time.sleep(min(.25, self._remaining()))
-            if history is None: raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded")
+                time.sleep(0.25)
             if not isinstance(history, dict):
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history entry is malformed")
             self._fence(epoch, queue, token, stop)
@@ -487,14 +450,14 @@ class ComfyAdapter:
                         "object_info": "object-info.json", "model_manifest": "model-manifest.json",
                         "schema_defaults": schema_defaults, "schema_sha256": _sha(self.root.resolve(f"{attempt_rel}/object-info.json")),
                         "server_log": f"{runtime_rel}/server.log", "created_unix": now,
-                        "duration_seconds": self.settings.budget.per_shot_wall_clock_seconds-(self._deadline-time.monotonic()),
+                        "duration_seconds": max(0.0, time.monotonic() - self._attempt_started),
                         "history": history, **metrics}
             gen = GenerationRun(run_id=request.run_id, tool="comfyui", tool_version=version,
                 invocation=graph_bytes.decode(), seed=graph_seed(graph),
                 settings={"steps": request.steps, "precision": request.precision,
                           "sampler": family_sampler(request.family), "memory_mode": request.memory_mode,
                           "family": request.family,
-                          "cfg": 1.0 if request.family == "flux2_klein" else 4.0,
+                          "cfg": 4.0,
                           **({"lora_strength": request.lora_strength}
                              if request.lora_strength is not None else {}),
                           "workflow_sha256": metadata["workflow_sha256"],
@@ -518,8 +481,7 @@ class ComfyAdapter:
                 self._publication_check(epoch, queue, token, stop)
                 job.resource_metrics.update(metrics)
                 job.progress = max(job.progress, .95)
-            self._control.publish(epoch, token, self._deadline, commit_success,
-                                  deadline_clock=queue.clock, deadline_value=self._queue_deadline)
+            self._control.publish(epoch, token, commit_success)
             self._active_prompt = None
             return ImageResult((retained_rel,), f"{attempt_rel}/workflow.json", f"{attempt_rel}/metadata.json", f"{attempt_rel}/job.jsonl", gen)
         except Exception as exc:  # noqa: BLE001 - classify every worker failure for durable diagnostics.
@@ -558,7 +520,7 @@ class ComfyAdapter:
         }
         if "lora" in pins:
             model_dirs["loras"] = str(pins["lora"].path.resolve(strict=True).parent)
-        config = {"cctv_pinned": {
+        config = {"shotwright_pinned": {
             "base_path": str(self.root.resolve(self._runtime_rel)),
             "is_default": True,
             **model_dirs,
@@ -567,21 +529,16 @@ class ComfyAdapter:
         self.root.write_text(manifest_rel, json.dumps(manifest, sort_keys=True, indent=2))
 
     def _remaining(self) -> float:
-        remaining = min(self._deadline - time.monotonic(), self._queue_deadline - self._queue_clock())
-        if remaining <= 0: raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded")
-        return min(5.0, remaining)
+        return 5.0
 
     def _publication_check(self, epoch: int, queue: JobQueue, token: str, stop: threading.Event) -> None:
-        if time.monotonic() >= self._deadline or queue.clock() >= self._queue_deadline:
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded during publication")
         if epoch != self._epoch or stop.is_set() or token in self._blocked_tokens:
             raise JobError(JobErrorKind.CANCELLED, "ComfyUI success publication was stopped")
+        if self._cancel is not None and self._cancel():
+            raise JobError(JobErrorKind.CANCELLED, "ComfyUI success publication was cancelled")
 
     def _fence(self, epoch: int, queue: JobQueue, token: str, stop: threading.Event) -> None:
         if epoch != self._epoch: raise JobError(JobErrorKind.CANCELLED, "generation epoch is no longer active")
-        if time.monotonic() >= self._deadline or queue.clock() >= self._queue_deadline:
-            self._interrupt()
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded")
         if stop.is_set(): raise JobError(JobErrorKind.CANCELLED, "generation attempt was stopped")
         lease = queue.lease
         record = lease._record
@@ -594,9 +551,6 @@ class ComfyAdapter:
         if self._cancel is not None and self._cancel():
             self._interrupt()
             raise JobError(JobErrorKind.CANCELLED, "generation cancelled by caller")
-        if time.monotonic() >= self._deadline or queue.clock() >= self._queue_deadline:
-            self._interrupt()
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "ComfyUI generation deadline exceeded")
 
     def _interrupt(self) -> None:
         if self._control.child_pid is None:

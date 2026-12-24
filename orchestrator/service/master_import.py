@@ -10,8 +10,11 @@ from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import Episode, ExternalMasterProvenance, Shot, ShotOutput, ShotOutputKind
 from orchestrator.platform.errors import JobError, JobErrorKind
+from orchestrator.service.compose import invalidate_current_shot_for_new_master
+from orchestrator.service.dependencies import _pending_error, validated_cascades
 from orchestrator.service.perception import _Deadline, _VIDEO_DEMUXERS, _probe_media
 from orchestrator.store.json_store import ProjectStore, VersionConflict
 
@@ -26,7 +29,15 @@ class MasterImportBody(BaseModel):
     source_scene_path: str = Field(min_length=1, max_length=1024)
     source_scene_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     blender_version: str = Field(min_length=1, max_length=256)
-    rights_basis: str = Field(min_length=1, max_length=2048)
+    rights_basis: str = Field(
+        min_length=1,
+        max_length=2048,
+        description=(
+            "Rights evidence for the external scene and video. This value is always recorded. "
+            "Publication clearance requires it to start exactly with `cleared: ` followed by "
+            "nonblank evidence; any other value remains recorded and blocks publication."
+        ),
+    )
 
     @field_validator("video_path", "source_scene_path")
     @classmethod
@@ -149,7 +160,84 @@ def register_external_master(
                 duration_sec=duration, frame_count=frame_count,
             ),
         )
-        token = store.append_shot_output(output, expected_version=body.expected_version)
+        with store.command():
+            validated_cascades(store)
+            pending = store.cascades(pending_only=True)
+            matching_cascade_ids: list[str] = []
+            unrelated = False
+            for plan in pending:
+                if (
+                    plan.get("entity_type") == "MasterInvalidation"
+                    and plan.get("before") == {
+                        "episode_id": episode_id,
+                        "shot_id": shot_id,
+                        "shot_version": body.shot_version,
+                    }
+                ):
+                    matching_cascade_ids.append(plan["cascade_id"])
+                else:
+                    unrelated = True
+            if unrelated:
+                _pending_error(store)
+            current_outputs = store.list_shot_outputs(shot_id, episode_id=episode_id)
+            if len(current_outputs) != body.expected_version:
+                current_head = (
+                    current_outputs[-1]
+                    if current_outputs
+                    else store.load(Shot, shot_id, episode_id=episode_id)
+                )
+                raise VersionConflict(
+                    f"shot_outputs/{episode_id}/{shot_id}",
+                    body.expected_version,
+                    len(current_outputs),
+                    current_head,
+                )
+            episode, _ = store.load_with_version(Episode, episode_id)
+            shot, shot_token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
+            cut_gate_active = (
+                episode.approved_cut_version is not None
+                or episode.approved_cut_output_id is not None
+                or episode.approval_review_id is not None
+            )
+            needs_invalidation = shot.version == body.shot_version and (
+                shot.status in {ShotStatus.REVIEW, ShotStatus.APPROVED}
+                or (shot.status is ShotStatus.POST_STALE and cut_gate_active)
+            )
+            if needs_invalidation and not matching_cascade_ids:
+                cascade_id = uuid.uuid4().hex
+                store.record_cascade({
+                    "cascade_id": cascade_id,
+                    "entity_type": "MasterInvalidation",
+                    "before": {
+                        "episode_id": episode_id,
+                        "shot_id": shot_id,
+                        "shot_version": body.shot_version,
+                    },
+                    "after": {
+                        "episode_id": episode_id,
+                        "shot_id": shot_id,
+                        "shot_version": body.shot_version,
+                        "output_id": output_id,
+                    },
+                    "expected_version": shot_token,
+                    "episode_ids": [episode_id],
+                    "affected": [{
+                        "episode_id": episode_id,
+                        "shot_id": shot_id,
+                        "version": body.shot_version,
+                        "scope": "post",
+                    }],
+                })
+                matching_cascade_ids.append(cascade_id)
+            invalidate_current_shot_for_new_master(
+                store,
+                episode_id=episode_id,
+                shot_id=shot_id,
+                record_version=body.shot_version,
+            )
+            token = store.append_shot_output(output, expected_version=body.expected_version)
+            for cascade_id in matching_cascade_ids:
+                store.complete_cascade(cascade_id)
         return output, token
     except BaseException as error:
         try:

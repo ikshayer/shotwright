@@ -25,6 +25,7 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import make_location, seed_structure_build
 
 
 def _png(size=(2, 1), color=(1, 2, 3)):
@@ -65,9 +66,9 @@ def _store():
     root = Path.cwd() / "_work" / "production-feature-tests" / ("service-" + uuid.uuid4().hex)
     ProjectRoot(Path.cwd()).make_dir(root.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(root))
-    store.save(Project(project_id="p1", title="features"), expected_version=0)
+    store.save(Project(project_id="p1", title="features", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=10), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="feature camera"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="feature camera", camera_mode="cctv", camera_position=(0.0, -4.0, 1.5)))
     store.create(Shot(shot_id="shot1", episode_id="ep1", camera_profile="cam1", duration_sec=4, degrade_seed=1))
     return store, Settings(project_root=root)
 
@@ -220,15 +221,13 @@ def test_contain_fit_is_uniform_and_exact_remains_axiswise():
     assert all((factor * extent) <= target for factor, extent, target in zip(contain, (2, 1, 4), desired))
 
 
-def test_environment_binding_rejects_nonfinite_or_negative_and_location_overlap():
+def test_environment_binding_rejects_nonfinite_or_negative_values():
     with pytest.raises(ValidationError):
         EnvironmentBinding(asset_id="room-hdri", strength=float("nan"))
     with pytest.raises(ValidationError):
         EnvironmentBinding(asset_id="room-hdri", strength=-0.1)
     with pytest.raises(ValidationError):
         EnvironmentBinding(asset_id="room-hdri", rotation_rad=float("inf"))
-    with pytest.raises(ValidationError):
-        Location(location_id="room", asset_ids=["room-hdri"], environment=EnvironmentBinding(asset_id="room-hdri"))
 
 
 def test_environment_binding_is_frozen_and_unknown_fields_rejected():
@@ -262,9 +261,10 @@ def test_hdr_environment_preflight_uses_real_ffprobe_with_default_settings():
                    provider="polyhaven", license="CC0-1.0", attribution="Poly Haven",
                    source_url="https://polyhaven.com/a/test-environment")
     store.save(asset, expected_version=0)
-    room = Location(location_id="hdr-room", environment=EnvironmentBinding(
+    room = make_location(location_id="hdr-room", environment=EnvironmentBinding(
         asset_id=asset.asset_id, strength=0.7, rotation_rad=0.25))
     store.create(room)
+    seed_structure_build(store, store.load(Location, room.location_id))
     current = store.load(Shot, "shot1", episode_id="ep1")
     store.revise(current.model_copy(update={**current.next_version(), "location_id": room.location_id, "asset_ids": []}),
                  expected_version=current.version)

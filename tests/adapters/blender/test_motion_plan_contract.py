@@ -11,11 +11,9 @@ import pytest
 from pydantic import ValidationError
 
 from orchestrator.adapters.blender.scene import (
-    CameraKeyframeSpec,
     RenderRequest,
     SceneSpec,
     build_scene_plan,
-    synthetic_interior,
 )
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import CameraProfile, Episode, Project, Shot
@@ -24,9 +22,8 @@ from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.service.dependencies import create_project
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import STATIC_PLAN_SHA256, create_built_location, primitive_scene, structure_binding
 
-# Pinned by test_anomaly_plan_contract.py for the unchanged static fixture.
-_STATIC_PLAN_SHA256 = "92de3ed358ecc3bc4ef91127db9c6a12254e86a59f255645c03579b60b03788a"
 _CCTV = "cctv"
 _HANDHELD = "non_cctv"
 
@@ -53,7 +50,8 @@ def _request(
             camera_mode=camera_mode,
             camera_mount=camera_mount,
         ),
-        scene=scene or synthetic_interior(),
+        scene=scene or primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -70,9 +68,10 @@ def _legacy_static_request(
         degrade_seed=9,
         duration_sec=1.01,
         camera_profile=camera_profile or CameraProfile(
-            camera_id="cam", profile_name="test",
+            camera_id="cam", profile_name="test", camera_mode="cctv",
         ),
-        scene=scene or synthetic_interior(),
+        scene=scene or primitive_scene(),
+        location_structure=structure_binding(),
     )
 
 
@@ -139,9 +138,9 @@ def test_unchanged_static_scene_plan_keeps_todays_worker_bytes() -> None:
     request = _legacy_static_request()
     observed = hashlib.sha256(_canonical_plan_bytes(build_scene_plan(request))).hexdigest()
 
-    assert observed == _STATIC_PLAN_SHA256, (
+    assert observed == STATIC_PLAN_SHA256, (
         "unchanged static scene worker payload changed: observed canonical SHA-256 "
-        f"{observed}, expected {_STATIC_PLAN_SHA256}"
+        f"{observed}, expected {STATIC_PLAN_SHA256}"
     )
 
 
@@ -162,7 +161,7 @@ def test_handheld_plan_moves_the_camera_across_worker_frames() -> None:
 
 
 def test_cctv_plan_has_no_camera_motion_keyframes() -> None:
-    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005")
+    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005", camera_mode="cctv")
     plan = build_scene_plan(_legacy_static_request(camera_profile=profile))
 
     _assert_no_camera_motion(plan, "profile mode")
@@ -217,7 +216,7 @@ def test_motion_seed_is_recorded_on_shot() -> None:
         shot_id="motion-shot",
         episode_id="episode-1",
         duration_sec=2.0,
-        motion_seed=37,
+        motion_seed=37, camera_profile="dvr-2005",
     )
 
     assert shot.motion_seed == 37, (
@@ -239,7 +238,7 @@ def test_motion_model_semver_is_recorded_on_shot() -> None:
         shot_id="motion-shot",
         episode_id="episode-1",
         duration_sec=2.0,
-        **{version_field: "1.2.3"},
+        **{version_field: "1.2.3"}, camera_profile="dvr-2005",
     )
 
     assert getattr(shot, version_field) == "1.2.3", (
@@ -250,7 +249,7 @@ def test_motion_model_semver_is_recorded_on_shot() -> None:
 
 def test_seeded_profiles_have_closed_cctv_and_non_cctv_modes(tmp_path) -> None:
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="motion-project", title="Motion contract"))
+    create_project(store, Project(project_id="motion-project", title="Motion contract", output_profile="dvr-2005"))
     profiles = {
         name: store.load(CameraProfile, name)
         for name in ("dvr-2005", "low-light-bw", "consumer-2002")
@@ -293,75 +292,29 @@ def test_cctv_mode_overrules_handheld_camera_mount_profile_field() -> None:
     profile = CameraProfile(
         camera_id="dvr-2005",
         profile_name="dvr-2005",
-        camera_mount="handheld",
+        camera_mount="handheld", camera_mode="cctv",
     )
     plan = build_scene_plan(_legacy_static_request(camera_profile=profile))
 
     _assert_no_camera_motion(plan, "camera_mount='handheld' profile field")
 
 
-def test_cctv_rejects_or_ignores_a_request_camera_motion_selector() -> None:
+def test_cctv_rejects_a_request_camera_motion_handheld_selector() -> None:
     base = _legacy_static_request()
-    payload = base.model_dump(mode="python")
-    payload["camera_motion"] = "handheld"
-    try:
-        injected = RenderRequest.model_validate(payload)
-    except ValidationError as error:
-        observed = str(error)
-        assert "camera_motion" in observed, (
-            "request rejected an injected camera_motion selector without naming it; "
-            f"observed {observed!r}"
-        )
-        return
+    injected = base.model_copy(update={"camera_motion": "handheld"})
 
-    plan = build_scene_plan(injected)
-    _assert_no_camera_motion(plan, "request camera_motion selector")
+    with pytest.raises(ValueError) as caught:
+        build_scene_plan(injected)
+
+    assert "handheld" in str(caught.value) and "cctv" in str(caught.value)
 
 
-def test_cctv_cannot_be_moved_by_caller_supplied_scene_camera_keyframes() -> None:
-    scene = synthetic_interior()
-    first_location = scene.camera_location
-    second_location = (
-        first_location[0] + 0.02,
-        first_location[1],
-        first_location[2],
-    )
-    caller_scene = scene.model_copy(update={
-        "camera_keyframes": (
-            CameraKeyframeSpec(
-                frame=1,
-                location=first_location,
-                target=scene.camera_target,
-            ),
-            CameraKeyframeSpec(
-                frame=61,
-                location=second_location,
-                target=scene.camera_target,
-            ),
-        ),
-    })
-    # This legacy-shaped request deliberately reaches the existing planner even on a
-    # tree that has not added camera_mode yet. The seeded profile name supplies the
-    # intended CCTV identity once the new mode is introduced.
-    profile = CameraProfile(camera_id="dvr-2005", profile_name="dvr-2005")
-    try:
-        plan = build_scene_plan(_legacy_static_request(
-            scene=caller_scene, camera_profile=profile,
-        ))
-    except (ValidationError, ValueError) as error:
-        observed = str(error)
-        assert any(word in observed.casefold() for word in ("camera", "motion", "cctv")), (
-            "CCTV rejected caller keyframes without identifying camera motion; "
-            f"observed {observed!r}"
-        )
-        return
-
-    _assert_no_camera_motion(plan, "caller-supplied SceneSpec.camera_keyframes")
-
-
-def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> None:
+def test_cctv_shot_asking_for_handheld_is_rejected_when_composing(tmp_path) -> None:
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="shot-motion", title="Shot motion"))
+    create_project(store, Project(project_id="shot-motion", title="Shot motion", output_profile="dvr-2005"))
+    _cam = store.load(CameraProfile, "dvr-2005")
+    _placed = _cam.model_copy(update={"camera_position": (0.0, -4.0, 1.5)})
+    store.revise(_placed.model_copy(update=_placed.next_version()), expected_version=_cam.version)
     store.save(
         Episode(
             episode_id="episode-motion",
@@ -371,24 +324,27 @@ def test_cctv_shot_camera_motion_text_cannot_override_profile_mode(tmp_path) -> 
         ),
         expected_version=0,
     )
+    create_built_location(store)
     shot = Shot(
         shot_id="cctv-with-motion-text",
         episode_id="episode-motion",
+        location_id="loc-test",
         duration_sec=2.0,
         camera_profile="dvr-2005",
         camera_motion="handheld",
     )
     store.create(shot)
-    request = compose_render_request(
-        store,
-        shot_id=shot.shot_id,
-        episode_id=shot.episode_id,
-        run_id="motion-run",
-        mode="master",
-    )
-    plan = build_scene_plan(request)
 
-    _assert_no_camera_motion(plan, "Shot.camera_motion='handheld'")
+    with pytest.raises(Exception) as caught:
+        compose_render_request(
+            store,
+            shot_id=shot.shot_id,
+            episode_id=shot.episode_id,
+            run_id="motion-run",
+            mode="master",
+        )
+
+    assert "handheld" in str(caught.value) and "cctv" in str(caught.value)
 
 
 def test_handheld_transform_amplitude_is_small_and_has_no_dolly_or_whip_pan() -> None:

@@ -7,6 +7,7 @@ import copy
 import http.server
 import io
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -22,9 +23,32 @@ from starlette.testclient import TestClient
 
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
+from orchestrator.api.app import create_app
 from orchestrator.platform.settings import Settings
 
-from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER
+from .conftest import TOKEN, TOKEN_HEADER
+
+
+def _all_ready_setup_status(settings: Settings) -> dict[str, Any]:
+    del settings
+    from orchestrator.platform.setup import STAGE_REGISTRY
+
+    return {
+        "stages": [
+            {"stage": spec.stage_id, "status": "ready", "reason": "test status override"}
+            for spec in STAGE_REGISTRY
+        ]
+    }
+
+
+@pytest.fixture
+def app(settings: Settings) -> FastAPI:
+    """Use the full tool surface in tests that exercise MCP schema behavior."""
+    return create_app(
+        settings=settings,
+        token=TOKEN,
+        setup_status_provider=_all_ready_setup_status,
+    )
 
 
 def _build_manifest(app: FastAPI) -> dict[str, Any]:
@@ -147,7 +171,7 @@ def server(app_transport: AppTransport) -> mcp.McpServer:
 def test_tool_manifest_matches_builder_and_is_a_fresh_meta_route(
     app: FastAPI, client: TestClient
 ) -> None:
-    first = client.get("/tool-manifest")
+    first = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert first.status_code == 200
     assert first.json() == _build_manifest(app)
     assert "/tool-manifest" not in app.openapi()["paths"]
@@ -163,15 +187,43 @@ def test_tool_manifest_matches_builder_and_is_a_fresh_meta_route(
         methods=["GET"],
         name="added_after_first_request",
     )
-    second = client.get("/tool-manifest")
+    second = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert second.status_code == 200
     assert second.json() == _build_manifest(app)
     assert "added_after_first_request" in _tool_map(second.json())
 
 
-def test_tool_manifest_is_a_read_and_needs_no_token(client: TestClient) -> None:
-    response = client.get("/tool-manifest")
+def test_tool_manifest_is_a_read_that_needs_the_token(client: TestClient) -> None:
+    # It can run readiness probes when its cache expires, so it is authenticated (A3).
+    assert client.get("/tool-manifest").status_code == 401
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
+
+
+def test_force_recovery_operation_is_absent_from_mcp(
+    server: mcp.McpServer, app_transport: AppTransport,
+) -> None:
+    listing = server.handle(_rpc("tools/list"))
+    assert listing is not None
+    names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert "pipeline_force_recover_job" not in names
+
+    app_transport.calls.clear()
+    response = server.handle(_rpc(
+        "tools/call",
+        params={
+            "name": "pipeline_force_recover_job",
+            "arguments": {
+                "project_id": "p1",
+                "job_id": "legacy",
+                "confirm_owner_stopped": True,
+            },
+        },
+    ))
+    assert response is not None
+    error = _rpc_error(response, -32602)
+    assert error["message"] == "unknown tool: pipeline_force_recover_job"
+    assert app_transport.calls == []
 
 
 def test_manifest_publishes_query_parameters_for_all_asset_reads(app: FastAPI) -> None:
@@ -370,9 +422,9 @@ def test_tools_from_manifest_rewrites_transitive_recursive_refs_without_mutating
         isinstance(node, str) and "#/components/" in node
         for node in _walk(schema)
     )
-    assert tools[1]["description"].endswith(
-        " Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state."
-    )
+    assert "Asynchronous: answers 202 with a job record." in tools[1]["description"]
+    assert "Jobs continue until completed or cancelled." in tools[1]["description"]
+    assert "pipeline_wait_for_job" in tools[1]["description"]
     assert "readOnlyHint" in tools[0]["annotations"] and tools[0]["annotations"]["readOnlyHint"] is True
     assert tools[1]["annotations"] == {"readOnlyHint": False}
     assert "$defs" not in tools[1]["inputSchema"]
@@ -406,7 +458,13 @@ def test_every_published_tool_name_is_prefixed_and_self_contained(server: mcp.Mc
     assert response is not None
     tools = response["result"]["tools"]
     assert tools
-    assert all(tool["name"].startswith(mcp.TOOL_PREFIX) for tool in tools)
+    # read_reference is the one local, always-available tool; it is not a pipeline operation.
+    assert "read_reference" in {tool["name"] for tool in tools}
+    assert all(
+        tool["name"].startswith(mcp.TOOL_PREFIX)
+        for tool in tools
+        if tool["name"] != "read_reference"
+    )
     for tool in tools:
         assert not any(
             isinstance(node, str) and "#/components/" in node
@@ -816,9 +874,9 @@ def test_async_202_is_listed_and_survives_in_tool_result(
     listing = server.handle(_rpc("tools/list"))
     assert listing is not None
     tool = next(tool for tool in listing["result"]["tools"] if tool["name"] == "pipeline_submit_async")
-    assert "Asynchronous: answers 202 with a job record; poll pipeline_report_jobs for its state." in tool[
-        "description"
-    ]
+    assert "Asynchronous: answers 202 with a job record." in tool["description"]
+    assert "Jobs continue until completed or cancelled." in tool["description"]
+    assert "pipeline_wait_for_job" in tool["description"]
     response = server.handle(
         _rpc("tools/call", params={"name": "pipeline_submit_async", "arguments": {}})
     )
@@ -1053,12 +1111,12 @@ def test_main_uses_settings_loopback_address_timeout_and_does_not_contact_server
     captured: dict[str, Any] = {"requests": 0}
 
     class CaptureTransport:
-        def __init__(self, base_url: str, token: str, *, timeout: float) -> None:
+        def __init__(self, base_url: str, token: str, *, timeout: float, **_identity: Any) -> None:
             captured.update(base_url=base_url, token=token, timeout=timeout)
 
         def request(self, *args: Any, **kwargs: Any) -> mcp.HttpResponse:
             captured["requests"] += 1
-            raise AssertionError("main must not contact the server at startup")
+            raise AssertionError("main must not send a request at startup")
 
     class Stream:
         def __init__(self) -> None:
@@ -1070,6 +1128,8 @@ def test_main_uses_settings_loopback_address_timeout_and_does_not_contact_server
     monkeypatch.setattr(sys, "stdout", output_stream)
 
     monkeypatch.setattr(mcp, "LoopbackTransport", CaptureTransport)
+    # --no-auto-start still checks the identity of a server; never reach a real one here.
+    monkeypatch.setattr(mcp, "_probe_server_state", lambda *_a, **_kw: "absent")
     monkeypatch.setattr(
         mcp,
         "serve_stdio",
@@ -1097,13 +1157,15 @@ def test_main_brackets_ipv6_settings_host_and_honours_timeout(
     captured: dict[str, Any] = {}
 
     class CaptureTransport:
-        def __init__(self, base_url: str, token: str, *, timeout: float) -> None:
+        def __init__(self, base_url: str, token: str, *, timeout: float, **_identity: Any) -> None:
             captured.update(base_url=base_url, token=token, timeout=timeout)
 
         def request(self, *args: Any, **kwargs: Any) -> mcp.HttpResponse:
             raise AssertionError("empty stdin must not issue an HTTP request")
 
     monkeypatch.setattr(mcp, "LoopbackTransport", CaptureTransport)
+    # --no-auto-start still checks the identity of a server; never reach a real one here.
+    monkeypatch.setattr(mcp, "_probe_server_state", lambda *_a, **_kw: "absent")
     monkeypatch.setattr(mcp, "serve_stdio", lambda server, stdin, stdout: None)
     assert mcp.main(["--settings", str(settings_path), "--timeout", "3.5", "--no-auto-start"]) == 0
     assert captured == {"base_url": "http://[::1]:8765", "token": TOKEN, "timeout": 3.5}
@@ -1500,4 +1562,203 @@ def test_serve_stdio_rejects_non_json_constants_and_continues(server: mcp.McpSer
         assert response["id"] is None
     assert responses[3]["id"] == 4
     assert responses[3]["result"] == {}
+
+
+def test_camera_profile_tools_are_slim_and_omit_camera_profile_defs(server: mcp.McpServer) -> None:
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+    for name in ("pipeline_create_camera_profile", "pipeline_revise_camera_profile"):
+        tool = tools[name]
+        serialized = json.dumps(tool, ensure_ascii=False)
+        assert len(serialized) < 4000, f"{name} is {len(serialized)} chars"
+        assert len(tool["description"]) < 1500, f"{name} description is {len(tool['description'])} chars"
+        assert "shotwright://references/camera-profile-fields" in tool["description"]
+        desc_lowered = tool["description"].lower()
+        assert "resets a nested" not in desc_lowered
+        merge_sentences = [
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", desc_lowered)
+            if "{}" in sentence
+        ]
+        assert merge_sentences, f"{name} description must state the {{}} merge rule"
+        assert any(
+            re.search(r"\bnull\b", sentence)
+            and re.search(r"\banalog_artifacts\b|\bgroups?\b", sentence)
+            for sentence in merge_sentences
+        ), f"{name} merge rule must explain null with analog groups: {merge_sentences}"
+        for sentence in merge_sentences:
+            assert not re.search(
+                r"\balways\b[^.;!?\n]{0,40}(?<![-\w])neutral\b"
+                r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
+                sentence,
+            ), f"{name} merge rule must not make a universal neutral claim: {sentence}"
+        defs = tool["inputSchema"].get("$defs", {})
+        assert "CameraProfile" not in defs
+        assert set(defs) <= {"CameraProfileCreation", "CameraProfileRevision"}
+
+
+def test_camera_profile_tool_descriptions_list_all_settable_fields(server: mcp.McpServer) -> None:
+    from orchestrator.domain.base import Invalidation
+    from orchestrator.domain.entities import CameraProfile
+    from orchestrator.domain.invalidation import field_invalidation
+
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    server_managed = {
+        "camera_id", "version", "supersedes", "schema_version", "render_semantics_version",
+    }
+    expected_rebuild = {
+        name for name in CameraProfile.model_fields
+        if name not in server_managed
+        and field_invalidation(CameraProfile, name) is Invalidation.REBUILD
+    }
+    expected_post_only = {
+        name for name in CameraProfile.model_fields
+        if name not in server_managed
+        and field_invalidation(CameraProfile, name) is Invalidation.POST_ONLY
+    }
+    assert expected_rebuild | expected_post_only == (
+        set(CameraProfile.model_fields) - server_managed - {"profile_name"}
+    )
+
+    for tool_name, expect_profile_name in (
+        ("pipeline_create_camera_profile", False),
+        ("pipeline_revise_camera_profile", True),
+    ):
+        tool = tools[tool_name]
+        assert len(json.dumps(tool, ensure_ascii=False)) < 4000
+        desc = tool["description"]
+        match = re.search(r"Settable fields — ([^.]+)\.", desc)
+        assert match is not None, f"{tool_name} description missing Settable fields list: {desc}"
+        field_clause = match.group(1)
+
+        rebuild_match = re.search(r"rebuild-triggering \(re-render\):\s*([^;]+)", field_clause)
+        post_match = re.search(r"post-only \(reprocess\):\s*([^;]+)", field_clause)
+        assert rebuild_match is not None, field_clause
+        assert post_match is not None, field_clause
+        listed_rebuild = {item.strip() for item in rebuild_match.group(1).split(",") if item.strip()}
+        listed_post = {item.strip() for item in post_match.group(1).split(",") if item.strip()}
+        assert listed_rebuild == expected_rebuild
+        assert listed_post == expected_post_only
+
+        listed_all = set(re.findall(r"[a-z][a-z0-9_]*", field_clause))
+        for name in server_managed:
+            assert name not in listed_all, f"{tool_name} field list leaked {name}: {field_clause}"
+        if expect_profile_name:
+            assert "profile_name" in listed_all
+        else:
+            assert "profile_name" not in listed_all
+
+    create_schema = tools["pipeline_create_camera_profile"]["inputSchema"]["$defs"]["CameraProfileCreation"]
+    assert "based_on" not in create_schema.get("required", [])
+
+
+def test_script_and_shot_tools_are_slim_and_omit_domain_defs(server: mcp.McpServer) -> None:
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    expected_uris = {
+        "pipeline_draft_script": "shotwright://references/script-fields",
+        "pipeline_revise_script": "shotwright://references/script-fields",
+        "pipeline_propose_shots": "shotwright://references/shot-fields",
+        "pipeline_revise_shot": "shotwright://references/shot-fields",
+    }
+    allowed_defs = {"ScriptDraft", "ScriptRevision", "ShotProposal", "ShotRevision"}
+    forbidden_defs = {
+        "Script",
+        "Shot",
+        "Beat",
+        "Location",
+        "AnomalySpec",
+        "BeatSceneDirection",
+        "AudioCue",
+        "CameraOverlayModel",
+    }
+
+    for name, ref_uri in expected_uris.items():
+        assert name in tools, f"{name} missing from tools/list"
+        tool = tools[name]
+        serialized = json.dumps(tool, ensure_ascii=False)
+        assert len(serialized) < 4000, f"{name} is {len(serialized)} chars"
+        assert ref_uri in tool["description"], f"{name} description missing {ref_uri}"
+        defs = tool["inputSchema"].get("$defs", {})
+        assert not (set(defs) & forbidden_defs), f"{name} $defs leaked domain types: {set(defs)}"
+        assert set(defs) <= allowed_defs, f"{name} unexpected $defs: {set(defs)}"
+
+    assert "derive_script_scene_plan" in tools["pipeline_propose_shots"]["description"]
+
+
+def test_script_and_shot_tool_descriptions_list_all_settable_fields(server: mcp.McpServer) -> None:
+    from orchestrator.domain.entities import Script, Shot
+
+    response = server.handle(_rpc("tools/list"))
+    assert response is not None
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    script_server_owned = {
+        "script_id",
+        "episode_id",
+        "version",
+        "supersedes",
+        "schema_version",
+        "approval_review_id",
+    }
+    shot_server_owned = {
+        "shot_id",
+        "episode_id",
+        "version",
+        "supersedes",
+        "schema_version",
+        "status",
+        "approval_review_id",
+    }
+
+    cases = [
+        (
+            "pipeline_propose_shots",
+            set(Shot.model_fields) - shot_server_owned,
+            {"version", "supersedes", "schema_version", "status", "approval_review_id"},
+        ),
+        (
+            "pipeline_revise_shot",
+            set(Shot.model_fields) - shot_server_owned,
+            shot_server_owned,
+        ),
+    ]
+
+    # The Script tool descriptions are deliberately short and point at the reference
+    # resource, which must therefore name every settable Script field.
+    script_reference = (
+        Path(mcp.__file__).with_name("mcp_resources") / "script_fields.md"
+    ).read_text(encoding="utf-8")
+    for tool_name in ("pipeline_draft_script", "pipeline_revise_script"):
+        assert "shotwright://references/script-fields" in tools[tool_name]["description"]
+        missing_fields = {
+            name for name in set(Script.model_fields) - script_server_owned
+            if f"`{name}`" not in script_reference
+        }
+        assert not missing_fields, f"script-fields resource omits {sorted(missing_fields)}"
+
+    for tool_name, expected_settable, excluded_fields in cases:
+        desc = tools[tool_name]["description"]
+        match = re.search(
+            r"(?:Settable|Editable|Patchable|Top-level)\s+fields\s*(?:—|:|-)\s*([^.]+)\.",
+            desc,
+            re.IGNORECASE,
+        )
+        if match is not None:
+            field_clause = match.group(1)
+            listed_tokens = set(re.findall(r"[a-z][a-z0-9_]*", field_clause))
+            missing = expected_settable - listed_tokens
+            assert not missing, f"{tool_name} field list missing {sorted(missing)}: {field_clause}"
+            leaked = excluded_fields & listed_tokens
+            assert not leaked, f"{tool_name} field list leaked {sorted(leaked)}: {field_clause}"
+        else:
+            all_tokens = set(re.findall(r"[a-z][a-z0-9_]*", desc))
+            missing = expected_settable - all_tokens
+            assert not missing, f"{tool_name} description missing {sorted(missing)}: {desc}"
 

@@ -1,7 +1,9 @@
 """Actual CPU launcher/descendant cancellation; no CUDA/model inference."""
 import importlib.util
 import json
+import os
 import subprocess
+import sys
 import time
 import types
 import uuid
@@ -17,15 +19,24 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.mark.local_runtime
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
-def test_actual_native_supervisor_baseexception_cleanup(interrupt):
-    root = ProjectRoot(ROOT)
-    spec = importlib.util.spec_from_file_location("independent_cancel_target", ROOT / "spikes/23_joint_av_analyzer/analyze.py")
+def test_actual_native_supervisor_baseexception_cleanup(interrupt, tmp_path, monkeypatch):
+    project_path = tmp_path / "project"
+    project_path.mkdir()
+    root = ProjectRoot(project_path)
+    runtime_path = tmp_path / "qwen-runtime"
+    runtime_path.mkdir()
+    runtime = ProjectRoot(runtime_path)
+    python_rel = "env/Scripts/python.exe" if os.name == "nt" else "env/bin/python"
+    fake_python = runtime.write_text(python_rel, "CPU-only fixture")
+    spec = importlib.util.spec_from_file_location("independent_cancel_target", ROOT / "orchestrator/adapters/qwen/analyze.py")
     target = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(target)
     prefix = "_work/qwen_contract_tests/cancellation/" + uuid.uuid4().hex
     dummy = root.write_text(prefix + "/sleeper.py", "import time\ntime.sleep(90)\n")
-    python = root.resolve("spikes/23_joint_av_analyzer/_work/env/Scripts/python.exe")
-    assert python.is_file(), "native isolated launcher required for this CPU test"
+    python = Path(sys.executable)
+    monkeypatch.setenv("SHOTWRIGHT_QWEN_PROJECT_ROOT", str(root.path))
+    monkeypatch.setenv("SHOTWRIGHT_QWEN_RUNTIME_DIR", str(runtime.path))
+    target.configure_roots(root.path, runtime.path)
     processes = []
     identities = {}
     sentinel = subprocess.Popen([str(python), "-B", str(dummy)], stdout=subprocess.DEVNULL,
@@ -40,8 +51,8 @@ def test_actual_native_supervisor_baseexception_cleanup(interrupt):
             return False
 
     def spawn(argv, **kwargs):
-        assert Path(argv[0]).resolve() == python.resolve()
-        process = subprocess.Popen([argv[0], "-B", str(dummy)], **kwargs)
+        assert Path(argv[0]).resolve() == fake_python.resolve()
+        process = subprocess.Popen([str(python), "-B", str(dummy)], **kwargs)
         processes.append(process)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:

@@ -44,7 +44,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--exit-on-stdin-eof",
         action="store_true",
-        help="Gracefully shut down when stdin reaches EOF (used by MCP auto-start).",
+        help="Gracefully shut down when stdin reaches EOF.",
+    )
+    parser.add_argument(
+        "--idle-shutdown",
+        action="store_true",
+        help="Shut down automatically after server.idle_shutdown_seconds without jobs or requests (used by MCP auto-start).",
     )
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -78,6 +83,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         serve_kwargs["instance_id"] = instance_id
     if args.exit_on_stdin_eof:
         serve_kwargs["exit_on_stdin_eof"] = True
+    if args.idle_shutdown:
+        serve_kwargs["idle_shutdown"] = True
+    serve_kwargs["settings_path"] = resolved.path
     serve(settings, token, **serve_kwargs)  # type: ignore[arg-type]
     return 0
 

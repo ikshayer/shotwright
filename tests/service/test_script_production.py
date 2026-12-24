@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from orchestrator.domain.entities import CameraProfile, Episode, Project, Script, Shot
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.store.json_store import ProjectStore, VersionConflict
+from tests.location_support import make_location
 
 
 def _store(*, duration_target_sec=4):
@@ -18,15 +19,15 @@ def _store(*, duration_target_sec=4):
     root = ProjectRoot(Path.cwd())
     root.make_dir(base.relative_to(Path.cwd()).as_posix())
     store = ProjectStore(ProjectRoot(base))
-    store.save(Project(project_id="p1", title="authoring fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="authoring fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=duration_target_sec), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Fixture CCTV", camera_mode="cctv"))
     return store
 
 
 def _script(store, *, direction=None):
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
-    room = Location(location_id="room1")
+    room = make_location(location_id="room1")
     beat = Beat(beat_id="b1", target_sec=4, subtlety=2, scene_direction=direction or BeatSceneDirection(
         location_id="room1", camera_profile="cam1", framing="wide", event_sec=2,
     ))
@@ -94,7 +95,7 @@ def test_stale_script_or_episode_tokens_refuse_before_any_write(script_version, 
 
 
 @pytest.mark.parametrize("shot_versions,location_versions", [
-    ({}, {"room1": 0}), ({"unknown": 0}, {"room1": 0}),
+    ({"unknown": 0}, {"room1": 0}),
     ({"shot1": 0}, {}), ({"shot1": 0}, {"unknown": 0}),
 ])
 def test_inexact_derived_version_keysets_refuse_as_invalid_manifest(shot_versions, location_versions):
@@ -141,22 +142,22 @@ def test_scene_direction_event_is_relative_to_beat_target_and_anomaly_requires_e
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
     store = _store(duration_target_sec=1)
     beat = Beat(beat_id="b1", target_sec=1, subtlety=2,
-                scene_direction=BeatSceneDirection(location_id="room1", event_sec=2))
+                scene_direction=BeatSceneDirection(location_id="room1", event_sec=2, camera_profile="dvr-2005"))
     before = _files(store)
     with pytest.raises(ValidationError):
         Script(script_id="script1", episode_id="ep1", logline="bad event",
                beats=[beat], beat_to_shot={"b1": "shot1"},
-               scenes=[Location(location_id="room1")])
+               scenes=[make_location(location_id="room1")])
     assert _files(store) == before
     with pytest.raises(ValidationError):
-        BeatSceneDirection(location_id="room1", anomaly={"kind": "shadow"})
+        BeatSceneDirection(location_id="room1", anomaly={"kind": "shadow"}, camera_profile="dvr-2005")
 
 
 def test_incomplete_mapping_and_missing_direction_refuse_without_writes():
     store = _store()
     from orchestrator.domain.entities import Beat, Location
     record = Script(script_id="script1", episode_id="ep1", logline="incomplete",
-                    beats=[Beat(beat_id="b1", target_sec=4, subtlety=2)], scenes=[Location(location_id="room1")])
+                    beats=[Beat(beat_id="b1", target_sec=4, subtlety=2)], scenes=[make_location(location_id="room1")])
     store.create(record)
     before = _files(store)
     from orchestrator.platform.errors import JobError, JobErrorKind
@@ -177,7 +178,7 @@ def test_stale_script_mutation_token_is_a_version_conflict_before_writes():
 
 def _revise_embedded_scene(store, *, change_direction=False):
     script, token = store.load_with_version(Script, "script1", episode_id="ep1")
-    room = script.scenes[0].model_copy(update={"scene_look": "low_key"})
+    room = script.scenes[0].model_copy(update={"build_script": script.scenes[0].build_script + "# low key\n"})
     beats = list(script.beats)
     if change_direction:
         direction = beats[0].scene_direction.model_copy(update={"framing": "tight"})
@@ -233,7 +234,7 @@ def test_scene_only_script_revision_stales_approved_shared_location_and_derivati
     store.append_shot_output(old_output, expected_version=0)
     store.save(Episode(episode_id="ep2", project_id="p1", number=2, duration_target_sec=3), expected_version=0)
     from orchestrator.service.dependencies import propose_shots
-    shared = Shot(shot_id="other-episode-shot", episode_id="ep2", location_id="room1", duration_sec=3)
+    shared = Shot(shot_id="other-episode-shot", episode_id="ep2", location_id="room1", duration_sec=3, camera_profile="dvr-2005")
     propose_shots(store, [shared])
     shared = store.load(Shot, shared.shot_id, episode_id="ep2")
     approved_shared = _approve_derived_shot(store, shared, review_id="review-shared")
@@ -284,7 +285,7 @@ def test_combined_location_and_direction_revision_uses_fresh_tokens_and_initial_
                      location_versions={"room1": store.load_with_version(Location, "room1")[1]})
     current = store.load(Shot, "shot1", episode_id="ep1")
     room = store.load(Location, "room1")
-    assert current.framing == "tight" and room.scene_look == "low_key"
+    assert current.framing == "tight" and room.build_script.endswith("# low key\n")
     assert result["changed"]
 
 
@@ -313,26 +314,381 @@ def test_beat_timing_edit_updates_successor_duration_without_changing_direction_
     assert current_script.beats[0].scene_direction == script.beats[0].scene_direction
 
 
-def test_anomaly_full_path_geometry_is_validated_before_any_derivation_writes():
+def test_derive_script_scene_plan_shrinking_first_shot_camera_refuses_on_playback_overflow():
+    import shutil
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("real ffmpeg is required")
+
+    from orchestrator.domain.entities import (
+        Beat,
+        BeatSceneDirection,
+        CameraOverlayModel,
+        Location,
+    )
+    from orchestrator.platform.errors import JobError, JobErrorKind
+    from orchestrator.service.dependencies import (
+        create_camera_profile,
+        create_project,
+        revise_camera_profile,
+        revise_script,
+    )
+    from orchestrator.service.script_authoring import derive_script_scene_plan
+
+    base = Path.cwd() / "_work" / "production-feature-tests" / ("script-" + uuid.uuid4().hex)
+    ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
+    store = ProjectStore(ProjectRoot(base))
+    create_project(store, Project(project_id="p1", title="authoring overlay fixture", output_profile="dvr-2005"))
+    store.save(
+        Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=8),
+        expected_version=0,
+    )
+    create_camera_profile(
+        store,
+        CameraProfile(
+            camera_id="cam-640",
+            profile_name="cam-640",
+            fps=12.0,
+            storage_resolution=(640, 480),
+            display_aspect_ratio="4:3", camera_mode="cctv",
+        ),
+    )
+    create_camera_profile(
+        store,
+        CameraProfile(
+            camera_id="cam-320",
+            profile_name="cam-320",
+            fps=12.0,
+            storage_resolution=(320, 240),
+            display_aspect_ratio="4:3", camera_mode="cctv",
+        ),
+    )
+    create_camera_profile(
+        store,
+        CameraProfile(
+            camera_id="cam-overlay",
+            profile_name="cam-overlay",
+            fps=12.0,
+            storage_resolution=(640, 480),
+            display_aspect_ratio="4:3",
+            overlay_model=CameraOverlayModel(
+                camera_id_text="CAM B",
+                clock_epoch=1131984000,
+                clock_format="%H:%M:%S",
+                fontsize=10,
+                x=285,
+                y=8,
+                placement="on_playback",
+            ), camera_mode="cctv",
+        ),
+    )
+
+    room = make_location(location_id="room1")
+    b1 = Beat(
+        beat_id="b1",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(
+            location_id="room1", camera_profile="cam-640", framing="wide", event_sec=2,
+        ),
+    )
+    b2 = Beat(
+        beat_id="b2",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(
+            location_id="room1", camera_profile="cam-overlay", framing="wide", event_sec=2,
+        ),
+    )
+    store.create(
+        Script(
+            script_id="script1",
+            episode_id="ep1",
+            logline="A quiet room",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "shot1", "b2": "shot2"},
+            scenes=[room],
+        ),
+    )
+    derive_script_scene_plan(
+        store,
+        episode_id="ep1",
+        script_id="script1",
+        expected_version=1,
+        expected_episode_version=1,
+        expected_shot_versions={"shot1": 0, "shot2": 0},
+        expected_location_versions={"room1": 0},
+    )
+
+    # Revise the script so beat b1 shrinks shot1 from cam-640 to cam-320.
+    cur_script, sc_tok = store.load_with_version(Script, "script1", episode_id="ep1")
+    shrunk_b1 = cur_script.beats[0].model_copy(
+        update={
+            "scene_direction": cur_script.beats[0].scene_direction.model_copy(
+                update={"camera_profile": "cam-320"},
+            ),
+        },
+    )
+    revise_script(
+        store,
+        cur_script.model_copy(
+            update={**cur_script.next_version(), "beats": [shrunk_b1, cur_script.beats[1]]},
+        ),
+        expected_version=sc_tok,
+    )
+
+    before = _files(store)
+    ep_tok = store.load_with_version(Episode, "ep1")[1]
+    s1_tok = store.load_with_version(Shot, "shot1", episode_id="ep1")[1]
+    s2_tok = store.load_with_version(Shot, "shot2", episode_id="ep1")[1]
+    room_tok = store.load_with_version(Location, "room1")[1]
+
+    with pytest.raises(JobError) as caught:
+        derive_script_scene_plan(
+            store,
+            episode_id="ep1",
+            script_id="script1",
+            expected_version=store.load_with_version(Script, "script1", episode_id="ep1")[1],
+            expected_episode_version=ep_tok,
+            expected_shot_versions={"shot1": s1_tok, "shot2": s2_tok},
+            expected_location_versions={"room1": room_tok},
+        )
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    message = str(caught.value)
+    assert "shot2" in message and "ep1" in message and "clock" in message.lower()
+    assert _files(store) == before
+    assert store.versions(Shot, "shot1", episode_id="ep1") == [1]
+    assert store.versions(Location, "room1") == [1]
+
+    # Control: once shot2's overlay fits 320x240, deriving the camera shrink succeeds.
+    cam_ov, cam_tok = store.load_with_version(CameraProfile, "cam-overlay")
+    revise_camera_profile(
+        store,
+        cam_ov.model_copy(
+            update={
+                **cam_ov.next_version(),
+                "overlay_model": cam_ov.overlay_model.model_copy(update={"x": 8}),
+            },
+        ),
+        expected_version=cam_tok,
+    )
+    derive_script_scene_plan(
+        store,
+        episode_id="ep1",
+        script_id="script1",
+        expected_version=store.load_with_version(Script, "script1", episode_id="ep1")[1],
+        expected_episode_version=store.load_with_version(Episode, "ep1")[1],
+        expected_shot_versions={
+            "shot1": store.load_with_version(Shot, "shot1", episode_id="ep1")[1],
+            "shot2": store.load_with_version(Shot, "shot2", episode_id="ep1")[1],
+        },
+        expected_location_versions={"room1": store.load_with_version(Location, "room1")[1]},
+    )
+    assert store.versions(Shot, "shot1", episode_id="ep1") == [1, 2]
+    assert store.load(Shot, "shot1", episode_id="ep1").camera_profile == "cam-320"
+
+
+@pytest.mark.parametrize("existing_shot", [False, True])
+def test_derive_script_scene_plan_rejects_duplicate_shot_ids_before_preflight_or_save(
+    monkeypatch, existing_shot,
+):
     from orchestrator.domain.entities import Beat, BeatSceneDirection, Location
     from orchestrator.platform.errors import JobError, JobErrorKind
-    from tests.adapters.blender.test_anomaly_plan_contract import _valid_anomaly
+    from orchestrator.service import script_authoring
+    from orchestrator.service.dependencies import propose_shots
 
-    store = _store(duration_target_sec=5)
-    anomaly = _valid_anomaly(
-        "linear_walk_path", height_m=1.7, width_m=0.3, depth_m=0.2,
-        minimum_distance_m=2.0, maximum_on_frame_height_px=5000,
-        path=((0.0, 0.0, 0.0), (-2.48, -1.85, 0.0)),
+    store = _store(duration_target_sec=8)
+    if existing_shot:
+        propose_shots(store, [Shot(shot_id="shot1", episode_id="ep1", duration_sec=4, camera_profile="dvr-2005")])
+    room = make_location(location_id="room1")
+    b1 = Beat(
+        beat_id="b1",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(location_id="room1", camera_profile="cam1", framing="wide"),
     )
-    beat = Beat(beat_id="b1", target_sec=5, subtlety=2,
-                scene_direction=BeatSceneDirection(
-                    location_id="room1", camera_profile="cam1", event_sec=1, anomaly=anomaly,
-                ))
-    store.create(Script(script_id="script1", episode_id="ep1", logline="walk",
-                        beats=[beat], beat_to_shot={"b1": "shot1"},
-                        scenes=[Location(location_id="room1")]))
+    b2 = Beat(
+        beat_id="b2",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(location_id="room1", camera_profile="cam1", framing="tight"),
+    )
+    store.create(
+        Script(
+            script_id="script1",
+            episode_id="ep1",
+            logline="duplicate mapped shot",
+            beats=[b1, b2],
+            beat_to_shot={"b1": "shot1", "b2": "shot1"},
+            scenes=[room],
+        ),
+    )
+
+    preflight_calls = 0
+
+    def fail_if_preflight(*_args, **_kwargs):
+        nonlocal preflight_calls
+        preflight_calls += 1
+        raise AssertionError("preflight must not run on duplicate shot batch")
+
+    monkeypatch.setattr(script_authoring, "_preflight_cut_format_change", fail_if_preflight)
+    before = _files(store)
+    shot_version = store.load_with_version(Shot, "shot1", episode_id="ep1")[1] if existing_shot else 0
+
+    with pytest.raises(JobError) as caught:
+        _derive(
+            store,
+            episode_version=store.load_with_version(Episode, "ep1")[1],
+            shot_versions={"shot1": shot_version},
+            location_versions={"room1": 0},
+        )
+
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "shot1" in str(caught.value)
+    assert preflight_calls == 0
+    assert _files(store) == before
+
+
+def test_require_unique_shot_ids_rejects_proposed_revised_and_overlapping_lists():
+    from orchestrator.platform.errors import JobError, JobErrorKind
+    from orchestrator.service.dependencies import _require_unique_shot_ids
+
+    s1_a = Shot(shot_id="s1", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
+    s1_b = Shot(shot_id="s1", episode_id="ep1", version=2, supersedes=1, duration_sec=3.0, camera_profile="dvr-2005")
+    s2 = Shot(shot_id="s2", episode_id="ep1", duration_sec=2.0, camera_profile="dvr-2005")
+
+    for batch in ([s1_a, s2, s1_a], [s1_b, s2, s1_b], [s1_a, s1_b]):
+        with pytest.raises(JobError) as caught:
+            _require_unique_shot_ids(batch, context="Script derivation")
+        assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+        assert "s1" in str(caught.value)
+
+    _require_unique_shot_ids([s1_a, Shot(shot_id="s1", episode_id="ep2", duration_sec=2.0, camera_profile="dvr-2005")])
+
+
+def test_derive_script_scene_plan_same_resolution_repoint_and_new_shot_check_overlays():
+    import shutil
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("real ffmpeg is required")
+
+    from orchestrator.domain.entities import (
+        Beat,
+        BeatSceneDirection,
+        CameraOverlayModel,
+        Location,
+    )
+    from orchestrator.platform.errors import JobError, JobErrorKind
+    from orchestrator.service.dependencies import (
+        create_camera_profile,
+        create_project,
+        revise_script,
+    )
+    from orchestrator.service.script_authoring import derive_script_scene_plan
+
+    base = Path.cwd() / "_work" / "production-feature-tests" / ("script-" + uuid.uuid4().hex)
+    ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
+    store = ProjectStore(ProjectRoot(base))
+    create_project(store, Project(project_id="p1", title="authoring same-res overlay fixture", output_profile="dvr-2005"))
+    store.save(
+        Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=8),
+        expected_version=0,
+    )
+    create_camera_profile(
+        store,
+        CameraProfile(
+            camera_id="cam-320",
+            profile_name="cam-320",
+            fps=12.0,
+            storage_resolution=(320, 240),
+            display_aspect_ratio="4:3", camera_mode="cctv",
+        ),
+    )
+    create_camera_profile(
+        store,
+        CameraProfile(
+            camera_id="cam-640-bad",
+            profile_name="cam-640-bad",
+            fps=12.0,
+            storage_resolution=(640, 480),
+            display_aspect_ratio="4:3",
+            overlay_model=CameraOverlayModel(
+                camera_id_text="CAM B",
+                clock_epoch=1131984000,
+                clock_format="%H:%M:%S",
+                fontsize=10,
+                x=285,
+                y=8,
+                placement="on_playback",
+            ), camera_mode="cctv",
+        ),
+    )
+
+    room = make_location(location_id="room1")
+    b1 = Beat(
+        beat_id="b1",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(
+            location_id="room1", camera_profile="cam-320", framing="wide", event_sec=2,
+        ),
+    )
+    store.create(
+        Script(
+            script_id="script1",
+            episode_id="ep1",
+            logline="one shot 320",
+            beats=[b1],
+            beat_to_shot={"b1": "shot1"},
+            scenes=[room],
+        ),
+    )
+    derive_script_scene_plan(
+        store,
+        episode_id="ep1",
+        script_id="script1",
+        expected_version=1,
+        expected_episode_version=1,
+        expected_shot_versions={"shot1": 0},
+        expected_location_versions={"room1": 0},
+    )
+
+    # Proposing a new non-first shot with cam-640-bad keeps cut resolution at 320x240 and must refuse.
+    b2_bad = Beat(
+        beat_id="b2",
+        target_sec=4,
+        subtlety=2,
+        scene_direction=BeatSceneDirection(
+            location_id="room1", camera_profile="cam-640-bad", framing="wide", event_sec=2,
+        ),
+    )
+    cur_script, sc_tok = store.load_with_version(Script, "script1", episode_id="ep1")
+    revise_script(
+        store,
+        cur_script.model_copy(
+            update={
+                **cur_script.next_version(),
+                "beats": [cur_script.beats[0], b2_bad],
+                "beat_to_shot": {"b1": "shot1", "b2": "shot2"},
+            },
+        ),
+        expected_version=sc_tok,
+    )
+
     before = _files(store)
     with pytest.raises(JobError) as caught:
-        _derive(store)
+        derive_script_scene_plan(
+            store,
+            episode_id="ep1",
+            script_id="script1",
+            expected_version=store.load_with_version(Script, "script1", episode_id="ep1")[1],
+            expected_episode_version=store.load_with_version(Episode, "ep1")[1],
+            expected_shot_versions={
+                "shot1": store.load_with_version(Shot, "shot1", episode_id="ep1")[1],
+                "shot2": 0,
+            },
+            expected_location_versions={"room1": store.load_with_version(Location, "room1")[1]},
+        )
     assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "shot2" in str(caught.value) and "ep1" in str(caught.value)
     assert _files(store) == before

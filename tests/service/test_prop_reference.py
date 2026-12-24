@@ -30,7 +30,7 @@ def _store(tmp_path: Path) -> tuple[ProjectRoot, ProjectStore]:
     project_path.mkdir(parents=True, exist_ok=True)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Prop reference tests"), expected_version=0)
+    store.save(Project(project_id="p1", title="Prop reference tests", output_profile="dvr-2005"), expected_version=0)
     return root, store
 
 
@@ -86,7 +86,7 @@ def _image_result(root: ProjectRoot, adapter_request: Any) -> Any:
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 2**31},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": True},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": "12"},
-        {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "profile": "flux2_klein"},
+        {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "profile": "z_image_turbo"},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "width": 500},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "height": 1088},
         {"asset_id": "ref-1", "subject": "old kettle", "seed": 1, "width": 768, "height": True},
@@ -208,7 +208,9 @@ def test_reference_persistence_writes_asset_before_completed_receipt_and_reopens
     )
     assert asset.file_path == relative
     assert asset.reuse_scope == "project" and asset.checksum == digest
-    assert "unverified" in (asset.model_or_voice_license or "").lower()
+    model_licence = (asset.model_or_voice_license or "").lower()
+    assert "apache-2.0" in model_licence
+    assert "z-image" in model_licence and "realgen" in model_licence
     assert run.status == "completed" and run.output_hashes[relative] == digest
     assert json.loads(run.invocation)["prompt"] == composed_prompt
     assert reopened._root.read_bytes(asset.file_path) == image
@@ -264,6 +266,9 @@ def test_project_reference_cancelled_before_dispatch_has_no_receipt_or_output(tm
             self.runs = 0
 
         def preflight(self, _job) -> None:
+            pass
+
+        def preflight_gpu_capacity(self, _job) -> None:
             pass
 
         def run(self, *_args, **_kwargs):
@@ -404,7 +409,7 @@ def test_shot_image_request_graph_is_unchanged_after_prop_request_composition(tm
 
 
 def test_reference_and_mesh_rights_are_explicit_fields_with_project_reuse() -> None:
-    """Reference output provenance includes its checkpoint and every unverified component."""
+    """Reference output provenance includes the licence for every pinned image component."""
     fields = set(Asset.model_fields)
     assert {"license", "model_or_voice_license", "reuse_scope", "provider", "generated"} <= fields
     assert "GenerationRun" == GenerationRun.__name__

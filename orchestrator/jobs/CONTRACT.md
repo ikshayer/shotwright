@@ -4,8 +4,8 @@ This file is the agreement between the implementation and its tests. They are wr
 by **different agents, in parallel, from this document** — not from each other. Where
 they disagree, this file decides, and the disagreement is reported rather than patched.
 
-Everything here is derived from measurement (`spikes/03_flux_fit/FINDINGS.md`,
-`spikes/05_voice/FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
+Everything here is derived from Phase 0 ComfyUI fit and voice measurements
+(spike 05 in `docs/SPIKE_FINDINGS.md`) or from the PRD (FR-12, FR-26, FR-27, §8.1, §8.3).
 
 ## Why the previous attempt was rejected
 
@@ -103,7 +103,7 @@ JobQueue(
 - free host RAM below `job.required_ram_gb` → `OUT_OF_MEMORY`. **Checked independently
   of VRAM**: a 3.3 GB checkpoint failed twice at 6.0 GB free host RAM while the GPU was
   idle, once as a misleading 2 MB allocation error and once as a segfault;
-- free disk below the FR-26 threshold → `DISK_EXHAUSTED`;
+- free disk below `resources.min_free_disk_gb` plus the job's declared disk need → `DISK_EXHAUSTED`;
 - a foreign process holding more than the configured allowance → refuse and **name the
   process** from `nvml.process_usage()`.
 
@@ -115,14 +115,12 @@ JobQueue(
 - **Job state is persisted** on every transition (queued → running → completed / failed /
   cancelled, plus `attempts` and `lease_holder_pid`) so a restart does not lose the
   queue. A release failure must not leave a job recorded `completed`.
-- **FR-26 ceilings are enforced**: attempts per shot, GPU-minutes per shot and per
-  episode, per-shot wall clock. Exceeding one is `BUDGET_EXCEEDED` — terminal, escalated,
-  not retried.
-- **Throughput watchdog.** Windows WDDM sysmem fallback turns oversubscription into a
-  10–100× silent stall rather than an error. A job whose progress rate falls below the
-  configured floor fails with a message containing `VRAM thrash suspected`. The watchdog
-  must confirm the worker actually stopped before the attempt is retired; it may not
-  proceed while the original attempt can still write artifacts.
+- **Job lifetime and observations** (Redesign Round 1a): work continues until its worker
+  completes, the caller cancels it, a real resource precondition fails, or an owned worker
+  exits unexpectedly. The queue records actual GPU lease seconds, `progress`, `current_phase`,
+  elapsed time, and resource `warnings` for the caller. Free RAM, `min_free_disk_gb`, VRAM
+  preconditions, the GPU lease, dead-process detection, and the per-error `RetryPolicy`
+  remain enforced.
 - **Cancellation** → terminal `cancelled`, lease released, `partial_artifacts` passed to
   `Quarantine.quarantine` (moved, never deleted).
 - Cleanup releases only a lease **this invocation acquired**. A concurrent waiter timing
@@ -137,20 +135,13 @@ JobQueue(
 - Required negative cases: terminate-returns-False keeps the lease; stale heartbeat with
   a live PID does NOT reclaim; two racing reclaimers; CUDA-error release replaces the
   worker even when memory is already below floor; each precondition in isolation;
-  budget ceiling reached; watchdog on a stalled job; cancellation quarantining; a
-  release failure not recording the job completed.
+  cancellation quarantining; a release failure not recording the job completed.
 
 ## Amendment 1 — gaps the independent tests exposed
 
 Writing the tests from this contract, blind to the implementation, surfaced questions it
 did not answer. These are now binding.
 
-- **Episode ceiling.** `Job` gained `episode_id`. The per-episode GPU-minute ceiling of
-  FR-26 cannot be enforced without it, and the tests could not reach that path.
-- **Watchdog floor is configurable.** Add `resources.throughput_floor_per_second` to
-  `Settings` with an UNMEASURED PLACEHOLDER marker. The watchdog must read it rather
-  than hard-coding a rate, so the stall tests can set it rather than relying on a huge
-  clock step.
 - **Cancellation trigger.** Cancellation is signalled by `worker_fn` raising
   `JobError(JobErrorKind.CANCELLED)`. The queue catches it, quarantines
   `partial_artifacts`, releases the lease and records the job `cancelled`.

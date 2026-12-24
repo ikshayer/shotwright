@@ -31,6 +31,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -283,12 +284,9 @@ class LeaseEnv:
     """The production composition: a real ``GpuLease`` holding the execution slot, in a ``JobQueue``."""
 
     def __init__(self, root: ProjectRoot, worker: Any | None = None, *,
-                 attempt_limit: int | None = None, retries_per_shot: int | None = None) -> None:
+                 attempt_limit: int | None = None) -> None:
         self.root = root
-        extra: dict[str, Any] = {}
-        if retries_per_shot is not None:
-            extra["budget"] = {"retries_per_shot": retries_per_shot}
-        self.settings = Settings(project_root=root.path, **extra)
+        self.settings = Settings(project_root=root.path)
         self.slot = GpuExecutionSlot(root)
         self.lease = GpuLease(root, self.settings, nvml=_Nvml(), worker=worker or _Worker(),
                               execution_slot=self.slot)
@@ -378,7 +376,7 @@ def test_the_standalone_run_still_takes_the_helper_lock(project: ProjectRoot) ->
 
 def test_the_standalone_run_still_takes_the_gpu_slot(project: ProjectRoot) -> None:
     backend = ManagedFakeBackend(project, duration=30.0)
-    slot = GpuExecutionSlot(project)
+    slot = GpuExecutionSlot(ProjectRoot(REPO))
     slot.acquire(0)
     try:
         with pytest.raises(QwenSetupError):
@@ -449,8 +447,7 @@ def _command(argv: list[str]) -> bytes:
     return result.stdout
 
 
-def _synthetic_source(prefix: str, name: str, *extra: str) -> str:
-    root = ProjectRoot(REPO)
+def _synthetic_source(root: ProjectRoot, prefix: str, name: str, *extra: str) -> str:
     rel = f"{prefix}/{name}"
     root.write_with(rel, lambda path: _command([
         FFMPEG or "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
@@ -466,10 +463,10 @@ def _contains_named_input_demuxer(command: list[str], demuxer: str) -> bool:
 
 
 @needs_media
-def test_native_probe_and_prepare_force_the_named_demuxer() -> None:
-    root = ProjectRoot(REPO)
+def test_native_probe_and_prepare_force_the_named_demuxer(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/managed/" + uuid.uuid4().hex
-    rel = _synthetic_source(prefix, "source.mkv", "-c:v", "ffv1", "-c:a", "pcm_f32le")
+    rel = _synthetic_source(root, prefix, "source.mkv", "-c:v", "ffv1", "-c:a", "pcm_f32le")
     backend = NativeBackend(root)
     info = backend.probe(rel, work_rel=prefix + "/probe", modality="joint", input_format="matroska")
     assert (info.sample_rate, info.channels) == (48000, 2)
@@ -490,10 +487,10 @@ def test_native_probe_and_prepare_force_the_named_demuxer() -> None:
 
 
 @needs_media
-def test_native_helper_inputs_are_not_probed_a_wrong_named_demuxer_fails() -> None:
-    root = ProjectRoot(REPO)
+def test_native_helper_inputs_are_not_probed_a_wrong_named_demuxer_fails(tmp_path: Path) -> None:
+    root = ProjectRoot(tmp_path)
     prefix = "_work/qwen_contract_tests/managed/" + uuid.uuid4().hex
-    rel = _synthetic_source(prefix, "source.mkv", "-c:v", "ffv1", "-c:a", "pcm_f32le")
+    rel = _synthetic_source(root, prefix, "source.mkv", "-c:v", "ffv1", "-c:a", "pcm_f32le")
     backend = NativeBackend(root)
     failures = (RuntimeError, ValueError, JobError, QwenRequestError)
     with pytest.raises(failures):
@@ -621,7 +618,7 @@ def test_the_worker_control_surface_when_idle(project: ProjectRoot) -> None:
 
 
 def _load_analyze() -> Any:
-    path = REPO / "spikes/23_joint_av_analyzer/analyze.py"
+    path = REPO / "orchestrator/adapters/qwen/analyze.py"
     spec = importlib.util.spec_from_file_location("managed_contract_analyze_target", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -645,12 +642,18 @@ def _alive(pid: int, created: float) -> bool:
 class StandIn:
     """Runs ``run_supervised`` against a CPU sleeper instead of the model worker."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.root = ProjectRoot(REPO)
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, project_root: Path) -> None:
+        self.root = ProjectRoot(project_root)
         self.target = _load_analyze()
         self.prefix = "_work/qwen_contract_tests/should_stop/" + uuid.uuid4().hex
-        self.python = self.root.resolve("spikes/23_joint_av_analyzer/_work/env/Scripts/python.exe")
-        assert self.python.is_file(), "native isolated launcher required for this CPU test"
+        runtime_path = project_root / "qwen-runtime"
+        runtime_path.mkdir()
+        runtime = ProjectRoot(runtime_path)
+        self.python = Path(sys.executable)
+        runtime.write_text("env/Scripts/python.exe" if os.name == "nt" else "env/bin/python", "CPU-only fixture")
+        monkeypatch.setenv("SHOTWRIGHT_QWEN_PROJECT_ROOT", str(self.root.path))
+        monkeypatch.setenv("SHOTWRIGHT_QWEN_RUNTIME_DIR", str(runtime.path))
+        self.target.configure_roots(self.root.path, runtime.path)
         self.dummy = self.root.write_text(self.prefix + "/sleeper.py", "import time\ntime.sleep(90)\n")
         self.identities: dict[int, float] = {}
         self.processes: list[subprocess.Popen[bytes]] = []
@@ -661,7 +664,7 @@ class StandIn:
         stand_in = self
 
         def spawn(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
-            process = subprocess.Popen([argv[0], "-B", str(stand_in.dummy)], **kwargs)
+            process = subprocess.Popen([sys.executable, "-B", str(stand_in.dummy)], **kwargs)
             stand_in.processes.append(process)
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -708,11 +711,11 @@ class StandIn:
 
 @pytest.mark.local_runtime
 def test_should_stop_stops_the_owned_tree_quickly_and_leaves_an_unrelated_process(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """AMBIGUOUS: "within about 2 s" is asserted as 3 s, to tolerate a loaded CI machine; the
     measured value is in the assertion message. The result's caller-cancelled marker is not
     named by the contract, so only the word "cancel" anywhere in the failure result is required."""
-    stand_in = StandIn(monkeypatch)
+    stand_in = StandIn(monkeypatch, tmp_path)
     stop_requested_at: list[float] = []
     flag = threading.Event()
 
@@ -739,8 +742,8 @@ def test_should_stop_stops_the_owned_tree_quickly_and_leaves_an_unrelated_proces
 
 @pytest.mark.local_runtime
 def test_should_stop_is_polled_at_least_every_quarter_second_and_resources_stay_at_five_seconds(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    stand_in = StandIn(monkeypatch)
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    stand_in = StandIn(monkeypatch, tmp_path)
     polls: list[float] = []
     resource_samples: list[float] = []
     original_sample = stand_in.target._gpu_memory_sample
@@ -770,8 +773,8 @@ def test_should_stop_is_polled_at_least_every_quarter_second_and_resources_stay_
 
 @pytest.mark.local_runtime
 def test_a_should_stop_that_is_true_immediately_never_leaves_the_worker_running(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    stand_in = StandIn(monkeypatch)
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    stand_in = StandIn(monkeypatch, tmp_path)
     try:
         started = time.monotonic()
         output, _telemetry = stand_in.run(lambda: True)
@@ -815,15 +818,22 @@ def test_v2_bytes_changed_after_the_first_check_are_corrupt_before_any_preparati
     assert not [w for w in (locals().get("report") or {}).get("windows", []) if w.get("raw_response")]
 
 
-@pytest.mark.parametrize("attempt_limit,expected", [
-    (1, JobErrorKind.OUT_OF_MEMORY), (None, JobErrorKind.BUDGET_EXCEEDED)])
-def test_v5_the_per_queue_attempt_limit_keeps_the_retryable_kind_and_the_default_relabels(
-        project: ProjectRoot, attempt_limit: int | None, expected: JobErrorKind) -> None:
-    env = LeaseEnv(project, attempt_limit=attempt_limit, retries_per_shot=0)
+@pytest.mark.parametrize("attempt_limit,expected_attempts", [(1, 1), (None, 2)])
+def test_v5_retryable_kind_is_preserved_and_uses_a_sane_retry_ceiling(
+        project: ProjectRoot, monkeypatch: pytest.MonkeyPatch,
+        attempt_limit: int | None, expected_attempts: int) -> None:
+    import orchestrator.jobs.queue as queue_module
+
+    monkeypatch.setattr(queue_module.time, "sleep", lambda _seconds: None)
+    env = LeaseEnv(project, attempt_limit=attempt_limit)
+    attempts = 0
 
     def fail(_lease: Any) -> None:
+        nonlocal attempts
+        attempts += 1
         raise JobError(JobErrorKind.OUT_OF_MEMORY, "synthetic OOM")
 
     with pytest.raises(JobError) as raised:
         env.run(fail)
-    assert raised.value.kind is expected
+    assert raised.value.kind is JobErrorKind.OUT_OF_MEMORY
+    assert attempts == expected_attempts

@@ -21,7 +21,7 @@ unreachable.** Running `build-scene`, `render-master` and `degrade-media` to com
 leaves the shot `draft`: the pipeline produces artifacts and never advances the record
 describing them.
 
-Measured in `spikes/13_episode_cut/FINDINGS.md`.
+Measured in spike 13 (`docs/SPIKE_FINDINGS.md`).
 
 ## Creator decisions of 2026-11-06, which this contract implements
 
@@ -87,7 +87,7 @@ rest:
 
 ## Out of scope
 
-The FR-10 review surface; natural-language nudges; `Location`; the rubric scorer; new API
+The FR-10 review surface; natural-language nudges; `Location`; new API
 operations (another agent is adding those); `failing-dvr`.
 
 ## Test rules

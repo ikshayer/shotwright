@@ -40,7 +40,7 @@ _EDGES: dict[ShotStatus, frozenset[ShotStatus]] = {
     S.BLOCKING: frozenset({S.BLOCKING, S.BUILDING}),
     S.BUILDING: frozenset({S.REVIEW, S.POST_STALE, S.FAILED}),
     S.FAILED: frozenset({S.BUILDING}),
-    S.REVIEW: frozenset({S.APPROVED, S.REJECTED, S.POST_STALE}),
+    S.REVIEW: frozenset({S.APPROVED, S.REJECTED, S.POST_STALE, S.STALE}),
     S.APPROVED: frozenset({S.STALE, S.POST_STALE}),
     S.POST_STALE: frozenset({S.BUILDING, S.STALE}),
     S.REJECTED: frozenset(),
@@ -142,10 +142,6 @@ def check_review_approval(
 
     The guard is pure and shared by all approval callers.
     """
-    if review.target_kind is None:
-        raise ReviewApprovalError(
-            f"unscoped legacy Review {review.review_id!r}; record a new Review"
-        )
     if review.target_kind != target_kind:
         raise ReviewApprovalError(
             f"Review {review.review_id!r} targets kind {review.target_kind!r}, "

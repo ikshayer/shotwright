@@ -6,7 +6,7 @@ import pytest
 from orchestrator.platform.errors import JobError, JobErrorKind, RetryPolicy
 
 PRD_MEMBERS = {
-    "out_of_memory", "missing_model_artifact", "provider_http_4xx", "provider_rate_limit",
+    "out_of_memory", "gpu_unavailable", "missing_model_artifact", "provider_http_4xx", "provider_rate_limit",
     "unresolved_license", "invalid_manifest", "schema_version_mismatch", "corrupt_artifact",
     "worker_unreachable", "budget_exceeded", "disk_exhausted", "cancelled", "internal",
 }

@@ -80,8 +80,7 @@ for every scene that never used an asset.
 ## Out of scope
 
 The `Location` entity and room dressing; Poly Haven or Sketchfab fetching; rigging or
-articulation (`linear_walk_path` is pure translation today and stays that way); the rubric
-scorer; changing the primitive proportions.
+articulation (`linear_walk_path` is pure translation today and stays that way); changing the primitive proportions.
 
 ## Test rules
 

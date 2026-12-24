@@ -20,10 +20,13 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from _thread import LockType
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -54,7 +57,32 @@ class ContainedReadError(PermissionError):
             getattr(cause, "filename", None),
         )
         self.__cause__ = cause
-_APPEND_LOCK = threading.Lock()
+
+
+class AppendDeadlineExceeded(TimeoutError):
+    """A contained append ran out of time before it started writing."""
+
+
+# Writers share a lock across ProjectRoot instances for the same resolved file.
+# The registry guard never spans I/O. Only active writers/waiters retain a lock.
+_APPEND_LOCKS: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
+_APPEND_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _hold_append_lock(lock: LockType, deadline: float | None) -> Iterator[None]:
+    if deadline is None:
+        lock.acquire()
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+            raise AppendDeadlineExceeded("append lock deadline expired")
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AppendDeadlineExceeded("append lock deadline expired")
+        yield
+    finally:
+        lock.release()
 
 
 class AtomicWriteError(OSError):
@@ -322,22 +350,28 @@ class ProjectRoot:
         target = self._prepare_file(relative)
         return target.open("ab")
 
-    def append_line(self, relative: str, text: str) -> Path:
-        """Append one UTF-8 line to a contained file and close it before returning."""
+    def append_line(self, relative: str, text: str, *, deadline: float | None = None) -> Path:
+        """Append a whole UTF-8 line, bounding lock waits by a monotonic deadline."""
         if not isinstance(text, str):
             raise TypeError("line text must be a string")
         if "\n" in text or "\r" in text:
             raise ValueError("line text must not contain embedded line breaks")
+        line = (text + "\n").encode("utf-8")
         target = self._prepare_file(relative)
-        with _APPEND_LOCK, target.open("a+b") as stream:
+        with _hold_append_lock(_APPEND_LOCKS_GUARD, deadline):
+            lock = _APPEND_LOCKS.setdefault(target, threading.Lock())
+        with _hold_append_lock(lock, deadline), target.open("a+b") as stream:
             stream.seek(0, os.SEEK_END)
             if stream.tell() > 0:
                 stream.seek(-1, os.SEEK_END)
                 if stream.read(1) != b"\n":
-                    stream.seek(0, os.SEEK_END)
-                    stream.write(b"\n")
+                    line = b"\n" + line
             stream.seek(0, os.SEEK_END)
-            stream.write((text + "\n").encode("utf-8"))
+            # A timeout must not even seal a torn tail. Once writing starts, finish
+            # the tail separator and complete snapshot together, then flush and close.
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AppendDeadlineExceeded("append deadline expired before writing")
+            stream.write(line)
             stream.flush()
         return target
 
@@ -458,6 +492,171 @@ def find_symlink_or_junction_component(root: Path, relative: str) -> Path | None
         if is_symlink_or_junction(current):
             return current
     return None
+
+
+@dataclass(frozen=True)
+class RuntimeFileCheck:
+    """Result of checking one runtime file without following symlinks or junctions."""
+
+    kind: Literal[
+        "ok", "invalid_path", "link", "missing", "unreadable", "not_regular", "size_mismatch"
+    ]
+    path: Path | None = None
+    file_stat: os.stat_result | None = None
+    issue: str | None = None
+    link_path: Path | None = None
+    cause: BaseException | None = None
+
+
+def inspect_venv_interpreter(
+    runtime_root: Path,
+    relative: str,
+    label: str,
+    *,
+    find_link: Callable[[Path, str], Path | None] = find_symlink_or_junction_component,
+) -> RuntimeFileCheck:
+    """Check a POSIX venv interpreter, allowing only its leaf to be linked.
+
+    Parent directories must be real. A symlinked interpreter is accepted only when
+    the venv has a real ``pyvenv.cfg`` and the resolved interpreter is a regular file.
+    The resolved interpreter may live outside the runtime, as it often does for a
+    standard virtual environment.
+    """
+    base_root = Path(runtime_root)
+    try:
+        components = _split_relative(relative)
+    except ContainmentError as exc:
+        return RuntimeFileCheck(
+            kind="invalid_path", issue=f"invalid path {label}: {exc.problem}", cause=exc
+        )
+
+    normalized = "/".join(components)
+    target = base_root.joinpath(*components)
+    parent_relative = "/".join(components[:-1])
+
+    def link_check(
+        link_path: Path,
+        expected_relative: str,
+        link_label: str,
+        result_path: Path | None = None,
+    ) -> RuntimeFileCheck:
+        link_rel = link_path.relative_to(base_root).as_posix()
+        issue = (
+            f"symlink or junction {link_label}"
+            if link_rel == expected_relative
+            else f"symlink or junction {link_label} (via {link_rel})"
+        )
+        return RuntimeFileCheck(
+            kind="link", path=result_path or target, issue=issue, link_path=link_path
+        )
+
+    if parent_relative:
+        try:
+            parent_link = find_link(base_root, parent_relative)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            return RuntimeFileCheck(
+                kind="unreadable", path=target, issue=f"unreadable {label}: {detail}", cause=exc
+            )
+        if parent_link is not None:
+            return link_check(parent_link, normalized, label)
+        for index in range(1, len(components)):
+            directory = base_root.joinpath(*components[:index])
+            try:
+                directory_stat = directory.stat()
+            except FileNotFoundError as exc:
+                return RuntimeFileCheck(
+                    kind="missing", path=target, issue=f"missing {label}", cause=exc
+                )
+            except OSError as exc:
+                detail = exc.strerror or str(exc)
+                return RuntimeFileCheck(
+                    kind="unreadable", path=target, issue=f"unreadable {label}: {detail}", cause=exc
+                )
+            if not stat.S_ISDIR(directory_stat.st_mode):
+                return RuntimeFileCheck(
+                    kind="not_regular", path=target,
+                    issue=f"not a directory in {label} path: {directory}",
+                )
+
+    try:
+        interpreter_link = find_link(base_root, normalized)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return RuntimeFileCheck(
+            kind="unreadable", path=target, issue=f"unreadable {label}: {detail}", cause=exc
+        )
+    if interpreter_link is not None:
+        if len(components) < 3:
+            return link_check(interpreter_link, normalized, label)
+
+        config_components = (*components[:-2], "pyvenv.cfg")
+        config_relative = "/".join(config_components)
+        config_path = base_root.joinpath(*config_components)
+        config_label = f"{label} venv configuration"
+        try:
+            config_link = find_link(base_root, config_relative)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            return RuntimeFileCheck(
+                kind="unreadable", path=config_path,
+                issue=f"unreadable {config_label}: {detail}", cause=exc,
+            )
+        if config_link is not None:
+            return link_check(config_link, config_relative, config_label, config_path)
+        try:
+            config_stat = config_path.lstat()
+        except FileNotFoundError as exc:
+            return RuntimeFileCheck(
+                kind="missing", path=config_path, issue=f"missing {config_label}", cause=exc
+            )
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            return RuntimeFileCheck(
+                kind="unreadable", path=config_path,
+                issue=f"unreadable {config_label}: {detail}", cause=exc,
+            )
+        if not stat.S_ISREG(config_stat.st_mode):
+            return RuntimeFileCheck(
+                kind="not_regular", path=config_path, file_stat=config_stat,
+                issue=f"not a regular file {config_label}",
+            )
+
+        try:
+            resolved = target.resolve(strict=True)
+            file_stat = resolved.stat()
+        except FileNotFoundError as exc:
+            return RuntimeFileCheck(
+                kind="missing", path=target, issue=f"missing resolved {label}", cause=exc
+            )
+        except (OSError, RuntimeError) as exc:
+            detail = getattr(exc, "strerror", None) or str(exc)
+            return RuntimeFileCheck(
+                kind="unreadable", path=target,
+                issue=f"unreadable resolved {label}: {detail}", cause=exc,
+            )
+        if not stat.S_ISREG(file_stat.st_mode):
+            return RuntimeFileCheck(
+                kind="not_regular", path=target, file_stat=file_stat,
+                issue=f"resolved {label} is not a regular file",
+            )
+        return RuntimeFileCheck(kind="ok", path=target, file_stat=file_stat)
+
+    try:
+        file_stat = target.stat()
+    except FileNotFoundError as exc:
+        return RuntimeFileCheck(kind="missing", path=target, issue=f"missing {label}", cause=exc)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return RuntimeFileCheck(
+            kind="unreadable", path=target, issue=f"unreadable {label}: {detail}", cause=exc
+        )
+    if not stat.S_ISREG(file_stat.st_mode):
+        return RuntimeFileCheck(
+            kind="not_regular", path=target, file_stat=file_stat,
+            issue=f"not a regular file {label}",
+        )
+    return RuntimeFileCheck(kind="ok", path=target, file_stat=file_stat)
 
 
 def ensure_root_directory(

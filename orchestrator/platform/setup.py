@@ -10,9 +10,14 @@ import os
 import re
 import secrets
 import shlex
+import subprocess
 import shutil
 import sys
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,23 +33,22 @@ from orchestrator.adapters.comfyui.profiles import (
     MATFUSE_PINS,
     MATFUSE_REPOSITORY,
     MATFUSE_REVISION,
+    LICENSE_TERMS,
     PROFILES,
     STABLE_AUDIO_PINS,
     TRELLIS_BRIA_PIN,
     TRELLIS_DINO_PIN,
+    TRELLIS_CONFIG_PINS,
+    TRELLIS_CUSTOM_NODE_NAMES,
     TRELLIS_GGUF_PINS,
+    TRELLIS_SAFETENSOR_PINS,
     TRELLIS_GGUF_REVISION,
     TRELLIS_GGUF_SOURCE,
 )
-from orchestrator.adapters.tts.core import (
-    INDEXTTS2_CHECKPOINTS,
-    INDEXTTS2_COMMIT,
-    INDEXTTS2_WEIGHT_PINS,
-    PIPER_PYTHON,
-)
+from orchestrator.adapters.tts.core import INDEXTTS2_COMMIT, INDEXTTS2_WEIGHT_PINS
 from orchestrator.adapters.tts.indextts2 import inspect_indextts2_runtime
-from orchestrator.adapters.tts.piper import inspect_piper_runtime
 from orchestrator.platform import doctor
+from orchestrator.jobs.process_lifetime import job_session_lifetime_status
 from orchestrator.platform.containment import (
     ATOMIC_WRITE_DIRECTORY,
     ContainmentError,
@@ -59,6 +63,7 @@ from orchestrator.platform.loopback_token import (
     is_valid_token,
     redact,
 )
+from orchestrator.platform.runtime_locations import default_repository_root, resolve_runtime_directory
 from orchestrator.platform.settings import (
     BinariesSettings,
     ImageModelSettings,
@@ -78,12 +83,12 @@ SETUP_EXIT_FAILED = 1
 SETUP_EXIT_USAGE = 2
 SETUP_EXIT_INCOMPLETE = 3
 
-StageStatusCode = Literal["ready", "skipped", "missing", "misconfigured"]
-WizardStageResultCode = Literal["ready", "pointed", "skipped", "missing", "misconfigured"]
-StageChoiceKind = Literal["found", "point", "skip"]
+StageStatusCode = Literal["ready", "unverified", "skipped", "missing", "misconfigured"]
+WizardStageResultCode = Literal["ready", "unverified", "pointed", "skipped", "missing", "misconfigured"]
+StageChoiceKind = Literal["found", "point", "install", "skip"]
 
 _SKIP_DIR_NAMES = frozenset({".git", "__pycache__", ".venv", "python_embeded", "node_modules"})
-_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_REPO_ROOT = default_repository_root()
 _WINDOWS_BLENDER_FALLBACKS: tuple[Path, ...] = (Path(r"D:\Blender\blender.exe"),)
 _POSIX_BLENDER_FALLBACKS: tuple[Path, ...] = (
     Path("/usr/bin/blender"),
@@ -96,11 +101,11 @@ _POSIX_FFMPEG_FALLBACKS: tuple[Path, ...] = (
     Path("/usr/local/bin/ffmpeg"),
 )
 _WINDOWS_COMFYUI_FALLBACKS: tuple[Path, ...] = (
-    Path(r"D:\ComfyUI_0.44.0\ComfyUI_windows_portable"),
+    Path(r"E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable"),
     Path(r"C:\ComfyUI_windows_portable"),
 )
 _POSIX_COMFYUI_FALLBACKS: tuple[Path, ...] = ()
-_WINDOWS_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path(r"D:\Work\pipeline-models"),)
+_WINDOWS_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path(r"E:\AI\pipeline-models"),)
 _POSIX_WEIGHTS_FALLBACKS: tuple[Path, ...] = (Path.home() / "pipeline-models",)
 
 
@@ -303,6 +308,343 @@ class WeightPinSpec:
     sha256: str
     bytes: int | None = None
     source: str = ""
+    license_id: str = ""
+    access: Literal["anonymous", "huggingface_token"] = "anonymous"
+
+
+class SetupInstallError(ValueError):
+    """A pinned-weight install was refused or failed without exposing credentials."""
+
+
+@dataclass(frozen=True)
+class InstallTarget:
+    """One pinned artifact and its contained destination root."""
+
+    pin: WeightPinSpec
+    root: Path
+    relative_path: str
+    explicit_user_path: bool = False
+
+    @property
+    def path(self) -> Path:
+        return self.root / Path(self.relative_path)
+
+
+@dataclass(frozen=True)
+class InstallDiskSpace:
+    """Space summary for one destination volume."""
+
+    location: Path
+    free_bytes: int
+    required_bytes: int
+
+
+_GENERIC_DOWNLOAD_USER_AGENT = "Shotwright setup (pinned artifact installer)"
+_HF_TOKEN_ENV = "HF_TOKEN"
+_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def _is_huggingface_host(host: str | None) -> bool:
+    normalized = (host or "").lower().rstrip(".")
+    return normalized == "huggingface.co" or normalized.endswith(".huggingface.co")
+
+
+def _is_huggingface_https_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme.lower() == "https" and _is_huggingface_host(parsed.hostname)
+
+
+def download_url_for_source(source: str) -> str:
+    """Convert a Hugging Face file page URL to the matching pinned resolve URL."""
+    parsed = urllib.parse.urlsplit(source)
+    if not _is_huggingface_host(parsed.hostname):
+        return source
+    path = parsed.path
+    before, marker, after = path.partition("/blob/")
+    if marker:
+        path = f"{before}/resolve/{after}"
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+    return source
+
+
+def _huggingface_repository_page(source: str) -> str:
+    parsed = urllib.parse.urlsplit(source)
+    if not _is_huggingface_host(parsed.hostname):
+        return "https://huggingface.co/"
+    path = parsed.path
+    for marker in ("/blob/", "/resolve/"):
+        if marker in path:
+            path = path.split(marker, 1)[0]
+            break
+    return urllib.parse.urlunsplit(("https", parsed.netloc, path.rstrip("/"), "", ""))
+
+
+def _license_terms(pin: WeightPinSpec):
+    try:
+        return LICENSE_TERMS[pin.license_id]
+    except KeyError:
+        raise SetupInstallError(
+            f"Pinned file {pin.label} has no recorded licence metadata; refusing to install it."
+        ) from None
+
+
+def _target_path_if_present(target: InstallTarget) -> Path | None:
+    """Resolve an existing destination without following an uncontained path."""
+    if not target.root.exists():
+        return None
+    if is_symlink_or_junction(target.root):
+        raise SetupInstallError(f"Destination root for {target.pin.label} is a symlink or junction.")
+    try:
+        root = ProjectRoot(target.root)
+        resolved = root.resolve(target.relative_path)
+    except (ContainmentError, OSError):
+        raise SetupInstallError(
+            f"Destination for {target.pin.label} is outside its configured root or invalid."
+        ) from None
+    lexical_target = target.root / Path(target.relative_path)
+    if is_symlink_or_junction(lexical_target):
+        raise SetupInstallError(f"Destination for {target.pin.label} is a symlink or junction.")
+    if resolved.exists() and not resolved.is_file():
+        raise SetupInstallError(f"Destination for {target.pin.label} exists but is not a file.")
+    return resolved if resolved.is_file() else None
+
+
+def _verified_target_path(target: InstallTarget, *, hasher: Callable[[Path], str]) -> Path | None:
+    path = _target_path_if_present(target)
+    if path is None:
+        return None
+    if _matches_pin(path, target.pin, hasher=hasher):
+        return path
+    return None
+
+
+def _nearest_existing_directory(path: Path) -> Path:
+    candidate = path.expanduser()
+    while not candidate.is_dir():
+        parent = candidate.parent
+        if parent == candidate:
+            raise SetupInstallError(f"Cannot inspect free space for destination {path}.")
+        candidate = parent
+    return candidate
+
+
+def _preflight_install_space(
+    targets: Sequence[InstallTarget],
+    reusable: set[InstallTarget],
+) -> tuple[InstallDiskSpace, ...]:
+    groups: dict[int, dict[str, Any]] = {}
+    for target in targets:
+        if target.pin.bytes is None:
+            raise SetupInstallError(
+                f"Pinned file {target.pin.label} has no recorded exact byte size; refusing to install it."
+            )
+        if target.pin.bytes < 0:
+            raise SetupInstallError(f"Pinned file {target.pin.label} has an invalid byte size.")
+        location = _nearest_existing_directory(target.root)
+        try:
+            device = location.stat().st_dev
+            free_bytes = shutil.disk_usage(location).free
+        except OSError:
+            raise SetupInstallError(
+                f"Cannot inspect free space for {target.pin.label} at its destination."
+            ) from None
+        group = groups.setdefault(device, {"location": target.root, "free": free_bytes, "required": 0})
+        if target not in reusable:
+            group["required"] += target.pin.bytes
+    return tuple(
+        InstallDiskSpace(location=row["location"], free_bytes=row["free"], required_bytes=row["required"])
+        for row in groups.values()
+    )
+
+
+def _resolved_install_destinations(targets: Sequence[InstallTarget]) -> None:
+    """Reject two pins that resolve to the same filesystem destination."""
+    seen: dict[str, tuple[InstallTarget, Path]] = {}
+    for target in targets:
+        try:
+            resolved = target.path.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            raise SetupInstallError(
+                f"Cannot resolve destination for pinned file {target.pin.label}."
+            ) from None
+        key = os.path.normcase(str(resolved))
+        previous = seen.get(key)
+        if previous is not None:
+            first, first_path = previous
+            collision_path = resolved if first_path != resolved else first_path
+            raise SetupInstallError(
+                f"Pinned destinations collide: {first.pin.label} and {target.pin.label} "
+                f"both resolve to {collision_path}."
+            )
+        seen[key] = (target, resolved)
+
+
+class _SafeHuggingFaceRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward bearer credentials beyond HTTPS Hugging Face hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        if not _is_huggingface_https_url(newurl):
+            for mapping in (redirected.headers, redirected.unredirected_hdrs):
+                for name in tuple(mapping):
+                    if name.lower() == "authorization":
+                        mapping.pop(name, None)
+        return redirected
+
+
+def _open_download_request(request: urllib.request.Request):
+    opener = urllib.request.build_opener(_SafeHuggingFaceRedirectHandler())
+    return opener.open(request, timeout=60)
+
+
+def _access_required_error(pin: WeightPinSpec) -> SetupInstallError:
+    repository_page = _huggingface_repository_page(pin.source)
+    return SetupInstallError(
+        f"A Hugging Face token with access to the repository for {pin.label} is required. "
+        f"Request access at {repository_page}, set HF_TOKEN, and retry."
+    )
+
+
+def _download_request_for_pin(pin: WeightPinSpec, token: str | None) -> urllib.request.Request:
+    url = download_url_for_source(pin.source)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise SetupInstallError(f"Pinned source for {pin.label} is not an HTTPS URL.")
+    headers = {"User-Agent": _GENERIC_DOWNLOAD_USER_AGENT}
+    if pin.access == "huggingface_token":
+        if not _is_huggingface_https_url(url):
+            raise SetupInstallError(f"Gated source for {pin.label} is not hosted on huggingface.co.")
+        if not token:
+            raise _access_required_error(pin)
+        headers["Authorization"] = f"Bearer {token}"
+    return urllib.request.Request(url, headers=headers)
+
+
+def _download_target(
+    target: InstallTarget,
+    *,
+    token: str | None,
+) -> Path:
+    pin = target.pin
+    if pin.bytes is None:
+        raise SetupInstallError(
+            f"Pinned file {pin.label} has no recorded exact byte size; refusing to download it."
+        )
+    root = ensure_root_directory(target.root)
+    relative = Path(target.relative_path)
+    parent_relative = relative.parent.as_posix()
+    if parent_relative not in ("", "."):
+        root.make_dir(parent_relative)
+    final_path = root.resolve(target.relative_path)
+    if is_symlink_or_junction(target.root / relative):
+        raise SetupInstallError(f"Destination for {pin.label} is a symlink or junction.")
+    if target.explicit_user_path and final_path.exists():
+        raise SetupInstallError(
+            f"Refusing to overwrite existing file at explicit configured path {final_path} for {pin.label}; "
+            "move or rename it or update settings to point to a different path."
+        )
+    temporary_relative = (relative.parent / f".{relative.name}.{uuid.uuid4().hex}.part").as_posix()
+    try:
+        request = _download_request_for_pin(pin, token)
+        try:
+            response = _open_download_request(request)
+        except urllib.error.HTTPError as exc:
+            if pin.access == "huggingface_token" and exc.code in {401, 403}:
+                raise _access_required_error(pin) from None
+            raise SetupInstallError(
+                f"Download failed for {pin.label}: HTTP {exc.code}."
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - never expose request or credential details.
+            raise SetupInstallError(
+                f"Download failed for {pin.label}: {type(exc).__name__}."
+            ) from None
+
+        digest = hashlib.sha256()
+        count = 0
+        try:
+            with response:
+                def write_partial(path: Path) -> None:
+                    nonlocal count
+                    with path.open("xb") as stream:
+                        while True:
+                            chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            count += len(chunk)
+                            if count > pin.bytes:
+                                raise SetupInstallError(
+                                    f"Download failed for {pin.label}: received more than {pin.bytes} bytes."
+                                )
+                            digest.update(chunk)
+                            stream.write(chunk)
+
+                root.write_with(temporary_relative, write_partial)
+        except SetupInstallError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - exception text can contain response details.
+            raise SetupInstallError(
+                f"Download failed for {pin.label}: {type(exc).__name__}."
+            ) from None
+
+        temporary_path = root.resolve(temporary_relative)
+        if count != pin.bytes or temporary_path.stat().st_size != pin.bytes:
+            raise SetupInstallError(
+                f"Downloaded file {pin.label} has {count} bytes; expected {pin.bytes}."
+            )
+        if digest.hexdigest().lower() != pin.sha256.lower():
+            raise SetupInstallError(f"Downloaded file {pin.label} failed SHA-256 verification.")
+        # Recheck the target under the configured root immediately before replacement.
+        final_path = root.resolve(target.relative_path)
+        if is_symlink_or_junction(target.root / relative):
+            raise SetupInstallError(f"Destination for {pin.label} became a symlink or junction.")
+        if target.explicit_user_path and final_path.exists():
+            raise SetupInstallError(
+                f"Refusing to overwrite existing file at explicit configured path {final_path} for {pin.label}; "
+                "move or rename it or update settings to point to a different path."
+            )
+        root.write_with(
+            target.relative_path,
+            lambda contained_target: os.replace(temporary_path, contained_target),
+        )
+        return final_path
+    except BaseException as original:
+        cleanup_error: Exception | None = None
+        try:
+            root.resolve(temporary_relative).unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 - cleanup failure must be reported.
+            cleanup_error = exc
+
+        if cleanup_error is not None:
+            cleanup_diagnostic = (
+                f"Could not remove partial file {target.root / Path(temporary_relative)} "
+                f"({type(cleanup_error).__name__}: {cleanup_error})."
+            )
+            original.add_note(cleanup_diagnostic)
+            if isinstance(original, KeyboardInterrupt):
+                click.echo(
+                    f"Interrupted while downloading {pin.label}; {cleanup_diagnostic}",
+                    err=True,
+                )
+            elif isinstance(original, SetupInstallError):
+                original.args = (f"{original} {cleanup_diagnostic}",)
+            else:
+                click.echo(f"Install failed for {pin.label}; {cleanup_diagnostic}", err=True)
+            raise
+        if isinstance(original, SetupInstallError):
+            raise
+        if isinstance(original, KeyboardInterrupt):
+            click.echo(
+                f"Interrupted while downloading {pin.label}; the partial file was removed.",
+                err=True,
+            )
+            raise
+        if isinstance(original, SystemExit):
+            raise
+        raise SetupInstallError(
+            f"Install failed for {pin.label}: {type(original).__name__}."
+        ) from None
 
 
 def sha256_file(path: Path) -> str:
@@ -432,7 +774,6 @@ class SetupContext:
         default_comfy = _field_default(BinariesSettings, "comfyui_root")
         if self.prefer_configured or self.settings.image_models.weights_dir != default_weights:
             candidates.append(self.settings.image_models.weights_dir)
-        candidates.extend(self.settings.models.model_roots)
         if self.prefer_configured or self.settings.binaries.comfyui_root != default_comfy:
             candidates.append(self.settings.binaries.comfyui_root / "ComfyUI" / "models")
         candidates.extend(_WINDOWS_WEIGHTS_FALLBACKS if os.name == "nt" else _POSIX_WEIGHTS_FALLBACKS)
@@ -474,9 +815,10 @@ class StageStatus:
     settings_paths: tuple[str, ...]
     next_step: str
     source: tuple[str, ...] = ()
+    render_device: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "stage": self.stage,
             "label": self.label,
             "optional": self.optional,
@@ -488,6 +830,9 @@ class StageStatus:
             "next_step": self.next_step,
             "source": list(self.source),
         }
+        if self.render_device is not None:
+            payload["render_device"] = self.render_device
+        return payload
 
 
 @dataclass(frozen=True)
@@ -621,22 +966,165 @@ def _detect_blender(ctx: SetupContext) -> StageCandidate | None:
         check = doctor.check_blender_binary(candidate, run_probe=ctx.run_probes)
         if check["status"] == "ok":
             resolved = Path(check["path"])
-            return StageCandidate(value=resolved, summary=str(resolved))
+            configured_blender = doctor.resolve_executable(ctx.settings.binaries.blender_exe)
+            is_configured_executable = (
+                configured_blender is not None and configured_blender == resolved
+            )
+            configured_selector = (
+                ctx.settings.binaries.blender_vulkan_device
+                if is_configured_executable else None
+            )
+            probe: dict[str, Any] | None = None
+            if ctx.run_probes:
+                probe = doctor.probe_blender_vulkan_adapters(resolved)
+            if configured_selector is not None:
+                adapters = (probe.get("adapters") or []) if probe is not None else []
+                selector_found = any(
+                    isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == configured_selector
+                    for adapter in adapters
+                )
+                if probe is None or probe.get("status") != "ok" or not selector_found:
+                    # A configured selector must be verified against the same
+                    # executable before accept-found can bypass validation.
+                    continue
+                selected_id = configured_selector
+                selected = next(
+                    adapter for adapter in adapters
+                    if isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == selected_id
+                )
+                selected_name = str(selected.get("name") or selected_id)
+                summary = f"{resolved} (configured Vulkan GPU: {selected_name} [{selected_id}])"
+            else:
+                selected_id = None
+                selected_name = None
+                if probe is not None and probe.get("status") == "ok":
+                    adapters = probe.get("adapters") or []
+                    probe_selected_id = probe.get("selected_device_id")
+                    if (
+                        isinstance(probe_selected_id, str)
+                        and any(
+                            isinstance(adapter, Mapping)
+                            and adapter.get("device_id") == probe_selected_id
+                            for adapter in adapters
+                        )
+                    ):
+                        selected_id = probe_selected_id
+                        selected_name = str(probe.get("selected_name") or selected_id)
+                summary = (
+                    f"{resolved} (Vulkan GPU: {selected_name} [{selected_id}])"
+                    if selected_id is not None
+                    else f"{resolved} (Vulkan device unverified; selector will be unset)"
+                )
+            # Always carry the selector field, including None, so accepting a
+            # different Blender executable cannot retain an old device selector.
+            return StageCandidate(
+                value={
+                    "blender_exe": resolved,
+                    "blender_vulkan_device": selected_id,
+                },
+                summary=summary,
+            )
     return None
 
 
 def _validate_blender(ctx: SetupContext, raw: Any) -> StageValidation:
-    path = Path(str(raw)).expanduser()
+    explicit_vulkan: str | None = None
+    if isinstance(raw, Mapping):
+        path = Path(str(raw.get("blender_exe", ""))).expanduser()
+        raw_vulkan = raw.get("blender_vulkan_device")
+        if raw_vulkan is not None:
+            explicit_vulkan = str(raw_vulkan)
+    else:
+        path = Path(str(raw)).expanduser()
     check = doctor.check_blender_binary(path, run_probe=ctx.run_probes)
-    if check["status"] == "ok":
-        return StageValidation(ok=True, message=check["message"], normalized=Path(check["path"]))
-    return StageValidation(ok=False, message=check["message"])
+    if check["status"] != "ok":
+        return StageValidation(ok=False, message=check["message"])
+    resolved = Path(check["path"])
+    if explicit_vulkan is None:
+        configured_blender = doctor.resolve_executable(ctx.settings.binaries.blender_exe)
+        if (
+            configured_blender is not None
+            and configured_blender == resolved
+            and ctx.settings.binaries.blender_vulkan_device is not None
+        ):
+            explicit_vulkan = ctx.settings.binaries.blender_vulkan_device
+    selected_id = explicit_vulkan
+    device_note = ""
+    if ctx.run_probes:
+        probe = doctor.probe_blender_vulkan_adapters(resolved)
+        adapters = probe.get("adapters") or []
+        if explicit_vulkan is not None:
+            if probe.get("status") != "ok" or not adapters:
+                return StageValidation(
+                    ok=False,
+                    message=(
+                        f"Configured Vulkan device {explicit_vulkan!r} could not be verified; "
+                        f"probe status={probe.get('status')!r}: {probe.get('message', 'no adapter list')}"
+                    ),
+                )
+            matched = next(
+                (item for item in adapters if item.get("device_id") == explicit_vulkan),
+                None,
+            )
+            if matched is None:
+                return StageValidation(
+                    ok=False,
+                    message=(
+                        f"Configured Vulkan device {explicit_vulkan!r} was not found among "
+                        f"detected Blender Vulkan adapters."
+                    ),
+                )
+            device_note = (
+                f" Selected Vulkan device {explicit_vulkan} ({matched['name']})."
+                if matched is not None
+                else f" Selected Vulkan device {explicit_vulkan}."
+            )
+        elif isinstance(probe.get("selected_device_id"), str):
+            probe_selected_id = probe["selected_device_id"]
+            selected = next(
+                (
+                    adapter for adapter in adapters
+                    if isinstance(adapter, Mapping)
+                    and adapter.get("device_id") == probe_selected_id
+                ),
+                None,
+            ) if probe.get("status") == "ok" else None
+            if selected is not None:
+                selected_id = probe_selected_id
+                selected_name = probe.get("selected_name") or selected_id
+                device_note = f" Selected Vulkan GPU {selected_name} ({selected_id})."
+    elif explicit_vulkan is not None:
+        return StageValidation(
+            ok=False,
+            message=(
+                f"Configured Vulkan device {explicit_vulkan!r} cannot be selected without "
+                "a successful Blender Vulkan probe."
+            ),
+        )
+    normalized: Any = {
+        "blender_exe": resolved,
+        "blender_vulkan_device": selected_id,
+    }
+    return StageValidation(
+        ok=True,
+        message=f"{check['message']}{device_note}",
+        normalized=normalized,
+    )
 
 
 def _apply_blender(settings: Settings, value: Any) -> Settings:
-    path = Path(value)
+    if isinstance(value, Mapping):
+        path = Path(value["blender_exe"])
+        updates: dict[str, Any] = {"blender_exe": path}
+        if "blender_vulkan_device" in value:
+            updates["blender_vulkan_device"] = value["blender_vulkan_device"]
+    else:
+        path = Path(value)
+        updates = {"blender_exe": path}
     updated = settings.model_copy(
-        update={"binaries": settings.binaries.model_copy(update={"blender_exe": path})}
+        update={"binaries": settings.binaries.model_copy(update=updates)}
     )
     return _with_skipped(updated, "blender", skipped=False)
 
@@ -649,19 +1137,212 @@ def _status_blender(settings: Settings, ctx: SetupContext) -> StageStatus:
             next_step="Run `shotwright setup` or point binaries.blender_exe at blender.exe.",
         )
     configured = settings.binaries.blender_exe
-    resolved = doctor.resolve_executable(configured)
-    if resolved is None:
-        if configured.exists():
+    blender_check = doctor.check_blender_binary(configured, run_probe=ctx.run_probes)
+    if blender_check["status"] == "blocked":
+        if doctor.resolve_executable(configured) is None:
+            if configured.exists():
+                return _stage_status(
+                    spec, "misconfigured",
+                    f"Configured binaries.blender_exe ({configured}) is not an executable file.",
+                    next_step="Point binaries.blender_exe at blender.exe.",
+                )
             return _stage_status(
-                spec, "misconfigured",
-                f"Configured binaries.blender_exe ({configured}) is not an executable file.",
-                next_step="Point binaries.blender_exe at blender.exe.",
+                spec, "missing", f"Blender executable not found at {configured}.",
+                next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
             )
         return _stage_status(
-            spec, "missing", f"Blender executable not found at {configured}.",
-            next_step="Point binaries.blender_exe at blender.exe or run `shotwright setup`.",
+            spec, "misconfigured", blender_check["message"],
+            next_step=(
+                "Install Blender 5.2.0 and run `shotwright doctor` or "
+                "`shotwright setup --stage blender` to verify."
+            ),
         )
-    return _stage_status(spec, "ready", f"Blender executable found at {resolved}.", next_step="None.")
+    resolved = blender_check["path"]
+    render_device = doctor.check_blender_render_device(settings, run_probe=ctx.run_probes)
+    if render_device["status"] == "blocked":
+        reason = f"Blender executable found at {resolved}. {render_device['message']}"
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="misconfigured",
+            reason=reason,
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step=(
+                "Run `shotwright setup --stage blender` or set "
+                "binaries.blender_vulkan_device to the discrete GPU selector."
+            ),
+            source=spec.sources,
+            render_device=render_device,
+        )
+    if blender_check["status"] == "unverified":
+        reason = (
+            f"Blender executable is present at {resolved}, but its version has not been "
+            f"verified against 5.2.0. {render_device['message']}"
+        )
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="unverified",
+            reason=reason,
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step=(
+                "Run `shotwright doctor` or `shotwright setup --stage blender` "
+                "to verify Blender 5.2.0."
+            ),
+            source=spec.sources,
+            render_device=render_device,
+        )
+    if render_device["status"] == "warning":
+        resolved_device = render_device.get("render_device")
+        resolved_tier = render_device.get("render_device_tier")
+        resolved_discrete = (
+            isinstance(resolved_device, str)
+            and bool(resolved_device)
+            and resolved_tier == "discrete"
+        )
+        return StageStatus(
+            stage=spec.stage_id,
+            label=spec.label,
+            optional=spec.optional,
+            installable=spec.installable,
+            status="ready" if resolved_discrete else "unverified",
+            reason=f"Blender executable found at {resolved}. {render_device['message']}",
+            settings_path=spec.settings_paths[0],
+            settings_paths=spec.settings_paths,
+            next_step="Run `shotwright setup --stage blender` to detect and pin binaries.blender_vulkan_device.",
+            source=spec.sources,
+            render_device=render_device,
+        )
+    reason = f"Blender executable found at {resolved}. {render_device['message']}"
+    return StageStatus(
+        stage=spec.stage_id,
+        label=spec.label,
+        optional=spec.optional,
+        installable=spec.installable,
+        status="ready",
+        reason=reason,
+        settings_path=spec.settings_paths[0],
+        settings_paths=spec.settings_paths,
+        next_step="None.",
+        source=spec.sources,
+        render_device=render_device,
+    )
+
+
+def _location_sandbox_readiness(settings: Settings) -> tuple[bool, str, str]:
+    """Read-only capability and ACL check. Never creates a profile or edits an ACL."""
+    if os.name != "nt":
+        return (
+            False,
+            "Windows AppContainer sandbox unavailable on this platform.",
+            "Run build_location on Windows with AppContainer support.",
+        )
+    try:
+        import ctypes
+
+        userenv = ctypes.WinDLL("userenv", use_last_error=True)
+        required = (
+            "CreateAppContainerProfile",
+            "DeriveAppContainerSidFromAppContainerName",
+            "DeleteAppContainerProfile",
+        )
+        missing = [name for name in required if not hasattr(userenv, name)]
+    except (AttributeError, OSError) as exc:
+        return (
+            False,
+            f"Windows AppContainer APIs are unavailable: {type(exc).__name__}: {exc}",
+            "Use a supported Windows installation with AppContainer APIs.",
+        )
+    if missing:
+        return (
+            False,
+            f"Windows AppContainer APIs are unavailable: {', '.join(missing)}.",
+            "Use a supported Windows installation with AppContainer APIs.",
+        )
+
+    blender_exe = doctor.resolve_executable(settings.binaries.blender_exe)
+    if blender_exe is None:
+        return (
+            False,
+            f"Blender executable not found at {settings.binaries.blender_exe}.",
+            "Configure binaries.blender_exe and run setup_status again.",
+        )
+    blender_dir = blender_exe.parent
+    try:
+        checked = subprocess.run(
+            ["icacls", str(blender_dir)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (
+            False,
+            f"Could not inspect AppContainer read access on Blender directory {blender_dir}: {exc}",
+            f'Check the ACL for "{blender_dir}" and allow ALL APPLICATION PACKAGES read and execute.',
+        )
+    if checked.returncode != 0:
+        detail = (checked.stderr or checked.stdout).strip()
+        return (
+            False,
+            f"Could not inspect AppContainer read access on Blender directory {blender_dir}: {detail}",
+            f'Check the ACL for "{blender_dir}" and allow ALL APPLICATION PACKAGES read and execute.',
+        )
+    has_appcontainer_read = re.search(
+        r"(?:S-1-15-2-1|ALL APPLICATION PACKAGES):[^\r\n]*\(RX\)",
+        checked.stdout,
+        re.IGNORECASE,
+    )
+    if has_appcontainer_read is None:
+        command = f'icacls "{blender_dir}" /grant *S-1-15-2-1:(OI)(CI)(RX)'
+        return (
+            False,
+            f"Blender directory {blender_dir} is not readable by AppContainers.",
+            f"Run once from an elevated terminal: {command}",
+        )
+    return (
+        True,
+        f"Windows AppContainer APIs are available and ALL APPLICATION PACKAGES can read and execute {blender_dir}.",
+        "None.",
+    )
+
+
+def _detect_location_sandbox(ctx: SetupContext) -> StageCandidate | None:
+    ready, reason, _next_step = _location_sandbox_readiness(ctx.settings)
+    return StageCandidate(value=True, summary=reason) if ready else None
+
+
+def _validate_location_sandbox(ctx: SetupContext, raw: Any) -> StageValidation:
+    if raw is not True:
+        return StageValidation(ok=False, message="Location sandbox readiness must be true.")
+    ready, reason, _next_step = _location_sandbox_readiness(ctx.settings)
+    return StageValidation(ok=ready, message=reason, normalized=True if ready else None)
+
+
+def _apply_location_sandbox(settings: Settings, _value: Any) -> Settings:
+    return _with_skipped(settings, "location_sandbox", skipped=False)
+
+
+def _status_location_sandbox(settings: Settings, ctx: SetupContext) -> StageStatus:
+    spec = STAGE_BY_ID["location_sandbox"]
+    if "location_sandbox" in _skipped_set(settings):
+        return _stage_status(
+            spec, "skipped", "Location sandbox was skipped during setup.",
+            next_step="Run setup to re-enable the Location sandbox stage.",
+        )
+    ready, reason, next_step = _location_sandbox_readiness(settings)
+    return _stage_status(
+        spec, "ready" if ready else ("missing" if os.name != "nt" else "misconfigured"),
+        reason, next_step=next_step,
+    )
 
 
 def _detect_ffmpeg(ctx: SetupContext) -> StageCandidate | None:
@@ -697,28 +1378,59 @@ def _status_ffmpeg(settings: Settings, ctx: SetupContext) -> StageStatus:
             spec, "skipped", "FFmpeg/FFprobe stage was skipped during setup.",
             next_step="Run `shotwright setup` or point binaries.ffmpeg_exe at ffmpeg.",
         )
-    ffmpeg_check = doctor.check_binary("ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1", run_probe=False)
-    if ffmpeg_check["status"] != "ok":
-        if settings.binaries.ffmpeg_exe.exists():
+    ffmpeg_check = doctor.check_binary(
+        "ffmpeg", settings.binaries.ffmpeg_exe, "-version", "8.1.1", run_probe=ctx.run_probes,
+    )
+    if ffmpeg_check["status"] == "blocked":
+        if doctor.resolve_executable(settings.binaries.ffmpeg_exe) is None:
+            if settings.binaries.ffmpeg_exe.exists():
+                return _stage_status(
+                    spec, "misconfigured",
+                    f"Configured binaries.ffmpeg_exe ({settings.binaries.ffmpeg_exe}) is not an executable file.",
+                    next_step="Point binaries.ffmpeg_exe at ffmpeg.",
+                )
             return _stage_status(
-                spec, "misconfigured",
-                f"Configured binaries.ffmpeg_exe ({settings.binaries.ffmpeg_exe}) is not an executable file.",
-                next_step="Point binaries.ffmpeg_exe at ffmpeg.",
+                spec, "missing", f"FFmpeg executable not found at {settings.binaries.ffmpeg_exe}.",
+                next_step="Install FFmpeg 8.1.1 and point binaries.ffmpeg_exe at it.",
             )
         return _stage_status(
-            spec, "missing", f"FFmpeg executable not found at {settings.binaries.ffmpeg_exe}.",
-            next_step="Install FFmpeg 8.1.1 and point binaries.ffmpeg_exe at it.",
+            spec, "misconfigured", ffmpeg_check["message"],
+            next_step=(
+                "Install FFmpeg 8.1.1 and run `shotwright doctor` or "
+                "`shotwright setup --stage ffmpeg` to verify."
+            ),
         )
     ffprobe_path = doctor.resolve_ffprobe_path(settings.binaries.ffmpeg_exe)
-    ffprobe_check = doctor.check_binary("ffprobe", ffprobe_path, "-version", "8.1.1", run_probe=False)
-    if ffprobe_check["status"] == "ok":
+    ffprobe_check = doctor.check_binary(
+        "ffprobe", ffprobe_path, "-version", "8.1.1", run_probe=ctx.run_probes,
+    )
+    if ffprobe_check["status"] == "blocked":
+        if doctor.resolve_executable(ffprobe_path) is None:
+            return _stage_status(
+                spec, "misconfigured", f"Found FFmpeg at {ffmpeg_check['path']}, but ffprobe is missing.",
+                next_step="Ensure ffprobe sits beside binaries.ffmpeg_exe or on PATH.",
+            )
         return _stage_status(
-            spec, "ready", f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) found.",
-            next_step="None.",
+            spec, "misconfigured", ffprobe_check["message"],
+            next_step=(
+                "Install FFprobe 8.1.1 beside binaries.ffmpeg_exe and run `shotwright doctor` "
+                "or `shotwright setup --stage ffmpeg` to verify."
+            ),
+        )
+    if ffmpeg_check["status"] == "unverified" or ffprobe_check["status"] == "unverified":
+        return _stage_status(
+            spec,
+            "unverified",
+            f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) are present, "
+            "but version verification has not run against 8.1.1.",
+            next_step=(
+                "Run `shotwright doctor` or `shotwright setup --stage ffmpeg` "
+                "to verify FFmpeg/FFprobe 8.1.1."
+            ),
         )
     return _stage_status(
-        spec, "misconfigured", f"Found FFmpeg at {ffmpeg_check['path']}, but ffprobe is missing.",
-        next_step="Ensure ffprobe sits beside binaries.ffmpeg_exe or on PATH.",
+        spec, "ready", f"FFmpeg ({ffmpeg_check['path']}) and FFprobe ({ffprobe_check['path']}) found.",
+        next_step="None.",
     )
 
 
@@ -731,6 +1443,8 @@ def _image_pin_specs(settings: Settings) -> list[WeightPinSpec]:
             sha256=pin.sha256,
             bytes=pin.bytes,
             source=pin.source,
+            license_id=pin.license_id,
+            access=pin.access,
         )
         for pin in profile.pins
     ]
@@ -818,7 +1532,7 @@ def _status_comfyui(settings: Settings, ctx: SetupContext) -> StageStatus:
     if "comfyui" in _skipped_set(settings):
         return _stage_status(
             spec, "skipped", "ComfyUI + image weights stage was skipped during setup.",
-            next_step="Run `shotwright setup` or configure binaries.comfyui_root and image_models.weights_dir.",
+            next_step="Run `shotwright setup` and choose `install` for image weights, or configure binaries.comfyui_root.",
         )
     install = doctor.check_comfyui_install(settings.binaries.comfyui_root)
     weights = doctor.check_pinned_image_weights(settings)
@@ -828,16 +1542,34 @@ def _status_comfyui(settings: Settings, ctx: SetupContext) -> StageStatus:
             f"ComfyUI ({settings.binaries.comfyui_root}) and image weights ({settings.image_models.weights_dir}) exist.",
             next_step="None.",
         )
-    if not settings.binaries.comfyui_root.exists() and not settings.image_models.weights_dir.exists():
-        return _stage_status(
-            spec, "missing",
-            "Neither binaries.comfyui_root nor image_models.weights_dir exists.",
-            next_step="Install ComfyUI 0.44.0 + pinned image weights, then run `shotwright setup`.",
+    if install["status"] != "ok":
+        weights_note = (
+            " Pinned image weights are also missing; `shotwright setup` can install them."
+            if weights["status"] != "ok"
+            else " Pinned image weights are present."
         )
-    parts = [row["message"] for row in (install, weights) if row["status"] != "ok"]
+        if not settings.binaries.comfyui_root.exists():
+            return _stage_status(
+                spec, "missing",
+                f"ComfyUI portable runtime is missing at {settings.binaries.comfyui_root}.{weights_note}",
+                next_step=(
+                    "Install ComfyUI 0.44.0 with embedded Python under binaries.comfyui_root."
+                    + (" Run `shotwright setup` and choose `install` for the missing pinned image weights." if weights["status"] != "ok" else "")
+                ),
+            )
+        return _stage_status(
+            spec, "misconfigured", f"ComfyUI runtime is incomplete: {install['message']}.{weights_note}",
+            next_step=(
+                "Repair binaries.comfyui_root so it contains python_embeded/python.exe."
+                + (" Run `shotwright setup` and choose `install` for the missing pinned image weights." if weights["status"] != "ok" else "")
+            ),
+        )
     return _stage_status(
-        spec, "misconfigured", " ".join(parts),
-        next_step="Fix binaries.comfyui_root and image_models.weights_dir in settings.toml.",
+        spec, "misconfigured", weights["message"],
+        next_step=(
+            "Pinned image weights are missing or incomplete; run `shotwright setup` and choose `install`, "
+            "or correct image_models.weights_dir in settings.toml."
+        ),
     )
 
 
@@ -907,19 +1639,29 @@ def _trellis_bria_pin() -> WeightPinSpec:
         sha256=TRELLIS_BRIA_PIN.sha256,
         bytes=TRELLIS_BRIA_PIN.bytes,
         source=TRELLIS_BRIA_PIN.source,
+        license_id=TRELLIS_BRIA_PIN.license_id,
+        access=TRELLIS_BRIA_PIN.access,
     )
 
 
 def _trellis_model_pins() -> list[WeightPinSpec]:
+    pin_groups = (
+        ("TRELLIS GGUF", TRELLIS_GGUF_PINS),
+        ("TRELLIS safetensor", TRELLIS_SAFETENSOR_PINS),
+        ("TRELLIS config", TRELLIS_CONFIG_PINS),
+    )
     pins = [
         WeightPinSpec(
-            label=f"TRELLIS GGUF {rel}",
-            relative_path=rel,
+            label=f"{label} {relative}",
+            relative_path=relative,
             sha256=pin.sha256,
             bytes=pin.bytes,
             source=pin.source,
+            license_id=pin.license_id,
+            access=pin.access,
         )
-        for rel, pin in TRELLIS_GGUF_PINS.items()
+        for label, group in pin_groups
+        for relative, pin in group.items()
     ]
     pins.append(
         WeightPinSpec(
@@ -928,6 +1670,8 @@ def _trellis_model_pins() -> list[WeightPinSpec]:
             sha256=TRELLIS_DINO_PIN.sha256,
             bytes=TRELLIS_DINO_PIN.bytes,
             source=TRELLIS_DINO_PIN.source,
+            license_id=TRELLIS_DINO_PIN.license_id,
+            access=TRELLIS_DINO_PIN.access,
         )
     )
     return pins
@@ -1019,30 +1763,103 @@ def _disable_trellis(settings: Settings) -> Settings:
     return settings.model_copy(update={"trellis": settings.trellis.model_copy(update={"enabled": False})})
 
 
+def _trellis_runtime_issues(settings: Settings) -> list[str]:
+    policy = settings.trellis
+    root = policy.comfyui_root
+    issues: list[str] = []
+    if root is None:
+        issues.append("trellis.comfyui_root is not configured")
+        return issues
+    comfyui = root / "ComfyUI"
+    if not comfyui.is_dir():
+        issues.append(f"TRELLIS ComfyUI runtime is missing at {comfyui}")
+    elif not (comfyui / "main.py").is_file():
+        issues.append(f"TRELLIS ComfyUI runtime is incomplete at {comfyui} (main.py is missing)")
+    for name in TRELLIS_CUSTOM_NODE_NAMES:
+        if not (comfyui / "custom_nodes" / name).is_dir():
+            issues.append(f"TRELLIS runtime custom node {name} is missing")
+    python_exe = policy.python_exe or (root / "python_embeded" / "python.exe")
+    if not python_exe.is_file():
+        issues.append(f"TRELLIS Python runtime is missing at {python_exe}")
+    return issues
+
+
+def _pinned_presence_issues(root: Path, pins: Sequence[WeightPinSpec]) -> list[str]:
+    issues: list[str] = []
+    for pin in pins:
+        path = root / pin.relative_path
+        if not path.is_file():
+            issues.append(f"missing pinned file {pin.relative_path}")
+            continue
+        if pin.bytes is not None:
+            try:
+                observed = path.stat().st_size
+            except OSError:
+                issues.append(f"cannot stat pinned file {pin.relative_path}")
+                continue
+            if observed != pin.bytes:
+                issues.append(f"pinned file {pin.relative_path} has {observed} bytes; expected {pin.bytes}")
+    return issues
+
+
 def _status_trellis(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["trellis"]
     t = settings.trellis
+    paths_set = any(item is not None for item in (t.comfyui_root, t.python_exe, t.rembg_model_path))
+    runtime_issues = _trellis_runtime_issues(settings) if paths_set or t.enabled else []
+    reservations_missing = any(item is None for item in (
+        t.required_vram_gb, t.required_ram_gb, t.required_disk_gb,
+    ))
     if not t.enabled:
-        if any(item is not None for item in (t.comfyui_root, t.python_exe, t.rembg_model_path)):
-            return _stage_status(
-                spec,
-                "misconfigured",
-                "TRELLIS.2 paths are set, but trellis.enabled is false or reservations are unset.",
-                next_step=(
-                    "Set [trellis] required_vram_gb, required_ram_gb, required_disk_gb "
-                    "and enabled = true."
-                ),
-            )
+        if paths_set:
+            reasons = ["TRELLIS.2 paths/weights are configured, but trellis.enabled is false or reservations are unset."]
+            if runtime_issues:
+                reasons.append("TRELLIS runtime is missing or incomplete: " + "; ".join(runtime_issues))
+            steps = []
+            if runtime_issues:
+                steps.append("Install or repair the TRELLIS ComfyUI runtime, custom nodes, and Python environment")
+            if reservations_missing:
+                steps.append("set required_vram_gb, required_ram_gb, required_disk_gb, and enabled = true")
+            elif not runtime_issues:
+                steps.append("set trellis.enabled = true")
+            return _stage_status(spec, "misconfigured", " ".join(reasons), next_step="; then ".join(steps) + ".")
         return _stage_status(
             spec, "skipped", "TRELLIS.2 is disabled (optional stage).",
-            next_step="Configure [trellis] or run `shotwright setup` when TRELLIS.2 is installed.",
+            next_step="Run `shotwright setup` and choose `install` for pinned TRELLIS weights, then configure its runtime and reservations.",
         )
+
     check = doctor.check_trellis(settings, run_probe=False)
-    if check["status"] == "ready":
+    root = t.comfyui_root or settings.binaries.comfyui_root
+    models_root = root / "ComfyUI" / "models" / "Trellis2"
+    weight_issues = _pinned_presence_issues(models_root, _trellis_model_pins())
+    bria_pin = _trellis_bria_pin()
+    if t.rembg_model_path is None or not t.rembg_model_path.is_file():
+        weight_issues.append("TRELLIS BRIA RMBG is missing")
+    elif bria_pin.bytes is not None:
+        try:
+            bria_size = t.rembg_model_path.stat().st_size
+        except OSError:
+            weight_issues.append("TRELLIS BRIA RMBG cannot be inspected")
+        else:
+            if bria_size != bria_pin.bytes:
+                weight_issues.append("TRELLIS BRIA RMBG has an unexpected size")
+    if check["status"] == "ready" and not runtime_issues and not weight_issues:
         return _stage_status(spec, "ready", check["message"], next_step="None.")
+    details = list(check.get("missing") or [])
+    if runtime_issues:
+        details = ["TRELLIS runtime is missing or incomplete: " + "; ".join(runtime_issues), *details]
+    if weight_issues:
+        details = ["Pinned TRELLIS weights are incomplete: " + "; ".join(weight_issues), *details]
+    next_steps = []
+    if runtime_issues:
+        next_steps.append("Install or repair the TRELLIS ComfyUI runtime, custom nodes, and Python environment")
+    if weight_issues:
+        next_steps.append("run `shotwright setup` and choose `install` for the pinned weights")
+    if not next_steps:
+        next_steps.append("Fix the TRELLIS paths and node lock configuration")
     return _stage_status(
-        spec, "misconfigured", "; ".join(check.get("missing") or [check["message"]]),
-        next_step="Fix [trellis] paths in settings.toml or run `shotwright setup`.",
+        spec, "misconfigured", "; ".join(details or [check["message"]]),
+        next_step="; then ".join(next_steps) + ".",
     )
 
 
@@ -1065,7 +1882,9 @@ def _matfuse_settings_with(
         disk = disk if disk is not None else _MATFUSE_REFERENCE_RESERVATIONS["required_disk_gb"]
         enabled = True
     else:
-        enabled = all(item is not None for item in (vram, ram, disk))
+        enabled = all(item is not None for item in (vram, ram, disk)) and all(
+            item is not None for item in (python_raw, model_dir, clip_raw)
+        )
     updated = m.model_copy(update={
         "enabled": enabled,
         "model_dir": model_dir,
@@ -1081,16 +1900,335 @@ def _matfuse_settings_with(
 
 def _matfuse_model_pins() -> list[WeightPinSpec]:
     return [
-        WeightPinSpec(label=rel, relative_path=rel, sha256=pin.sha256, bytes=pin.bytes, source=pin.source)
+        WeightPinSpec(label=rel, relative_path=rel, sha256=pin.sha256, bytes=pin.bytes, source=pin.source, license_id=pin.license_id, access=pin.access)
         for rel, pin in MATFUSE_PINS.items()
     ]
 
 
 def _matfuse_clip_pins() -> list[WeightPinSpec]:
     return [
-        WeightPinSpec(label=rel, relative_path=rel, sha256=pin.sha256, bytes=pin.bytes, source=pin.source)
+        WeightPinSpec(label=rel, relative_path=rel, sha256=pin.sha256, bytes=pin.bytes, source=pin.source, license_id=pin.license_id, access=pin.access)
         for rel, pin in MATFUSE_CLIP_PINS.items()
     ]
+
+
+def _file_target(pin: WeightPinSpec, root: Path, relative_path: str | None = None) -> InstallTarget:
+    relative = relative_path or pin.relative_path
+    return InstallTarget(pin=pin, root=root, relative_path=relative)
+
+
+def _explicit_file_target(pin: WeightPinSpec, path: Path) -> InstallTarget:
+    return InstallTarget(pin=pin, root=path.parent, relative_path=path.name, explicit_user_path=True)
+
+
+def _install_targets_for_stage(settings: Settings, stage_id: str) -> tuple[InstallTarget, ...]:
+    if stage_id == "comfyui":
+        root = settings.image_models.weights_dir
+        return tuple(_file_target(pin, root) for pin in _image_pin_specs(settings))
+    if stage_id == "stable_audio":
+        checkpoint_pin, encoder_pin = _stable_audio_pins()
+        checkpoint = settings.stable_audio.checkpoint_path
+        encoder = settings.stable_audio.text_encoder_path
+        return (
+            _explicit_file_target(checkpoint_pin, checkpoint)
+            if checkpoint is not None
+            else _file_target(checkpoint_pin, settings.image_models.weights_dir),
+            _explicit_file_target(encoder_pin, encoder)
+            if encoder is not None
+            else _file_target(encoder_pin, settings.image_models.weights_dir),
+        )
+    if stage_id == "trellis":
+        comfyui_root = settings.trellis.comfyui_root or settings.binaries.comfyui_root
+        models_root = comfyui_root / "ComfyUI" / "models" / "Trellis2"
+        model_targets = tuple(_file_target(pin, models_root) for pin in _trellis_model_pins())
+        bria_pin = _trellis_bria_pin()
+        bria_path = settings.trellis.rembg_model_path
+        bria_target = (
+            _explicit_file_target(bria_pin, bria_path)
+            if bria_path is not None
+            else _file_target(bria_pin, models_root)
+        )
+        return (*model_targets, bria_target)
+    if stage_id == "matfuse":
+        model_root = settings.matfuse.model_dir or (settings.image_models.weights_dir / "matfuse")
+        clip_root = settings.matfuse.clip_dir or (settings.image_models.weights_dir / "clip-ViT-B-16")
+        return (
+            *(_file_target(pin, model_root) for pin in _matfuse_model_pins()),
+            *(_file_target(pin, clip_root) for pin in _matfuse_clip_pins()),
+        )
+    raise SetupInstallError(f"Stage {stage_id} does not install pinned weights.")
+
+
+def _plan_stage_install(
+    settings: Settings,
+    stage_id: str,
+    *,
+    hasher: Callable[[Path], str],
+) -> tuple[tuple[InstallTarget, ...], dict[InstallTarget, Path], tuple[InstallDiskSpace, ...]]:
+    targets = _install_targets_for_stage(settings, stage_id)
+    if not targets:
+        raise SetupInstallError(f"Stage {stage_id} has no pinned files to install.")
+    _resolved_install_destinations(targets)
+    reusable: dict[InstallTarget, Path] = {}
+    for target in targets:
+        if target.pin.bytes is None:
+            raise SetupInstallError(
+                f"Pinned file {target.pin.label} has no recorded exact byte size; refusing to install it."
+            )
+        _license_terms(target.pin)
+        existing = _verified_target_path(target, hasher=hasher)
+        if existing is not None:
+            reusable[target] = existing
+        elif target.explicit_user_path:
+            present = _target_path_if_present(target)
+            if present is not None:
+                raise SetupInstallError(
+                    f"Refusing to overwrite existing file at explicit configured path {present} "
+                    f"for {target.pin.label}; move or rename it or update settings to point to a different path."
+                )
+    spaces = _preflight_install_space(targets, set(reusable))
+    return targets, reusable, spaces
+
+
+def _verify_complete_install(
+    targets: Sequence[InstallTarget],
+    paths: Mapping[InstallTarget, Path],
+    *,
+    hasher: Callable[[Path], str],
+) -> None:
+    """Recheck every installed stage pin before settings record the paths."""
+    for target in targets:
+        path = paths.get(target)
+        if path is None or not path.is_file():
+            raise SetupInstallError(
+                f"Installed file {target.pin.label} is missing before settings can be recorded."
+            )
+        if target.pin.bytes is None:
+            raise SetupInstallError(
+                f"Pinned file {target.pin.label} has no recorded exact byte size; refusing to record it."
+            )
+        try:
+            observed_size = path.stat().st_size
+            observed_sha = hasher(path).lower()
+        except OSError:
+            raise SetupInstallError(
+                f"Cannot verify installed file {target.pin.label} before settings can be recorded."
+            ) from None
+        if observed_size != target.pin.bytes:
+            raise SetupInstallError(
+                f"Installed file {target.pin.label} has {observed_size} bytes; expected {target.pin.bytes}."
+            )
+        if observed_sha != target.pin.sha256.lower():
+            raise SetupInstallError(
+                f"Installed file {target.pin.label} failed SHA-256 verification before settings can be recorded."
+            )
+
+
+def _format_bytes(value: int) -> str:
+    return f"{value:,} bytes"
+
+
+def _install_stage_summary(
+    stage_id: str,
+    targets: Sequence[InstallTarget],
+    reusable: Mapping[InstallTarget, Path],
+    spaces: Sequence[InstallDiskSpace],
+) -> str:
+    lines = [f"Pinned files for {stage_id}:"]
+    all_bytes = 0
+    download_bytes = 0
+    for target in targets:
+        pin = target.pin
+        if pin.bytes is None:
+            raise SetupInstallError(f"Pinned file {pin.label} has no recorded exact byte size.")
+        terms = _license_terms(pin)
+        all_bytes += pin.bytes
+        state = "reused (verified)" if target in reusable else "to download"
+        if target not in reusable:
+            download_bytes += pin.bytes
+        access = (
+            "Hugging Face token required (HF_TOKEN)"
+            if pin.access == "huggingface_token"
+            else "anonymous access"
+        )
+        lines.extend((
+            f"  {pin.label}: {pin.bytes:,} bytes ({state})",
+            f"    Destination: {target.path}",
+            f"    Source: {pin.source}",
+            f"    Licence: {terms.display_name} ({terms.summary}) [acceptance id: {terms.acceptance_id}]",
+            f"    Access: {access}",
+        ))
+    lines.append(f"Total size: {_format_bytes(all_bytes)}")
+    lines.append(f"To download after verified reuse: {_format_bytes(download_bytes)}")
+    if spaces:
+        for space in spaces:
+            lines.append(
+                f"Free space at destination volume ({space.location}): {_format_bytes(space.free_bytes)}; "
+                f"required now: {_format_bytes(space.required_bytes)}"
+            )
+    else:
+        lines.append("Free space at destination: not needed; all files are already verified.")
+    return "\n".join(lines)
+
+
+def _ensure_install_space(spaces: Sequence[InstallDiskSpace]) -> None:
+    insufficient = [space for space in spaces if space.required_bytes > space.free_bytes]
+    if insufficient:
+        details = "; ".join(
+            f"{space.location}: {_format_bytes(space.free_bytes)} free, "
+            f"{_format_bytes(space.required_bytes)} required"
+            for space in insufficient
+        )
+        raise SetupInstallError(f"Insufficient free space for pinned-weight install: {details}.")
+
+
+def _required_install_licence_ids(targets: Sequence[InstallTarget]) -> tuple[str, ...]:
+    identifiers = {_license_terms(target.pin).acceptance_id for target in targets}
+    return tuple(sorted(identifiers))
+
+
+def _apply_installed_stage_paths(
+    settings: Settings,
+    stage_id: str,
+    targets: Sequence[InstallTarget],
+    paths: Mapping[InstallTarget, Path],
+    *,
+    interactive: bool,
+    accepted_ref_stages: set[str],
+    prompt_fn: Callable[..., Any],
+    echo: Callable[[str], None],
+    json_output: bool,
+) -> Settings:
+    spec = STAGE_BY_ID[stage_id]
+
+    def apply(value: Mapping[str, Any]) -> Settings:
+        confirmed = _maybe_confirm_stage_reservations(
+            spec,
+            settings,
+            value,
+            interactive=interactive,
+            accepted_ref_stages=accepted_ref_stages,
+            prompt_fn=prompt_fn,
+            echo=echo,
+            json_output=json_output,
+        )
+        return spec.apply_fn(settings, confirmed)
+
+    if stage_id == "comfyui":
+        first_target = targets[0]
+        weights_dir = paths[first_target]
+        for _component in Path(first_target.relative_path).parts:
+            weights_dir = weights_dir.parent
+        return apply({
+            "comfyui_root": settings.binaries.comfyui_root,
+            "weights_dir": weights_dir,
+        })
+    if stage_id == "stable_audio":
+        by_file = {target.pin.label: paths[target] for target in targets}
+        checkpoint_pin, encoder_pin = _stable_audio_pins()
+        return apply({
+            "checkpoint_path": by_file[checkpoint_pin.label],
+            "text_encoder_path": by_file[encoder_pin.label],
+        })
+    if stage_id == "trellis":
+        comfyui_root = settings.trellis.comfyui_root or settings.binaries.comfyui_root
+        bria_target = next(target for target in targets if target.pin.label == "TRELLIS BRIA ONNX")
+        payload: dict[str, Any] = {
+            "comfyui_root": comfyui_root,
+            "rembg_model_path": paths[bria_target],
+        }
+        python_exe = settings.trellis.python_exe
+        if python_exe is not None:
+            payload["python_exe"] = python_exe
+        return apply(payload)
+    if stage_id == "matfuse":
+        model_root = settings.matfuse.model_dir or (settings.image_models.weights_dir / "matfuse")
+        clip_root = settings.matfuse.clip_dir or (settings.image_models.weights_dir / "clip-ViT-B-16")
+        payload = {
+            "model_dir": model_root,
+            "clip_dir": clip_root,
+        }
+        if settings.matfuse.python_exe is not None:
+            payload["python_exe"] = settings.matfuse.python_exe
+        return apply(payload)
+    raise SetupInstallError(f"Stage {stage_id} does not install pinned weights.")
+
+def _install_stage_weights(
+    settings: Settings,
+    stage_id: str,
+    *,
+    interactive: bool,
+    accepted_licences: set[str],
+    prompt_fn: Callable[..., Any],
+    echo: Callable[[str], None],
+    json_output: bool,
+    hasher: Callable[[Path], str],
+    accepted_ref_stages: set[str],
+) -> tuple[Settings, bool, str]:
+    targets, reusable, spaces = _plan_stage_install(settings, stage_id, hasher=hasher)
+    required = _required_install_licence_ids(targets)
+    summary = _install_stage_summary(stage_id, targets, reusable, spaces)
+    if not interactive:
+        if json_output:
+            click.echo(summary, err=True)
+        else:
+            echo(summary)
+    if interactive:
+        if not json_output:
+            echo(summary)
+        accepted = bool(prompt_fn(
+            f"{summary}\nAccept the listed licences and install {stage_id} weights?",
+            type=bool,
+            default=False,
+        ))
+        if not accepted:
+            return settings, False, "Install declined; no files downloaded."
+    else:
+        missing = [item for item in required if item not in accepted_licences]
+        if missing:
+            flags = ", ".join(f"--accept-licence {item}" for item in missing)
+            raise SetupInstallError(
+                f"Install of {stage_id} refused: explicitly accept licence id(s) "
+                f"{', '.join(missing)} with {flags}."
+            )
+
+    # Recheck after consent. Files may have changed while the user was reviewing the plan.
+    targets, reusable, spaces = _plan_stage_install(settings, stage_id, hasher=hasher)
+    pending = [target for target in targets if target not in reusable]
+    gated = [target for target in pending if target.pin.access == "huggingface_token"]
+    token = os.environ.get(_HF_TOKEN_ENV) if gated else None
+    if gated and not token:
+        raise _access_required_error(gated[0].pin)
+    _ensure_install_space(spaces)
+
+    roots: dict[Path, ProjectRoot] = {}
+    for target in targets:
+        if target.root not in roots:
+            roots[target.root] = ensure_root_directory(target.root)
+        parent_relative = Path(target.relative_path).parent.as_posix()
+        if parent_relative not in ("", "."):
+            roots[target.root].make_dir(parent_relative)
+
+    installed: dict[InstallTarget, Path] = dict(reusable)
+    for target in pending:
+        installed[target] = _download_target(
+            target,
+            token=token if target.pin.access == "huggingface_token" else None,
+        )
+    _verify_complete_install(targets, installed, hasher=hasher)
+    updated = _apply_installed_stage_paths(
+        settings,
+        stage_id,
+        targets,
+        installed,
+        interactive=interactive,
+        accepted_ref_stages=accepted_ref_stages,
+        prompt_fn=prompt_fn,
+        echo=echo,
+        json_output=json_output,
+    )
+    detail = f"Installed or reused {len(targets)} verified pinned file(s)."
+    return updated, True, detail
 
 
 def _detect_matfuse(ctx: SetupContext) -> StageCandidate | None:
@@ -1160,31 +2298,56 @@ def _disable_matfuse(settings: Settings) -> Settings:
     return settings.model_copy(update={"matfuse": settings.matfuse.model_copy(update={"enabled": False})})
 
 
+def _matfuse_runtime_issues(settings: Settings) -> list[str]:
+    python_exe = settings.matfuse.python_exe
+    if python_exe is None:
+        return ["MatFuse Python runtime is not configured"]
+    if not python_exe.is_file():
+        return [f"MatFuse Python runtime is missing at {python_exe}"]
+    return []
+
+
 def _status_matfuse(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["matfuse"]
     m = settings.matfuse
+    paths_set = any(item is not None for item in (m.python_exe, m.model_dir, m.clip_dir))
+    runtime_issues = _matfuse_runtime_issues(settings) if paths_set or m.enabled else []
+    reservations_missing = any(item is None for item in (
+        m.required_vram_gb, m.required_ram_gb, m.required_disk_gb,
+    ))
     if not m.enabled:
-        if any(item is not None for item in (m.python_exe, m.model_dir, m.clip_dir)):
-            return _stage_status(
-                spec,
-                "misconfigured",
-                "MatFuse paths are set, but matfuse.enabled is false or reservations are unset.",
-                next_step=(
-                    "Set [matfuse] required_vram_gb, required_ram_gb, required_disk_gb "
-                    "and enabled = true."
-                ),
-            )
+        if paths_set:
+            reason = "MatFuse paths/weights are configured, but matfuse.enabled is false or reservations are unset."
+            next_steps = []
+            if runtime_issues:
+                reason += " MatFuse runtime is missing: " + "; ".join(runtime_issues) + "."
+                next_steps.append("Install or configure the MatFuse Python runtime")
+            if reservations_missing:
+                next_steps.append("set required_vram_gb, required_ram_gb, required_disk_gb, and enabled = true")
+            elif not runtime_issues:
+                next_steps.append("set matfuse.enabled = true")
+            return _stage_status(spec, "misconfigured", reason, next_step="; then ".join(next_steps) + ".")
         return _stage_status(
             spec, "skipped", "MatFuse is disabled (optional stage).",
-            next_step="Configure [matfuse] or run `shotwright setup` when MatFuse is installed.",
+            next_step="Run `shotwright setup` and choose `install` for MatFuse and CLIP weights, then configure its runtime and reservations.",
         )
     check = doctor.check_matfuse(settings, run_probe=False)
     if check["status"] == "ready":
         return _stage_status(spec, "ready", check["message"], next_step="None.")
-    return _stage_status(
-        spec, "misconfigured", "; ".join(check.get("missing") or [check["message"]]),
-        next_step="Fix [matfuse] paths in settings.toml or run `shotwright setup`.",
-    )
+    missing = check.get("missing") or [check["message"]]
+    if runtime_issues:
+        reason = "MatFuse runtime is missing or incomplete: " + "; ".join(runtime_issues) + ". " + "; ".join(missing)
+    else:
+        reason = "; ".join(missing)
+    weight_missing = any("MatFuse file" in item or "CLIP file" in item for item in missing)
+    next_steps = []
+    if runtime_issues:
+        next_steps.append("Install or repair the MatFuse Python runtime")
+    if weight_missing:
+        next_steps.append("run `shotwright setup` and choose `install` for the missing pinned model and CLIP weights")
+    if not next_steps:
+        next_steps.append("Fix [matfuse] paths in settings.toml")
+    return _stage_status(spec, "misconfigured", reason, next_step="; then ".join(next_steps) + ".")
 
 
 def _stable_audio_pins() -> tuple[WeightPinSpec, WeightPinSpec]:
@@ -1196,6 +2359,8 @@ def _stable_audio_pins() -> tuple[WeightPinSpec, WeightPinSpec]:
             sha256=ckpt.sha256,
             bytes=ckpt.bytes,
             source=ckpt.source,
+            license_id=ckpt.license_id,
+            access=ckpt.access,
         ),
         WeightPinSpec(
             label=enc.file_name,
@@ -1203,6 +2368,8 @@ def _stable_audio_pins() -> tuple[WeightPinSpec, WeightPinSpec]:
             sha256=enc.sha256,
             bytes=enc.bytes,
             source=enc.source,
+            license_id=enc.license_id,
+            access=enc.access,
         ),
     )
 
@@ -1301,19 +2468,48 @@ def _disable_stable_audio(settings: Settings) -> Settings:
     )
 
 
+def _stable_audio_runtime_issue(settings: Settings) -> str | None:
+    check = doctor.check_comfyui_install(settings.binaries.comfyui_root)
+    if check["status"] == "ok":
+        return None
+    if not settings.binaries.comfyui_root.exists():
+        return f"shared ComfyUI runtime is missing at {settings.binaries.comfyui_root}"
+    return f"shared ComfyUI runtime is incomplete: {check['message']}"
+
+
 def _status_stable_audio(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["stable_audio"]
     sa = settings.stable_audio
+    runtime_issue = _stable_audio_runtime_issue(settings)
+    paths_set = sa.checkpoint_path is not None or sa.text_encoder_path is not None
+    reservations_missing = any(item is None for item in (
+        sa.required_vram_gb, sa.required_ram_gb, sa.required_disk_gb,
+    ))
     if not sa.enabled:
-        if sa.checkpoint_path is not None or sa.text_encoder_path is not None:
-            return _stage_status(
-                spec, "misconfigured",
-                "Stable Audio paths are set, but stable_audio.enabled is false or reservations are unset.",
-                next_step="Set [stable_audio] required_vram_gb, required_ram_gb, required_disk_gb and enabled = true.",
-            )
+        if paths_set:
+            reason = "Stable Audio weights are configured, but stable_audio.enabled is false or reservations are unset."
+            next_steps = []
+            if runtime_issue:
+                reason += f" Stable Audio runtime is missing or incomplete: {runtime_issue}."
+                next_steps.append("Install or repair the shared ComfyUI runtime")
+            if reservations_missing:
+                next_steps.append("set required_vram_gb, required_ram_gb, required_disk_gb, and enabled = true")
+            elif not runtime_issue:
+                next_steps.append("set stable_audio.enabled = true")
+            return _stage_status(spec, "misconfigured", reason, next_step="; then ".join(next_steps) + ".")
         return _stage_status(
             spec, "skipped", "Stable Audio is disabled (optional stage).",
-            next_step="Download pinned Stable Audio weights and configure [stable_audio].",
+            next_step="Run `shotwright setup` and choose `install` for Stable Audio weights, then configure [stable_audio].",
+        )
+    if runtime_issue is not None:
+        install_status = "missing" if not settings.binaries.comfyui_root.exists() else "misconfigured"
+        return _stage_status(
+            spec, install_status, f"Stable Audio runtime is missing or incomplete: {runtime_issue}.",
+            next_step=(
+                "Install ComfyUI 0.44.0 with embedded Python under binaries.comfyui_root."
+                if install_status == "missing"
+                else "Repair binaries.comfyui_root so it points to ComfyUI with python_embeded/python.exe."
+            ),
         )
     check = doctor.check_stable_audio(settings)
     if check["status"] == "ok":
@@ -1332,35 +2528,51 @@ def _status_stable_audio(settings: Settings, ctx: SetupContext) -> StageStatus:
         "misconfigured",
         f"Stable Audio pins are incomplete ({len(issues)} issue(s): {summary}).",
         next_step=(
-            f"Fix Stable Audio weights ({len(issues)} issue(s): {summary}) at "
-            "stable_audio.checkpoint_path and text_encoder_path, or set stable_audio.enabled = false."
+            f"Pinned Stable Audio weights are missing or incomplete ({len(issues)} issue(s): {summary}); "
+            "run `shotwright setup` and choose `install`, or correct stable_audio.checkpoint_path and text_encoder_path."
         ),
     )
 
 
-def _h3_runtime_present(repo_root: Path) -> bool:
-    base = repo_root / "spikes" / "22_minimax_h3_workflows"
-    runtime = base / "_work" / "local_runtime"
-    catalog = base / "LOCAL_MODEL_CATALOG.json"
-    return base.is_dir() and runtime.is_dir() and catalog.is_file()
+def _h3_runtime_issues(runtime_dir: Path) -> list[str]:
+    from orchestrator.adapters.minimax_h3.native import minimax_h3_runtime_issues
+
+    return minimax_h3_runtime_issues(runtime_dir)
+
+
+def _h3_runtime_dir(settings: Settings, repo_root: Path) -> Path:
+    return resolve_runtime_directory(
+        "minimax_h3", settings.minimax_h3.runtime_dir, repo_root=repo_root
+    )
 
 
 def _detect_h3(ctx: SetupContext) -> StageCandidate | None:
-    if _h3_runtime_present(ctx.repo_root):
-        return StageCandidate(value={"present": True}, summary="spikes/22_minimax_h3_workflows/_work/local_runtime")
+    runtime_dir = _h3_runtime_dir(ctx.settings, ctx.repo_root)
+    if not _h3_runtime_issues(runtime_dir):
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_h3(ctx: SetupContext, raw: Any) -> StageValidation:
-    if _h3_runtime_present(ctx.repo_root):
-        return StageValidation(ok=True, message="Repo-relative MiniMax H3 runtime is present.", normalized=raw)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid MiniMax H3 runtime directory: {exc}")
+    issues = _h3_runtime_issues(runtime_dir)
+    if not issues:
+        return StageValidation(
+            ok=True,
+            message=f"MiniMax H3 runtime layout is present at {runtime_dir}.",
+            normalized=runtime_dir,
+        )
     return StageValidation(
         ok=False,
-        message="MiniMax H3 is not yet installable or relocatable; skip.",
+        message=f"MiniMax H3 runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
     )
 
 
 def _apply_h3(settings: Settings, value: Any) -> Settings:
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
     h3 = settings.minimax_h3
     can_enable = all(
         item is not None
@@ -1368,10 +2580,11 @@ def _apply_h3(settings: Settings, value: Any) -> Settings:
             h3.required_vram_gb,
             h3.required_ram_gb,
             h3.required_disk_gb,
-            h3.throughput_floor_per_second,
         )
     )
-    return settings.model_copy(update={"minimax_h3": h3.model_copy(update={"enabled": can_enable})})
+    return settings.model_copy(update={
+        "minimax_h3": h3.model_copy(update={"runtime_dir": runtime_dir, "enabled": can_enable})
+    })
 
 
 def _disable_h3(settings: Settings) -> Settings:
@@ -1382,22 +2595,26 @@ def _disable_h3(settings: Settings) -> Settings:
 
 def _status_h3(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["minimax_h3"]
-    present = _h3_runtime_present(ctx.repo_root)
+    runtime_dir = _h3_runtime_dir(settings, ctx.repo_root)
+    issues = _h3_runtime_issues(runtime_dir)
     if not settings.minimax_h3.enabled:
-        reason = (
-            "MiniMax H3 runtime found, but [minimax_h3] is disabled."
-            if present else "MiniMax H3 is disabled (not yet installable or relocatable; skip)."
-        )
+        state = "present" if not issues else f"incomplete ({_summarize_issues(issues)})"
         return _stage_status(
-            spec, "skipped", reason,
-            next_step="Set [minimax_h3] reservations and enabled = true once runtime is present."
-            if present else "Skip for now; Phase 3 relocates the MiniMax H3 runtime.",
+            spec, "skipped", f"MiniMax H3 is disabled; runtime at {runtime_dir} is {state}.",
+            next_step=(
+                f"Set [minimax_h3] reservations and enabled = true when the runtime at {runtime_dir} is ready."
+                if not issues else f"Point minimax_h3.runtime_dir at a complete runtime, then configure reservations. Checked {runtime_dir}."
+            ),
         )
-    if present:
-        return _stage_status(spec, "ready", "MiniMax H3 runtime and admission policy are configured.", next_step="None.")
+    if not issues:
+        return _stage_status(
+            spec, "ready", f"MiniMax H3 runtime and admission policy are configured at {runtime_dir}.",
+            next_step="None.",
+        )
+    status = "misconfigured" if runtime_dir.is_dir() else "missing"
     return _stage_status(
-        spec, "missing", "MiniMax H3 is enabled, but spikes/22_minimax_h3_workflows/_work/local_runtime is missing.",
-        next_step="Disable minimax_h3.enabled or restore the pinned local runtime.",
+        spec, status, f"MiniMax H3 runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
+        next_step=f"Repair or point minimax_h3.runtime_dir to a complete runtime at {runtime_dir}, or disable minimax_h3.enabled.",
     )
 
 
@@ -1411,100 +2628,43 @@ def _summarize_issues(issues: Sequence[str], *, limit: int = 3) -> str:
     return shown
 
 
-def _detect_piper(ctx: SetupContext) -> StageCandidate | None:
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
-    if rt_status.complete:
-        summary = str(ctx.repo_root / PIPER_PYTHON)
-        if rt_status.voice_issues:
-            summary = f"{summary} (warning: {_summarize_issues(rt_status.voice_issues)})"
-        return StageCandidate(value={"present": True}, summary=summary)
-    return None
-
-
-def _validate_piper(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
-    if rt_status.complete:
-        message = "Piper runtime and voice catalog files found."
-        if rt_status.voice_issues:
-            message = f"{message} Warning: {_summarize_issues(rt_status.voice_issues)}."
-        return StageValidation(ok=True, message=message, normalized=raw)
-    issues = rt_status.issues
-    summary = _summarize_issues(issues) if issues else "no catalog voices found"
-    count_prefix = f"{len(issues)} issue(s): " if issues else ""
-    return StageValidation(
-        ok=False,
-        message=f"Piper runtime is incomplete under spikes/05_voice/_work ({count_prefix}{summary}).",
-    )
-
-
-def _apply_piper(settings: Settings, value: Any) -> Settings:
-    return settings.model_copy(update={"piper": settings.piper.model_copy(update={"enabled": True})})
-
-
-def _disable_piper(settings: Settings) -> Settings:
-    return settings.model_copy(update={"piper": settings.piper.model_copy(update={"enabled": False})})
-
-
-def _status_piper(settings: Settings, ctx: SetupContext) -> StageStatus:
-    spec = STAGE_BY_ID["piper"]
-    if not settings.piper.enabled:
-        return _stage_status(
-            spec, "skipped", "Piper TTS is disabled (optional stage).",
-            next_step="Enable [piper] once the Piper runtime and voices are present.",
-        )
-    rt_status = inspect_piper_runtime(ctx.repo_root, verify_hashes=False)
-    if rt_status.complete:
-        warnings = rt_status.voice_issues
-        if warnings:
-            summary = _summarize_issues(warnings)
-            voices = ", ".join(rt_status.valid_voices)
-            return _stage_status(
-                spec,
-                "ready",
-                f"Piper runtime and voice(s) ({voices}) are present; warning: {len(warnings)} other voice issue(s): {summary}.",
-                next_step=(
-                    f"Warning: {len(warnings)} other voice issue(s) ({summary}); "
-                    "restore or remove those partial voice files under spikes/05_voice/_work if needed."
-                ),
-            )
-        return _stage_status(spec, "ready", "Piper runtime and at least one catalog voice are present.", next_step="None.")
-    issues = rt_status.issues
-    summary = _summarize_issues(issues) if issues else "no catalog voices configured or found"
-    count_prefix = f"{len(issues)} issue(s): " if issues else ""
-    return _stage_status(
-        spec,
-        "misconfigured" if rt_status.partial_present else "missing",
-        f"Piper runtime is incomplete ({count_prefix}{summary}).",
-        next_step=(
-            f"Restore missing/invalid Piper files under spikes/05_voice/_work ({count_prefix}{summary}), "
-            "or set piper.enabled = false."
-        ),
-    )
-
-
 def _detect_indextts2(ctx: SetupContext) -> StageCandidate | None:
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    runtime_dir = resolve_runtime_directory(
+        "indextts2", ctx.settings.indextts2.runtime_dir, repo_root=ctx.repo_root
+    )
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=True, hasher=ctx.hasher)
     if rt_status.complete:
-        return StageCandidate(value={"present": True}, summary="IndexTTS-2 runtime & checkpoints")
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_indextts2(ctx: SetupContext, raw: Any) -> StageValidation:
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=True, hasher=ctx.hasher)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid IndexTTS-2 runtime directory: {exc}")
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=True, hasher=ctx.hasher)
     if rt_status.complete:
-        return StageValidation(ok=True, message="IndexTTS-2 runtime and checkpoints found.", normalized=raw)
+        return StageValidation(
+            ok=True,
+            message=f"IndexTTS-2 runtime and checkpoints found at {runtime_dir}.",
+            normalized=runtime_dir,
+        )
     issues = rt_status.issues
     summary = _summarize_issues(issues)
     return StageValidation(
         ok=False,
-        message=f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+        message=f"IndexTTS-2 runtime at {runtime_dir} is incomplete ({len(issues)} issue(s): {summary}).",
     )
 
 
 def _apply_indextts2(settings: Settings, value: Any) -> Settings:
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
     i2 = settings.indextts2
     can_enable = all(item is not None for item in (i2.required_vram_gb, i2.required_ram_gb, i2.required_disk_gb))
-    return settings.model_copy(update={"indextts2": i2.model_copy(update={"enabled": can_enable})})
+    return settings.model_copy(update={
+        "indextts2": i2.model_copy(update={"runtime_dir": runtime_dir, "enabled": can_enable})
+    })
 
 
 def _disable_indextts2(settings: Settings) -> Settings:
@@ -1513,64 +2673,227 @@ def _disable_indextts2(settings: Settings) -> Settings:
 
 def _status_indextts2(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["indextts2"]
+    runtime_dir = resolve_runtime_directory(
+        "indextts2", settings.indextts2.runtime_dir, repo_root=ctx.repo_root
+    )
+    rt_status = inspect_indextts2_runtime(runtime_dir, verify_hashes=False)
     if not settings.indextts2.enabled:
+        state = "present" if rt_status.complete else f"incomplete ({_summarize_issues(rt_status.issues)})"
         return _stage_status(
-            spec, "skipped", "IndexTTS-2 is disabled (optional stage).",
-            next_step="Configure [indextts2] reservations and enabled = true when IndexTTS-2 is installed.",
+            spec, "skipped", f"IndexTTS-2 is disabled; runtime at {runtime_dir} is {state}.",
+            next_step=f"Configure [indextts2] reservations and enabled = true when the runtime at {runtime_dir} is ready.",
         )
-    rt_status = inspect_indextts2_runtime(ctx.repo_root, verify_hashes=False)
     if rt_status.complete:
-        return _stage_status(spec, "ready", "IndexTTS-2 runtime and all pinned checkpoints are present.", next_step="None.")
+        return _stage_status(
+            spec, "ready", f"IndexTTS-2 runtime and all pinned checkpoints are present at {runtime_dir}.",
+            next_step="None.",
+        )
     issues = rt_status.issues
     summary = _summarize_issues(issues)
     return _stage_status(
         spec,
         "misconfigured" if rt_status.partial_present else "missing",
-        f"IndexTTS-2 runtime is incomplete ({len(issues)} issue(s): {summary}).",
+        f"IndexTTS-2 runtime at {runtime_dir} is incomplete ({len(issues)} issue(s): {summary}).",
         next_step=(
-            f"Restore missing/invalid IndexTTS-2 files under {INDEXTTS2_CHECKPOINTS} "
-            f"({len(issues)} issue(s): {summary}), or set indextts2.enabled = false."
+            f"Restore missing/invalid files under {runtime_dir} ({len(issues)} issue(s): {summary}), "
+            "or set indextts2.enabled = false."
         ),
     )
 
 
-def _qwen_runtime_present(repo_root: Path) -> bool:
-    spike = repo_root / "spikes" / "23_joint_av_analyzer"
-    py = spike / "_work" / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    return (spike / "analyze.py").is_file() and py.is_file() and (spike / "_work" / "model").is_dir()
+def _qwen_runtime_issues(runtime_dir: Path) -> list[str]:
+    if not runtime_dir.is_dir():
+        return [f"runtime directory is missing: {runtime_dir}"]
+    python_path = runtime_dir / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    model_path = runtime_dir / "model"
+    issues = []
+    if not python_path.is_file():
+        issues.append(f"missing interpreter {python_path}")
+    if not model_path.is_dir():
+        issues.append(f"missing model directory {model_path}")
+    return issues
+
+
+def _qwen_runtime_dir(settings: Settings, repo_root: Path) -> Path:
+    return resolve_runtime_directory(
+        "qwen_review", settings.qwen_review.runtime_dir, repo_root=repo_root
+    )
 
 
 def _detect_qwen(ctx: SetupContext) -> StageCandidate | None:
-    if _qwen_runtime_present(ctx.repo_root):
-        return StageCandidate(value={"present": True}, summary="spikes/23_joint_av_analyzer/_work")
+    runtime_dir = _qwen_runtime_dir(ctx.settings, ctx.repo_root)
+    if not _qwen_runtime_issues(runtime_dir):
+        return StageCandidate(value=runtime_dir, summary=str(runtime_dir))
     return None
 
 
 def _validate_qwen(ctx: SetupContext, raw: Any) -> StageValidation:
-    if _qwen_runtime_present(ctx.repo_root):
-        return StageValidation(ok=True, message="Repo-relative Qwen2.5-Omni runtime is present.", normalized=raw)
+    try:
+        runtime_dir = Path(str(raw)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return StageValidation(ok=False, message=f"Invalid Qwen runtime directory: {exc}")
+    issues = _qwen_runtime_issues(runtime_dir)
+    if not issues:
+        return StageValidation(
+            ok=True, message=f"Qwen2.5-Omni runtime is present at {runtime_dir}.", normalized=runtime_dir
+        )
     return StageValidation(
         ok=False,
-        message="Qwen2.5-Omni is not yet installable or relocatable; skip.",
+        message=f"Qwen2.5-Omni runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
     )
 
 
 def _apply_qwen(settings: Settings, value: Any) -> Settings:
-    return _with_skipped(settings, "qwen_review", skipped=False)
+    runtime_dir = Path(str(value)).expanduser().resolve(strict=False)
+    updated = settings.model_copy(update={
+        "qwen_review": settings.qwen_review.model_copy(update={"runtime_dir": runtime_dir})
+    })
+    return _with_skipped(updated, "qwen_review", skipped=False)
 
 
 def _status_qwen(settings: Settings, ctx: SetupContext) -> StageStatus:
     spec = STAGE_BY_ID["qwen_review"]
+    runtime_dir = _qwen_runtime_dir(settings, ctx.repo_root)
+    issues = _qwen_runtime_issues(runtime_dir)
     if "qwen_review" in _skipped_set(settings):
+        state = "present" if not issues else f"incomplete ({_summarize_issues(issues)})"
         return _stage_status(
-            spec, "skipped", "Qwen2.5-Omni review was skipped (not yet installable or relocatable).",
-            next_step="Skip for now; Phase 3 relocates the Qwen runtime.",
+            spec, "skipped", f"Qwen2.5-Omni review was skipped; runtime at {runtime_dir} is {state}.",
+            next_step=f"Remove qwen_review from setup.skipped_stages and point qwen_review.runtime_dir at a complete runtime ({runtime_dir}).",
         )
-    if _qwen_runtime_present(ctx.repo_root):
-        return _stage_status(spec, "ready", "Qwen2.5-Omni runtime is present.", next_step="None.")
+    if not issues:
+        return _stage_status(
+            spec, "ready", f"Qwen2.5-Omni runtime is present at {runtime_dir}.", next_step="None."
+        )
     return _stage_status(
-        spec, "missing", "Qwen2.5-Omni runtime is missing under spikes/23_joint_av_analyzer/_work.",
-        next_step="Run `shotwright setup` and skip qwen_review, or install the Phase 3 runtime when available.",
+        spec,
+        "misconfigured" if runtime_dir.is_dir() else "missing",
+        f"Qwen2.5-Omni runtime at {runtime_dir} is incomplete: {_summarize_issues(issues)}.",
+        next_step=f"Point qwen_review.runtime_dir at a complete runtime, or skip qwen_review. Checked {runtime_dir}.",
+    )
+
+
+_AGY_UPLOAD_CONSENT_NOTICE = (
+    "Review media (audio and, in joint mode, still frames) will be uploaded to Google "
+    "through your own agy sign-in. Results are not reproducible and quota is limited."
+)
+
+
+def _resolve_agy_executable(value: str) -> Path | None:
+    """Resolve a configured agy command without invoking a shell."""
+    command = value.strip()
+    if not command or "\x00" in command:
+        return None
+    path = Path(command).expanduser()
+    has_directory = path.is_absolute() or "/" in command or "\\" in command
+    if has_directory:
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return resolved if resolved.is_file() else None
+    found = shutil.which(command)
+    if not found:
+        return None
+    try:
+        resolved = Path(found).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def probe_agy_help(executable: Path, *, timeout_sec: float = 10) -> tuple[bool, str]:
+    """Run only [resolved agy path, --help] with a bounded timeout and no shell."""
+    try:
+        resolved = Path(executable).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return False, f"agy executable path cannot be resolved ({type(exc).__name__})"
+    if not resolved.is_file():
+        return False, "agy executable path is not a file"
+    if (isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(timeout_sec) or timeout_sec <= 0):
+        return False, "agy help timeout must be finite and positive"
+    try:
+        result = subprocess.run(
+            [str(resolved), "--help"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=float(timeout_sec), check=False, shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"agy --help timed out after {timeout_sec:g} seconds"
+    except OSError as exc:
+        return False, f"agy --help could not start ({type(exc).__name__})"
+    if result.returncode != 0:
+        return False, f"agy --help exited with status {result.returncode}"
+    return True, "agy --help exited with status 0"
+
+
+def _detect_agy(ctx: SetupContext) -> StageCandidate | None:
+    executable = _resolve_agy_executable(ctx.settings.agy_review.executable)
+    if executable is not None and probe_agy_help(executable)[0]:
+        return StageCandidate(value=executable, summary=f"agy executable at {executable}")
+    return None
+
+
+def _validate_agy(ctx: SetupContext, raw: Any) -> StageValidation:
+    value = raw.get("executable") if isinstance(raw, Mapping) else raw
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        return StageValidation(ok=False, message="agy executable must be a command name or executable path")
+    executable = _resolve_agy_executable(str(value))
+    if executable is None:
+        return StageValidation(ok=False, message=f"agy executable {value!s} was not found on PATH or at that path")
+    help_ok, help_reason = probe_agy_help(executable)
+    if not help_ok:
+        return StageValidation(ok=False, message=f"{help_reason} for {executable}")
+    return StageValidation(
+        ok=True, message=f"agy --help succeeded for {executable}.", normalized=executable,
+    )
+
+
+def _apply_agy(settings: Settings, value: Any) -> Settings:
+    executable = _resolve_agy_executable(str(value))
+    if executable is None:
+        raise ValueError(f"agy executable could not be resolved: {value!s}")
+    updated = settings.model_copy(update={
+        "agy_review": settings.agy_review.model_copy(update={"executable": str(executable)})
+    })
+    return _with_skipped(updated, "agy_review", skipped=False)
+
+
+def _status_agy(settings: Settings, ctx: SetupContext) -> StageStatus:
+    spec = STAGE_BY_ID["agy_review"]
+    executable = _resolve_agy_executable(settings.agy_review.executable)
+    if "agy_review" in _skipped_set(settings):
+        return _stage_status(
+            spec, "skipped", "agy review was skipped.",
+            next_step="Remove agy_review from setup.skipped_stages, then configure its executable and explicitly accept upload consent.",
+        )
+    if executable is None:
+        return _stage_status(
+            spec, "missing",
+            f"agy executable {settings.agy_review.executable!r} was not found on PATH or at the configured path.",
+            next_step="Install agy or set agy_review.executable to its executable path, then run agy --help successfully.",
+        )
+    help_ok, help_reason = probe_agy_help(executable)
+    if not help_ok:
+        return _stage_status(
+            spec, "misconfigured", f"{help_reason} for {executable}.",
+            next_step=f"Repair or replace {executable}, then confirm that agy --help exits successfully.",
+        )
+    if not settings.agy_review.upload_consent:
+        return _stage_status(
+            spec, "misconfigured",
+            f"agy is usable at {executable}, but upload consent has not been recorded.",
+            next_step=(
+                "After accepting the upload disclosure, set agy_review.upload_consent = true "
+                "or rerun shotwright setup --accept-agy-upload-consent. "
+                + _AGY_UPLOAD_CONSENT_NOTICE
+            ),
+        )
+    return _stage_status(
+        spec, "ready", f"agy executable is usable at {executable}; upload consent is recorded.",
+        next_step="None.",
     )
 
 
@@ -1666,7 +2989,7 @@ def _status_freesound(settings: Settings, ctx: SetupContext) -> StageStatus:
             next_step="Set FREESOUND_CLIENT_ID/SECRET env vars, configure [freesound], and run `shotwright freesound-login`.",
         )
     presence = {
-        key: bool((env_name := settings.credentials.get(key)) and env_name in os.environ)
+        key: bool((env_name := settings.credentials.get(key)) and (os.environ.get(env_name) or "").strip())
         for key in ("freesound_client_id", "freesound_client_secret")
     }
     token_present = bool(policy.token_file and policy.token_file.is_file())
@@ -1792,7 +3115,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         label="Blender 5.2.0 LTS",
         optional=False,
         has_enabled_flag=False,
-        settings_paths=("binaries.blender_exe",),
+        settings_paths=("binaries.blender_exe", "binaries.blender_vulkan_device"),
         sources=("https://www.blender.org/download/lts/5.2/",),
         prompt_hint="Path to blender.exe (Blender 5.2.0)",
         detect_fn=_detect_blender,
@@ -1828,6 +3151,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         apply_fn=_apply_comfyui,
         disable_fn=_skip_stage_flag("comfyui"),
         status_fn=_status_comfyui,
+        installable=True,
     ),
     StageSpec(
         stage_id="trellis",
@@ -1854,6 +3178,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         apply_fn=_apply_trellis,
         disable_fn=_disable_trellis,
         status_fn=_status_trellis,
+        installable=True,
     ),
     StageSpec(
         stage_id="matfuse",
@@ -1879,6 +3204,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         apply_fn=_apply_matfuse,
         disable_fn=_disable_matfuse,
         status_fn=_status_matfuse,
+        installable=True,
     ),
     StageSpec(
         stage_id="stable_audio",
@@ -1893,6 +3219,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         apply_fn=_apply_stable_audio,
         disable_fn=_disable_stable_audio,
         status_fn=_status_stable_audio,
+        installable=True,
     ),
     StageSpec(
         stage_id="minimax_h3",
@@ -1900,34 +3227,19 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         optional=True,
         has_enabled_flag=True,
         settings_paths=(
+            "minimax_h3.runtime_dir",
             "minimax_h3.enabled",
             "minimax_h3.required_vram_gb",
             "minimax_h3.required_ram_gb",
             "minimax_h3.required_disk_gb",
-            "minimax_h3.throughput_floor_per_second",
         ),
-        sources=("spikes/22_minimax_h3_workflows/_work/local_runtime",),
-        prompt_hint="Repo-relative MiniMax H3 runtime",
+        sources=("Operator-managed local runtime",),
+        prompt_hint="Directory containing local_runtime/ and local_models/",
         detect_fn=_detect_h3,
         validate_fn=_validate_h3,
         apply_fn=_apply_h3,
         disable_fn=_disable_h3,
         status_fn=_status_h3,
-        unrelocatable_spike_note="not yet installable or relocatable; skip",
-    ),
-    StageSpec(
-        stage_id="piper",
-        label="Piper TTS",
-        optional=True,
-        has_enabled_flag=True,
-        settings_paths=("piper.enabled",),
-        sources=("https://github.com/rhasspy/piper (rhasspy/piper-voices)",),
-        prompt_hint="Repo-relative Piper runtime",
-        detect_fn=_detect_piper,
-        validate_fn=_validate_piper,
-        apply_fn=_apply_piper,
-        disable_fn=_disable_piper,
-        status_fn=_status_piper,
     ),
     StageSpec(
         stage_id="indextts2",
@@ -1935,6 +3247,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         optional=True,
         has_enabled_flag=True,
         settings_paths=(
+            "indextts2.runtime_dir",
             "indextts2.enabled",
             "indextts2.required_vram_gb",
             "indextts2.required_ram_gb",
@@ -1944,7 +3257,7 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
             f"IndexTeam/IndexTTS-2@{INDEXTTS2_COMMIT}",
             INDEXTTS2_WEIGHT_PINS[0].source,
         ),
-        prompt_hint="Repo-relative IndexTTS-2 runtime",
+        prompt_hint="IndexTTS-2 checkout directory containing its venv and checkpoints",
         detect_fn=_detect_indextts2,
         validate_fn=_validate_indextts2,
         apply_fn=_apply_indextts2,
@@ -1952,19 +3265,35 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         status_fn=_status_indextts2,
     ),
     StageSpec(
+        stage_id="agy_review",
+        label="agy Audio/Video Review",
+        optional=True,
+        has_enabled_flag=False,
+        settings_paths=(
+            "agy_review.executable", "agy_review.model",
+            "agy_review.upload_consent", "setup.skipped_stages",
+        ),
+        sources=("Operator-managed agy CLI",),
+        prompt_hint="agy executable command or path",
+        detect_fn=_detect_agy,
+        validate_fn=_validate_agy,
+        apply_fn=_apply_agy,
+        disable_fn=_skip_stage_flag("agy_review"),
+        status_fn=_status_agy,
+    ),
+    StageSpec(
         stage_id="qwen_review",
         label="Qwen2.5-Omni Review",
         optional=True,
         has_enabled_flag=False,
-        settings_paths=("qwen_review.required_vram_gb", "setup.skipped_stages"),
-        sources=("spikes/23_joint_av_analyzer/_work",),
-        prompt_hint="Repo-relative Qwen2.5-Omni runtime",
+        settings_paths=("qwen_review.runtime_dir", "qwen_review.required_vram_gb", "setup.skipped_stages"),
+        sources=("Operator-managed local runtime",),
+        prompt_hint="Directory containing env/ and model/",
         detect_fn=_detect_qwen,
         validate_fn=_validate_qwen,
         apply_fn=_apply_qwen,
         disable_fn=_skip_stage_flag("qwen_review"),
         status_fn=_status_qwen,
-        unrelocatable_spike_note="not yet installable or relocatable; skip",
     ),
     StageSpec(
         stage_id="freesound",
@@ -2000,6 +3329,20 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
         disable_fn=_skip_stage_flag("ntsc_pipe"),
         status_fn=_status_ntsc_pipe,
     ),
+    StageSpec(
+        stage_id="location_sandbox",
+        label="Windows AppContainer for Location builds",
+        optional=True,
+        has_enabled_flag=False,
+        settings_paths=("location_sandbox.profile_name", "binaries.blender_exe"),
+        sources=("Windows AppContainer API",),
+        prompt_hint="Windows AppContainer support and Blender directory ACL",
+        detect_fn=_detect_location_sandbox,
+        validate_fn=_validate_location_sandbox,
+        apply_fn=_apply_location_sandbox,
+        disable_fn=_skip_stage_flag("location_sandbox"),
+        status_fn=_status_location_sandbox,
+    ),
 )
 
 STAGE_BY_ID: dict[str, StageSpec] = {spec.stage_id: spec for spec in STAGE_REGISTRY}
@@ -2033,27 +3376,100 @@ def get_setup_status(
     *,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Return read-only per-stage readiness without starting workers or writing files."""
+    """Return per-stage readiness without starting workers or writing files.
+
+    agy readiness runs only its bounded --help probe; it does not sign in or inspect quota.
+    """
     effective_repo_root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
     ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
     stages = [spec.status_fn(settings, ctx).as_dict() for spec in STAGE_REGISTRY]
+    stages.append(_sketchfab_status(settings).as_dict())
+    gpu_memory = doctor.gpu_memory_status(settings)
     has_misconfigured = any(row["status"] == "misconfigured" for row in stages)
-    required_ready = all(row["status"] == "ready" for row in stages if not row["optional"])
+    required_ready = all(
+        row["status"] in {"ready", "unverified"}
+        for row in stages
+        if not row["optional"]
+    )
     token_value = os.environ.get(TOKEN_ENV, "")
     token_configured = bool(token_value) and is_valid_token(token_value)
     if has_misconfigured:
         overall = "misconfigured"
-    elif required_ready and token_configured and settings.project_root.is_dir():
+    elif (
+        required_ready and token_configured and settings.project_root.is_dir()
+        and gpu_memory["status"] == "ok"
+    ):
         overall = "ready"
     else:
         overall = "incomplete"
+    warnings = [
+        {
+            "stage": row["stage"],
+            "status": row["status"],
+            "message": row["reason"],
+            "next_step": row["next_step"],
+        }
+        for row in stages
+        if row["status"] == "unverified"
+    ]
     return {
         "status": overall,
         "project_root": str(settings.project_root),
         "project_root_exists": settings.project_root.is_dir(),
         "token_configured": token_configured,
+        "gpu_memory": gpu_memory,
         "stages": stages,
+        "warnings": warnings,
+        **job_session_lifetime_status(),
     }
+
+
+def _sketchfab_status(settings: Settings) -> StageStatus:
+    """Report Sketchfab's optional download credential without making it a setup gate."""
+    from orchestrator.adapters.assets.http import sketchfab_token_configured
+
+    configured = sketchfab_token_configured(settings)
+    return StageStatus(
+        stage="sketchfab",
+        label="Sketchfab downloads (optional)",
+        optional=True,
+        installable=False,
+        status="ready" if configured else "missing",
+        reason=(
+            "Sketchfab download token is configured; search and preview work without it."
+            if configured else
+            "Sketchfab search and preview are available; acquiring models needs an API token."
+        ),
+        settings_path="credentials.sketchfab",
+        settings_paths=("credentials.sketchfab", "asset_providers.sketchfab_token_file"),
+        next_step=(
+            "None." if configured else
+            "Set [credentials].sketchfab to the name of an environment variable that holds the token "
+            "(for example SKETCHFAB_TOKEN), or set asset_providers.sketchfab_token_file to a private "
+            "text file containing it. Do not put the token itself in settings.toml."
+        ),
+        source=("https://sketchfab.com/developers/download-api",),
+    )
+
+
+def get_setup_status_for_stages(
+    settings: Settings,
+    stage_ids: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return readiness rows for only the requested stages, using their normal checks."""
+    effective_repo_root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
+    ctx = SetupContext(settings=settings, repo_root=effective_repo_root, run_probes=False)
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for stage_id in stage_ids:
+        canonical = canonical_stage_id(stage_id)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        rows.append(STAGE_BY_ID[canonical].status_fn(settings, ctx).as_dict())
+    return rows
 
 
 _TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
@@ -2285,7 +3701,7 @@ def _wizard_outcome_from_status(
     post_ctx = SetupContext(
         settings=current,
         repo_root=ctx.repo_root,
-        run_probes=False,
+        run_probes=ctx.run_probes,
         hasher=ctx.hasher,
         extra_roots=ctx.extra_roots,
         prefer_configured=ctx.prefer_configured,
@@ -2360,6 +3776,31 @@ def _maybe_confirm_stage_reservations(
     return value
 
 
+def _maybe_confirm_agy_upload_consent(
+    settings: Settings,
+    *,
+    interactive: bool,
+    prompt_fn: Callable[..., Any],
+    echo: Callable[[str], None],
+    json_output: bool,
+) -> Settings:
+    """Persist only a direct user acceptance of agy's external media upload."""
+    if settings.agy_review.upload_consent or not interactive:
+        return settings
+    if not json_output:
+        echo("  " + _AGY_UPLOAD_CONSENT_NOTICE)
+    accepted = bool(prompt_fn(
+        _AGY_UPLOAD_CONSENT_NOTICE + " Do you explicitly consent to enable agy review?",
+        type=bool,
+        default=False,
+    ))
+    if not accepted:
+        return settings
+    return settings.model_copy(update={
+        "agy_review": settings.agy_review.model_copy(update={"upload_consent": True})
+    })
+
+
 def run_setup(
     *,
     settings_path: Path | None = None,
@@ -2370,6 +3811,8 @@ def run_setup(
     skip_flags: Sequence[str] = (),
     accept_found: bool = False,
     accept_reference_reservations: Sequence[str] = (),
+    accept_licences: Sequence[str] = (),
+    accept_agy_upload_consent: bool = False,
     json_output: bool = False,
     env_backend: UserEnvironmentBackend | None = None,
     repo_root: Path | None = None,
@@ -2401,6 +3844,17 @@ def run_setup(
         answers = load_answers_file(answers_path)
 
     accept_found_effective = accept_found or bool(answers.get("accept_found", False))
+    raw_agy_consent = answers.get("accept_agy_upload_consent", False)
+    if type(accept_agy_upload_consent) is not bool or type(raw_agy_consent) is not bool:
+        raise ValueError("agy upload consent must be an explicit boolean")
+    accept_agy_consent_effective = accept_agy_upload_consent or raw_agy_consent
+    accepted_licences: set[str] = {str(item).strip().lower() for item in accept_licences}
+    raw_answers_licences = answers.get("accept_licences", ())
+    if isinstance(raw_answers_licences, str):
+        raw_answers_licences = [raw_answers_licences]
+    if not isinstance(raw_answers_licences, (list, tuple)):
+        raise ValueError("answers accept_licences must be an array of licence ids")
+    accepted_licences.update(str(item).strip().lower() for item in raw_answers_licences)
     accepted_ref_stages: set[str] = {canonical_stage_id(item) for item in accept_reference_reservations}
     raw_answers_ref = answers.get("accept_reference_reservations")
     if isinstance(raw_answers_ref, (list, tuple)):
@@ -2462,6 +3916,10 @@ def run_setup(
             chosen_proj = Path(str(raw_proj))
     proj_root = ensure_root_directory(chosen_proj)
     current = existing_settings.model_copy(update={"project_root": proj_root.path})
+    if accept_agy_consent_effective:
+        current = current.model_copy(update={
+            "agy_review": current.agy_review.model_copy(update={"upload_consent": True})
+        })
 
     outcomes: list[_WizardStepOutcome] = []
 
@@ -2483,6 +3941,24 @@ def run_setup(
 
         if spec.stage_id in stage_overrides:
             override_val = stage_overrides[spec.stage_id]
+            if isinstance(override_val, str) and override_val.strip().lower() == "install":
+                if not spec.installable:
+                    raise SetupInstallError(f"Stage {spec.stage_id} does not support pinned-weight installs.")
+                current, installed, detail = _install_stage_weights(
+                    current,
+                    spec.stage_id,
+                    interactive=False,
+                    accepted_licences=accepted_licences,
+                    prompt_fn=prompt_fn,
+                    echo=echo,
+                    json_output=json_output,
+                    hasher=effective_hasher,
+                    accepted_ref_stages=accepted_ref_stages,
+                )
+                outcomes.append(_wizard_outcome_from_status(
+                    spec, current, ctx, success_status="pointed", detail=detail,
+                ))
+                continue
             validation = spec.validate_fn(ctx, override_val)
             if not validation.ok:
                 raise ValueError(f"Stage {spec.stage_id} validation failed: {redact(validation.message, token_value_for_redaction)}")
@@ -2496,9 +3972,29 @@ def run_setup(
                 echo=echo,
                 json_output=json_output,
             )
+            if spec.stage_id == "agy_review":
+                current = _maybe_confirm_agy_upload_consent(
+                    current, interactive=False, prompt_fn=prompt_fn, echo=echo,
+                    json_output=json_output,
+                )
             current = spec.apply_fn(current, applied_val)
             outcomes.append(_wizard_outcome_from_status(
                 spec, current, ctx, success_status="pointed", detail=validation.message,
+            ))
+            continue
+
+        if spec.stage_id == "location_sandbox":
+            # This stage is a read-only readiness check. It does not install anything,
+            # request consent, create a profile, or change ACLs, so keep it out of the
+            # positional setup prompt flow and report its current status directly.
+            status = spec.status_fn(current, ctx)
+            outcomes.append(_WizardStepOutcome(
+                stage=spec.stage_id,
+                label=spec.label,
+                status=status.status,
+                optional=spec.optional,
+                next_action=status.next_step,
+                detail=status.reason,
             ))
             continue
 
@@ -2520,6 +4016,11 @@ def run_setup(
                     echo=echo,
                     json_output=json_output,
                 )
+                if spec.stage_id == "agy_review":
+                    current = _maybe_confirm_agy_upload_consent(
+                        current, interactive=False, prompt_fn=prompt_fn, echo=echo,
+                        json_output=json_output,
+                    )
                 current = spec.apply_fn(current, applied_val)
                 outcomes.append(_wizard_outcome_from_status(
                     spec, current, ctx, success_status="ready", detail=candidate.summary,
@@ -2547,26 +4048,39 @@ def run_setup(
         if candidate is not None:
             if not json_output:
                 echo(f"  Found: {candidate.summary}")
-            choice = str(prompt_fn(
-                f"  Choice for {spec.stage_id}",
-                type=click.Choice(["found", "point", "skip"], case_sensitive=False),
-                default="found",
-            )).lower()
-        else:
-            if spec.unrelocatable_spike_note:
-                if not json_output:
-                    echo(f"  {spec.unrelocatable_spike_note}")
-            elif not json_output:
-                echo("  Not found locally. Where to get it:")
-                for src in spec.sources:
-                    echo(f"    - {src}")
-            choice = str(prompt_fn(
-                f"  Choice for {spec.stage_id}",
-                type=click.Choice(["point", "skip"], case_sensitive=False),
-                default="skip",
-            )).lower()
+        elif spec.unrelocatable_spike_note:
+            if not json_output:
+                echo(f"  {spec.unrelocatable_spike_note}")
+        elif not json_output:
+            echo("  Not found locally. Where to get it:")
+            for src in spec.sources:
+                echo(f"    - {src}")
+        choices = (["found"] if candidate is not None else []) + ["point"]
+        if spec.installable:
+            choices.append("install")
+        choices.append("skip")
+        choice = str(prompt_fn(
+            f"  Choice for {spec.stage_id}",
+            type=click.Choice(choices, case_sensitive=False),
+            default="found" if candidate is not None else "skip",
+        )).lower()
 
-        if choice == "found" and candidate is not None:
+        if choice == "install":
+            current, installed, detail = _install_stage_weights(
+                current,
+                spec.stage_id,
+                interactive=True,
+                accepted_licences=accepted_licences,
+                prompt_fn=prompt_fn,
+                echo=echo,
+                json_output=json_output,
+                hasher=effective_hasher,
+                accepted_ref_stages=accepted_ref_stages,
+            )
+            outcomes.append(_wizard_outcome_from_status(
+                spec, current, ctx, success_status="pointed", detail=detail,
+            ))
+        elif choice == "found" and candidate is not None:
             applied_val = _maybe_confirm_stage_reservations(
                 spec,
                 current,
@@ -2577,6 +4091,11 @@ def run_setup(
                 echo=echo,
                 json_output=json_output,
             )
+            if spec.stage_id == "agy_review":
+                current = _maybe_confirm_agy_upload_consent(
+                    current, interactive=True, prompt_fn=prompt_fn, echo=echo,
+                    json_output=json_output,
+                )
             current = spec.apply_fn(current, applied_val)
             outcomes.append(_wizard_outcome_from_status(
                 spec, current, ctx, success_status="ready", detail=candidate.summary,
@@ -2611,6 +4130,11 @@ def run_setup(
                         echo=echo,
                         json_output=json_output,
                     )
+                    if spec.stage_id == "agy_review":
+                        current = _maybe_confirm_agy_upload_consent(
+                            current, interactive=True, prompt_fn=prompt_fn, echo=echo,
+                            json_output=json_output,
+                        )
                     current = spec.apply_fn(current, applied_val)
                     outcomes.append(_wizard_outcome_from_status(
                         spec, current, ctx, success_status="pointed", detail=validation.message,
@@ -2629,6 +4153,15 @@ def run_setup(
     )
     exit_code = SETUP_EXIT_INCOMPLETE if required_incomplete else SETUP_EXIT_COMPLETE
     overall_status = "incomplete" if required_incomplete else "complete"
+
+    # Imported here because the adapter imports this package's modules.
+    from orchestrator.api.mcp import _lifecycle_command
+
+    # Same test as the MCP entry: it names the settings file only when it is not the default.
+    named = "args" in mcp_snippet["mcpServers"]["shotwright"]
+    start_command = _lifecycle_command(
+        Path(os.path.abspath(target_path.expanduser())) if named else None, None, "start",
+    )
 
     summary: dict[str, Any] = {
         "status": overall_status,
@@ -2650,6 +4183,10 @@ def run_setup(
         ],
         "doctor": doctor_report,
         "mcp_config": mcp_snippet,
+        "server_lifetime_hint": (
+            "For jobs to keep running across AI sessions, ask the user to run this in their own "
+            f"terminal before starting the AI app: {start_command}"
+        ),
     }
 
     if not json_output:
@@ -2664,6 +4201,10 @@ def run_setup(
         echo(f"\nDoctor status: {doctor_report['status']}")
         echo("\nRegister Shotwright in .mcp.json:")
         echo(json.dumps(mcp_snippet, indent=2))
+        echo(
+            "\nFor jobs to keep running across AI sessions, run this in your own terminal "
+            f"before starting the AI app:\n{start_command}"
+        )
         if token_outcome.profile_line:
             echo(f"\nShell profile token export:\n  {token_outcome.profile_line}")
 

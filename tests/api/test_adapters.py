@@ -30,6 +30,7 @@ from orchestrator.jobs.lease import MemoryReading, ProcessUsage
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.service.compose import compose_render_request
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import assemble_scene_with_fake_worker, create_built_location
 
 from .asset_requests import create_asset_request_kwargs
 from .conftest import TOKEN, TOKEN_HEADER, find_key, operations, valid_request_kwargs
@@ -66,7 +67,7 @@ def _seed_wired_route_records(
     root.make_dir("x")
     project_root = ProjectRoot(root.resolve("x"))
     store = ProjectStore(project_root)
-    store.save(Project(project_id="x", title="Route test"), expected_version=0)
+    store.save(Project(project_id="x", title="Route test", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(
             episode_id="x", project_id="x", number=1, duration_target_sec=10,
@@ -74,14 +75,16 @@ def _seed_wired_route_records(
         ),
         expected_version=0,
     )
-    shot = Shot(shot_id="x", episode_id="x", duration_sec=2)
+    create_built_location(store, "loc-x")
+    shot = Shot(shot_id="x", episode_id="x", location_id="loc-x", duration_sec=2, camera_profile="dvr-2005")
     # Composition resolves the CameraProfile the Shot names, so a Shot without one is an
     # incomplete fixture rather than a routing failure: /scene and /preview answer
     # 404 "Shot 'x' references missing CameraProfile 'dvr-2005'" without it.
     # CameraProfile is a VersionedEntity, so it is created rather than saved; the store
     # refuses save() with "CameraProfile is versioned; use create/update/revise".
     store.create(
-        CameraProfile(camera_id=shot.camera_profile, profile_name=shot.camera_profile)
+        CameraProfile(camera_id=shot.camera_profile, profile_name=shot.camera_profile, camera_mode="cctv",
+            camera_position=(0.0, -1.5, 1.5))
     )
     store.create(shot)
     if needs_assembly:
@@ -104,20 +107,15 @@ def _seed_wired_route_records(
     # "has no scene output; run build_scene first". Seed what build_scene would have
     # written, through the real producer rather than a hand-written plan: the consumer
     # checks the plan's shot identity, and the store checks the artifact's sha256.
-    scene_rel = f"scenes/{shot.shot_id}/v{shot.version:04d}/seed/scene.json"
-    plan = build_scene_plan(
+    assembled = assemble_scene_with_fake_worker(
+        project_root,
         compose_render_request(
             store, shot_id=shot.shot_id, episode_id=shot.episode_id,
             run_id="seed", mode="preview",
-        )
+        ),
     )
-    artifact = json.dumps(
-        {"schema_version": 1, "plan": plan},
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    project_root.make_dir(f"scenes/{shot.shot_id}/v{shot.version:04d}/seed")
-    project_root.write_text(scene_rel, artifact)
+    scene_rel = assembled.scene_path
+    artifact = project_root.read_text(scene_rel)
     store.append_shot_output(
         ShotOutput(
             output_id="seed-scene",
@@ -141,9 +139,6 @@ def _seed_wired_route_records(
             PostProfile(
                 name="dvr-2005",
                 semver="1.0.0",
-                output_fps=12,
-                storage_resolution=(640, 480),
-                sample_aspect_ratio="1/1",
                 overlay=PostProfileOverlay(
                     camera_id="CAM 03",
                     clock_epoch=1131984000,
@@ -151,7 +146,7 @@ def _seed_wired_route_records(
                     font_relative=font_relative,
                 ),
                 encode=PostProfileEncode(
-                    codec="libx264", preset="medium", crf=30,
+                    preset="medium", crf=30,
                     pix_fmt="yuv420p", threads=1,
                 ),
                 provenance="API route fixture",
@@ -193,6 +188,7 @@ def _seed_wired_route_records(
                     pinned_binaries={"ffmpeg": "fixture-build"},
                     frame_count=24,
                     output_fps=12,
+                    source_master_output_id="seed-master",
                 ),
                 expected_version=2,
             )
@@ -204,12 +200,13 @@ def _wired_request_kwargs(app: FastAPI, op) -> dict:
     if op.name == "assemble_cut":
         return kwargs
     body = kwargs.get("json")
-    if isinstance(body, dict):
+    # build_scene, render_preview, render_master and degrade_media take a closed, empty
+    # payload: their ids come from the path, so the body stays `{}`.
+    if isinstance(body, dict) and op.path.endswith("/media/generate"):
         body.update(project_id="x", episode_id="x", shot_id="x")
-        if op.path.endswith("/media/generate"):
-            # CONTRACT A4.7: a request without models is composed from a pinned profile
-            # and must carry a prompt; anything less is refused before submission.
-            body["request"] = {"prompt": "contract-status probe"}
+        # CONTRACT A4.7: a request without models is composed from a pinned profile
+        # and must carry a prompt; anything less is refused before submission.
+        body["request"] = {"prompt": "contract-status probe"}
     return kwargs
 
 

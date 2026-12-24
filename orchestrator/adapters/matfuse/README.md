@@ -10,9 +10,10 @@ files.
 Call `generate_surface_maps` with a new `material_id`, a nonblank prompt, an explicit seed
 from 0 through 2³¹−1, and `expected_version = 0`. The request is text only: image, sketch
 and palette conditioning use MatFuse's built-in placeholders. Sampling is fixed at 50 DDIM
-steps, guidance 4.0, 256 × 256 and fp16. One invocation has one deadline from invocation
-start; the configured `execution_timeout_seconds` includes pin verification, worker startup
-and model loading. There is no automatic retry.
+steps, guidance 4.0, 256 × 256 and fp16. A job continues until the worker completes or the
+AI cancels it; progress, phase, elapsed time and actual GPU use remain visible for the AI.
+Transient errors use the queue's bounded retry-with-backoff policy; terminal failures do not
+retry.
 
 The adapter verifies every pinned MatFuse and CLIP file by byte size and SHA-256 before
 launch. Pins are recorded in [`../comfyui/profiles.py`](../comfyui/profiles.py) from
@@ -65,7 +66,6 @@ clip_dir = "D:/path/to/clip-ViT-B-16"
 required_vram_gb = 3
 required_ram_gb = 4
 required_disk_gb = 0.1
-execution_timeout_seconds = 300
 ```
 
 `doctor` reports configured path presence and interpreter/Torch versions without hashing

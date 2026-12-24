@@ -46,6 +46,7 @@ from orchestrator.service.compose import derive_postprofile_spec_for_shot, postp
 from orchestrator.store.json_store import ProjectStore
 from tests.service.conftest import bind_cut_receipt
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
+from tests.location_support import make_location
 
 _PROJECT = "portable"
 _EPISODE = "ep1"
@@ -76,10 +77,6 @@ def _read_files(root: ProjectRoot) -> dict[str, bytes]:
         path.relative_to(root.path).as_posix() for path in root.path.rglob("*") if path.is_file()
     )
     return {path: root.read_bytes(path) for path in relative_paths}
-
-
-def _legacy_json(root: ProjectRoot, relative: str, payload: dict) -> None:
-    root.write_text(relative, json.dumps({**payload, "schema_version": 1}, indent=4) + "\n")
 
 
 def _offline_media(root: ProjectRoot, relative: str, *, audio: bool) -> bytes:
@@ -131,11 +128,24 @@ class _Fixture:
         app = create_app(settings=self.settings, token=_TOKEN)
         try:
             with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-                return client.post(
+                submitted = client.post(
                     f"/projects/{_PROJECT}/export",
                     headers={"X-Loopback-Token": _TOKEN},
                     json=self.body | edits,
                 )
+                if submitted.status_code >= 400:
+                    return submitted
+                assert submitted.status_code == 202, submitted.text
+                job_id = submitted.json()["job_id"]
+                response = client.get(
+                    f"/projects/{_PROJECT}/jobs/{job_id}/wait",
+                    headers={"X-Loopback-Token": _TOKEN},
+                    params={"timeout_sec": 60, "detail": True},
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["job_id"] == job_id
+                assert not response.json()["timed_out"], response.text
+                return response
         finally:
             app.state.context.job_runner.close()
 
@@ -147,25 +157,23 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     store.save(Project(
         project_id=_PROJECT, title="AT-09 portable episode", output_profile="dvr-2005",
     ), expected_version=0)
-    _legacy_json(root, "project.json", json.loads(root.read_text("project.json")))
     store.save(Episode(
         episode_id=_EPISODE, project_id=_PROJECT, number=1, duration_target_sec=1,
         shot_ids=list(_SHOTS),
     ), expected_version=0)
     store.create(CameraProfile(
         camera_id="room-rig", profile_name="Room rig", fps=12,
-        storage_resolution=(64, 48), display_aspect_ratio="4:3",
+        storage_resolution=(64, 48), display_aspect_ratio="4:3", camera_mode="cctv",
     ))
     store.save(PostProfile(
-        name="dvr-2005", semver="1.0.0", output_fps=12,
-        storage_resolution=(64, 48), sample_aspect_ratio="1/1",
+        name="dvr-2005", semver="1.0.0",
         encode=PostProfileEncode(
-            codec="libx264", preset="fast", crf=30, pix_fmt="yuv420p", threads=1,
+            preset="fast", crf=30, pix_fmt="yuv420p", threads=1,
         ),
     ), expected_version=0)
-    location = Location(location_id="room")
+    location = make_location(location_id="room")
     store.create(location)
-    store.revise(location.model_copy(update={**location.next_version(), "scene_look": "low_key"}),
+    store.revise(location.model_copy(update={**location.next_version(), "build_script": location.build_script + "# second version\n"}),
                  expected_version=1)
     store.create(StyleBible(project_id=_PROJECT))
     store.create(Script(script_id="script", episode_id=_EPISODE, logline="Two room angles"))
@@ -195,10 +203,8 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
         )
         store.create(shot)
         _approve_fixture_shot(store, shot)
-        version_path = f"episodes/{_EPISODE}/shots/{shot_id}/v0001.json"
-        _legacy_json(root, version_path, json.loads(root.read_text(version_path)))
 
-        # One legacy worker run per Shot, with no GenerationRun available to name its sources.
+        # One worker run per Shot, with no GenerationRun available to name its sources.
         producer = f"renders/{shot_id}/v0001/run-legacy/attempt-0001"
         master = f"{producer}/master.mkv"
         root.write_bytes(master, cut_bytes)
@@ -221,6 +227,7 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
             filter_graph_hash="a" * 64,
             postprofile_spec_sha256=postprofile_spec_sha256(current_spec),
             pinned_binaries={"ffmpeg": "fixture-build"}, frame_count=6, output_fps=12,
+            source_master_output_id=f"master-{shot_id}",
         ), expected_version=1)
 
     timeline = Timeline(
@@ -236,8 +243,10 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     legacy_digest = _digest(json.dumps(
         legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode())
-    timeline_token = 3
-    _legacy_json(root, _TIMELINE, {**legacy, "_store_version": timeline_token})
+    timeline_token = 0
+    for _ in range(3):
+        timeline_token = store.save(timeline, expected_version=timeline_token)
+    assert timeline_token == 3
     assert store.load(Timeline, _EPISODE).content_sha256 == legacy_digest
 
     root.write_bytes(_CUT, cut_bytes)
@@ -249,7 +258,6 @@ def _setup(tmp_path: Path, cut_bytes: bytes, *, intended_audio: bool = True) -> 
     )
     cut = bind_cut_receipt(store, cut)
     store.append_episode_output(cut, expected_version=0)
-    _legacy_json(root, _CUT_LEDGER, json.loads(root.read_text(_CUT_LEDGER)))
     store.save(Review(
         review_id="gate-c", target_id=_EPISODE, target_version=timeline_token,
         target_kind="episode_cut", episode_id=_EPISODE, actor="creator",
@@ -307,7 +315,9 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
 
     response = fixture.export()
     assert response.status_code == 200, response.text
-    payload = response.json()
+    report = response.json()
+    assert report["state"] == "completed", response.text
+    payload = report["result"]
     bundle = f"exports/{payload['export_id']}"
     assert payload == {
         "export_id": payload["export_id"],
@@ -315,6 +325,8 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
         "output_path": f"{bundle}/project/delivery.mp4",
         "manifest_path": f"{bundle}/manifest.json",
         "receipt_path": f"{bundle}/export.json",
+        "publication_blockers": [],
+        "warnings": report["warnings"],
     }
     receipt = fixture.store.load(Export, payload["export_id"])
     manifest = fixture.root.read_bytes(payload["manifest_path"])
@@ -333,7 +345,7 @@ def test_api_exports_a_project_that_reopens_after_relocation(tmp_path: Path) -> 
     package_files = _read_files(moved)
 
     assert package_files["project.json"] == source_files["project.json"]
-    assert json.loads(package_files["project.json"])["schema_version"] == 1
+    assert json.loads(package_files["project.json"])["schema_version"] == 2
     assert reopened.load(Project).schema_version == 2
     assert package_files[_TIMELINE] == source_files[_TIMELINE]
     assert package_files[_CUT_LEDGER] == source_files[_CUT_LEDGER]
@@ -394,18 +406,24 @@ def test_export_rejects_inconsistent_requests_without_a_bundle(tmp_path: Path, f
     elif failure == "cut-bytes":
         fixture.root.write_bytes(_CUT, b"cut bytes changed after approval")
     elif failure == "timeline-hash":
-        _legacy_json(fixture.root, _CUT_LEDGER, {
-            **json.loads(fixture.root.read_text(_CUT_LEDGER)),
-            "timeline_sha256": "a" * 64,
-        })
+        updated = json.loads(fixture.root.read_text(_CUT_LEDGER)) | {"timeline_sha256": "a" * 64}
+        fixture.root.write_text(_CUT_LEDGER, json.dumps(updated, indent=4) + "\n")
     before = _read_files(fixture.root)
     response = fixture.export(**edits)
     if failure == "token":
         assert response.status_code == 409, response.text
+        assert _read_files(fixture.root) == before
     else:
-        assert response.status_code in {400, 404, 409, 422}, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()["state"] == "failed", response.text
+        assert response.json()["error_kind"] in {
+            JobErrorKind.INVALID_MANIFEST.value, JobErrorKind.CORRUPT_ARTIFACT.value,
+        }, response.text
         assert "missing_adapter" not in response.text
-    assert _read_files(fixture.root) == before
+        assert {k: v for k, v in _read_files(fixture.root).items()
+                if not k.startswith("state/jobs/")
+                and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_export_rejects_a_retained_cut_sidecar_at_a_private_reference_path(
@@ -440,9 +458,14 @@ def test_export_rejects_a_retained_cut_sidecar_at_a_private_reference_path(
 
     response = fixture.export()
 
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "private reference" in response.text
-    assert _read_files(fixture.root) == before
+    assert {k: v for k, v in _read_files(fixture.root).items()
+            if not k.startswith("state/jobs/")
+            and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_video_only_cut_cannot_drop_declared_timeline_audio(tmp_path: Path) -> None:
@@ -450,9 +473,14 @@ def test_video_only_cut_cannot_drop_declared_timeline_audio(tmp_path: Path) -> N
     fixture = _setup(tmp_path, cut, intended_audio=True)
     before = _read_files(fixture.root)
     response = fixture.export()
-    assert response.status_code in {400, 409, 422}, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "audio" in response.text.lower()
-    assert _read_files(fixture.root) == before
+    assert {k: v for k, v in _read_files(fixture.root).items()
+            if not k.startswith("state/jobs/")
+            and (k, v) != ("jobs/gpu_lease.lock", b"")} == before
+    assert not list(fixture.root.path.glob("exports/*"))
 
 
 def test_cli_exports_a_silent_cut_with_an_explicit_aac_track(tmp_path: Path, capsys) -> None:
@@ -470,7 +498,7 @@ def test_cli_exports_a_silent_cut_with_an_explicit_aac_track(tmp_path: Path, cap
     assert "silent" in receipt.lower() or "silence" in receipt.lower()
 
 
-@pytest.mark.parametrize("unknown", [0, 3])
+@pytest.mark.parametrize("unknown", [0, 1, 3])
 def test_store_refuses_schema_versions_without_a_migration(tmp_path: Path, unknown: int) -> None:
     root = ProjectRoot(tmp_path)
     root.write_text("project.json", json.dumps({

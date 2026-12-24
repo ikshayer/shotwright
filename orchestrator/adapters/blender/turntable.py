@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +19,33 @@ TURN_TABLE_ENGINE: Literal["eevee"] = "eevee"
 DEFAULT_GPU_DEVICE = "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
 
 
+TURN_TABLE_ELEVATION_DEG = 25.0
+_TURN_TABLE_CAMERA_DISTANCE_M = 3.0
+
+
 def turntable_camera_settings() -> dict[str, object]:
-    """Return the fixed orthographic camera convention recorded in each run."""
+    """Return the fixed orthographic camera convention recorded in each run.
+
+    The camera looks down 25 degrees so tops read as their own colour; a near-horizontal
+    camera sees tops edge-on and they reflect the lights like mirrors.
+    """
+    elevation = math.radians(TURN_TABLE_ELEVATION_DEG)
+    return {
+        "projection": "orthographic",
+        "position_axis": "-Y",
+        "look_direction": "+Y",
+        "elevation": f"{TURN_TABLE_ELEVATION_DEG:g}_degrees_above_horizontal",
+        "position_offset_m": [
+            0.0,
+            round(-_TURN_TABLE_CAMERA_DISTANCE_M * math.cos(elevation), 4),
+            round(_TURN_TABLE_CAMERA_DISTANCE_M * math.sin(elevation), 4),
+        ],
+        "ortho_scale_m": 1.4,
+    }
+
+
+def legacy_turntable_camera_settings() -> dict[str, object]:
+    """Camera of turntables rendered before the 25 degree rig; their sheets stay valid."""
     return {
         "projection": "orthographic",
         "position_axis": "-Y",

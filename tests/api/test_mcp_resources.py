@@ -68,12 +68,31 @@ CRAFT_RESOURCES = {
 
 
 def test_registry_holds_craft_resources_in_contract_order() -> None:
-    assert [r.slug for r in mcp.REFERENCE_RESOURCES] == ["scene-realism", *CRAFT_RESOURCES]
+    assert [r.slug for r in mcp.REFERENCE_RESOURCES] == [
+        "scene-realism",
+        *CRAFT_RESOURCES,
+        "camera-profile-fields",
+        "script-fields",
+        "location-scripts",
+        "shot-fields",
+    ]
     entries = {r.slug: r for r in mcp.REFERENCE_RESOURCES}
     for slug, (file, _) in CRAFT_RESOURCES.items():
         assert entries[slug].file == file
         assert entries[slug].title
         assert entries[slug].description.startswith("Read this before")
+    assert entries["camera-profile-fields"].file == "camera_profile_fields.md"
+    assert entries["camera-profile-fields"].schema_model == "CameraProfile"
+    assert not hasattr(mcp.ReferenceResource, "include_camera_profile_schema")
+    assert entries["camera-profile-fields"].description.startswith("Read this before")
+    assert entries["script-fields"].file == "script_fields.md"
+    assert entries["script-fields"].schema_model == "Script"
+    assert entries["script-fields"].title
+    assert entries["script-fields"].description
+    assert entries["shot-fields"].file == "shot_fields.md"
+    assert entries["shot-fields"].schema_model == "Shot"
+    assert entries["shot-fields"].title
+    assert entries["shot-fields"].description
 
 
 def test_initialize_says_when_to_read_each_craft_resource(
@@ -94,11 +113,35 @@ def test_initialize_says_when_to_read_each_craft_resource(
     assert transport.calls == []
 
 
+def test_initialize_says_when_to_read_script_and_shot_fields_resources(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+) -> None:
+    server, transport = offline
+    result = _result(
+        server.handle(_rpc("initialize", params={"protocolVersion": "2025-06-18", "capabilities": {}}))
+    )
+    instructions = result["instructions"]
+    lowered = instructions.lower()
+    for slug, keywords in (
+        ("script-fields", ("script", "draft", "revise")),
+        ("shot-fields", ("shot", "propose", "revise")),
+    ):
+        uri = mcp.RESOURCE_URI_PREFIX + slug
+        assert uri in instructions
+        assert slug in lowered
+        relevant_lines = [line for line in lowered.splitlines() if slug in line]
+        assert relevant_lines
+        combined = " ".join(relevant_lines)
+        assert "before" in combined or "when" in combined, (slug, combined)
+        assert any(word in combined for word in keywords), (slug, combined)
+    assert transport.calls == []
+
+
 def test_craft_resources_depend_only_on_served_documents(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
     """A client without the repository can follow them: they name other guidance only by
-    served slug, use no relative links, and cite only the evidence register by file."""
+    served slug, use no relative links, and cite no repository file or docs/ path at all."""
     server, transport = offline
     served = {r.slug for r in mcp.REFERENCE_RESOURCES}
     for slug in CRAFT_RESOURCES:
@@ -108,9 +151,7 @@ def test_craft_resources_depend_only_on_served_documents(
         text = result["contents"][0]["text"]
         assert text.startswith("# "), slug
         assert "../" not in text and "](" not in text, slug  # no links a client cannot follow
-        assert set(re.findall(r"[\w./-]+\.md\b", text)) == {
-            "spikes/32_filmmaking_knowledge/PROFESSIONAL_SOURCES.md"
-        }, slug
+        assert not re.findall(r"[\w./-]+\.md\b", text), slug  # internal documents are not served
         for named in re.findall(r"`([a-z]+(?:-[a-z]+)+)`", text):
             assert named in served, (slug, named)
         assert not re.findall(r"\bT-\d{2}\b", text), slug  # technique cards are not served
@@ -168,13 +209,88 @@ def test_resources_read_returns_exact_packaged_text_without_transport(
 def test_every_registered_resource_reads_its_file(
     offline: tuple[mcp.McpServer, ForbiddenTransport],
 ) -> None:
-    server, _ = offline
+    server, transport = offline
     for resource in mcp.REFERENCE_RESOURCES:
         expected = (RESOURCES_DIR / resource.file).read_text(encoding="utf-8")
         contents = _result(
             server.handle(_rpc("resources/read", params={"uri": _resource_uri(resource)}))
         )["contents"]
-        assert contents[0]["text"] == expected
+        # Raw JSON schema dumps were removed: the tool input schemas carry that form.
+        assert contents[0]["text"] == expected, resource.slug
+    assert transport.calls == []
+
+
+def test_camera_profile_fields_resource_includes_guidance_without_schema_dump(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+) -> None:
+    server, transport = offline
+    uri = mcp.RESOURCE_URI_PREFIX + "camera-profile-fields"
+    listed = _result(server.handle(_rpc("resources/list")))["resources"]
+    assert any(item["uri"] == uri and item["mimeType"] == "text/markdown" for item in listed)
+
+    expected = (RESOURCES_DIR / "camera_profile_fields.md").read_text(encoding="utf-8")
+    result = _result(server.handle(_rpc("resources/read", params={"uri": uri})))
+    text = result["contents"][0]["text"]
+    assert text == expected
+    for token in (
+        "bitrate_kbps",
+        "decimation_pattern",
+        "noise_model",
+        "chroma_smearing",
+        "block_artifacts",
+        "sharpening",
+        "grade_white_balance",
+        "overlay_model",
+        "analog_artifacts",
+        "ntsc_pipe_sha256",
+        "tools/build_ntsc_pipe.ps1",
+        "field_of_view_mm",
+        "monochrome_night",
+    ):
+        assert token in text
+    assert "JSON Schema" not in text and '"$defs"' not in text, "raw schema dump is back"
+    lowered = text.lower()
+    assert "resetting that nested setting to its neutral default" not in lowered
+    assert "resets a nested" not in lowered
+    sections = [section for section in re.split(r"(?m)^##\s+", lowered) if "{}" in section]
+    merge_passages = [section for section in sections if "merge" in section] or sections
+    assert merge_passages, "resource markdown must state the {} merge rule"
+    assert any(
+        re.search(r"\bnull\b", passage)
+        and re.search(r"\banalog_artifacts\b|\bgroups?\b", passage)
+        for passage in merge_passages
+    ), f"resource merge rule must explain null with analog groups: {merge_passages}"
+    for passage in sections:
+        assert not re.search(
+            r"\balways\b[^.;!?\n]{0,40}(?<![-\w])neutral\b"
+            r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
+            passage,
+        ), f"resource merge rule must not make a universal neutral claim: {passage}"
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize(
+    ("slug", "filename"),
+    [("script-fields", "script_fields.md"), ("shot-fields", "shot_fields.md")],
+)
+def test_script_and_shot_fields_resources_include_guidance_without_schema_dump(
+    offline: tuple[mcp.McpServer, ForbiddenTransport],
+    slug: str,
+    filename: str,
+) -> None:
+    server, transport = offline
+    uri = mcp.RESOURCE_URI_PREFIX + slug
+    listed = _result(server.handle(_rpc("resources/list")))["resources"]
+    assert any(item["uri"] == uri and item["mimeType"] == "text/markdown" for item in listed)
+
+    expected = (RESOURCES_DIR / filename).read_text(encoding="utf-8")
+    result = _result(server.handle(_rpc("resources/read", params={"uri": uri})))
+    text = result["contents"][0]["text"]
+    assert text == expected
+    assert "JSON Schema" not in text and '"$defs"' not in text, "raw schema dump is back"
+    if slug == "shot-fields":
+        assert 'clear it with `{"anomaly": null}` first' not in text
+    assert transport.calls == []
 
 
 def test_read_is_not_cached(

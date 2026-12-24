@@ -1,11 +1,12 @@
 # Camera fields contract (step 3a, 2026-11-22)
 
 Step 3 of `docs/history/GAP_REVIEW.md`'s fix order ("stop silent drops"). `CameraProfile` declares
-fourteen post-only fields (PRD §4.4), but `postprofile_spec_from_camera`
-(`orchestrator/service/runner.py`) maps only `fps`, `storage_resolution`,
-`display_aspect_ratio`, `frame_drop_schedule` and `codec`. These nine are accepted and then
-ignored: `bitrate_kbps`, `decimation_pattern`, `noise_model`, `chroma_smearing`,
-`block_artifacts`, `sharpening`, `grade_white_balance`, `overlay_model`, `analog_artifacts`.
+fourteen post-only fields (PRD §4.4): `compose_post_profile_spec` and `postprofile_spec_from_camera`
+(`orchestrator/service/compose.py` and `orchestrator/service/runner.py`) derive `fps`,
+`storage_resolution`, `display_aspect_ratio`, `frame_drop_schedule` and `codec` directly from
+`CameraProfile` (they no longer live on `PostProfile`). These nine are opt-in camera fields:
+`bitrate_kbps`, `decimation_pattern`, `noise_model`, `chroma_smearing`, `block_artifacts`,
+`sharpening`, `grade_white_balance`, `overlay_model`, `analog_artifacts`.
 
 **Creator decision (2026-11-22): implement them**, every one **opt-in per camera
 profile**, so the agent turns on what the story and the creator ask for. A field at its
@@ -37,17 +38,15 @@ neutral value parses as inactive, so every stored profile keeps loading.
 creator deferred timestamp-unstable events to P1 on 2026-11-05. An `overlay_model`
 naming them is refused under `extra="forbid"`.
 
-**Legacy `bitrate_kbps`.** Until now the field defaulted to 800 and had no effect. A
-CameraProfile persisted before this change reads `bitrate_kbps` as `None`, so existing
-projects' output does not change silently. The seeded profiles set none of these fields.
-Implement this with the store's existing schema-version mechanism for `CameraProfile`
-(bump its schema version; a lower version on disk maps a stored `bitrate_kbps` to `None`).
-New writes record the new version.
+**`bitrate_kbps` default.** `bitrate_kbps` defaults to `None` on `CameraProfile`
+(`CAMERA_PROFILE_SCHEMA_VERSION = 4`), so unconfigured profiles do not apply rate control.
+Earlier schema versions (1–3) are no longer read or migrated and are refused explicitly.
 
 ## R2 — One derived spec, camera fields win
 
-`postprofile_spec_from_camera` builds the spec actually applied: the stored PostProfile's
-stages plus the active camera fields. When an active camera field and a stored stage of
+`postprofile_spec_from_camera` builds the spec actually applied: the composed spec's
+stages plus the active camera fields (and syncs `scale`/`fps`/`setsar` stage parameters
+with the camera's dimensions, frame rate and SAR). When an active camera field and a stored stage of
 the same family both exist, **the camera field wins**: its stage replaces the stored one
 under the same position, and the replaced stage's name is recorded in the derived spec's
 `provenance` as `{"camera_overrides": [{"field": ..., "replaced_stage": ...}]}`. Families:
@@ -98,11 +97,13 @@ with every active field.
 
 ## R4 — Agent-facing descriptions
 
-`create_camera_profile` and `revise_camera_profile` (routes) describe each field: its
-type, range, neutral value and what it does. They state that every field is opt-in, that
-camera fields override a PostProfile stage of the same family, and that `analog_artifacts`
-is refused until the ntscrs stage exists. `measure_output` and `contact_sheet` let an agent
-check the result (perception step).
+`create_camera_profile` and `revise_camera_profile` (routes) describe the `based_on`/merge
+semantics, the post-only vs rebuild-triggering split, and point to the
+`shotwright://references/camera-profile-fields` MCP resource. That resource documents each
+field's type, range, neutral value and effect, states that every field is opt-in and
+overrides a PostProfile stage of the same family, and appends the live `CameraProfile`
+JSON schema. `measure_output` and `contact_sheet` let an agent check the result
+(perception step).
 
 ## Amendments from review and the real run (2026-11-22)
 
@@ -125,14 +126,10 @@ Three review rounds (Codex `gpt-6.1-sol`) and a real degrade added these rules:
   - `clock_format` on an `on_playback` overlay, until step 3b;
   - `block_artifacts` with a codec other than libx264;
   - a YUV-plane camera effect with an RGB `pix_fmt`. RGB encodes stay allowed otherwise.
-- **Legacy records.** A pre-v3 CameraProfile is first validated against the types `main`
-  read it with: `bitrate_kbps` int > 0, `dict[str, float]` for noise and white balance,
-  and `dict[str, str|int|float]` for the overlay; null keys count as neutral. It is then
-  normalised: integral numbers become ints, 0/1 become bools, and `bitrate_kbps` becomes
-  None. Fractional, non-finite or unknown values fail, naming the field. The migration
-  lives only in the store's record read. A request that merely carries an old
-  `schema_version` keeps its explicit `bitrate_kbps`; the real run found that this value
-  had been silently nulled.
+- **Schema version and typed records.** `CameraProfile` requires
+  `schema_version == 4` (`CAMERA_PROFILE_SCHEMA_VERSION`) and typed fields (`extra="forbid"`).
+  Schemas 1–3 and legacy flat `analog_artifacts` records are no longer migrated or
+  accepted and are refused explicitly at store load and model validation.
 - **Receipt.** `ShotOutput.postprofile_spec_sha256` is the SHA-256 of the derived spec's
   canonical JSON, which includes encode settings and `camera_overrides`. That JSON is
   retained in the run metadata. `filter_graph_hash` alone does not bind `bitrate_kbps` or
@@ -152,8 +149,8 @@ clock drift and instability events (P1); changing any rebuild-triggering field.
 ## File ownership
 
 **Implementer** (Codex `gpt-6-luna`, effort max): `orchestrator/domain/entities.py`
-(CameraProfile field types, schema version), `orchestrator/store/json_store.py` (only the
-CameraProfile legacy read, if the migration lives there), `orchestrator/service/runner.py`
+(CameraProfile field types, schema version), `orchestrator/store/json_store.py` (refusing
+non-current CameraProfile schemas), `orchestrator/service/runner.py`
 (`postprofile_spec_from_camera`), `orchestrator/adapters/postprofile/profile.py`,
 `orchestrator/adapters/postprofile/runner.py` (encode arguments),
 `orchestrator/service/dependencies.py` (seeded profiles only if a type change requires it,

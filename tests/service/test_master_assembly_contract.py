@@ -4,7 +4,7 @@ Assumptions forced by the assembly contract: master assembly happens inside the 
 Blender render adapter and uses its injected subprocess boundary; FFV1 in Matroska is the
 chosen master codec; its FFmpeg command names an image-sequence input and writes the file
 that JobRunner records. Tests fake Blender, FFmpeg, and ffprobe processes and use a
-15-second/900-frame render to make a one-frame receipt unmistakable.
+15-second render at 7.25 fps (109 frames) to make a one-frame receipt unmistakable.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import re
 import subprocess
 from fractions import Fraction
@@ -37,11 +38,15 @@ from orchestrator.service.runner import (
     JobRunner,
     _AdapterShim,
 )
-from tests.adapters.blender.test_scene_contract import request as render_request
+from tests.adapters.blender.test_supervision_contract import request as render_request
 from tests.adapters.blender.test_supervision_contract import FakePopen, setup
 
 _FAKE_FFMPEG_VERSION = b"ffmpeg version fake-assembly-build\n"
 _MASTER_BYTES = b"fake FFV1 master representing the complete planned shot"
+_MASTER_DURATION_SEC = 15.0
+_MASTER_PROFILE_FPS = 7.25
+_MASTER_FRAME_COUNT = math.ceil(_MASTER_DURATION_SEC * _MASTER_PROFILE_FPS)
+_MASTER_FRAME_RATE = Fraction(str(_MASTER_PROFILE_FPS))
 
 
 def _advance_shot(store: Any, shot: Shot, target: ShotStatus) -> Shot:
@@ -118,11 +123,17 @@ class _RenderAndAssemblyPopen:
         if "ffprobe" in executable or "-show_frames" in observed:
             probe = {
                 "streams": [{
-                    "codec_type": "video", "nb_read_frames": "900",
-                    "avg_frame_rate": "60/1", "time_base": "1/60", "start_time": "0",
+                    "codec_type": "video", "nb_read_frames": str(_MASTER_FRAME_COUNT),
+                    "avg_frame_rate": str(_MASTER_FRAME_RATE),
+                    "time_base": str(1 / _MASTER_FRAME_RATE), "start_time": "0",
                 }],
-                "frames": [{"pts_time": f"{index / 60:.6f}"} for index in range(900)],
-                "format": {"duration": "15.000000"},
+                "frames": [
+                    {"pts_time": f"{index / float(_MASTER_FRAME_RATE):.6f}"}
+                    for index in range(_MASTER_FRAME_COUNT)
+                ],
+                "format": {
+                    "duration": f"{_MASTER_FRAME_COUNT / float(_MASTER_FRAME_RATE):.6f}"
+                },
             }
             return _ImmediateProcess(args=observed, stdout=json.dumps(probe).encode("utf-8"))
         if "-version" in observed:
@@ -157,18 +168,25 @@ def rendered_master(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str
 
     monkeypatch.setattr(adapter, "render_managed", capture_generation_run)
     store = queue.store
-    store.save(Project(project_id="p1", title="900-frame master"), expected_version=0)
+    store.save(
+        Project(
+            project_id="p1", title=f"{_MASTER_FRAME_COUNT}-frame master",
+            output_profile="dvr-2005",
+        ),
+        expected_version=0,
+    )
     store.save(
         Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
         expected_version=0,
     )
     camera = CameraProfile(
-        camera_id="cam-assembly", profile_name="fps sentinel", fps=7.25,
+        camera_id="cam-assembly", profile_name="fps sentinel",
+        fps=_MASTER_PROFILE_FPS, camera_mode="cctv",
     )
     store.create(camera)
     shot = Shot(
         shot_id="shot-1", episode_id="ep1", camera_profile=camera.camera_id,
-        duration_sec=15.0, degrade_seed=44221,
+        duration_sec=_MASTER_DURATION_SEC, degrade_seed=44221,
     )
     store.create(shot)
     shot = _advance_shot(store, shot, ShotStatus.BLOCKING)
@@ -203,7 +221,7 @@ def rendered_master(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str
         completed = runner.wait("p1", submitted.job_id)
         if completed.state != "completed":
             pytest.fail(
-                f"fake 900-frame render did not complete: {completed.error_kind} "
+                f"fake {_MASTER_FRAME_COUNT}-frame render did not complete: {completed.error_kind} "
                 f"{completed.error_message}"
             )
         outputs = store.list_shot_outputs(
@@ -272,25 +290,36 @@ def test_master_receipt_hashes_the_file_assembled_from_all_planned_frames(
     root = rendered_master["root"]
     plan = rendered_master["plan"]
     receipt = rendered_master["receipt"]
-    frames = plan["outputs"]["frames"]
+    outputs = plan["outputs"]
     frame_end = plan["frame_end"]
-    assert frame_end == 900, f"fixture plan has frame_end={frame_end!r}, expected 900"
-    assert len(frames) == frame_end, (
-        f"render plan lists {len(frames)} retained frame paths for frame_end={frame_end}"
+    frame_count = plan["frame_count"]
+    assert frame_end == _MASTER_FRAME_COUNT, (
+        f"fixture plan has frame_end={frame_end!r}, expected {_MASTER_FRAME_COUNT} "
+        f"(ceil({_MASTER_DURATION_SEC}s × {_MASTER_PROFILE_FPS}fps))"
     )
-    last_frame = _contained_path(root, frames[-1])
-    assert last_frame.is_file(), (
-        f"fake renderer did not produce planned final frame {frames[-1]!r} for frame_end={frame_end}"
+    assert plan["render_frame_start"] == 1
+    assert plan["render_frame_end"] == frame_end
+    assert frame_count == frame_end, (
+        f"compact render plan has frame_count={frame_count!r}, expected frame_end={frame_end}"
     )
+    assert set(outputs) == {"metadata", "blend", "frames_dir", "frame_extension"}
+    assert outputs["frame_extension"] == "exr"
+    frame_dir = _contained_path(root, outputs["frames_dir"])
+    assert frame_dir.is_relative_to(root.path)
+    assert frame_dir.is_dir(), f"fake renderer did not create planned frame directory {frame_dir!r}"
 
     receipt_artifact = root.resolve(receipt.relative_path)
+    for ordinal in range(1, frame_count + 1):
+        frame_path = frame_dir / f"frame_{ordinal:06d}.{outputs['frame_extension']}"
+        assert frame_path.is_file(), (
+            f"fake renderer did not produce planned frame {ordinal}/{frame_count}: {frame_path!r}"
+        )
+        assert receipt_artifact.resolve() != frame_path.resolve(), (
+            f"master receipt still points to a rendered frame {receipt.relative_path!r}"
+        )
+
     assert receipt_artifact.is_file(), (
         f"master receipt path {receipt.relative_path!r} resolves to no file"
-    )
-    planned_frames = {_contained_path(root, relative) for relative in frames}
-    assert receipt_artifact not in planned_frames, (
-        f"master receipt still points to a single rendered frame {receipt.relative_path!r}; "
-        f"the shot plan contains frame_end={frame_end} frames"
     )
     artifact_digest = hashlib.sha256(receipt_artifact.read_bytes()).hexdigest()
     assert receipt.content_sha256 == artifact_digest, (
@@ -332,13 +361,15 @@ def test_master_encode_uses_a_lossless_ffv1_codec(rendered_master: dict[str, Any
     )
 
 
-def test_master_rate_uses_the_plan_sixty_fps_not_camera_post_fps(
+def test_master_rate_uses_camera_profile_fps(
     rendered_master: dict[str, Any],
 ) -> None:
     command = _master_command(rendered_master)
     plan_fps = rendered_master["plan"]["fps"]
     camera_fps = rendered_master["request"].camera_profile.fps
-    assert plan_fps == 60, f"master plan fps is {plan_fps!r}, expected the plan's 60 fps rate"
+    assert plan_fps == camera_fps == _MASTER_PROFILE_FPS, (
+        f"master plan fps {plan_fps!r} did not follow CameraProfile.fps={camera_fps!r}"
+    )
     rates = [
         value for index, argument in enumerate(command[:-1])
         if argument in {"-framerate", "-r"}
@@ -348,12 +379,12 @@ def test_master_rate_uses_the_plan_sixty_fps_not_camera_post_fps(
     filter_rates = re.findall(r"(?:^|[,=:])fps(?:=|:)(\d+(?:\.\d+)?)", filter_text)
     observed_rates = [Fraction(value) for value in rates if _is_fraction(value)]
     observed_rates.extend(Fraction(value) for value in filter_rates)
-    assert Fraction(plan_fps, 1) in observed_rates, (
+    expected_rate = Fraction(str(plan_fps))
+    assert expected_rate in observed_rates, (
         f"master argv rates {observed_rates!r} omit plan fps={plan_fps}; argv={command!r}"
     )
-    assert Fraction(str(camera_fps)) not in observed_rates, (
-        f"master argv rates {observed_rates!r} include post-only CameraProfile.fps="
-        f"{camera_fps}; argv={command!r}"
+    assert Fraction(60, 1) not in observed_rates, (
+        f"master argv rates {observed_rates!r} retain a fixed 60 fps rate; argv={command!r}"
     )
 
 

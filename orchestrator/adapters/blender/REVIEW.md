@@ -117,7 +117,7 @@ accepted. Transitive Windows/NVIDIA driver cache activity was not audited.
   Device peak is NOT a measurement of a job's required memory. Obtain production job
   reservations separately; no invented footprint is supplied by this package.
 - Cycles OptiX selection is implemented/read back, but no actual Cycles render ran.
-- AT-15 sustained >=120-frame performance, a finished15-30 second shot/rubric, arbitrary
+- AT-15 sustained >=120-frame performance, a finished 15-30 second shot, arbitrary
   scene cost, forced machine crash/power loss and real resource exhaustion were not run.
 - Driver-managed cache writes are unverified; shared runtime directories being empty
   is not proof that Eevee cache reuse or driver cache containment works.

@@ -8,7 +8,7 @@ who notices it. Read the packaged reference
 [cinematography](../../../orchestrator/api/mcp_resources/cinematography.md)
 (`shotwright://references/cinematography`) first. Read `horror-direction` first for the
 sequence plan, and `scene-realism` first for set building. The technique cards are
-[T-02 to T-05, T-07, T-14, T-16 and T-17](../../../spikes/32_filmmaking_knowledge/TECHNIQUES.md).
+[T-02 to T-05, T-07, T-14, T-16 and T-17](../../../docs/filmmaking-knowledge/TECHNIQUES.md).
 
 - **Movement.** Motivate every move as a search, a reframe or a reveal. In first-person
   footage, the walk, stop, listen and turn need the operator's decision, not continuous
@@ -24,7 +24,7 @@ sequence plan, and `scene-realism` first for set building. The technique cards a
   artifacts. Write camera rules covering possible positions and moves.
 - **Before expensive work.** Inspect the real camera at setup, cue, reveal and reaction.
   Check clearance and occlusion over time, using the
-  [geometry checks](../../../spikes/32_filmmaking_knowledge/EXECUTION.md#x-04). Watch a short
+  [geometry checks](../../../docs/filmmaking-knowledge/EXECUTION.md#x-04). Watch a short
   uninterrupted preview at normal speed, with scratch audio, inside its sequence.
 
 Common faults: unmotivated drift, turning before the cue, accidental concealment, a clue in an

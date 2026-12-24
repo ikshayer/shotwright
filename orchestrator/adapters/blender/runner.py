@@ -11,21 +11,35 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from orchestrator.domain.entities import GenerationRun, Job
+import psutil
+
+from orchestrator.domain.entities import (
+    BLENDER_RENDER_FRAME_LIMIT,
+    GenerationRun,
+    Job,
+    Location,
+)
 from orchestrator.jobs.lease import WorkerControl
+from orchestrator.jobs.process_lifetime import process_tree_exited
 from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 from orchestrator.store.json_store import ProjectStore, RecordNotFound
 
-from .scene import RenderRequest, build_scene_plan
-from .shared_base import SharedBase, static_scene
+from .scene import (
+    LocationStructureBinding,
+    RenderRequest,
+    build_scene_plan,
+    structure_is_current,
+)
+from .shared_base import SharedBase
 from .turntable import (
     TURN_TABLE_ENGINE,
     TURN_TABLE_SHEET_SIZE,
@@ -47,13 +61,57 @@ class RenderResult:
     engine_id: str
     engine_build: str
     generation_run: GenerationRun
+    applied_settings: dict[str, object] = field(default_factory=dict)
     master_path: str | None = None
     assembly_log_path: str | None = None
+    warnings: tuple[str, ...] = ()
+    warning_details: tuple[dict[str, object], ...] = ()
+    geometry_checks: tuple[dict[str, object], ...] = ()
+    placement_report: tuple[dict[str, object], ...] = ()
+    figure_framing_checks: tuple[dict[str, object], ...] = ()
+    partial_occlusion: tuple[dict[str, object], ...] = ()
+    animation_retime: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
 class SceneAssemblyResult:
     scene_path: str
+    blend_path: str
+    blend_sha256: str
+    metadata_path: str
+    log_path: str
+    warnings: tuple[str, ...] = ()
+    warning_details: tuple[dict[str, object], ...] = ()
+    geometry_checks: tuple[dict[str, object], ...] = ()
+    placement_report: tuple[dict[str, object], ...] = ()
+    figure_framing_checks: tuple[dict[str, object], ...] = ()
+    partial_occlusion: tuple[dict[str, object], ...] = ()
+
+
+def _iter_frame_relative_paths(
+    attempt_rel: str,
+    frame_count: int,
+    extension: str,
+    *,
+    cancellation_check: Callable[[], None] | None = None,
+    check_interval: int = 256,
+) -> Iterator[str]:
+    """Yield authorized output frame paths without retaining a list in the server."""
+    if check_interval <= 0:
+        raise ValueError("frame path cancellation check interval must be positive")
+    for ordinal in range(1, frame_count + 1):
+        if cancellation_check is not None and (ordinal - 1) % check_interval == 0:
+            cancellation_check()
+        yield f"{attempt_rel}/frames/frame_{ordinal:06d}.{extension}"
+    if cancellation_check is not None:
+        cancellation_check()
+
+
+def _metadata_list(metadata: dict[str, object], key: str, item_type: type) -> list:
+    value = metadata.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(item, item_type) for item in value):
+        raise ValueError(f"Blender metadata field {key!r} is not a valid list")
+    return value
 
 
 def build_command(blender_exe: Path, script_path: Path, plan_path: Path, *,
@@ -70,12 +128,14 @@ def build_master_command(
     *,
     frames_directory: Path,
     output: Path,
-    frame_rate: int,
+    frame_rate: str | int,
     frame_count: int,
+    display_aspect_ratio: str | None = None,
 ) -> list[str]:
     """Build the explicit, lossless linear-EXR to BT.709 integer master encode."""
-    if type(frame_rate) is not int or frame_rate <= 0:
-        raise ValueError("master frame rate must be a positive integer from the render plan")
+    frame_rate_text = str(frame_rate)
+    if not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", frame_rate_text):
+        raise ValueError("master frame rate must be a positive rational from the render plan")
     if type(frame_count) is not int or frame_count <= 0:
         raise ValueError("master frame count must be a positive integer from the render plan")
     sequence = frames_directory / "frame_%06d.exr"
@@ -83,9 +143,9 @@ def build_master_command(
         "zscale=primariesin=bt709:primaries=bt709:transferin=linear:transfer=bt709:"
         "matrixin=gbr:matrix=gbr:rangein=full:range=full:dither=error_diffusion"
     )
-    return [
+    command = [
         str(ffmpeg_exe), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-        "-fflags", "+bitexact", "-framerate", str(frame_rate), "-start_number", "1",
+        "-fflags", "+bitexact", "-framerate", frame_rate_text, "-start_number", "1",
         "-f", "image2", "-i", str(sequence), "-map", "0:v:0", "-frames:v", str(frame_count),
         "-fps_mode", "passthrough", "-vf", transfer, "-an", "-sn", "-dn",
         "-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1",
@@ -94,6 +154,9 @@ def build_master_command(
         "-map_metadata", "-1", "-map_chapters", "-1",
         "-flags", "+bitexact", "-fflags", "+bitexact", str(output),
     ]
+    if display_aspect_ratio is not None:
+        command[-1:-1] = ["-aspect", display_aspect_ratio]
+    return command
 
 
 class _Supervisor(WorkerControl):
@@ -103,6 +166,7 @@ class _Supervisor(WorkerControl):
         self._stop = threading.Event()
         self._attempt: threading.Thread | None = None
         self._process: subprocess.Popen[bytes] | None = None
+        self._known_descendants: list[psutil.Process] = []
         self._popen = popen
         self._stop_reason: JobErrorKind | None = None
         self._epoch: object | None = None
@@ -169,6 +233,8 @@ class _Supervisor(WorkerControl):
         with self._lock:
             if self._stop.is_set():
                 raise _CancelledBeforeLaunch("render stopped before Blender launch")
+            if self._process is not None and self._process.poll() is None:
+                raise RuntimeError("previous Blender subprocess is still running")
             factory = self._popen if popen is None else popen
             process = factory(command, **kwargs)  # type: ignore[arg-type]
             self._process = process
@@ -176,8 +242,31 @@ class _Supervisor(WorkerControl):
 
     def clear_process(self, process: subprocess.Popen[bytes]) -> None:
         with self._lock:
-            if self._process is process:
+            # A subsequent encoder can replace Blender while Blender's children
+            # still live. Only confirm_stopped may retire the captured identities.
+            if self._process is process and (
+                getattr(process, "returncode", None) is not None or process.poll() is not None
+            ):
                 self._process = None
+
+    def snapshot_descendants(self) -> None:
+        """Record any live recursive descendants while the child is still running."""
+        with self._lock:
+            process_tree_exited(self._process, self._known_descendants)
+
+    def confirm_stopped(self) -> bool:
+        """Confirm without killing that the Blender attempt thread and process tree exited."""
+        with self._lock:
+            attempt, process = self._attempt, self._process
+            if attempt is not None and attempt.is_alive():
+                return False
+            # psutil.Process.is_running() checks the captured PID and creation
+            # time, so a reused PID does not keep the original attempt alive.
+            if not process_tree_exited(process, self._known_descendants):
+                return False
+            self._known_descendants.clear()
+            self._process = None
+            return True
 
     def unload(self) -> None:
         reason = JobErrorKind.CANCELLED if self._attempt is None else None
@@ -185,12 +274,12 @@ class _Supervisor(WorkerControl):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "Blender attempt supervisor did not stop; lease retained")
 
     def terminate(self) -> bool:
-        reason = JobErrorKind.BUDGET_EXCEEDED if not self._stop.is_set() else self._stop_reason
+        reason = JobErrorKind.CANCELLED if not self._stop.is_set() else self._stop_reason
         return self._stop_and_join(reason)
 
     def request_queue_stop(self) -> None:
         """Fence new launches and signal the current attempt without joining it."""
-        self._signal_stop(JobErrorKind.BUDGET_EXCEEDED)
+        self._signal_stop(JobErrorKind.CANCELLED)
 
     def respawn(self) -> int:
         with self._lock:
@@ -276,29 +365,225 @@ class BlenderAdapter:
     def worker(self) -> WorkerControl:
         return self._control
 
-    def assemble_scene(self, request: RenderRequest, job: Job) -> SceneAssemblyResult:
-        """Persist a contained scene plan without launching Blender or acquiring a lease."""
+    def assemble_scene(
+        self,
+        request: RenderRequest,
+        job: Job,
+        *,
+        cancel: Callable[[], bool] | None = None,
+        progress_callback: Callable[[float], None] | None = None,
+    ) -> SceneAssemblyResult:
+        """Build a shot scene from the verified static Location base and real geometry."""
         request = RenderRequest.model_validate(request.model_dump(mode="python"))
         Job.model_validate(job.model_dump(mode="python"))
         if job.shot_id != request.shot_id or job.run_id != request.run_id:
             raise ValueError("job shot_id/run_id must match the scene request")
 
-        plan = build_scene_plan(request)
-        self._verify_plan_assets(plan, job=job)
-        scene_rel = (
-            f"scenes/{request.shot_id}/v{request.shot_version:04d}/"
-            f"{request.run_id}/scene.json"
-        )
-        scene_dir = f"scenes/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
-        self.root.make_dir(scene_dir)
-        # No scene_spec key: plan["scene"] already holds the SceneSpec, and carrying it
-        # twice in one artifact would be two sources of truth for the same data.
-        artifact = {"schema_version": 1, "plan": plan}
-        self.root.write_text(
-            scene_rel,
-            json.dumps(artifact, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False),
-        )
-        return SceneAssemblyResult(scene_path=scene_rel)
+        def set_progress(progress: float) -> None:
+            job.progress = max(job.progress, progress)
+            if progress_callback is not None:
+                progress_callback(job.progress)
+
+        if request.location_structure is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Shot has no successful structure build for its current Location version; run build_location first",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        if not self._render_lock.acquire(blocking=False):
+            raise JobError(JobErrorKind.WORKER_UNREACHABLE, "this BlenderAdapter already has an active Blender worker")
+        epoch = None
+        process = None
+        log_stream = None
+        try:
+            scene_dir = f"scenes/{request.shot_id}/v{request.shot_version:04d}/{request.run_id}"
+            scene_rel = f"{scene_dir}/scene.json"
+            blend_rel = f"{scene_dir}/scene.blend"
+            static_rel = f"{scene_dir}/static-base.blend"
+            metadata_rel = f"{scene_dir}/build-metadata.json"
+            log_rel = f"{scene_dir}/blender.log"
+            if self.root.resolve(scene_dir).exists():
+                raise JobError(JobErrorKind.INVALID_MANIFEST, f"scene run already exists: {scene_dir}",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+            for directory in (scene_dir, f"{scene_dir}/temp", f"{scene_dir}/config",
+                              f"{scene_dir}/config/scripts", f"{scene_dir}/config/datafiles",
+                              f"{scene_dir}/config/extensions"):
+                self.root.make_dir(directory)
+            for relative in (blend_rel, metadata_rel, log_rel):
+                self.root.write_with(relative, lambda _path: None)
+
+            plan_base = build_scene_plan(request, assembly_only=True)
+            plan_base["operation"] = "build_scene"
+            # Keep the receipt's project-relative bindings separate from the worker
+            # payload. Asset verification below binds paths to absolute runtime paths
+            # for Blender, but those paths are not the stable scene identity.
+            scene_receipt_plan = deepcopy(plan_base)
+            self._verify_plan_assets(plan_base, job=job, bind_paths=True)
+            worker_source = Path(__file__).with_name("worker.py").read_bytes()
+            safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
+            worker_sha = hashlib.sha256(
+                worker_source + b"\0location_safety.py\0" + safety_source
+            ).hexdigest()
+            blender_sha = _file_sha256(self.settings.binaries.blender_exe)
+            shared_base = SharedBase.prepare(
+                self.root, request, plan_base,
+                worker_sha256=worker_sha, blender_sha256=blender_sha,
+                staged_blend=static_rel,
+            )
+            plan = deepcopy(plan_base)
+            plan["shared_base"] = shared_base.worker_payload(self.root, plan)
+            plan["outputs"] = {
+                "blend": _forward(self.root.resolve(blend_rel)),
+                "metadata": _forward(self.root.resolve(metadata_rel)),
+            }
+            temp_abs = _forward(self.root.resolve(f"{scene_dir}/temp"))
+            config_abs = _forward(self.root.resolve(f"{scene_dir}/config"))
+            runtime_cache_abs = _forward(self.root.resolve(f"runtime/blender/{worker_sha}"))
+            self.root.make_dir(f"runtime/blender/{worker_sha}")
+            plan["runtime"] = {
+                "attempt_dir": _forward(self.root.resolve(scene_dir)),
+                "temp_dir": temp_abs,
+                "cache_dir": runtime_cache_abs,
+                "project_root": _forward(self.root.path),
+            }
+            plan_rel = f"{scene_dir}/plan.json"
+            plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            self.root.write_bytes(plan_rel, plan_bytes)
+            worker_rel = f"{scene_dir}/worker.py"
+            self.root.write_bytes(worker_rel, worker_source)
+            self.root.write_bytes(f"{scene_dir}/location_safety.py", safety_source)
+            argv = build_command(
+                self.settings.binaries.blender_exe,
+                self.root.resolve(worker_rel), self.root.resolve(plan_rel),
+            )
+            environment = scrub_worker_environment(
+                sensitive_names=self.settings.credentials.values(),
+            )
+            # This unsandboxed worker inherits TEMP/TMP before Blender starts. Keep
+            # transient files under the contained scene run; AppContainer builds use
+            # Blender's per-profile temp plus the preferences API instead.
+            environment.update({
+                "TEMP": temp_abs, "TMP": temp_abs, "TMPDIR": temp_abs,
+                "BLENDER_USER_RESOURCES": config_abs,
+                "BLENDER_USER_CONFIG": config_abs,
+                "BLENDER_USER_SCRIPTS": _forward(self.root.resolve(f"{scene_dir}/config/scripts")),
+                "BLENDER_USER_DATAFILES": _forward(self.root.resolve(f"{scene_dir}/config/datafiles")),
+                "BLENDER_USER_EXTENSIONS": _forward(self.root.resolve(f"{scene_dir}/config/extensions")),
+                "CUDA_CACHE_PATH": runtime_cache_abs,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            })
+            log_stream = self.root.resolve(log_rel).open("ab", buffering=0)
+            epoch = self._control.activate()
+            if cancel and cancel():
+                raise JobError(
+                    JobErrorKind.CANCELLED, "Blender build_scene cancelled before launch",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            process = self._control.launch(
+                argv, cwd=str(self.root.path), stdin=subprocess.DEVNULL,
+                stdout=log_stream, stderr=subprocess.STDOUT, env=environment, shell=False,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            set_progress(0.1)
+            while process.poll() is None:
+                if cancel and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
+                    raise JobError(
+                        JobErrorKind.CANCELLED, "Blender build_scene cancelled",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                set_progress(min(0.85, job.progress + 0.02))
+                time.sleep(0.1)
+            exit_code = process.wait()
+            self._control.clear_process(process)
+            log_stream.close()
+            log_stream = None
+            if exit_code != 0:
+                raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), exit_code, job)
+            set_progress(0.90)
+            try:
+                metadata = json.loads(self.root.read_text(metadata_rel, encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"build_scene metadata missing or malformed: {exc}",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc) from exc
+            if not isinstance(metadata, dict) or metadata.get("status") != "completed":
+                raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Blender did not confirm successful build_scene",
+                               job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+            _validate_scene_blend(self.root, blend_rel, job)
+            blend_sha = _file_sha256(self.root.resolve(blend_rel))
+            shared_receipt = shared_base.verify(self.root, metadata.get("shared_base"))
+            scene_store = ProjectStore(self.root)
+            try:
+                current_location = scene_store.load(Location, request.location_structure.location_id)
+            except RecordNotFound:
+                location_current = False
+            else:
+                location_current = current_location.version == request.location_structure.location_version
+                if location_current:
+                    # A Location can have multiple successful builds at one content
+                    # version, so a late first scene is compared with the selected build.
+                    from orchestrator.service.compose import (
+                        _structure_blend_sha256,
+                        load_current_location_build,
+                    )
+
+                    try:
+                        current_build = load_current_location_build(scene_store, current_location)
+                    except JobError:
+                        location_current = False
+                    else:
+                        location_current = structure_is_current(
+                            request.location_structure.model_dump(),
+                            location_id=current_location.location_id,
+                            location_version=current_location.version,
+                            sha256=_structure_blend_sha256(current_build),
+                        )
+            shared_evidence = shared_base.publish(self.root, shared_receipt)
+            metadata.update({
+                "location_current_at_completion": location_current,
+                "shared_base_receipt": shared_evidence,
+                "scene_blend_path": blend_rel,
+                "scene_blend_sha256": blend_sha,
+            })
+            self.root.write_text(metadata_rel, json.dumps(metadata, sort_keys=True, indent=2, allow_nan=False))
+            metadata_sha = _file_sha256(self.root.resolve(metadata_rel))
+            artifact = {
+                "schema_version": 2,
+                "plan": scene_receipt_plan,
+                "blend_path": blend_rel,
+                "blend_sha256": blend_sha,
+                "location_structure": request.location_structure.model_dump(mode="json"),
+                "static_base": shared_evidence,
+                "location_current_at_completion": location_current,
+                "build_metadata_path": metadata_rel,
+                "build_metadata_sha256": metadata_sha,
+            }
+            self.root.write_text(scene_rel, json.dumps(artifact, sort_keys=True, indent=2, allow_nan=False))
+            job.progress = 1.0
+            return SceneAssemblyResult(
+                scene_path=scene_rel, blend_path=blend_rel, blend_sha256=blend_sha,
+                metadata_path=metadata_rel, log_path=log_rel,
+                warnings=tuple(_metadata_list(metadata, "warnings", str)),
+                warning_details=tuple(_metadata_list(metadata, "warning_details", dict)),
+                geometry_checks=tuple(_metadata_list(metadata, "geometry_checks", dict)),
+                placement_report=tuple(_metadata_list(metadata, "placement_report", dict)),
+                figure_framing_checks=tuple(_metadata_list(metadata, "figure_framing_checks", dict)),
+                partial_occlusion=tuple(_metadata_list(metadata, "partial_occlusion", dict)),
+            )
+        except JobError:
+            raise
+        except Exception as exc:
+            raise JobError.from_exception(exc, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id) from exc
+        finally:
+            if process is not None and process.poll() is None:
+                self._control.stop_for(JobErrorKind.CANCELLED)
+            if process is not None:
+                self._control.clear_process(process)
+            if log_stream is not None:
+                log_stream.close()
+            if epoch is not None:
+                self._control.deactivate(epoch)
+            self._render_lock.release()
 
     def render(self, request: RenderRequest, job: Job, *, queue: JobQueue,
                cancel: Callable[[], bool] | None = None,
@@ -415,7 +700,6 @@ class BlenderAdapter:
         error_box: list[BaseException] = []
         done = threading.Event()
         start_time = time.monotonic()
-        max_elapsed = self.settings.budget.per_shot_wall_clock_seconds
 
         def attempt_supervisor() -> None:
             run_created = False
@@ -440,8 +724,10 @@ class BlenderAdapter:
                         job_id=job.job_id, run_id=job.run_id, cause=exc,
                     ) from exc
                 source = Path(__file__).with_name("worker.py").read_bytes()
+                safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
                 script_rel = f"{attempt_rel}/worker.py"
                 self.root.write_bytes(script_rel, source)
+                self.root.write_bytes(f"{attempt_rel}/location_safety.py", safety_source)
                 script_sha = hashlib.sha256(source).hexdigest()
                 view_rels = tuple(
                     f"{attempt_rel}/views/view_{yaw:03d}.png"
@@ -499,7 +785,9 @@ class BlenderAdapter:
                 temp_abs = _forward(self.root.resolve(temp_rel))
                 config_abs = _forward(self.root.resolve(config_rel))
                 cache_abs = _forward(self.root.resolve(cache_rel))
-                env = os.environ.copy()
+                env = scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                )
                 env.update({
                     "TEMP": temp_abs, "TMP": temp_abs, "TMPDIR": temp_abs,
                     "XDG_CACHE_HOME": cache_abs,
@@ -516,8 +804,6 @@ class BlenderAdapter:
                 job.log_path = log_rel
                 child_pid = None
                 peak = None
-                started = time.monotonic()
-                hard_deadline = started + max_elapsed
                 with open(self.root.resolve(log_rel), "ab", buffering=0) as log_stream:
                     try:
                         process = self._control.launch(
@@ -538,7 +824,6 @@ class BlenderAdapter:
                         ) from exc
                     child_pid = process.pid
                     while process.poll() is None:
-                        now = time.monotonic()
                         if cancel is not None and cancel():
                             self._control.stop_for(JobErrorKind.CANCELLED)
                             raise JobError(
@@ -549,12 +834,6 @@ class BlenderAdapter:
                             kind = self._control._stop_reason or JobErrorKind.CANCELLED
                             raise JobError(kind, "turntable supervisor stopped",
                                            job_id=job.job_id, run_id=job.run_id)
-                        if now >= hard_deadline:
-                            raise JobError(
-                                JobErrorKind.BUDGET_EXCEEDED,
-                                "Blender turntable deadline exceeded",
-                                job_id=job.job_id, run_id=job.run_id,
-                            )
                         memory = queue.nvml.device_memory()
                         peak = max(peak or memory.used_mb, memory.used_mb)
                         produced = sum(self.root.resolve(path).is_file() for path in view_rels)
@@ -625,7 +904,7 @@ class BlenderAdapter:
                     "sheet_width": TURN_TABLE_SHEET_SIZE[0],
                     "sheet_height": TURN_TABLE_SHEET_SIZE[1],
                     "yaw_order": ",".join(str(yaw) for yaw in TURN_TABLE_YAW_ORDER),
-                    "camera_convention": "fixed_minus_y_looking_plus_y_slightly_above_center",
+                    "camera_convention": "fixed_minus_y_looking_plus_y_" + str(turntable_camera_settings()["elevation"]),
                     "mesh_run_id": request.mesh_run_id,
                     "mesh_sha256": request.mesh_sha256,
                     "plan_sha256": plan_sha,
@@ -703,8 +982,6 @@ class BlenderAdapter:
             while not done.wait(0.05):
                 if cancel is not None and cancel():
                     self._control.stop_for(JobErrorKind.CANCELLED)
-                if time.monotonic() - start_time >= max_elapsed and not self._control.stopped():
-                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
             thread.join()
             if error_box:
                 error = error_box[0]
@@ -729,7 +1006,6 @@ class BlenderAdapter:
         try:
             return queue.run(
                 job, queued_worker, partial_artifacts=(),
-                startup_allowance_seconds=self.settings.resources.startup_allowance_seconds,
             )
         except JobError as error:
             if error.kind is JobErrorKind.CANCELLED:
@@ -799,6 +1075,26 @@ class BlenderAdapter:
         if job.shot_id != request.shot_id or job.run_id != request.run_id:
             raise ValueError("job shot_id/run_id must match the render request")
         plan_base = build_scene_plan(request)
+        if request.scene_blend_path is None or request.scene_blend_sha256 is None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Shot has no saved scene for this Location build; run build_scene first",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        scene_path, build_report = _verify_scene_receipt(
+            self.root,
+            request.scene_blend_path,
+            request.scene_blend_sha256,
+            request.location_structure,
+            expected_receipt_path=request.scene_receipt_path,
+            expected_receipt_sha256=request.scene_receipt_sha256,
+            job=job,
+        )
+        plan_base["build_report"] = build_report
+        plan_base["scene_blend"] = {
+            "path": _forward(scene_path),
+            "sha256": request.scene_blend_sha256,
+        }
         self._verify_plan_assets(plan_base, job=job)
         frame_end = plan_base.get("frame_end")
         if isinstance(frame_end, bool) or not isinstance(frame_end, int) or frame_end <= 0:
@@ -807,8 +1103,26 @@ class BlenderAdapter:
                 "cannot determine render progress: plan field 'frame_end' is missing or invalid",
                 job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
             )
-        frame_rate = plan_base.get("fps")
-        if isinstance(frame_rate, bool) or not isinstance(frame_rate, int) or frame_rate <= 0:
+        frame_count = plan_base.get("frame_count")
+        render_frame_start = plan_base.get("render_frame_start")
+        render_frame_end = plan_base.get("render_frame_end")
+        if (
+            isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count <= 0
+            or frame_count > BLENDER_RENDER_FRAME_LIMIT
+            or isinstance(render_frame_start, bool) or not isinstance(render_frame_start, int)
+            or render_frame_start < 1
+            or isinstance(render_frame_end, bool) or not isinstance(render_frame_end, int)
+            or render_frame_end < render_frame_start
+            or render_frame_end - render_frame_start + 1 != frame_count
+            or render_frame_end > frame_end
+        ):
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "cannot determine render progress: plan render frame range/count are missing or invalid",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        frame_rate = plan_base.get("fps_rational")
+        if not isinstance(frame_rate, str) or not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", frame_rate):
             raise JobError(
                 JobErrorKind.CORRUPT_ARTIFACT,
                 "cannot assemble master: plan field 'fps' is missing or invalid",
@@ -832,15 +1146,17 @@ class BlenderAdapter:
         error_box: list[BaseException] = []
         done = threading.Event()
         start_time = time.monotonic()
-        startup_allowance = self.settings.resources.startup_allowance_seconds
-        max_elapsed = (
-            (startup_allowance + 10.0 if queue_managed else 10.0)
-            if request.mode == "preview"
-            else self.settings.budget.per_shot_wall_clock_seconds
-        )
+
+        def raise_if_stopped() -> None:
+            if cancel is not None and cancel() and not self._control.stopped():
+                self._control.stop_for(JobErrorKind.CANCELLED)
+            if self._control.stopped():
+                raise _stopped_error(self._control, job)
 
         def attempt_supervisor() -> None:
             try:
+                if cancel is not None and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
                 if self._control.stopped():
                     raise _CancelledBeforeLaunch("render stopped before attempt setup")
                 attempt_index = max(1, job.attempts)
@@ -852,12 +1168,13 @@ class BlenderAdapter:
                     return
                 attempt_rel = pending_attempt
                 source = Path(__file__).with_name("worker.py").read_bytes()
+                safety_source = Path(__file__).with_name("location_safety.py").read_bytes()
                 script_rel = f"{attempt_rel}/worker.py"
                 self.root.write_bytes(script_rel, source)
+                self.root.write_bytes(f"{attempt_rel}/location_safety.py", safety_source)
                 script_sha = hashlib.sha256(source).hexdigest()
-                count = plan_base["frame_end"]
-                ext = "png" if request.mode == "preview" else "exr"
-                frame_rels = tuple(f"{attempt_rel}/frames/frame_{i:06d}.{ext}" for i in range(1, int(count) + 1))
+                count = plan_base["frame_count"]
+                ext = "png" if request.mode in {"preview", "still"} else "exr"
                 frames_rel = f"{attempt_rel}/frames"
                 try:
                     frames_directory = self.root.resolve(frames_rel)
@@ -890,29 +1207,25 @@ class BlenderAdapter:
                                   f"{config_rel}/scripts", f"{config_rel}/datafiles", f"{config_rel}/extensions"):
                     self.root.make_dir(directory)
                 # Output authorization goes through write_with; the callbacks only reserve destinations.
-                for rel in (*frame_rels, blend_rel, metadata_rel, log_rel):
+                for rel in _iter_frame_relative_paths(
+                    attempt_rel, int(count), ext,
+                    cancellation_check=raise_if_stopped,
+                ):
+                    self.root.write_with(rel, lambda path: None)
+                for rel in (blend_rel, metadata_rel, log_rel):
                     self.root.write_with(rel, lambda path: None)
                 plan = deepcopy(plan_base)
                 self._verify_plan_assets(plan, job=job, bind_paths=True)
-                shared_base = None
-                # JobRunner owns retention for public renders. The standalone adapter
-                # path may quarantine the whole run directory on a queue failure.
-                if queue_managed and request.mode == "master" and request.shared_location is not None:
-                    shared_base = SharedBase.prepare(
-                        self.root, request, plan_base, worker_sha256=worker_identity,
-                        blender_sha256=executable_identity, attempt=attempt_rel,
-                    )
-                    plan["shared_base"] = shared_base.worker_payload(
-                        self.root, static_scene(plan, request.shared_location),
-                    )
                 plan["outputs"] = {
                     "blend": _forward(self.root.resolve(blend_rel)),
-                    "frames": [_forward(self.root.resolve(rel)) for rel in frame_rels],
+                    "frames_dir": _forward(frames_directory),
+                    "frame_extension": ext,
                     "metadata": _forward(self.root.resolve(metadata_rel)),
                 }
                 plan["runtime"] = {"attempt_dir": _forward(self.root.resolve(attempt_rel)),
                                     "temp_dir": _forward(self.root.resolve(temp_rel)),
-                                    "cache_dir": _forward(self.root.resolve(cache_rel))}
+                                    "cache_dir": _forward(self.root.resolve(cache_rel)),
+                                    "project_root": _forward(self.root.path)}
                 plan_path_rel = f"{attempt_rel}/plan.json"
                 plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
                 plan_digest = hashlib.sha256(plan_bytes).hexdigest()
@@ -922,7 +1235,9 @@ class BlenderAdapter:
                     exe, self.root.resolve(script_rel), self.root.resolve(plan_path_rel),
                     vulkan_device=vulkan_device,
                 )
-                env = os.environ.copy()
+                env = scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                )
                 temp_abs = _forward(self.root.resolve(temp_rel))
                 config_abs = _forward(self.root.resolve(config_rel))
                 cache_abs = _forward(self.root.resolve(cache_rel))
@@ -933,6 +1248,8 @@ class BlenderAdapter:
                             "BLENDER_USER_EXTENSIONS": _forward(self.root.resolve(f"{config_rel}/extensions")),
                             "CUDA_CACHE_PATH": cache_abs, "CUDA_CACHE_DISABLE": "0", "OPTIX_CACHE_PATH": cache_abs,
                             "PYTHONDONTWRITEBYTECODE": "1"})
+                if cancel is not None and cancel():
+                    self._control.stop_for(JobErrorKind.CANCELLED)
                 if self._control.stopped():
                     raise _CancelledBeforeLaunch("render stopped before Blender launch")
                 started = time.monotonic()
@@ -947,26 +1264,21 @@ class BlenderAdapter:
                                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc) from exc
                     child_pid = process.pid
                     peak = None
-                    hard_deadline = started + max_elapsed
                     while process.poll() is None:
-                        now = time.monotonic()
-                        if cancel is not None and cancel():
-                            self._control.stop_for(JobErrorKind.CANCELLED)
-                            raise JobError(JobErrorKind.CANCELLED, "render cancelled by caller", job_id=job.job_id,
-                                           shot_id=job.shot_id, run_id=job.run_id)
-                        if self._control.stopped():
-                            kind = self._control._stop_reason or JobErrorKind.CANCELLED
-                            raise JobError(kind, "render supervisor stopped", job_id=job.job_id,
-                                           shot_id=job.shot_id, run_id=job.run_id)
-                        if now >= hard_deadline:
-                            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Blender render deadline exceeded",
-                                           job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+                        raise_if_stopped()
                         produced = _completed_frame_count(
-                            frames_directory, ext, frame_end,
+                            frames_directory, ext, count,
                             job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                         )
-                        observed_progress = min(1.0, produced / frame_end)
-                        job.progress = min(1.0, max(job.progress, observed_progress))
+                        if produced > 0:
+                            observed_progress = min(1.0, produced / count)
+                            job.progress = max(job.progress, observed_progress)
+                        if request.mode == "still":
+                            sample_progress = _render_sample_progress(
+                                self.root.resolve(log_rel), int(plan_base["samples"]),
+                            )
+                            if sample_progress is not None:
+                                job.progress = max(job.progress, min(0.99, sample_progress))
                         memory = queue.nvml.device_memory()
                         peak = max(peak or memory.used_mb, memory.used_mb)
                         time.sleep(0.05)
@@ -976,28 +1288,33 @@ class BlenderAdapter:
                     if self._control._stop_reason is not None:
                         raise _stopped_error(self._control, job)
                     raise _classify_process_failure(_tail_text(self.root.resolve(log_rel)), code, job)
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 try:
                     metadata = json.loads(self.root.read_text(metadata_rel, encoding="utf-8"))
                 except (OSError, ValueError) as exc:
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"worker metadata missing or malformed: {exc}",
                                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id) from exc
                 engine_id, engine_build = _verify_outputs(
-                    self.root, metadata, request, frame_rels, blend_rel, metadata_rel, child_pid
+                    self.root,
+                    metadata,
+                    request,
+                    plan,
+                    _iter_frame_relative_paths(
+                        attempt_rel, int(count), ext,
+                        cancellation_check=raise_if_stopped,
+                    ),
+                    blend_rel,
+                    metadata_rel,
+                    child_pid,
                 )
-                shared_receipt = None
-                if shared_base is not None:
-                    shared_receipt = shared_base.verify(self.root, metadata.get("shared_base"))
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 render_elapsed = time.monotonic() - start_time
                 metadata.update({"script_sha256": script_sha, "plan_sha256": plan_digest,
                                  "argv": argv, "render_elapsed_seconds": render_elapsed,
                                  "elapsed_seconds": render_elapsed, "child_pid": child_pid,
                                  "vram_baseline_mb": baseline, "vram_peak_mb": peak,
                                  "cache_identity": cache_identity,
-                                 "status": "assembling_master" if request.mode == "master" else "completed"})
+                    "status": "assembling_master" if request.mode == "master" else "completed"})
                 self.root.write_text(metadata_rel, json.dumps(metadata, sort_keys=True, indent=2))
                 version = metadata.get("tool_version", "unknown")
                 build_hash = metadata.get("build_hash", "unknown")
@@ -1005,7 +1322,8 @@ class BlenderAdapter:
                 job.resource_metrics["elapsed_seconds"] = render_elapsed
                 if peak is not None:
                     job.resource_metrics["vram_peak_mb"] = peak
-                job.progress = 0.99 if request.mode == "master" else 1.0
+                # Verified frame completion is real progress; master assembly may still run.
+                job.progress = 1.0
                 run_settings: dict[str, str | int | float] = {
                     "engine": plan["engine"], "mode": plan["mode"], "plan_sha256": plan_digest,
                     "script_sha256": script_sha, "child_pid": child_pid,
@@ -1026,13 +1344,14 @@ class BlenderAdapter:
                 generation_invocation = argv
                 assembly_outputs: list[str] = []
                 if request.mode == "master":
+                    job.current_phase = "encoding_master"
                     assembly_started = time.monotonic()
                     master_path, assembly_log_path, assembly_argv = self._assemble_master(
                         attempt_rel=attempt_rel,
                         frame_rate=frame_rate,
                         frame_count=frame_end,
+                        display_aspect_ratio=plan_base.get("display_aspect_ratio"),
                         job=job,
-                        hard_deadline=start_time + max_elapsed,
                         cancel=cancel,
                     )
                     transfer_function = "bt709"
@@ -1070,22 +1389,11 @@ class BlenderAdapter:
                         "log_path": assembly_log_path,
                     }
                     assembly_outputs.extend((master_path, assembly_log_path))
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
-                input_paths = [script_rel, plan_path_rel]
-                if shared_base is not None and shared_receipt is not None:
-                    if cancel is not None and cancel():
-                        self._control.stop_for(JobErrorKind.CANCELLED)
-                        raise _stopped_error(self._control, job)
-                    evidence = shared_base.publish(self.root, shared_receipt)
-                    metadata["shared_base"] = evidence
-                    run_settings.update({f"shared_base_{key}": value for key, value in evidence.items()})
-                    if shared_base.cached is None:
-                        assembly_outputs.append(shared_receipt.blend_path)
-                        if "cache_blend_path" not in evidence:
-                            assembly_outputs.append(shared_base.receipt_path)
-                    else:
-                        input_paths.extend((shared_receipt.blend_path, shared_base.receipt_path))
+                raise_if_stopped()
+                scene_sidecar = request.scene_receipt_path or (
+                    request.scene_blend_path.rsplit("/", 1)[0] + "/scene.json"
+                )
+                input_paths = [script_rel, plan_path_rel, request.scene_blend_path, scene_sidecar]
                 elapsed = time.monotonic() - start_time
                 metadata["elapsed_seconds"] = elapsed
                 metadata["status"] = "completed"
@@ -1094,6 +1402,12 @@ class BlenderAdapter:
                 run_settings["elapsed_seconds"] = elapsed
                 run_metrics["elapsed_seconds"] = elapsed
                 job.progress = 1.0
+                # The durable run and result record every retained frame artifact, but
+                # keep these paths out of the plan and worker setup until rendering ends.
+                frame_rels = tuple(_iter_frame_relative_paths(
+                    attempt_rel, int(count), ext,
+                    cancellation_check=raise_if_stopped,
+                ))
                 generation = GenerationRun(
                     run_id=request.run_id, tool="blender", tool_version=f"{version}+{build_hash}",
                     invocation=json.dumps(generation_invocation), seed=plan["seed"],
@@ -1102,13 +1416,24 @@ class BlenderAdapter:
                     output_paths=[blend_rel, *frame_rels, metadata_rel, *assembly_outputs],
                     log_path=log_rel,
                     status="completed", resource_metrics=run_metrics)
-                if self._control.stopped():
-                    raise _stopped_error(self._control, job)
+                raise_if_stopped()
                 result_box.append(RenderResult(
                     blend_path=blend_rel, frame_paths=frame_rels, metadata_path=metadata_rel,
                     log_path=log_rel, engine_id=engine_id, engine_build=engine_build,
-                    generation_run=generation, master_path=master_path,
+                    generation_run=generation,
+                    applied_settings=dict(metadata["applied_settings"]),
+                    master_path=master_path,
                     assembly_log_path=assembly_log_path,
+                    warnings=tuple(_metadata_list(metadata, "warnings", str)),
+                    warning_details=tuple(_metadata_list(metadata, "warning_details", dict)),
+                    geometry_checks=tuple(_metadata_list(metadata, "geometry_checks", dict)),
+                    placement_report=tuple(_metadata_list(metadata, "placement_report", dict)),
+                    figure_framing_checks=tuple(_metadata_list(metadata, "figure_framing_checks", dict)),
+                    partial_occlusion=tuple(_metadata_list(metadata, "partial_occlusion", dict)),
+                    animation_retime=(
+                        dict(metadata["animation_retime"])
+                        if isinstance(metadata.get("animation_retime"), dict) else None
+                    ),
                 ))
             except Exception as exc:  # noqa: BLE001 - preserve the cause across the supervisor-thread boundary.
                 error_box.append(exc)
@@ -1142,8 +1467,6 @@ class BlenderAdapter:
             while not done.wait(0.05):
                 if cancel is not None and cancel():
                     self._control.stop_for(JobErrorKind.CANCELLED)
-                if time.monotonic() - start_time >= max_elapsed and not self._control.stopped():
-                    self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
             thread.join()
             if error_box:
                 error = error_box[0]
@@ -1162,8 +1485,7 @@ class BlenderAdapter:
         self._control.bind_lease(epoch, lambda: queue.lease)
         if queue_managed:
             return queued_worker(job)
-        return queue.run(job, queued_worker, partial_artifacts=(base,),
-                         startup_allowance_seconds=startup_allowance)
+        return queue.run(job, queued_worker, partial_artifacts=(base,))
 
     def _verify_plan_assets(
         self, plan: dict[str, object], *, job: Job, bind_paths: bool = False
@@ -1179,8 +1501,7 @@ class BlenderAdapter:
                 "scene asset references must be stored in object/material lists",
                 job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
             )
-        store = ProjectStore(self.root)
-        verified: dict[tuple[str, str], object] = {}
+        verified: dict[tuple[str, str, str, str], Path] = {}
 
         def verify_identity(asset_id: object, checksum: object, file_path: object, *, context: str,
                             texture: bool = False, usage: str | None = None):
@@ -1192,23 +1513,23 @@ class BlenderAdapter:
                 )
             try:
                 resolved_usage = usage or ("texture" if texture else "geometry")
-                cache_key = (asset_id, resolved_usage)
-                asset = verified.get(cache_key)
-                if asset is None:
-                    asset = store.verify_asset(asset_id, usage=resolved_usage)
-                    verified[cache_key] = asset
-            except (JobError, RecordNotFound) as exc:
+                cache_key = (asset_id, resolved_usage, file_path, checksum)
+                asset_path = verified.get(cache_key)
+                if asset_path is None:
+                    asset_path = self.root.resolve(file_path)
+                    if not asset_path.is_file():
+                        raise FileNotFoundError(f"pinned asset file {file_path!r} is missing")
+                    if _file_sha256(asset_path) != checksum:
+                        raise ValueError(
+                            f"pinned asset file {file_path!r} does not match its submission SHA-256"
+                        )
+                    verified[cache_key] = asset_path
+            except (OSError, ValueError) as exc:
                 raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"{context} Asset {asset_id!r} could not be verified before Blender use: {exc}",
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"{context} Asset {asset_id!r} pinned file {file_path!r} could not be verified before Blender use: {exc}",
                     job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
                 ) from exc
-            if asset.file_path != file_path or asset.checksum != checksum:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"{context} Asset {asset_id!r} registry path or checksum no longer matches the scene plan",
-                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
-                )
             if resolved_usage == "geometry" and bind_paths:
                 from orchestrator.adapters.assets.gltf import GltfError, inspect_glb
 
@@ -1218,7 +1539,7 @@ class BlenderAdapter:
                     # do not import the mesh; validating there rejects legacy records
                     # before they reach the actual import boundary.
                     inspect_glb(
-                        self.root.resolve(asset.file_path),
+                        asset_path,
                         require_mesh_texture=False,
                         # Registered generic models may embed data: URIs.
                         allow_data_uris=True,
@@ -1231,17 +1552,22 @@ class BlenderAdapter:
                         cause=exc,
                     ) from exc
             if texture:
-                extension = asset.file_path.rsplit(".", 1)[-1].lower() if asset.file_path and "." in asset.file_path else ""
-                if asset.type != "texture" or extension not in {"png", "jpg", "jpeg", "webp"}:
+                extension = Path(file_path).suffix.lower()
+                if extension not in {".png", ".jpg", ".jpeg", ".webp"}:
                     raise JobError(
                         JobErrorKind.INVALID_MANIFEST,
-                        f"{context} Asset {asset_id!r} must be a texture with a .png/.jpg/.jpeg/.webp file",
+                        f"{context} Asset {asset_id!r} pinned file {file_path!r} must use .png/.jpg/.jpeg/.webp",
                         job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
                     )
-                self._verify_texture_file(asset_id, asset.file_path, context=context, job=job)
+                self._verify_texture_file(asset_id, file_path, context=context, job=job)
+            if resolved_usage == "environment" and Path(file_path).suffix.lower() not in {".hdr", ".exr"}:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"{context} Asset {asset_id!r} pinned file {file_path!r} must use .hdr or .exr",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
             if bind_paths:
-                assert asset.file_path is not None
-                return _forward(self.root.resolve(asset.file_path))
+                return _forward(asset_path)
             return None
 
         geometry_asset_ids = {
@@ -1351,6 +1677,49 @@ class BlenderAdapter:
                 if bind_paths:
                     binding["asset_path"] = path
 
+        overrides = plan.get("location_material_overrides", {})
+        if not isinstance(overrides, dict):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Location material overrides must be an object",
+                job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+            )
+        for material_name, textures in overrides.items():
+            if not isinstance(material_name, str) or not isinstance(textures, dict):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Location material override has a malformed name or texture set",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            maps, bindings = textures.get("maps"), textures.get("bindings")
+            if not isinstance(maps, dict) or not isinstance(bindings, dict) or set(maps) != set(bindings):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Location material override {material_name!r} map roles and bindings do not agree",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                )
+            for role, asset_id in maps.items():
+                if asset_id in geometry_asset_ids:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"Location material override {material_name!r} map role {role!r} reuses a geometry asset id",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                binding = bindings.get(role)
+                if not isinstance(binding, dict) or binding.get("asset_id") != asset_id:
+                    raise JobError(
+                        JobErrorKind.INVALID_MANIFEST,
+                        f"Location material override {material_name!r} map role {role!r} has a conflicting binding",
+                        job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+                    )
+                path = verify_identity(
+                    asset_id, binding.get("asset_checksum"), binding.get("asset_file_path"),
+                    context=f"Location material override {material_name!r} map role {role!r}",
+                    texture=True,
+                )
+                if bind_paths:
+                    binding["asset_path"] = path
+
         environment = scene.get("environment")
         if environment is not None:
             if not isinstance(environment, dict) or not isinstance(environment.get("binding"), dict):
@@ -1379,7 +1748,14 @@ class BlenderAdapter:
             )
             if not os.path.isfile(probe):
                 raise ValueError("ffprobe beside configured FFmpeg is unavailable")
-            result = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", str(path)], capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run(
+                [probe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height", "-of", "json", str(path)],
+                capture_output=True, text=True, timeout=30, check=False,
+                env=scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                ),
+            )
             if result.returncode != 0:
                 raise ValueError("ffprobe rejected the HDR/EXR image")
             stream = json.loads(result.stdout)["streams"][0]
@@ -1439,10 +1815,10 @@ class BlenderAdapter:
         self,
         *,
         attempt_rel: str,
-        frame_rate: int,
+        frame_rate: str,
         frame_count: int,
+        display_aspect_ratio: str | None,
         job: Job,
-        hard_deadline: float,
         cancel: Callable[[], bool] | None,
     ) -> tuple[str, str, list[str]]:
         frames_rel = f"{attempt_rel}/frames"
@@ -1457,13 +1833,14 @@ class BlenderAdapter:
                 output=output_path,
                 frame_rate=frame_rate,
                 frame_count=frame_count,
+                display_aspect_ratio=display_aspect_ratio,
             )
             command_box.append(command)
 
             def write_log(log_path: Path) -> None:
                 with log_path.open("wb") as log_stream:
-                    if time.monotonic() >= hard_deadline:
-                        self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
+                    if cancel is not None and cancel():
+                        self._control.stop_for(JobErrorKind.CANCELLED)
                     if self._control.stopped():
                         raise _stopped_error(self._control, job)
                     try:
@@ -1475,6 +1852,9 @@ class BlenderAdapter:
                             stderr=subprocess.STDOUT,
                             shell=False,
                             cwd=self.root.path,
+                            env=scrub_worker_environment(
+                                sensitive_names=self.settings.credentials.values(),
+                            ),
                         )
                     except OSError as exc:
                         kind = JobErrorKind.DISK_EXHAUSTED if exc.errno == errno.ENOSPC else JobErrorKind.WORKER_UNREACHABLE
@@ -1487,12 +1867,8 @@ class BlenderAdapter:
                                 self._control.stop_for(JobErrorKind.CANCELLED)
                             if self._control.stopped():
                                 raise _stopped_error(self._control, job)
-                            remaining = hard_deadline - time.monotonic()
-                            if remaining <= 0:
-                                self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
-                                raise _stopped_error(self._control, job)
                             try:
-                                code = process.wait(timeout=min(0.05, remaining))
+                                code = process.wait(timeout=0.05)
                                 break
                             except subprocess.TimeoutExpired:
                                 continue
@@ -1505,9 +1881,6 @@ class BlenderAdapter:
                     # confirm its exit before the GPU lease can be released.
                     self._control.clear_process(process)
                     if self._control.stopped():
-                        raise _stopped_error(self._control, job)
-                    if time.monotonic() >= hard_deadline:
-                        self._control.stop_for(JobErrorKind.BUDGET_EXCEEDED)
                         raise _stopped_error(self._control, job)
                     if code != 0:
                         raise _MasterEncodeExit(code)
@@ -1555,17 +1928,23 @@ class BlenderAdapter:
         return master_rel, log_rel, command_box[0]
 
 
-def _completed_frame_count(frames_directory: Path, extension: str, frame_end: int, *,
+def _completed_frame_count(frames_directory: Path, extension: str, frame_count: int, *,
                            job_id: str, shot_id: str, run_id: str) -> int:
     """Count expected regular frame files from the already-contained directory."""
-    expected_names = {f"frame_{index:06d}.{extension}" for index in range(1, frame_end + 1)}
     try:
         directory_stat = frames_directory.stat()
         if not stat.S_ISDIR(directory_stat.st_mode):
             raise NotADirectoryError(f"{frames_directory} is not a directory")
         completed = 0
         for entry in frames_directory.iterdir():
-            if entry.name not in expected_names:
+            suffix = f".{extension}"
+            if not entry.name.startswith("frame_") or not entry.name.endswith(suffix):
+                continue
+            ordinal_text = entry.name[len("frame_"):-len(suffix)]
+            if len(ordinal_text) != 6 or not ordinal_text.isascii() or not ordinal_text.isdigit():
+                continue
+            ordinal = int(ordinal_text)
+            if not 1 <= ordinal <= frame_count:
                 continue
             try:
                 entry_stat = entry.stat()
@@ -1574,7 +1953,7 @@ def _completed_frame_count(frames_directory: Path, extension: str, frame_end: in
                 continue
             if stat.S_ISREG(entry_stat.st_mode):
                 completed += 1
-        return min(frame_end, completed)
+        return min(frame_count, completed)
     except OSError as exc:
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
@@ -1582,6 +1961,43 @@ def _completed_frame_count(frames_directory: Path, extension: str, frame_end: in
             f"{frames_directory}: {exc}",
             job_id=job_id, shot_id=shot_id, run_id=run_id, cause=exc,
         ) from exc
+
+
+_SAMPLE_PROGRESS = re.compile(
+    r"(?:Rendering\s+(\d+)\s*/\s*(\d+)\s*samples|"
+    r"(?:Path\s+Tracing\s+)?Sample\s+(\d+)\s*/\s*(\d+))",
+    re.IGNORECASE,
+)
+_TILE_PROGRESS = re.compile(r"Rendered\s+(\d+)\s*/\s*(\d+)\s+Tiles", re.IGNORECASE)
+
+
+def _render_sample_progress(log_path: Path, expected_samples: int) -> float | None:
+    """Read Blender's latest sample/tile progress line from the contained worker log."""
+    try:
+        with log_path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 65_536), os.SEEK_SET)
+            sample = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    matches: list[tuple[int, float]] = []
+    for match in _SAMPLE_PROGRESS.finditer(sample):
+        completed, total = (
+            (int(match.group(1)), int(match.group(2)))
+            if match.group(1) is not None
+            else (int(match.group(3)), int(match.group(4)))
+        )
+        if total > 0:
+            matches.append((match.start(), min(1.0, completed / total)))
+    for match in _TILE_PROGRESS.finditer(sample):
+        completed, total = int(match.group(1)), int(match.group(2))
+        if total > 0:
+            matches.append((match.start(), min(1.0, completed / total)))
+    if not matches:
+        return None
+    _position, progress = max(matches)
+    return max(0.0, progress)
 
 
 def _forward(path: Path) -> str:
@@ -1603,8 +2019,170 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _validate_scene_blend(
+    root: ProjectRoot,
+    relative: str,
+    job: Job,
+    *,
+    expected_sha256: str | None = None,
+) -> Path:
+    """Require one retained shot-scene blend below its project-local scene run."""
+    if not re.fullmatch(
+        r"scenes/[A-Za-z0-9_-]{1,64}/v[0-9]{4,}/[A-Za-z0-9_-]{1,64}/scene\.blend",
+        relative,
+    ):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"shot scene blend path is not an authorized scene output: {relative!r}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
+    try:
+        path = root.resolve(relative)
+        with path.open("rb") as stream:
+            header = stream.read(12)
+        if len(header) < 12 or not header.startswith(b"BLENDER") or path.stat().st_size <= 12:
+            raise ValueError("Blender file signature is missing or file is empty")
+        if expected_sha256 is not None and _file_sha256(path) != expected_sha256:
+            raise ValueError("SHA-256 does not match the scene receipt")
+    except (OSError, ValueError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"shot scene blend {relative!r} is missing or invalid: {exc}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
+        ) from exc
+    return path
+
+
+def _verify_scene_receipt(
+    root: ProjectRoot,
+    blend_relative: str,
+    expected_sha256: str,
+    structure: LocationStructureBinding | None,
+    *,
+    expected_receipt_path: str | None = None,
+    expected_receipt_sha256: str | None = None,
+    job: Job,
+) -> tuple[Path, dict[str, object]]:
+    """Verify the pinned scene, Location build and receipt bytes before rendering."""
+    if structure is None or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            "saved scene request has no valid Location structure identity or blend hash",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
+    if (expected_receipt_path is None) != (expected_receipt_sha256 is None):
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            "saved scene request has an incomplete scene receipt identity",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id,
+        )
+    try:
+        structure_path = root.resolve(structure.blend_path)
+        if not structure_path.is_file():
+            raise FileNotFoundError(
+                f"pinned Location structure file {structure.blend_path!r} is missing"
+            )
+        if _file_sha256(structure_path) != structure.sha256:
+            raise ValueError(
+                f"pinned Location structure file {structure.blend_path!r} does not match its submission SHA-256"
+            )
+        blend_path = _validate_scene_blend(
+            root, blend_relative, job, expected_sha256=expected_sha256,
+        )
+        sidecar_relative = blend_relative.rsplit("/", 1)[0] + "/scene.json"
+        if expected_receipt_path is not None and expected_receipt_path != sidecar_relative:
+            raise ValueError(
+                f"pinned scene receipt path {expected_receipt_path!r} does not match {sidecar_relative!r}"
+            )
+        receipt_bytes = root.read_bytes(sidecar_relative)
+        if (
+            expected_receipt_sha256 is not None
+            and hashlib.sha256(receipt_bytes).hexdigest() != expected_receipt_sha256
+        ):
+            raise ValueError(
+                f"pinned scene receipt file {sidecar_relative!r} does not match its submission SHA-256"
+            )
+        artifact = json.loads(receipt_bytes.decode("utf-8"))
+        if not isinstance(artifact, dict):
+            raise ValueError("scene receipt root must be an object")
+        plan = artifact.get("plan")
+        bound_structure = artifact.get("location_structure")
+        plan_structure = plan.get("location_structure") if isinstance(plan, dict) else None
+        expected_identity = {
+            "location_id": structure.location_id,
+            "location_version": structure.location_version,
+            "sha256": structure.sha256,
+        }
+        def structure_identity(value):
+            if not isinstance(value, dict):
+                return None
+            return {
+                "location_id": value.get("location_id"),
+                "location_version": value.get("location_version"),
+                "build_run_id": value.get("build_run_id"),
+                "sha256": value.get("sha256"),
+            }
+        expected_identity["build_run_id"] = structure.build_run_id
+        if (
+            artifact.get("schema_version") != 2
+            or not isinstance(artifact.get("location_current_at_completion"), bool)
+            or artifact.get("blend_path") != blend_relative
+            or artifact.get("blend_sha256") != expected_sha256
+            or not isinstance(plan, dict)
+            or structure_identity(bound_structure) != expected_identity
+            or structure_identity(plan_structure) != structure_identity(bound_structure)
+        ):
+            raise ValueError("scene receipt identity, currentness, or output binding mismatch")
+        metadata_relative = artifact.get("build_metadata_path")
+        metadata_sha256 = artifact.get("build_metadata_sha256")
+        if (
+            not isinstance(metadata_relative, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", metadata_sha256 or "")
+        ):
+            raise ValueError("scene receipt has no valid build metadata identity")
+        metadata_path = root.resolve(metadata_relative)
+        if not metadata_path.is_file():
+            raise ValueError(
+                f"pinned scene build metadata file {metadata_relative!r} is missing"
+            )
+        if _file_sha256(metadata_path) != metadata_sha256:
+            raise ValueError(
+                f"pinned scene build metadata file {metadata_relative!r} does not match its submission SHA-256"
+            )
+        build_metadata = json.loads(root.read_text(metadata_relative, encoding="utf-8"))
+        if (
+            not isinstance(build_metadata, dict)
+            or build_metadata.get("status") != "completed"
+            or build_metadata.get("shot_id") != plan.get("shot_id")
+            or build_metadata.get("shot_version") != plan.get("shot_version")
+            or build_metadata.get("run_id") != plan.get("run_id")
+        ):
+            raise ValueError("scene build metadata identity or status does not match its receipt")
+        build_report = {
+            key: _metadata_list(build_metadata, key, item_type)
+            for key, item_type in (
+                ("warnings", str),
+                ("warning_details", dict),
+                ("geometry_checks", dict),
+                ("placement_report", dict),
+                ("figure_framing_checks", dict),
+                ("partial_occlusion", dict),
+            )
+        }
+        return blend_path, build_report
+    except JobError:
+        raise
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"saved shot scene {blend_relative!r} has no valid pinned scene receipt: {exc}",
+            job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id, cause=exc,
+        ) from exc
+
+
 def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: RenderRequest,
-                    frames: tuple[str, ...], blend: str, metadata_rel: str,
+                    plan: dict[str, object],
+                    frames: Iterable[str], blend: str, metadata_rel: str,
                     child_pid: int) -> tuple[str, str]:
     if not isinstance(metadata, dict):
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata is not a JSON object")
@@ -1614,18 +2192,77 @@ def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: Ren
             or metadata.get("child_pid") != child_pid:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata identity/status mismatch")
     applied = metadata.get("applied_settings")
-    required = {"width": 640 if request.mode == "preview" else request.master_resolution[0],
-                "height": 480 if request.mode == "preview" else request.master_resolution[1],
-                "fps": 60, "samples": 1 if request.mode == "preview" else request.samples}
-    if request.mode == "preview":
+    required = {
+        "render_semantics_version": plan.get("render_semantics_version"),
+        "width": plan.get("width"),
+        "height": plan.get("height"),
+        "pixel_aspect": plan.get("pixel_aspect"),
+        "display_aspect_ratio": plan.get("display_aspect_ratio"),
+        "fps": plan.get("fps"),
+        "fps_integer": plan.get("fps_integer"),
+        "fps_base": plan.get("fps_base"),
+        "samples": plan.get("samples"),
+    }
+    engine = plan.get("engine")
+    if engine == "workbench":
         engine_expected = {"BLENDER_WORKBENCH"}
-    elif request.engine == "eevee":
+    elif engine == "eevee":
         engine_expected = {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}
     else:
         engine_expected = {"CYCLES"}
-    if not isinstance(applied, dict) or any(applied.get(key) != value for key, value in required.items()) \
-            or applied.get("engine") not in engine_expected:
+    if not isinstance(applied, dict) or applied.get("engine") not in engine_expected:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker applied settings do not match the request")
+    clamp_details = metadata.get("warning_details", [])
+    if not isinstance(clamp_details, list):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker warning details are malformed")
+    property_for_key = {
+        "width": "render.resolution_x_y",
+        "height": "render.resolution_x_y",
+        "pixel_aspect": "render.pixel_aspect_x_y",
+        "fps": None,
+        "fps_integer": "render.fps",
+        "fps_base": "render.fps_base",
+        "samples": "eevee.taa_render_samples" if engine == "eevee" else "cycles.samples",
+    }
+    requested_for_key = {
+        **required,
+        "width": [required["width"], required["height"]],
+        "height": [required["width"], required["height"]],
+        "pixel_aspect": [float(value) for value in required["pixel_aspect"]],
+    }
+    for key, requested_value in required.items():
+        actual_value = applied.get(key)
+        if actual_value == requested_value:
+            continue
+        if key == "render_semantics_version":
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                "worker render semantics version does not match the persisted CameraProfile",
+            )
+        property_name = property_for_key.get(key)
+        reported = any(
+            isinstance(item, dict)
+            and item.get("code") == "blender_property_clamped"
+            and item.get("property") == property_name
+            and item.get("requested") == requested_for_key[key]
+            and item.get("actual") == (
+                [applied.get("width"), applied.get("height")]
+                if key in {"width", "height"} else actual_value
+            )
+            for item in clamp_details
+        )
+        if key == "fps":
+            reported = any(
+                isinstance(item, dict)
+                and item.get("code") == "blender_property_clamped"
+                and item.get("property") in {"render.fps", "render.fps_base"}
+                for item in clamp_details
+            )
+        if not reported:
+            raise JobError(
+                JobErrorKind.CORRUPT_ARTIFACT,
+                f"worker applied setting {key!r} differs from the request without a clamp warning",
+            )
     if (not isinstance(metadata.get("tool_version"), str) or not metadata["tool_version"].strip()
             or not isinstance(metadata.get("build_hash"), str) or not metadata["build_hash"].strip()
             or not isinstance(metadata.get("actual_device"), str) or not metadata["actual_device"].strip()):
@@ -1653,13 +2290,20 @@ def _verify_outputs(root: ProjectRoot, metadata: dict[str, object], request: Ren
         try:
             frame_path = root.resolve(frame)
             with frame_path.open("rb") as stream:
-                data = stream.read(8)
+                data = stream.read(25 if request.mode in {"preview", "still"} else 8)
             frame_size = frame_path.stat().st_size
         except OSError as exc:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"frame output is missing: {frame}") from exc
-        magic = b"\x89PNG\r\n\x1a\n" if request.mode == "preview" else b"v/1\x01"
+        magic = b"\x89PNG\r\n\x1a\n" if request.mode in {"preview", "still"} else b"v/1\x01"
         if frame_size <= 8 or len(data) < 8 or not data.startswith(magic):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"frame output is empty or malformed: {frame}")
+        if request.mode in {"preview", "still"}:
+            expected_bit_depth = 16 if request.mode == "still" else 8
+            if len(data) < 25 or data[24] != expected_bit_depth:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"PNG output has the wrong bit depth for {request.mode}: {frame}",
+                )
     try:
         if not root.resolve(metadata_rel).stat().st_size:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "worker metadata is empty")
@@ -1710,5 +2354,5 @@ def _failure_record(error: BaseException, job: Job) -> dict[str, object]:
 
 def _stopped_error(control: _Supervisor, job: Job) -> JobError:
     kind = control._stop_reason or JobErrorKind.CANCELLED
-    message = "Blender render deadline exceeded" if kind is JobErrorKind.BUDGET_EXCEEDED else "Blender render cancelled"
-    return JobError(kind, message, job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)
+    return JobError(kind, "Blender render cancelled or stopped by its supervisor",
+                    job_id=job.job_id, shot_id=job.shot_id, run_id=job.run_id)

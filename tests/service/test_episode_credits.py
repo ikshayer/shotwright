@@ -12,14 +12,13 @@ from orchestrator.adapters.blender.scene import (
     AssetBinding,
     ObjectSpec,
     RenderRequest,
-    synthetic_interior,
+    build_scene_plan,
 )
 from orchestrator.domain.entities import (
     Asset,
     CameraProfile,
     Episode,
     EpisodeOutput,
-    Job,
     Project,
     Shot,
     ShotOutput,
@@ -28,8 +27,8 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.settings import parse_settings
 from orchestrator.store.json_store import ProjectStore
+from tests.location_support import primitive_scene, structure_binding
 
 
 def _store():
@@ -37,9 +36,9 @@ def _store():
     ProjectRoot(Path.cwd()).make_dir(base.relative_to(Path.cwd()).as_posix())
     root = ProjectRoot(base)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="credit fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="credit fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=10, shot_ids=["shot1"]), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera", camera_mode="cctv"))
     store.create(Shot(shot_id="shot1", episode_id="ep1", camera_profile="cam1", duration_sec=4, degrade_seed=1, asset_ids=["used-by", "used-cc0"], audio_refs=[]))
     return store
 
@@ -58,11 +57,10 @@ def _register(store, asset_id, *, license_name, provider, attribution, flag=Fals
 
 def _make_built_scene(store):
     """Persist an actual scene plan and exact-version SCENE receipt; no fake registry."""
-    from orchestrator.adapters.blender.runner import BlenderAdapter
     root = store._root
     shot = store.load(Shot, "shot1", episode_id="ep1")
     assets = [store.load(Asset, key) for key in ("used-by", "used-cc0")]
-    base = synthetic_interior()
+    base = primitive_scene()
     objects = list(base.objects)
     bindings = {}
     for index, asset in enumerate(assets):
@@ -72,17 +70,17 @@ def _make_built_scene(store):
     scene = base.model_copy(update={"objects": tuple(objects)})
     request = RenderRequest(shot_id=shot.shot_id, shot_version=shot.version, run_id="credit-scene",
                             degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
-                            camera_profile=CameraProfile(camera_id="cam1", profile_name="Credit camera"),
-                            scene=scene, asset_bindings=bindings)
-    settings = parse_settings({"project_root": str(root.path)})
-    result = BlenderAdapter(root, settings).assemble_scene(request, Job(
-        job_id="credit-scene-job", type="build_scene", shot_id=shot.shot_id,
-        episode_id=shot.episode_id, run_id=request.run_id,
-    ))
-    artifact = root.read_bytes(result.scene_path)
+                            camera_profile=CameraProfile(camera_id="cam1", profile_name="Credit camera", camera_mode="cctv"),
+                            scene=scene, asset_bindings=bindings,
+                            location_structure=structure_binding())
+    # build_scene itself now runs Blender; credits only read the persisted plan.
+    scene_path = f"scenes/{shot.shot_id}/v{shot.version:04d}/{request.run_id}/scene.json"
+    artifact = json.dumps({"schema_version": 2, "plan": build_scene_plan(request)},
+                          sort_keys=True).encode("utf-8")
+    root.write_bytes(scene_path, artifact)
     store.append_shot_output(ShotOutput(
         output_id="credit-scene-receipt", episode_id=shot.episode_id, shot_id=shot.shot_id,
-        record_version=shot.version, kind=ShotOutputKind.SCENE, relative_path=result.scene_path,
+        record_version=shot.version, kind=ShotOutputKind.SCENE, relative_path=scene_path,
         content_sha256=hashlib.sha256(artifact).hexdigest(),
     ), expected_version=0)
 

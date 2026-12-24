@@ -32,8 +32,9 @@ from orchestrator.service.runner import (
     _AdapterShim,
 )
 from orchestrator.store.json_store import ProjectStore
-from tests.adapters.blender.test_scene_contract import request as render_request
+from tests.adapters.blender.test_supervision_contract import request as render_request
 from tests.adapters.blender.test_supervision_contract import setup
+from tests.location_support import FakeSceneWorkerPopen, create_built_location
 
 
 class _SlowRenderProcess:
@@ -50,7 +51,10 @@ class _SlowRenderProcess:
     ) -> None:
         self.root = root
         self.plan = plan
-        self.frames = list(plan["outputs"]["frames"])
+        outputs = plan["outputs"]
+        self.frames_dir = outputs["frames_dir"]
+        self.frame_extension = outputs["frame_extension"]
+        self.frame_count = plan["frame_count"]
         self.progress_probe = progress_probe
         self.progress_samples: list[float] = []
         self.poll_count = 0
@@ -58,6 +62,10 @@ class _SlowRenderProcess:
         self.terminated = False
         self.killed = False
         self._write_static_outputs()
+
+    def _frame_relative(self, ordinal: int) -> str:
+        frame_path = Path(self.frames_dir) / f"frame_{ordinal:06d}.{self.frame_extension}"
+        return self._relative(str(frame_path))
 
     def _relative(self, absolute: str) -> str:
         return Path(absolute).resolve().relative_to(self.root.path).as_posix()
@@ -80,8 +88,13 @@ class _SlowRenderProcess:
                 }[self.plan["engine"]],
                 "width": self.plan["width"],
                 "height": self.plan["height"],
+                "pixel_aspect": self.plan["pixel_aspect"],
+                "display_aspect_ratio": self.plan["display_aspect_ratio"],
                 "fps": self.plan["fps"],
+                "fps_integer": self.plan["fps_integer"],
+                "fps_base": self.plan["fps_base"],
                 "samples": self.plan["samples"],
+                "render_semantics_version": self.plan["render_semantics_version"],
             },
             "geometry_fingerprint": "a" * 64,
             "child_pid": self.pid,
@@ -97,28 +110,27 @@ class _SlowRenderProcess:
             return self.returncode
 
         self.poll_count += 1
-        if self.poll_count <= len(self.frames):
-            frame_index = self.poll_count - 1
-            relative = self._relative(self.frames[frame_index])
+        if self.poll_count <= self.frame_count:
+            relative = self._frame_relative(self.poll_count)
             magic = b"v/1\x01" if relative.endswith(".exr") else b"\x89PNG\r\n\x1a\n"
             self.root.write_bytes(relative, magic + b"simulated frame data")
 
             # Rewriting a completed frame must not reduce the completed-file count.
             if self.poll_count == 10:
-                first = self._relative(self.frames[0])
+                first = self._frame_relative(1)
                 self.root.write_bytes(first, magic + b"rewritten frame data")
 
             # Keep the process alive after an extra in-directory file appears so the
             # adapter has time to sample it. Progress remains capped at 1.0.
-            if self.poll_count == len(self.frames):
+            if self.poll_count == self.frame_count:
                 frame_dir = Path(relative).parent.as_posix()
                 self.root.write_bytes(
-                    f"{frame_dir}/frame_999999.exr",
+                    f"{frame_dir}/frame_999999.{self.frame_extension}",
                     b"v/1\x01extra simulated frame",
                 )
             return None
 
-        if self.poll_count <= len(self.frames) + 3:
+        if self.poll_count <= self.frame_count + 3:
             return None
         self.returncode = 0
         return self.returncode
@@ -180,32 +192,18 @@ def _track_lease_acquires(queue: JobQueue) -> list[float]:
     return calls
 
 
-def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_floor(
+def test_slow_frame_render_reports_monotonic_bounded_progress_without_watchdog(
     tmp_path: Path,
 ) -> None:
     fake = _SlowRenderPopen()
-    # Any positive floor exercises the watchdog. The fake writes one of 61 frames per monitor
-    # poll, so the rate check fails whenever one poll gap exceeds 1 / (61 * floor) seconds:
-    # 164 ms at 0.1, which a loaded CI runner exceeds. 0.02 allows 0.8 s.
     root, settings, adapter, queue, job = setup(
         tmp_path,
-        floor=0.02,
         popen=fake,
     )
     fake.root = root
     fake.progress_probe = lambda: job.progress
     acquire_calls = _track_lease_acquires(queue)
 
-    # Shorten only the startup window for this regression. With no first progress,
-    # this render's >3 second fake run must hit BUDGET_EXCEEDED at 2 seconds.
-    # The real JobQueue.run/_watch/transitions still execute with a positive floor.
-    real_run = queue.run
-
-    def run_with_bounded_startup(*args: Any, **kwargs: Any) -> Any:
-        kwargs["startup_allowance_seconds"] = 2.0
-        return real_run(*args, **kwargs)
-
-    queue.run = run_with_bounded_startup  # type: ignore[method-assign]
     profile = render_request().camera_profile.model_copy(update={"fps": 12.0})
     request = render_request(duration_sec=1.01, camera_profile=profile)
 
@@ -216,14 +214,12 @@ def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_flo
         f"{job.error_message}"
     )
     assert job.state == "completed", f"real JobQueue left render in state {job.state!r}"
-    assert settings.resources.throughput_floor_per_second == 0.02, (
-        "the watchdog floor must stay nonzero for this regression"
+    assert not hasattr(settings.resources, "throughput_floor_per_second")
+    assert fake.plan is not None and fake.plan["fps"] == 12
+    assert fake.plan["frame_end"] == 13, (
+        f"1.01 seconds at the 12 fps profile rate should plan 13 frames, got {fake.plan!r}"
     )
-    assert fake.plan is not None and fake.plan["fps"] == 60
-    assert fake.plan["frame_end"] == 61, (
-        f"1.01 seconds at the 60 fps master should plan 61 frames, got {fake.plan!r}"
-    )
-    assert request.camera_profile.fps == 12.0, "the test must distinguish the post-only profile rate"
+    assert request.camera_profile.fps == 12.0, "master planning should use the camera profile rate"
     assert fake.child is not None
     samples = fake.child.progress_samples
     assert any(0.0 < value < 1.0 for value in samples), (
@@ -232,9 +228,9 @@ def test_slow_frame_render_reports_monotonic_bounded_progress_under_positive_flo
     assert samples == sorted(samples), f"progress moved backwards when a frame was rewritten: {samples!r}"
     assert all(value <= 1.0 for value in samples), f"progress exceeded 1.0 with an extra frame: {samples!r}"
     first_positive = next(value for value in samples if value > 0.0)
-    assert first_positive == pytest.approx(1.0 / 61), (
-        f"one of 61 master frames should report 1/61, got {first_positive}; "
-        "using CameraProfile.fps=12 would incorrectly report 1/12"
+    assert first_positive == pytest.approx(1.0 / 13), (
+        f"one of 13 master frames should report 1/13, got {first_positive}; "
+        "progress should count the CameraProfile.fps=12 frame sequence"
     )
     assert job.progress == 1.0, f"completed render progress should be 1.0, got {job.progress}"
     assert acquire_calls, "a Blender render completed without taking the GPU lease"
@@ -319,7 +315,7 @@ class _Host:
         return 100.0
 
 
-def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
+def test_build_scene_persists_scene_output_without_a_gpu_lease(
     tmp_path: Path,
 ) -> None:
     root = ProjectRoot(tmp_path)
@@ -334,25 +330,23 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         },
     })
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="scene contract"), expected_version=0)
+    store.save(Project(project_id="p1", title="scene contract", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                        duration_target_sec=10), expected_version=0)
-    camera = CameraProfile(camera_id="cam", profile_name="Fixture camera")
+    camera = CameraProfile(camera_id="cam", profile_name="Fixture camera", camera_mode="cctv")
     store.create(camera)
+    create_built_location(store)
     store.create(Shot(
         shot_id="shot-1",
         episode_id="ep1",
         camera_profile=camera.camera_id,
+        location_id="loc-test",
         duration_sec=1.01,
     ))
     nvml = _CountingNvml()
-    launches: list[list[str]] = []
+    popen = FakeSceneWorkerPopen()
 
-    def forbidden_popen(argv: list[str], **_kwargs: Any) -> Any:
-        launches.append(argv)
-        raise AssertionError("build_scene must not launch Blender")
-
-    adapter = BlenderAdapter(root, settings, popen=forbidden_popen)
+    adapter = BlenderAdapter(root, settings, popen=popen)
     lease = GpuLease(root, settings, nvml=nvml, worker=adapter.worker,
                      pid_alive=lambda _pid: True, ttl_seconds=30)
     queue = JobQueue(root, settings, lease, store, nvml=nvml, host=_Host(),
@@ -387,13 +381,13 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         )
         completed = runner.wait("p1", submitted.job_id)
 
-        assert launches == [], f"build_scene launched a subprocess: {launches!r}"
+        assert completed.state == "completed", (
+            f"build_scene did not complete: {completed.error_kind} {completed.error_message}"
+        )
+        assert len(popen.launches) == 1, "build_scene opens the structure in one Blender run"
         assert acquire_calls == [], f"build_scene acquired the GPU lease {len(acquire_calls)} time(s)"
         assert nvml.device_memory_calls == 0 and nvml.process_usage_calls == 0, (
             "CPU-only scene assembly queried GPU state instead of using CPU admission"
-        )
-        assert completed.state == "completed", (
-            f"build_scene did not complete: {completed.error_kind} {completed.error_message}"
         )
 
         outputs = store.list_shot_outputs("shot-1", episode_id="ep1")
@@ -405,7 +399,7 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         artifact_json = json.loads(root.read_text(output.relative_path, encoding="utf-8"))
         # The artifact is versioned like every other record here; the plan lives under
         # "plan", and plan["scene"] is the SceneSpec -- it is not duplicated alongside.
-        assert artifact_json["schema_version"] == 1
+        assert artifact_json["schema_version"] == 2
         persisted_plan = artifact_json["plan"]
         expected_plan = build_scene_plan(payload)
         assert persisted_plan["scene"] == expected_plan["scene"], (
@@ -414,5 +408,7 @@ def test_build_scene_persists_scene_output_without_subprocess_or_gpu_lease(
         assert persisted_plan["frame_end"] == expected_plan["frame_end"], (
             "scene artifact did not persist the deterministic scene plan"
         )
+        assert artifact_json["location_structure"]["location_id"] == "loc-test"
+        assert root.resolve(artifact_json["blend_path"]).is_file()
     finally:
         runner.close()

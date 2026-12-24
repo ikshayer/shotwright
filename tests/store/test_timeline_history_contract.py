@@ -54,13 +54,6 @@ def store(root: ProjectRoot) -> ProjectStore:
     return ProjectStore(root)
 
 
-def write_legacy_head(root: ProjectRoot, cut: Timeline, token: int | None) -> None:
-    data = {**cut.model_dump(mode="json"), "schema_version": 1}
-    if token is not None:
-        data["_store_version"] = token
-    root.write_text(HEAD, json.dumps(data, indent=4) + "\n")
-
-
 # --- a snapshot is written for every save -------------------------------------------------
 
 
@@ -161,31 +154,6 @@ def test_load_timeline_at_returns_the_snapshot_for_that_token(store: ProjectStor
         assert found.entries[0].duration_sec == duration
 
 
-def test_load_timeline_at_serves_a_legacy_head_that_has_no_snapshot(
-    store: ProjectStore, root: ProjectRoot,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=3)
-    assert not root.resolve(snapshot_path(3)).exists()
-    assert store.load_timeline_at(EPISODE, 3).entries[0].duration_sec == 5.0
-
-
-def test_load_timeline_at_serves_a_legacy_head_without_store_metadata_as_token_one(
-    store: ProjectStore, root: ProjectRoot,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=None)
-    assert store.load_with_version(Timeline, EPISODE)[1] == 1
-    assert store.load_timeline_at(EPISODE, 1).entries[0].duration_sec == 5.0
-
-
-def test_load_timeline_at_refuses_tokens_that_are_neither_snapshot_nor_head(
-    store: ProjectStore, root: ProjectRoot,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=3)
-    for missing in (1, 2, 4):
-        with pytest.raises(RecordNotFound):
-            store.load_timeline_at(EPISODE, missing)
-
-
 def test_load_timeline_at_refuses_an_unknown_token_after_saves(store: ProjectStore) -> None:
     store.save(timeline(1.0), expected_version=0)
     with pytest.raises(RecordNotFound):
@@ -197,47 +165,6 @@ def test_load_timeline_at_refuses_an_unknown_token_after_saves(store: ProjectSto
 def test_load_timeline_at_refuses_an_episode_without_a_timeline(store: ProjectStore) -> None:
     with pytest.raises(RecordNotFound):
         store.load_timeline_at("no-such-episode", 1)
-
-
-def test_r6b_a_superseded_legacy_head_is_preserved_byte_for_byte_at_its_token(
-    store: ProjectStore, root: ProjectRoot,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=3)
-    old_head = root.read_bytes(HEAD)
-    assert not root.resolve(snapshot_path(3)).exists()
-
-    assert store.save(timeline(6.0), expected_version=3) == 4
-
-    assert root.read_bytes(snapshot_path(3)) == old_head
-    assert store.load_timeline_at(EPISODE, 3).entries[0].duration_sec == 5.0
-    assert store.load_timeline_at(EPISODE, 4).entries[0].duration_sec == 6.0
-    assert payload(root, snapshot_path(4))["entries"][0]["duration_sec"] == 6.0
-
-
-def test_r6b_a_legacy_head_without_store_metadata_is_preserved_at_token_one(
-    store: ProjectStore, root: ProjectRoot,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=None)
-    old_head = root.read_bytes(HEAD)
-    assert store.save(timeline(6.0), expected_version=1) == 2
-    assert root.read_bytes(snapshot_path(1)) == old_head
-    assert store.load_timeline_at(EPISODE, 1).entries[0].duration_sec == 5.0
-
-
-def test_r6b_preserved_legacy_bytes_are_written_before_the_new_snapshot_and_head(
-    store: ProjectStore, root: ProjectRoot, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    write_legacy_head(root, timeline(5.0), token=3)
-    writes: list[str] = []
-    original = store._atomic_write
-
-    def recording(relative: str, text: str) -> None:
-        writes.append(relative)
-        original(relative, text)
-
-    monkeypatch.setattr(store, "_atomic_write", recording)
-    store.save(timeline(6.0), expected_version=3)
-    assert writes == [snapshot_path(3), snapshot_path(4), HEAD]
 
 
 # --- R6a: orphans are never returned ------------------------------------------------------
@@ -348,7 +275,7 @@ def test_r6a_a_review_cannot_bind_an_orphan_and_a_later_save_cannot_change_what_
 def test_export_snapshot_captures_every_timeline_snapshot_alongside_the_head(
     store: ProjectStore,
 ) -> None:
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     token = store.save(timeline(1.0), expected_version=0)
@@ -372,7 +299,7 @@ def audio_timeline(audio: str, duration: float = 1.0) -> Timeline:
 
 
 def export_ready(store: ProjectStore, root: ProjectRoot) -> None:
-    store.save(Project(project_id="p1", title="t"), expected_version=0)
+    store.save(Project(project_id="p1", title="t", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EPISODE, project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
 

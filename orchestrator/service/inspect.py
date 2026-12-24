@@ -10,7 +10,11 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
-from orchestrator.domain.entities import ShotOutput, ShotOutputKind
+from orchestrator.domain.entities import (
+    BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT,
+    ShotOutput,
+    ShotOutputKind,
+)
 from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.store.json_store import ProjectStore
@@ -34,7 +38,7 @@ _MAX_IMAGE_BYTES = 2 * 1024 * 1024
 _MAX_LONG_EDGE = 1024
 #: Refuse to decode an image larger than this from its header alone, before any
 #: pixel data is decoded (Pillow's own bomb limit is higher, ~89 MP).
-_MAX_SOURCE_PIXELS = 50_000_000
+_MAX_SOURCE_PIXELS = BLENDER_IMAGE_INSPECTION_PIXEL_LIMIT
 #: No output in this pipeline runs a day; anything later is past the end.
 _MAX_AT_SEC = 86_400.0
 _FFMPEG_TIMEOUT_SECONDS = 60

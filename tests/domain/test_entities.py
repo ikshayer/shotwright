@@ -1,6 +1,6 @@
 """10.1 entity invariants."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -16,9 +16,10 @@ from orchestrator.domain.entities import (
     Beat,
     CameraProfile,
     Episode,
+    PostProfile,
+    PostProfileEncode,
     Reference,
     Review,
-    RubricScores,
     Script,
     Shot,
     ShotOutput,
@@ -28,11 +29,12 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.domain.invalidation import field_invalidation
 
-NOW = datetime(2026, 11, 4, 12, 0, 0)
+NOW = datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC)
 
 
 def make_shot(**kw) -> Shot:
-    return Shot(shot_id="S1", episode_id="EP1", duration_sec=10.0, **kw)
+    return Shot(shot_id="S1", episode_id="EP1", duration_sec=10.0,
+                **({"camera_profile": "dvr-2005"} | kw))
 
 
 def make_ref(**kw) -> Reference:
@@ -202,43 +204,29 @@ def test_review_cannot_record_any_other_state(state):
 def test_review_binds_to_a_version():
     with pytest.raises(ValidationError):
         Review(review_id="r", target_id="S1", target_version=0,
+               target_kind="shot", episode_id="ep1", actor="creator",
                created_at=NOW, approval_state=ShotStatus.APPROVED)
 
 
-# ---- Rubric (4.3) -------------------------------------------------------
-
-CRITERIA = (
-    "mount_inferable", "plausible_place", "no_unmotivated_movement",
-    "stable_light_and_geometry", "integrated_anomaly",
+@pytest.mark.parametrize(
+    "naive_timestamp",
+    [
+        datetime(2026, 11, 4, 12, 0, 0),
+        "2026-11-04T12:00:00",
+    ],
 )
-MANDATORY = "no_unmotivated_movement"  # criterion 3
-
-
-def scores(**overrides) -> RubricScores:
-    return RubricScores(**{c: overrides.get(c, True) for c in CRITERIA})
-
-
-def test_all_five_pass():
-    assert scores().passed()
-
-
-@pytest.mark.parametrize("failing", [c for c in CRITERIA if c != MANDATORY])
-def test_four_of_five_passes_when_criterion_three_holds(failing):
-    assert scores(**{failing: False}).passed()
-
-
-def test_four_of_five_failing_criterion_three_does_not_pass():
-    assert not scores(**{MANDATORY: False}).passed()
-
-
-@pytest.mark.parametrize("failing", [c for c in CRITERIA if c != MANDATORY])
-def test_three_of_five_fails_even_with_criterion_three(failing):
-    other = next(c for c in CRITERIA if c not in (failing, MANDATORY))
-    assert not scores(**{failing: False, other: False}).passed()
-
-
-def test_none_pass():
-    assert not RubricScores(**{c: False for c in CRITERIA}).passed()
+def test_review_refuses_naive_created_at(naive_timestamp):
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        Review(
+            review_id="r",
+            target_id="S1",
+            target_version=1,
+            target_kind="shot",
+            episode_id="ep1",
+            actor="creator",
+            created_at=naive_timestamp,
+            approval_state=ShotStatus.APPROVED,
+        )
 
 
 # ---- CameraProfile tags (4.4) ------------------------------------------
@@ -290,3 +278,36 @@ def test_timeline_total_reflects_a_late_starting_entry():
         TimelineEntry(type="card", start_sec=30, duration_sec=3),
     ])
     assert tl.total_duration_sec == 33.0
+
+
+def test_timeline_content_sha256_matches_golden_digest():
+    tl = Timeline(
+        episode_id="ep01",
+        entries=[
+            TimelineEntry(type="card", ref="title", start_sec=0.0, duration_sec=2.5),
+            TimelineEntry(type="shot", ref="s1", start_sec=2.5, duration_sec=6.0),
+        ],
+        audio_tracks=["audio/bed.wav"],
+    )
+    assert tl.content_sha256 == "9613610306efb129aa55e0c6d2a0453e31b96c302f726f910fe1cbc9a5dd368a"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("output_fps", 12),
+        ("storage_resolution", (640, 480)),
+        ("sample_aspect_ratio", "1/1"),
+        ("artifact_schedule", []),
+    ],
+)
+def test_post_profile_refuses_removed_camera_look_fields(field_name: str, value: object) -> None:
+    with pytest.raises(ValidationError, match=field_name):
+        PostProfile(name="p", semver="1.0.0", **{field_name: value})
+
+
+def test_post_profile_encode_refuses_removed_codec_field() -> None:
+    with pytest.raises(ValidationError, match="codec"):
+        PostProfileEncode(
+            codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        )

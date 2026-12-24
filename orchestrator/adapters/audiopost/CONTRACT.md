@@ -10,7 +10,7 @@ only: a versioned, seeded degradation chain applied to one voice take. Out of sc
 not to be started: `PerformanceEdit`, the calm-baseline F0 acceptance check, mixing,
 attaching takes to Shots, and any change to the video `PostProfile` (FR-21).
 
-Evidence: spike 29 (`spikes/29_voice_degradation/`). The creator chose the `overdriven` chain
+Evidence: spike 29 (`docs/SPIKE_FINDINGS.md`). The creator chose the `overdriven` chain
 at +30 dB. A feasibility check on 2026-11-17 ran that chain with two-pass loudness
 normalisation twice on a real take: the outputs were **byte-identical**, and the 8 kHz µ-law
 encode measured **−17.9 LUFS**.
@@ -86,7 +86,7 @@ The body is `{expected_version, take_asset_id, profile_name}`.
   match its checksum. Its `voice_consent` must be set and must not be `licensed_recording`.
   A post-processed clip is a voice that will be heard, and a licensed recording may only
   lend emotion.
-- The job binds to the Shot (budgets and journal), through `JobRunner`, as a new **CPU**
+- The job binds to the Shot (binding and journal), through `JobRunner`, as a new **CPU**
   `AdapterKind.AUDIO_POST`: `preflight_cpu`, no GPU lease. Like the speech kinds it is a
   sidecar: it never changes the Shot, its status, its approval or its `ShotOutput`s.
 - Validation is synchronous; an invalid request creates no job and writes no files.

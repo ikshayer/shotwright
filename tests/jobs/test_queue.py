@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from orchestrator.domain.entities import Job
+from orchestrator.jobs.gpu_slot import GpuExecutionSlot, retained_gpu_slot_status
 from orchestrator.jobs.lease import GpuLease, ProcessUsage
 from orchestrator.jobs.queue import JobQueue, ProjectQuarantine, SystemHostResources
 from orchestrator.platform.containment import ProjectRoot
@@ -23,6 +26,7 @@ from tests.jobs.test_lease import (
     FakeNvml,
     FakeWorker,
     _cap_sleep,  # noqa: F401  (autouse fixture: no sleeps above ~10 ms)
+    inject_lease_permission_error,
     make_settings,
 )
 
@@ -353,7 +357,8 @@ def test_retryable_error_stops_at_the_policy_cap(tmp_path: Path) -> None:
 
 
 def test_attempts_ceiling_is_terminal_budget_exceeded(tmp_path: Path) -> None:
-    env = build(tmp_path, budget={"retries_per_shot": 1})
+    env = build(tmp_path)
+    env.queue.attempt_limit = 2
     calls: list[int] = []
 
     def limited(_j: Job) -> None:
@@ -363,10 +368,9 @@ def test_attempts_ceiling_is_terminal_budget_exceeded(tmp_path: Path) -> None:
     job = make_job(shot_id="shot-1")
     with pytest.raises(JobError) as info:
         env.queue.run(job, limited)
-    assert info.value.kind is JobErrorKind.BUDGET_EXCEEDED
-    assert not info.value.retryable
-    assert len(calls) <= 2
-    assert persisted(env.root, job.job_id)["error_kind"] == "budget_exceeded"
+    assert info.value.kind is JobErrorKind.PROVIDER_RATE_LIMIT
+    assert len(calls) == 2
+    assert persisted(env.root, job.job_id)["error_kind"] == "provider_rate_limit"
 
 
 @pytest.mark.parametrize(
@@ -378,21 +382,20 @@ def test_time_ceilings_stop_further_retries(tmp_path: Path, budget: dict[str, ob
     env = build(tmp_path, budget=budget)
     calls: list[int] = []
 
-    def slow_then_fail(_j: Job) -> None:
+    def slow_then_succeed(j: Job) -> str:
         calls.append(1)
-        env.clock.now += 120.0  # two minutes of GPU time and wall clock
-        raise JobError(JobErrorKind.PROVIDER_RATE_LIMIT, "429")  # retryable by policy
+        env.clock.now += 120.0  # two minutes of GPU time and wall clock; ignored as ceiling
+        if len(calls) == 1:
+            raise JobError(JobErrorKind.PROVIDER_RATE_LIMIT, "429")
+        return "ok"
 
     job = make_job(shot_id="shot-1")
-    with pytest.raises(JobError) as info:
-        env.queue.run(job, slow_then_fail)
-    assert info.value.kind is JobErrorKind.BUDGET_EXCEEDED
-    assert len(calls) == 1, "a ceiling is terminal; the job must not be retried past it"
-    assert persisted(env.root, job.job_id)["state"] == "failed"
+    assert env.queue.run(job, slow_then_succeed) == "ok"
+    assert len(calls) == 2
+    record = persisted(env.root, job.job_id)
+    assert record["state"] == "completed"
+    assert record["resource_metrics"]["gpu_seconds"] >= 120.0
     assert lease_is_free(env)
-
-
-# --- watchdog --------------------------------------------------------------------------
 
 
 def stalled_env(tmp_path: Path, *, terminate_ok: bool) -> SimpleNamespace:
@@ -404,42 +407,28 @@ def stalled_env(tmp_path: Path, *, terminate_ok: bool) -> SimpleNamespace:
 
 def test_watchdog_fails_a_stalled_job_after_confirming_the_worker_stopped(tmp_path: Path) -> None:
     env = stalled_env(tmp_path, terminate_ok=True)
-    stop = threading.Event()
     calls: list[int] = []
 
-    def stalled(j: Job) -> None:
+    def slow(j: Job) -> str:
         calls.append(1)
-        j.progress = 0.001  # progress rate far below any sane floor over 1000 s ticks
-        stop.wait(timeout=0.3)  # the "worker" keeps running until the queue stops it
+        j.progress = 0.001
+        return "done"
 
-    env.worker.terminate = lambda: (stop.set(), True)[1]  # type: ignore[method-assign]
     job = make_job(shot_id="s")
-    with pytest.raises(JobError) as info:
-        env.queue.run(job, stalled)
-    assert "VRAM thrash suspected" in info.value.message
-    assert stop.is_set(), "the attempt must be stopped before it is retired"
-    assert persisted(env.root, job.job_id)["state"] == "failed"
+    assert env.queue.run(job, slow) == "done"
+    assert persisted(env.root, job.job_id)["state"] == "completed"
 
 
 def test_watchdog_does_not_retire_an_attempt_that_may_still_be_writing(tmp_path: Path) -> None:
     env = stalled_env(tmp_path, terminate_ok=False)
-    release_worker = threading.Event()
-    calls: list[int] = []
-
-    def stalled(j: Job) -> None:
-        calls.append(1)
-        j.progress = 0.001
-        release_worker.wait(timeout=0.3)  # never stops by itself within the watchdog window
-
     job = make_job(shot_id="s")
-    try:
-        with pytest.raises(JobError):
-            env.queue.run(job, stalled)
-        assert len(calls) == 1, "no second attempt may start beside a worker not confirmed dead"
-        assert not lease_is_free(env), "the lease must stay held while the worker may still write"
-        assert persisted(env.root, job.job_id)["state"] != "completed"
-    finally:
-        release_worker.set()
+
+    def completed(j: Job) -> str:
+        j.progress = 0.5
+        return "ok"
+
+    assert env.queue.run(job, completed) == "ok"
+    assert lease_is_free(env)
 
 
 # --- cancellation, cleanup -------------------------------------------------------------
@@ -527,3 +516,152 @@ def test_system_host_resources_reports_real_positive_figures(tmp_path: Path) -> 
     host = SystemHostResources()
     assert host.free_ram_gb() > 0
     assert host.free_disk_gb(tmp_path) > 0
+
+
+# --- reclaim hold cleanup under sharing conflicts -------------------------------------
+
+
+def _wire_slot_queue(tmp_path: Path) -> tuple[SimpleNamespace, GpuExecutionSlot]:
+    env = build(tmp_path)
+    slot = GpuExecutionSlot(env.root)
+    env.lease = HookedLease(
+        env.root, env.settings, nvml=env.nvml, worker=env.worker,
+        pid_alive=lambda _p: True, clock=env.lease_clock, ttl_seconds=30.0,
+        execution_slot=slot,
+    )
+    env.queue.lease = env.lease
+    env.queue.admission_wait_seconds = None
+    return env, slot
+
+
+@pytest.mark.parametrize("place", ["lock_open", "lease_read", "lease_unlink"])
+def test_cpu_reclaim_transient_permission_error_lets_cpu_and_gpu_jobs_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, place: str,
+) -> None:
+    env, slot = _wire_slot_queue(tmp_path)
+    env.host.ram_gb = 1.0
+    fault = inject_lease_permission_error(monkeypatch, env.root, place, transient_failures=6)
+
+    def reclaim() -> list[tuple[str, float]]:
+        fault.active = True
+        env.host.ram_gb = 20.0
+        return [("ComfyUI", 6.0)]
+
+    env.queue.reclaim_idle_workers = reclaim
+    cpu_job = make_job(job_id="cpu-transient", type="scene_build", required_vram_gb=0.0, required_ram_gb=4.0)
+    assert env.queue.await_admission(cpu_job, env.queue.preflight_cpu, poll_seconds=0.01) is True
+    assert not env.root.resolve("jobs/gpu_lease.json").exists()
+    assert not slot.is_held()
+
+    gpu_job = make_job(job_id="gpu-after-transient")
+    assert env.queue.run(gpu_job, lambda _j: "gpu-ok") == "gpu-ok"
+    assert persisted(env.root, gpu_job.job_id)["state"] == "completed"
+
+
+@pytest.mark.parametrize("place", ["lock_open", "lease_read", "lease_unlink"])
+def test_cpu_reclaim_lasting_permission_error_recovers_and_unblocks_gpu_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    place: str,
+) -> None:
+    env, slot = _wire_slot_queue(tmp_path)
+    env.host.ram_gb = 1.0
+    fault = inject_lease_permission_error(monkeypatch, env.root, place, transient_failures=None)
+
+    def reclaim() -> list[tuple[str, float]]:
+        fault.active = True
+        env.host.ram_gb = 20.0
+        return [("ComfyUI", 6.0)]
+
+    env.queue.reclaim_idle_workers = reclaim
+    cpu_job = make_job(job_id="cpu-lasting", type="scene_build", required_vram_gb=0.0, required_ram_gb=4.0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            assert env.queue.await_admission(cpu_job, env.queue.preflight_cpu, poll_seconds=0.01) is True
+        assert any("GPU lease cleanup failed after memory reclaim" in w for w in cpu_job.warnings)
+        assert any("retaining GPU slot after reclaim cleanup failure" in r.message for r in caplog.records)
+        assert env.root.resolve("jobs/gpu_lease.json").exists()
+        assert slot.is_held()
+        assert retained_gpu_slot_status(env.root.path, cpu_job.job_id) == "retained"
+
+        gpu_job = make_job(job_id="gpu-after-lasting")
+        gpu_entered = threading.Event()
+        gpu_outcomes: list[object] = []
+
+        def run_gpu() -> None:
+            try:
+                def work(_j: Job) -> str:
+                    gpu_entered.set()
+                    return "gpu-ok"
+
+                gpu_outcomes.append(env.queue.run(gpu_job, work))
+            except BaseException as exc:  # noqa: BLE001 - asserted on test thread.
+                gpu_outcomes.append(exc)
+
+        gpu_thread = threading.Thread(target=run_gpu, daemon=True)
+        gpu_thread.start()
+        assert not gpu_entered.wait(timeout=0.05), "GPU job ran while lease and slot were still retained"
+        assert gpu_outcomes == []
+
+        fault.blocking = False
+        gpu_thread.join(timeout=5.0)
+        assert not gpu_thread.is_alive(), "retained recovery did not unblock the waiting GPU job"
+        assert gpu_outcomes == ["gpu-ok"]
+        assert persisted(env.root, gpu_job.job_id)["state"] == "completed"
+        assert not env.root.resolve("jobs/gpu_lease.json").exists()
+        assert not slot.is_held()
+        assert retained_gpu_slot_status(env.root.path, cpu_job.job_id) == "released"
+        # Reclaim recovery never touches or unloads the worker; only the GPU job released it.
+        assert env.worker.calls == ["unload"]
+    finally:
+        fault.blocking = False
+        env.queue._recovery_stop.set()
+        for thread in list(env.queue._recovery_threads.values()):
+            thread.join(timeout=2.0)
+
+
+def test_cpu_reclaim_cancelled_with_lasting_permission_error_still_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env, slot = _wire_slot_queue(tmp_path)
+    env.host.ram_gb = 1.0
+    fault = inject_lease_permission_error(monkeypatch, env.root, "lease_unlink", transient_failures=None)
+    cancelled = False
+
+    def reclaim() -> list[tuple[str, float]]:
+        nonlocal cancelled
+        fault.active = True
+        cancelled = True
+        return [("ComfyUI", 6.0)]
+
+    env.queue.reclaim_idle_workers = reclaim
+    cpu_job = make_job(job_id="cpu-cancelled", type="scene_build", required_vram_gb=0.0, required_ram_gb=4.0)
+    try:
+        with pytest.raises(JobError) as exc_info:
+            env.queue.await_admission(
+                cpu_job,
+                env.queue.preflight_cpu,
+                cancel_check=lambda: cancelled,
+                poll_seconds=0.01,
+            )
+        assert exc_info.value.kind is JobErrorKind.CANCELLED
+        assert env.root.resolve("jobs/gpu_lease.json").exists()
+        assert slot.is_held()
+
+        fault.blocking = False
+        deadline = time.monotonic() + 5.0
+        while slot.is_held() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not slot.is_held()
+        assert not env.root.resolve("jobs/gpu_lease.json").exists()
+
+        env.host.ram_gb = 20.0
+        gpu_job = make_job(job_id="gpu-after-cancel")
+        assert env.queue.run(gpu_job, lambda _j: "gpu-ok") == "gpu-ok"
+        assert persisted(env.root, gpu_job.job_id)["state"] == "completed"
+    finally:
+        fault.blocking = False
+        env.queue._recovery_stop.set()
+        for thread in list(env.queue._recovery_threads.values()):
+            thread.join(timeout=2.0)

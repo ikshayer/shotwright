@@ -21,6 +21,7 @@ from orchestrator.service.approval import approve_shot
 from orchestrator.service.dependencies import create_episode
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_compose import _tree_snapshot
+from tests.location_support import make_location
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def store(tmp_path: Path) -> ProjectStore:
     ("entity", "field", "writer"),
     [
         pytest.param(
-            Location(location_id="hall", approval_review_id="forged-review"),
+            make_location(location_id="hall", approval_review_id="forged-review"),
             "approval_review_id",
             "create",
             id="location-review-pointer",
@@ -43,7 +44,7 @@ def store(tmp_path: Path) -> ProjectStore:
                 episode_id="ep1",
                 duration_sec=5,
                 status=ShotStatus.DRAFT,
-                approval_review_id="forged-review",
+                approval_review_id="forged-review", camera_profile="dvr-2005",
             ),
             "approval_review_id",
             "create",
@@ -112,7 +113,7 @@ def test_creation_rejects_approval_claim_without_writing(
     writer: str,
 ) -> None:
     if writer == "create_episode":
-        store.save(Project(project_id="p1", title="Approval guard fixture"), expected_version=0)
+        store.save(Project(project_id="p1", title="Approval guard fixture", output_profile="dvr-2005"), expected_version=0)
 
     before = _tree_snapshot(tmp_path)
     with pytest.raises(JobError) as caught:
@@ -131,7 +132,7 @@ def test_creation_rejects_approval_claim_without_writing(
 
 
 def test_approval_service_can_approve_a_cleanly_created_shot(store: ProjectStore) -> None:
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
 
     for status in (

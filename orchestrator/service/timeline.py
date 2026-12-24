@@ -7,7 +7,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -20,6 +20,7 @@ from orchestrator.domain.entities import (
     Asset,
     Episode,
     EpisodeOutput,
+    Project,
     Script,
     Shot,
     ShotOutput,
@@ -35,7 +36,13 @@ from orchestrator.service.compose import (
     current_degraded_output,
     derive_postprofile_spec_for_shot,
 )
-from orchestrator.service.credits import collect_credits_for_shots
+from orchestrator.service.credits import (
+    canonical_license,
+    classify_asset_rights,
+    collect_cut_credits_and_blockers,
+    format_asset_credit_lines,
+    is_verified_stable_audio_asset,
+)
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
 
 
@@ -49,7 +56,6 @@ class TimelineEncoder(Protocol):
         output_relative: str,
         log_relative: str,
         font_relative: str | None = None,
-        budget_seconds: float | None = None,
         card_text_files: dict[int, tuple[str, int]] | None = None,
         narrative_duration_sec: float | None = None,
         shot_profiles: dict[str, PostProfileSpec] | None = None,
@@ -58,18 +64,68 @@ class TimelineEncoder(Protocol):
     ) -> TimelineAssemblyResult: ...
 
 
-def compose_timeline(
-    store: ProjectStore, *, episode_id: str, audio_tracks: Sequence[str] = (),
-) -> Timeline:
-    """Build an ordered shot-only cut from the current Episode and Script manifests."""
-    episode = store.load(Episode, episode_id)
+def _default_edit_shot_order(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+) -> tuple[Episode, tuple[str, ...]]:
+    """Return the Episode and ordered shot_ids that ``assemble_episode`` uses by default."""
+    episode = episode_override if episode_override is not None else store.load(Episode, episode_id)
     shot_ids = tuple(episode.shot_ids)
     if not shot_ids:
         raise _invalid(f"Episode {episode_id!r} has no shots to assemble")
     if len(set(shot_ids)) != len(shot_ids):
         raise _invalid(f"Episode {episode_id!r} contains duplicate shot ids")
+    return episode, _ordered_shots(store, episode, shot_ids, script_override=script_override)
 
-    ordered_ids = _ordered_shots(store, episode, shot_ids)
+
+def first_cut_shot_id(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    timeline: Timeline | None = None,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+) -> str | None:
+    """Return the shot_id of the cut's first shot in timeline order.
+
+    When ``timeline`` is provided, returns the ``ref`` of its earliest ``shot``
+    entry by ``start_sec`` ascending (ties broken by ``entries`` list index;
+    leading ``card`` or ``pause`` entries do not count), or ``None`` if the
+    timeline has no ``shot`` entries. When ``timeline`` is ``None``, returns the
+    first shot of the default edit that ``assemble_episode`` would assemble from
+    the current ``Episode`` and ``Script`` manifests (ignoring any persisted
+    ``Timeline``), or ``None`` when ``Episode.shot_ids`` is empty.
+    """
+    if timeline is not None:
+        shot_entries = [
+            (index, entry)
+            for index, entry in enumerate(timeline.entries)
+            if entry.type == "shot" and entry.ref
+        ]
+        if not shot_entries:
+            return None
+        _, first_entry = min(shot_entries, key=lambda item: (item[1].start_sec, item[0]))
+        return first_entry.ref
+    episode = episode_override if episode_override is not None else store.load(Episode, episode_id)
+    if not episode.shot_ids:
+        return None
+    _, ordered_ids = _default_edit_shot_order(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+    )
+    return ordered_ids[0]
+
+
+def compose_timeline(
+    store: ProjectStore, *, episode_id: str, audio_tracks: Sequence[str] = (),
+) -> Timeline:
+    """Build an ordered shot-only cut from the current Episode and Script manifests."""
+    episode, ordered_ids = _default_edit_shot_order(store, episode_id)
     entries: list[TimelineEntry] = []
     cursor = 0.0
     for shot_id in ordered_ids:
@@ -98,7 +154,6 @@ def assemble_episode(
     episode_id: str,
     timeline: Timeline | None = None,
     run_id: str | None = None,
-    budget_seconds: float | None = None,
     credit_card_duration_sec: float = 5.0,
     output_id: str | None = None,
     clock_offset_seconds: float = 0.0,
@@ -119,7 +174,36 @@ def assemble_episode(
     _validate_timeline_shape(cut)
     outputs = _outputs_for_timeline(store, episode, cut)
     audio_asset_bindings = _audio_asset_bindings(store, cut.audio_tracks)
-    profile = compose_post_profile_spec(store)
+    # Keep the persisted Timeline narrative-only. Credit cards are an adapter render
+    # extension over the exact selected Shot versions and never mutate that source.
+    first_shot_id = first_cut_shot_id(store, episode_id, timeline=cut)
+    selected_ids = tuple(dict.fromkeys(
+        entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
+    ))
+    if first_shot_id is None or not selected_ids:
+        raise _invalid(
+            f"Timeline for episode {episode_id!r} has no shot entries; "
+            "a cut requires at least one shot to define its delivery format"
+        )
+    selected_shots: list[Shot] = []
+    for shot_id in selected_ids:
+        delivered = outputs.get(shot_id)
+        if delivered is None or delivered.kind is not ShotOutputKind.DEGRADED:
+            raise _invalid(f"Timeline Shot {shot_id!r} has no pinned degraded receipt")
+        selected_shots.append(store.load(
+            Shot, shot_id, episode_id=episode_id, version=delivered.record_version,
+        ))
+    shot_derivations = {
+        shot.shot_id: derive_postprofile_spec_for_shot(store, shot)
+        for shot in selected_shots
+    }
+    first_camera = shot_derivations[first_shot_id][0]
+    project = store.load(Project)
+    profile = (
+        shot_derivations[first_shot_id][1]
+        if project.output_profile is None
+        else compose_post_profile_spec(store, first_camera)
+    )
     font_relative = (
         profile.identity.overlay.font_relative
         if profile.identity.overlay is not None else None
@@ -130,30 +214,23 @@ def assemble_episode(
     if not math.isfinite(clock_offset_seconds) or clock_offset_seconds < 0:
         raise _invalid("clock_offset_seconds must be finite and nonnegative")
 
-    # Keep the persisted Timeline narrative-only. Credit cards are an adapter render
-    # extension over the exact selected Shot versions and never mutate that source.
-    selected_ids = tuple(dict.fromkeys(
-        entry.ref for entry in cut.entries if entry.type == "shot" and entry.ref
-    ))
-    selected_shots: list[Shot] = []
-    for shot_id in selected_ids:
-        delivered = outputs.get(shot_id)
-        if delivered is None or delivered.kind is not ShotOutputKind.DEGRADED:
-            raise _invalid(f"Timeline Shot {shot_id!r} has no pinned degraded receipt")
-        selected_shots.append(store.load(
-            Shot, shot_id, episode_id=episode_id, version=delivered.record_version,
-        ))
     shot_profiles = {
-        shot.shot_id: derive_postprofile_spec_for_shot(store, shot)[2]
-        for shot in selected_shots
+        shot_id: derivation[2]
+        for shot_id, derivation in shot_derivations.items()
     }
     playback_overlay_fonts = _playback_overlay_font_bindings(
         store, selected_shots, shot_profiles=shot_profiles,
     )
-    credits = collect_credits_for_shots(store, selected_shots)
+    selected_deliveries = {
+        shot.shot_id: outputs[shot.shot_id]
+        for shot in selected_shots
+    }
+    credits, cut_blockers = collect_cut_credits_and_blockers(
+        store, selected_shots, delivered_outputs=selected_deliveries,
+    )
     credits = _include_audio_credits(store, credits, audio_asset_bindings)
-    if credits["publication_blockers"]:
-        raise _invalid("episode has publication-blocking rights metadata: " + "; ".join(credits["publication_blockers"]))
+    if cut_blockers:
+        raise _invalid("episode has unsupported rights metadata: " + "; ".join(cut_blockers))
 
     # A queued job passes its own id so its caller can find exactly this cut.
     output_id = output_id or uuid.uuid4().hex
@@ -195,7 +272,8 @@ def assemble_episode(
         credit_duration = len(cards) * credit_card_duration_sec
         render_cut = Timeline(episode_id=episode_id, entries=entries)
 
-    if credits["entries"] or credits["publication_blockers"]:
+    if (credits["entries"] or credits["publication_blockers"]
+            or credits.get("external_masters")):
         credit_manifest_path = f"episodes/{episode_id}/outputs/cuts/{output_id}.credits.json"
         plain_text_path = f"episodes/{episode_id}/outputs/cuts/{output_id}.credits.txt"
         snapshot = {
@@ -253,7 +331,6 @@ def assemble_episode(
         "output_relative": output_relative,
         "log_relative": log_relative,
         "font_relative": font_relative,
-        "budget_seconds": budget_seconds,
     }
     if audio_asset_bindings:
         encode_kwargs["audio_sources"] = tuple(
@@ -380,6 +457,8 @@ def _validate_timeline_shape(timeline: Timeline) -> None:
 
 
 def _delivered_output(store: ProjectStore, shot: Shot) -> ShotOutput:
+    from orchestrator.service.compose import degraded_matches_latest_master
+
     outputs = store.list_shot_outputs(
         shot.shot_id,
         episode_id=shot.episode_id,
@@ -390,7 +469,14 @@ def _delivered_output(store: ProjectStore, shot: Shot) -> ShotOutput:
         raise _invalid(
             f"Shot '{shot.shot_id}' has no degraded output; run degrade_media first"
         )
-    return outputs[-1]
+    latest = outputs[-1]
+    matches_master, _latest_master = degraded_matches_latest_master(store, shot, latest)
+    if not matches_master:
+        raise _invalid(
+            f"Shot '{shot.shot_id}' degraded output does not match its latest MASTER output; "
+            "run degrade_media again"
+        )
+    return latest
 
 
 def cut_input_manifest_path(episode_id: str, output_id: str) -> str:
@@ -410,7 +496,7 @@ def _shot_output_binding(shot_id: str, output: ShotOutput) -> dict[str, object]:
 
 
 def _audio_asset_bindings(
-    store: ProjectStore, paths: Sequence[str],
+    store: ProjectStore, paths: Sequence[str], *, checkpoint: Callable[[], None] | None = None,
 ) -> list[dict[str, str]]:
     """Resolve ordered Timeline paths to verified, rights-cleared audio assets."""
     if not paths:
@@ -420,10 +506,14 @@ def _audio_asset_bindings(
     allowed_scopes = {"project", "commercial", "commercial_use", "public"}
     bindings: list[dict[str, str]] = []
     for path in paths:
+        if checkpoint is not None:
+            checkpoint()
         if not isinstance(path, str) or not path.strip():
             raise _invalid("Timeline.audio_tracks entries must be non-empty registered asset paths")
         matching_ids: list[str] = []
         for registry_file in registry_files:
+            if checkpoint is not None:
+                checkpoint()
             try:
                 raw = json.loads(store._root.read_text(
                     f"assets/registry/{registry_file.name}", encoding="utf-8",
@@ -463,9 +553,21 @@ def _audio_asset_bindings(
                 f"voice Asset {asset.asset_id!r} lacks consent to include the recorded voice"
             )
         license_name = _canonical_audio_license(asset.license)
-        if asset.generated and license_name in {"procedural", "synthetic"}:
+        stable_audio_verified = is_verified_stable_audio_asset(store, asset, checkpoint=checkpoint)
+        if license_name == "stability-ai-community-license-output" and not stable_audio_verified:
+            raise _invalid(
+                f"audio Asset {asset.asset_id!r} claims Stable Audio provenance without a matching "
+                "completed Stable Audio GenerationRun receipt and output hash"
+            )
+        if asset.generated and license_name in {
+            "procedural",
+            "synthetic",
+            "generated speech; rights classification pending creator decision",
+        }:
             pass
-        elif license_name not in {"cc0-1.0", "cc-by-4.0"}:
+        elif stable_audio_verified:
+            pass
+        elif license_name not in {"cc0-1.0", "cc-by-4.0", "cc-by-3.0"}:
             raise _invalid(
                 f"audio Asset {asset.asset_id!r} has unsupported or unverified license "
                 f"{asset.license!r}"
@@ -493,6 +595,8 @@ def _audio_asset_bindings(
                     raise _invalid(f"audio Asset {asset.asset_id!r} is not a RIFF/WAVE file")
                 digest_hash.update(header)
                 while block := stream.read(1024 * 1024):
+                    if checkpoint is not None:
+                        checkpoint()
                     digest_hash.update(block)
             digest = digest_hash.hexdigest()
         except (ContainmentError, OSError, ValueError) as exc:
@@ -517,12 +621,7 @@ def _audio_asset_bindings(
 
 
 def _canonical_audio_license(value: str) -> str:
-    normalized = re.sub(r"\s+", "", value).upper().replace("CREATIVECOMMONS", "CC-")
-    if normalized in {"CC0-1.0", "CC0", "CC-ZERO", "PUBLICDOMAIN"}:
-        return "cc0-1.0"
-    if normalized in {"CC-BY-4.0", "CCBY4.0", "CC-BY4.0", "CC-BY-4.0-INTERNATIONAL"}:
-        return "cc-by-4.0"
-    return value.strip().casefold()
+    return canonical_license(value).casefold()
 
 
 def _include_audio_credits(
@@ -530,41 +629,36 @@ def _include_audio_credits(
     credits: dict[str, Any],
     bindings: Sequence[dict[str, str]],
 ) -> dict[str, Any]:
-    """Add required CC-BY audio attribution to the cut's existing credit surface."""
+    """Add timeline audio-track credit entries and blockers consistently with credits.py."""
     existing = {
         row["asset_id"] for row in credits["entries"]
         if isinstance(row, dict) and isinstance(row.get("asset_id"), str)
     }
-    entries = credits["entries"]
+    entries = list(credits["entries"])
+    blockers = list(credits["publication_blockers"])
     plain_text = str(credits["plain_text"])
+    if plain_text.strip():
+        plain_text = plain_text.rstrip() + "\n\n"
     for binding in bindings:
         asset = store.load(Asset, binding["asset_id"])
-        if _canonical_audio_license(asset.license) != "cc-by-4.0" or asset.asset_id in existing:
-            continue
-        attribution = (asset.attribution or "").strip()
-        source_url = (asset.source_url or "").strip()
-        if not attribution or not source_url:
-            raise _invalid(
-                f"CC-BY audio Asset {asset.asset_id!r} needs attribution and a source URL"
-            )
-        entry = {
-            "asset_id": asset.asset_id,
-            "attribution": attribution,
-            "source_url": source_url,
-            "license": asset.license,
-            "license_url": "https://creativecommons.org/licenses/by/4.0/",
-            "publication_required": True,
-            "reuse_scope": asset.reuse_scope,
-        }
-        entries.append(entry)
-        plain_text += (
-            f"Asset: {asset.asset_id}\n{attribution}\nSource: {source_url}\n"
-            f"License: {asset.license}\n{entry['license_url']}\n"
-            "Publication credit required: yes\n"
-            f"Reuse scope: {asset.reuse_scope}\n\n"
+        rights = classify_asset_rights(
+            asset, verified_stable_audio=is_verified_stable_audio_asset(store, asset),
         )
+        if rights.cut_blocker is not None:
+            raise _invalid(rights.cut_blocker)
+        if asset.asset_id in existing:
+            continue
+        entries.append(rights.record)
+        plain_text += "\n".join(format_asset_credit_lines(rights.record)) + "\n"
+        if rights.publication_blocker is not None and rights.publication_blocker not in blockers:
+            blockers.append(rights.publication_blocker)
         existing.add(asset.asset_id)
-    return {**credits, "entries": entries, "plain_text": plain_text.rstrip() + ("\n" if plain_text.strip() else "")}
+    return {
+        **credits,
+        "entries": entries,
+        "publication_blockers": blockers,
+        "plain_text": plain_text.rstrip() + ("\n" if plain_text.strip() else ""),
+    }
 
 
 def _playback_overlay_font_bindings(
@@ -587,7 +681,10 @@ def _playback_overlay_font_bindings(
         font_relative = overlay.font_relative if overlay is not None else None
         if not font_relative:
             raise _invalid(
-                f"Shot {shot.shot_id!r} on_playback overlay has no project font path"
+                f"Shot {shot.shot_id!r} on_playback overlay on PostProfile {profile.identity.name!r} "
+                "has no overlay.font_relative path; set overlay.font_relative to "
+                "'assets/fonts/overlay.ttf' (installed by create_project / install_default_overlay_font) "
+                "or another licensed project-local font"
             )
         try:
             font_path = store._root.resolve(font_relative)
@@ -626,6 +723,8 @@ def validate_cut_input_manifest(
     store: ProjectStore,
     cut: EpisodeOutput,
     timeline: Timeline,
+    *,
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[tuple[Shot, ...], str, str]:
     """Verify a cut's immutable source receipts are still the current Shot outputs."""
     manifest, relative, digest = _read_cut_input_manifest(store, cut)
@@ -640,6 +739,8 @@ def validate_cut_input_manifest(
         )
     shots: list[Shot] = []
     for row in rows:
+        if checkpoint is not None:
+            checkpoint()
         shot_id = row["shot_id"]
         try:
             shot = store.load(Shot, shot_id, episode_id=cut.episode_id)
@@ -673,7 +774,7 @@ def validate_cut_input_manifest(
                 f"cut {cut.output_id!r} playback overlay font dependencies changed; "
                 "reassemble and approve the current cut"
             )
-        expected_audio = _audio_asset_bindings(store, timeline.audio_tracks)
+        expected_audio = _audio_asset_bindings(store, timeline.audio_tracks, checkpoint=checkpoint)
         if manifest["audio_assets"] != expected_audio:
             raise _invalid(
                 f"cut {cut.output_id!r} audio inputs changed; reassemble and approve the current cut"
@@ -812,12 +913,25 @@ def _require_assembly_status(shot: Shot) -> None:
     )
 
 
-def _ordered_shots(store: ProjectStore, episode: Episode, shot_ids: Sequence[str]) -> tuple[str, ...]:
+def _ordered_shots(
+    store: ProjectStore,
+    episode: Episode,
+    shot_ids: Sequence[str],
+    *,
+    script_override: Script | None = None,
+) -> tuple[str, ...]:
+    """Return the cut-ready Episode shot order after validating Script mappings."""
     scripts = [
         store.load(Script, script_id, episode_id=episode.episode_id)
         for script_id in store.ids(Script, episode_id=episode.episode_id)
     ]
-    candidates: list[tuple[Script, tuple[str, ...]]] = []
+    if script_override is not None:
+        scripts = [
+            script_override if script.script_id == script_override.script_id else script
+            for script in scripts
+        ]
+        if all(script.script_id != script_override.script_id for script in scripts):
+            scripts.append(script_override)
     known = set(shot_ids)
     for script in scripts:
         if not script.beat_to_shot:
@@ -828,17 +942,39 @@ def _ordered_shots(store: ProjectStore, episode: Episode, shot_ids: Sequence[str
             raise _invalid(
                 f"Script {script.script_id!r} maps unknown beat(s): {', '.join(sorted(unknown_beats))}"
             )
-        mapped = tuple(
-            script.beat_to_shot[beat.beat_id]
-            for beat in script.beats
-            if beat.beat_id in script.beat_to_shot
-        )
+        mapped = tuple(script.beat_to_shot[beat.beat_id]
+                       for beat in script.beats if beat.beat_id in script.beat_to_shot)
         outside = set(mapped) - known
         if outside:
             raise _invalid(
                 f"Script {script.script_id!r} maps to Shot(s) outside Episode {episode.episode_id!r}: "
                 + ", ".join(sorted(outside))
             )
+    return _script_ordered_shot_ids(
+        shot_ids, scripts, episode_id=episode.episode_id, strict_ambiguity=True,
+    )
+
+
+def _script_ordered_shot_ids(
+    shot_ids: Sequence[str], scripts: Sequence[Script], *, episode_id: str,
+    strict_ambiguity: bool = False,
+) -> tuple[str, ...]:
+    """Order available Shots by mapped Script beats, then retain Episode order.
+
+    This read-only ordering helper tolerates incomplete derivations: mappings to
+    Shots that are not in the current Episode are ignored. Cut assembly validates
+    those mappings in ``_ordered_shots`` before it calls this helper.
+    """
+    candidates: list[tuple[Script, tuple[str, ...]]] = []
+    known = set(shot_ids)
+    for script in scripts:
+        if not script.beat_to_shot:
+            continue
+        mapped = tuple(
+            script.beat_to_shot[beat.beat_id]
+            for beat in script.beats
+            if beat.beat_id in script.beat_to_shot and script.beat_to_shot[beat.beat_id] in known
+        )
         if mapped:
             # Keep each episode shot once: a beat can refer back to the same shot.
             unique = tuple(dict.fromkeys(mapped))
@@ -850,8 +986,10 @@ def _ordered_shots(store: ProjectStore, episode: Episode, shot_ids: Sequence[str
     chosen = approved if approved else candidates
     orderings = {ordering for _script, ordering in chosen}
     if len(orderings) > 1:
+        if not strict_ambiguity:
+            return tuple(shot_ids)
         names = ", ".join(sorted(script.script_id for script, _ in chosen))
-        raise _invalid(f"Episode {episode.episode_id!r} has ambiguous Script beat ordering: {names}")
+        raise _invalid(f"Episode {episode_id!r} has ambiguous Script beat ordering: {names}")
     return next(iter(orderings))
 
 

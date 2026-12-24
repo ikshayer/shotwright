@@ -30,7 +30,12 @@ from typing import Any
 
 import pytest
 
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import (
+    AssetBinding,
+    ObjectSpec,
+    RenderRequest,
+    build_scene_plan,
+)
 from orchestrator.adapters.postprofile.profile import PostProfileSpec
 from orchestrator.adapters.timeline.runner import (
     MediaInfo,
@@ -39,11 +44,13 @@ from orchestrator.adapters.timeline.runner import (
 )
 from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import (
+    Asset,
     Beat,
     CameraProfile,
     Episode,
     PostProfile,
     PostProfileEncode,
+    PostProfileOverlay,
     Project,
     Review,
     Script,
@@ -51,14 +58,16 @@ from orchestrator.domain.entities import (
     ShotOutput,
     ShotOutputKind,
     Timeline,
+    TimelineEntry,
 )
 from orchestrator.platform.containment import ProjectRoot
-from orchestrator.platform.errors import JobError
+from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.service.approval import approve_shot
 from orchestrator.service.compose import derive_postprofile_spec_for_shot, postprofile_spec_sha256
 from orchestrator.service.dependencies import propose_shots
 from orchestrator.service.timeline import compose_timeline
 from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from tests.location_support import primitive_scene, structure_binding
 
 
 @pytest.fixture
@@ -71,7 +80,7 @@ def tmp_path() -> Path:
 _EPISODE_ID = "episode-1"
 _OUTPUT_BYTES = b"fake assembled episode bytes"
 _LOWLIGHT_SHOT = "shot-lowlight"
-_SCRIPT_ORDER = (_LOWLIGHT_SHOT, "shot-dvr", "shot-consumer")
+_SCRIPT_ORDER = ("shot-dvr", _LOWLIGHT_SHOT, "shot-consumer")
 
 
 class _FakeEncoder:
@@ -82,6 +91,8 @@ class _FakeEncoder:
         self.root = root
         self.commands: list[list[str]] = []
         self.timelines_at_encode: list[Timeline | None] = []
+        self.profiles: list[PostProfileSpec] = []
+        self.card_text_files: list[dict[int, tuple[str, int]] | None] = []
 
     def run(
         self,
@@ -93,13 +104,17 @@ class _FakeEncoder:
         log_relative: str,
         font_relative: str | None = None,
         budget_seconds: float | None = None,
+        card_text_files: dict[int, tuple[str, int]] | None = None,
+        narrative_duration_sec: float | None = None,
     ) -> TimelineAssemblyResult:
-        del font_relative, budget_seconds
+        del budget_seconds, narrative_duration_sec
         try:
             persisted = self.store.load(Timeline, _EPISODE_ID)
         except RecordNotFound:
             persisted = None
         self.timelines_at_encode.append(persisted)
+        self.profiles.append(profile)
+        self.card_text_files.append(card_text_files)
 
         media_info = {
             "shot-dvr": MediaInfo(640, 480, Fraction(1), Fraction(12), Fraction(3)),
@@ -107,11 +122,20 @@ class _FakeEncoder:
                 352, 288, Fraction(12, 11), Fraction(10), Fraction(3),
             ),
             "shot-consumer": MediaInfo(640, 480, Fraction(1), Fraction(30), Fraction(3)),
+            "shot-wide": MediaInfo(640, 480, Fraction(1), Fraction(24), Fraction(2)),
+            "shot-narrow": MediaInfo(320, 240, Fraction(1), Fraction(15), Fraction(2)),
         }
         source_paths = {
             shot_id: self.root.resolve(receipt.relative_path)
             for shot_id, receipt in shot_outputs.items()
         }
+        resolved_cards = (
+            {
+                index: (self.root.resolve(rel), fontsize)
+                for index, (rel, fontsize) in card_text_files.items()
+            }
+            if card_text_files else None
+        )
         command = build_assembly_command(
             Path("ffmpeg"),
             timeline=timeline,
@@ -120,6 +144,8 @@ class _FakeEncoder:
             source_paths=source_paths,
             profile=profile,
             output=self.root.resolve(output_relative),
+            font_path=self.root.resolve(font_relative) if font_relative else None,
+            card_text_files=resolved_cards,
         )
         self.commands.append(command)
         self.root.write_bytes(output_relative, _OUTPUT_BYTES)
@@ -139,33 +165,34 @@ class _FakeEncoder:
 def _profile(
     name: str,
     *,
-    resolution: tuple[int, int],
-    fps: int,
-    sar: str,
+    preset: str = "fast",
+    crf: int = 24,
 ) -> PostProfile:
     return PostProfile(
         name=name,
         semver="1.0.0",
-        output_fps=fps,
-        storage_resolution=resolution,
-        sample_aspect_ratio=sar,
         encode=PostProfileEncode(
-            codec="libx264", preset="fast", crf=24,
+            preset=preset, crf=crf,
             pix_fmt="yuv420p", threads=1,
         ),
     )
 
 
-def _camera_for_profile(camera_id: str, profile: PostProfile) -> CameraProfile:
-    width, height = profile.storage_resolution
-    display = Fraction(width, height) * Fraction(profile.sample_aspect_ratio.replace(":", "/"))
+def _camera(
+    camera_id: str,
+    *,
+    resolution: tuple[int, int],
+    fps: int,
+    sar: str,
+) -> CameraProfile:
+    width, height = resolution
+    display = Fraction(width, height) * Fraction(sar.replace(":", "/"))
     return CameraProfile(
         camera_id=camera_id,
         profile_name=f"fixture {camera_id}",
-        fps=float(profile.output_fps),
+        fps=float(fps),
         storage_resolution=(width, height),
-        display_aspect_ratio=f"{display.numerator}:{display.denominator}",
-        frame_drop_schedule=list(profile.artifact_schedule),
+        display_aspect_ratio=f"{display.numerator}:{display.denominator}", camera_mode="cctv",
     )
 
 
@@ -212,14 +239,13 @@ def _fixture(
     root_path: Path,
     *,
     delivery_profile: PostProfile | None = None,
+    first_camera_format: tuple[tuple[int, int], int, str] | None = None,
     omit_output_for: str | None = None,
     legacy_output_for: str | None = None,
 ) -> dict[str, Any]:
     root = ProjectRoot(root_path)
     store = ProjectStore(root)
-    delivery = delivery_profile or _profile(
-        "delivery-dvr", resolution=(640, 480), fps=12, sar="1/1",
-    )
+    delivery = delivery_profile or _profile("delivery-dvr")
     store.save(
         Project(project_id="project-1", title="timeline fixture",
                 output_profile=delivery.name),
@@ -239,15 +265,9 @@ def _fixture(
 
     profiles = {
         delivery.name: delivery,
-        "dvr-2005": _profile(
-            "dvr-2005", resolution=(640, 480), fps=12, sar="1/1",
-        ),
-        "low-light-bw": _profile(
-            "low-light-bw", resolution=(352, 288), fps=10, sar="12/11",
-        ),
-        "consumer-2002": _profile(
-            "consumer-2002", resolution=(640, 480), fps=30, sar="1/1",
-        ),
+        "dvr-2005": _profile("dvr-2005"),
+        "low-light-bw": _profile("low-light-bw"),
+        "consumer-2002": _profile("consumer-2002"),
     }
     saved_profile_names: set[str] = set()
     for profile in profiles.values():
@@ -255,15 +275,18 @@ def _fixture(
         if profile.name not in saved_profile_names:
             store.save(profile, expected_version=0)
             saved_profile_names.add(profile.name)
-    store.create(_camera_for_profile("dvr-2005", delivery))
+    dvr_format = first_camera_format or ((640, 480), 12, "1/1")
+    store.create(_camera("dvr-2005", resolution=dvr_format[0], fps=dvr_format[1], sar=dvr_format[2]))
 
     shot_rows = (
-        ("shot-dvr", "dvr-2005", "beat-dvr"),
-        (_LOWLIGHT_SHOT, "low-light-bw", "beat-lowlight"),
-        ("shot-consumer", "consumer-2002", "beat-consumer"),
+        ("shot-dvr", "dvr-2005", "beat-dvr", dvr_format),
+        (_LOWLIGHT_SHOT, "low-light-bw", "beat-lowlight", ((352, 288), 10, "12/11")),
+        ("shot-consumer", "consumer-2002", "beat-consumer", ((640, 480), 30, "1/1")),
     )
-    for shot_id, profile_name, beat_id in shot_rows:
-        camera = _camera_for_profile(f"camera-{shot_id}", profiles[profile_name])
+    for shot_id, profile_name, beat_id, fmt in shot_rows:
+        camera = _camera(
+            f"camera-{shot_id}", resolution=fmt[0], fps=fmt[1], sar=fmt[2],
+        )
         store.create(camera)
         shot = Shot(
             shot_id=shot_id,
@@ -285,7 +308,7 @@ def _fixture(
             degrade_seed=shot.degrade_seed,
             duration_sec=shot.duration_sec,
             camera_profile=camera,
-            scene=synthetic_interior(),
+            scene=primitive_scene(), location_structure=structure_binding(),
         )
         scene_relative = f"scenes/{shot_id}/v{shot.version:04d}/timeline-fixture/scene.json"
         scene_bytes = json.dumps(
@@ -311,10 +334,10 @@ def _fixture(
         relative_path = f"delivered/{shot_id}.mp4"
         clip_bytes = f"delivered clip for {shot_id}".encode()
         root.write_bytes(relative_path, clip_bytes)
-        _camera, _base, current_spec = derive_postprofile_spec_for_shot(store, shot)
+        _camera_used, _base, current_spec = derive_postprofile_spec_for_shot(store, shot)
         output_timing = {} if shot_id == legacy_output_for else {
-            "frame_count": int(shot.duration_sec * profiles[profile_name].output_fps),
-            "output_fps": profiles[profile_name].output_fps,
+            "frame_count": int(shot.duration_sec * fmt[1]),
+            "output_fps": fmt[1],
         }
         store.append_shot_output(
             ShotOutput(
@@ -335,8 +358,8 @@ def _fixture(
         )
 
     ordered_beats = (
-        Beat(beat_id="beat-lowlight", target_sec=3, subtlety=1),
-        Beat(beat_id="beat-dvr", target_sec=3, subtlety=2),
+        Beat(beat_id="beat-dvr", target_sec=3, subtlety=1),
+        Beat(beat_id="beat-lowlight", target_sec=3, subtlety=2),
         Beat(beat_id="beat-consumer", target_sec=3, subtlety=3),
     )
     store.create(Script(
@@ -401,11 +424,11 @@ def test_proposed_shots_persist_episode_order_for_timeline_composition(
 
     proposed_ids = ("shot-proposed-first", "shot-proposed-second", "shot-proposed-third")
     first_proposal = [
-        Shot(shot_id=shot_id, episode_id=_EPISODE_ID, duration_sec=3)
+        Shot(shot_id=shot_id, episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")
         for shot_id in proposed_ids[:2]
     ]
     later_proposal = [
-        Shot(shot_id=proposed_ids[2], episode_id=_EPISODE_ID, duration_sec=3)
+        Shot(shot_id=proposed_ids[2], episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")
     ]
     propose_shots(store, first_proposal)
     propose_shots(store, later_proposal)
@@ -442,7 +465,7 @@ def test_proposed_shots_persist_episode_order_for_timeline_composition(
     with pytest.raises(VersionConflict):
         propose_shots(
             store,
-            [Shot(shot_id=proposed_ids[0], episode_id=_EPISODE_ID, duration_sec=3)],
+            [Shot(shot_id=proposed_ids[0], episode_id=_EPISODE_ID, duration_sec=3, camera_profile="dvr-2005")],
         )
     assert tuple(store.load(Episode, _EPISODE_ID).shot_ids) == proposed_ids
 
@@ -558,27 +581,33 @@ def test_legacy_delivered_receipt_without_timing_fails_with_rerun_remediation(
     assert "run degrade_media again" in message
 
 
-def test_delivery_spec_comes_from_projects_output_profile(tmp_path: Path) -> None:
-    custom_delivery = _profile(
-        "custom-delivery", resolution=(800, 600), fps=24, sar="1/1",
+def test_delivery_spec_comes_from_first_shot_camera_and_projects_output_profile(tmp_path: Path) -> None:
+    custom_delivery = _profile("custom-delivery", preset="slow", crf=19)
+    fixture = _fixture(
+        tmp_path,
+        delivery_profile=custom_delivery,
+        first_camera_format=((800, 600), 24, "1/1"),
     )
-    fixture = _fixture(tmp_path, delivery_profile=custom_delivery)
     _assemble(fixture)
     commands = _encode_commands(fixture["encoder"])
     graph = _graphs(commands)
     command_text = " ".join(" ".join(command) for command in commands)
 
     assert "scale=800:600" in graph or re.search(r"scale\s*=\s*800\s*:\s*600", graph), (
-        "the output geometry must come from Project.output_profile='custom-delivery'; "
+        "the output geometry must come from the first shot's camera (800x600); "
         f"observed filter graph {graph!r}"
     )
     assert "fps=24" in graph or re.search(r"(?:^|\s)-r\s+24(?:\s|$)", command_text), (
-        "the chosen CFR policy must use custom-delivery.output_fps=24; "
+        "the chosen CFR policy must use the first shot camera's fps=24; "
         f"observed argv {command_text!r}"
     )
     assert "setsar=1/1" in graph or re.search(r"setsar\s*=\s*1(?:[,;\]])", graph), (
-        "the output sample aspect ratio must come from custom-delivery; "
+        "the output sample aspect ratio must come from the first shot's camera; "
         f"observed filter graph {graph!r}"
+    )
+    assert "-preset slow" in command_text and "-crf 19" in command_text, (
+        "encoder quality settings must still come from Project.output_profile='custom-delivery'; "
+        f"observed argv {command_text!r}"
     )
 
 
@@ -620,3 +649,464 @@ def test_episode_receipt_hashes_the_produced_file(tmp_path: Path) -> None:
         "the episode-level receipt must hash the complete produced file; "
         f"observed receipt hash {receipt.content_sha256!r}, actual {observed_hash!r}"
     )
+
+
+def test_two_shot_mixed_cameras_cut_and_credit_cards_follow_first_shot_and_switch_on_reorder(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.service.timeline import assemble_episode
+
+    font_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fonts" / "DejaVuSansMono.ttf"
+    if not font_fixture.is_file():
+        pytest.skip(f"fixture font absent: {font_fixture}")
+
+    root = ProjectRoot(tmp_path)
+    store = ProjectStore(root)
+    font_relative = "assets/fonts/overlay.ttf"
+    root.write_bytes(font_relative, font_fixture.read_bytes())
+
+    delivery = PostProfile(
+        name="delivery",
+        semver="1.0.0",
+        overlay=PostProfileOverlay(
+            camera_id="CAM 01",
+            clock_epoch=1131984000,
+            fontsize=16,
+            font_relative=font_relative,
+        ),
+        encode=PostProfileEncode(preset="fast", crf=22, pix_fmt="yuv420p", threads=1),
+    )
+    store.save(Project(project_id="project-1", title="Mixed cameras", output_profile="delivery"),
+               expected_version=0)
+    store.save(delivery, expected_version=0)
+    store.save(
+        Episode(
+            episode_id=_EPISODE_ID,
+            project_id="project-1",
+            number=1,
+            duration_target_sec=4,
+            shot_ids=("shot-wide", "shot-narrow"),
+        ),
+        expected_version=0,
+    )
+
+    asset_bytes = b"cc-by-4.0 fixture asset"
+    asset_relative = "assets/models/chair.glb"
+    root.write_bytes(asset_relative, asset_bytes)
+    store.save(
+        Asset(
+            asset_id="ccby-chair",
+            type="model",
+            generated=False,
+            license="CC-BY-4.0",
+            attribution="Chair Artist",
+            source_url="https://example.org/chair",
+            reuse_scope="commercial",
+            file_path=asset_relative,
+            checksum=hashlib.sha256(asset_bytes).hexdigest(),
+        ),
+        expected_version=0,
+    )
+
+    wide_cam = CameraProfile(
+        camera_id="cam-wide",
+        profile_name="Wide 640x480 24fps",
+        codec="libx264",
+        storage_resolution=(640, 480),
+        display_aspect_ratio="4:3",
+        fps=24.0, camera_mode="cctv",
+    )
+    narrow_cam = CameraProfile(
+        camera_id="cam-narrow",
+        profile_name="Narrow 320x240 15fps",
+        codec="mpeg4",
+        storage_resolution=(320, 240),
+        display_aspect_ratio="4:3",
+        fps=15.0, camera_mode="cctv",
+    )
+    store.create(wide_cam)
+    store.create(narrow_cam)
+
+    for shot_id, cam, fps in (("shot-wide", wide_cam, 24), ("shot-narrow", narrow_cam, 15)):
+        shot = Shot(
+            shot_id=shot_id,
+            episode_id=_EPISODE_ID,
+            camera_profile=cam.camera_id,
+            duration_sec=2.0,
+        )
+        store.create(shot)
+        shot = _approve_fixture_shot(store, shot)
+        scene = primitive_scene()
+        scene = scene.model_copy(
+            update={
+                "objects": (
+                    *scene.objects,
+                    ObjectSpec(
+                        name="Chair",
+                        kind="box",
+                        asset_id="ccby-chair",
+                        location=(0.0, 0.0, 0.0),
+                        dimensions=(0.5, 0.5, 0.8),
+                        material=scene.materials[0].name,
+                    ),
+                ),
+            }
+        )
+        request = RenderRequest(
+            shot_id=shot_id,
+            shot_version=shot.version,
+            run_id=f"scene-{shot_id}",
+            degrade_seed=shot.degrade_seed,
+            duration_sec=shot.duration_sec,
+            camera_profile=cam,
+            scene=scene,
+            location_structure=structure_binding(),
+            asset_bindings={
+                "ccby-chair": AssetBinding(
+                    asset_id="ccby-chair",
+                    file_path=asset_relative,
+                    checksum=hashlib.sha256(asset_bytes).hexdigest(),
+                ),
+            },
+        )
+        scene_relative = f"scenes/{shot_id}/v{shot.version:04d}/mix/scene.json"
+        scene_bytes = json.dumps(
+            {"schema_version": 1, "plan": build_scene_plan(request)}, sort_keys=True,
+        ).encode("utf-8")
+        root.write_bytes(scene_relative, scene_bytes)
+        store.append_shot_output(
+            ShotOutput(
+                output_id=f"scene-{shot_id}",
+                episode_id=_EPISODE_ID,
+                shot_id=shot_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.SCENE,
+                relative_path=scene_relative,
+                content_sha256=hashlib.sha256(scene_bytes).hexdigest(),
+            ),
+            expected_version=0,
+        )
+        clip_relative = f"delivered/{shot_id}.mp4"
+        clip_bytes = f"clip-{shot_id}".encode()
+        root.write_bytes(clip_relative, clip_bytes)
+        _c, _b, derived = derive_postprofile_spec_for_shot(store, shot)
+        store.append_shot_output(
+            ShotOutput(
+                output_id=f"degraded-{shot_id}",
+                episode_id=_EPISODE_ID,
+                shot_id=shot_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.DEGRADED,
+                relative_path=clip_relative,
+                content_sha256=hashlib.sha256(clip_bytes).hexdigest(),
+                profile_semver="1.0.0",
+                filter_graph_hash="a" * 64,
+                postprofile_spec_sha256=postprofile_spec_sha256(derived),
+                pinned_binaries={"ffmpeg": "fixture-build"},
+                frame_count=2 * fps,
+                output_fps=fps,
+            ),
+            expected_version=1,
+        )
+
+    encoder = _FakeEncoder(store, root)
+    first_cut = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="shot", ref="shot-wide", start_sec=0.0, duration_sec=2.0),
+            TimelineEntry(type="shot", ref="shot-narrow", start_sec=2.0, duration_sec=2.0),
+        ],
+    )
+    receipt_wide = assemble_episode(
+        store, encoder, episode_id=_EPISODE_ID, timeline=first_cut, output_id="cut-wide",
+    )
+    assert receipt_wide.storage_resolution == (640, 480)
+    assert receipt_wide.output_fps == 24
+    assert receipt_wide.sample_aspect_ratio == "1/1"
+    assert encoder.profiles[-1].encode.codec == "libx264"
+    # Credit cards are sized from 640x480: fontsize = max(12, min(16, 640 // 24)) == 16.
+    assert encoder.card_text_files[-1] is not None
+    wide_card_fontsize = next(iter(encoder.card_text_files[-1].values()))[1]
+    assert wide_card_fontsize == 16
+    wide_cmd = " ".join(encoder.commands[-1])
+    assert "-c:v libx264" in wide_cmd
+    assert "color=c=black:s=640x480:r=24" in wide_cmd
+    assert "scale=640:480:flags=bicubic" in wide_cmd  # shot-narrow conformed to 640x480
+
+    # Reorder the edit so shot-narrow (320x240, 15fps, mpeg4) is first.
+    reordered_cut = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="shot", ref="shot-narrow", start_sec=0.0, duration_sec=2.0),
+            TimelineEntry(type="shot", ref="shot-wide", start_sec=2.0, duration_sec=2.0),
+        ],
+    )
+    receipt_narrow = assemble_episode(
+        store, encoder, episode_id=_EPISODE_ID, timeline=reordered_cut, output_id="cut-narrow",
+    )
+    assert receipt_narrow.storage_resolution == (320, 240)
+    assert receipt_narrow.output_fps == 15
+    assert receipt_narrow.sample_aspect_ratio == "1/1"
+    assert encoder.profiles[-1].encode.codec == "mpeg4"
+    # Credit cards are sized from 320x240: fontsize = max(12, min(16, 320 // 24)) == 13.
+    assert encoder.card_text_files[-1] is not None
+    narrow_card_fontsize = next(iter(encoder.card_text_files[-1].values()))[1]
+    assert narrow_card_fontsize == 13
+    narrow_cmd = " ".join(encoder.commands[-1])
+    assert "-c:v mpeg4" in narrow_cmd
+    assert "color=c=black:s=320x240:r=15" in narrow_cmd
+    assert "scale=320:240:flags=bicubic" in narrow_cmd  # shot-wide conformed to 320x240
+
+
+def test_credits_only_timeline_without_shots_is_refused(tmp_path: Path) -> None:
+    from orchestrator.service.timeline import assemble_episode
+
+    fixture = _fixture(tmp_path)
+    credits_only = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="card", ref="Credits only", start_sec=0.0, duration_sec=3.0),
+        ],
+    )
+    with pytest.raises(JobError) as caught:
+        assemble_episode(
+            fixture["store"], fixture["encoder"], episode_id=_EPISODE_ID, timeline=credits_only,
+        )
+    assert caught.value.kind is JobErrorKind.INVALID_MANIFEST
+    assert "no shot entries" in str(caught.value).lower()
+    assert not fixture["encoder"].commands
+
+
+def test_first_cut_shot_id_ignores_leading_cards_pauses_and_breaks_ties_by_index(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.service.timeline import assemble_episode, first_cut_shot_id
+
+    font_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fonts" / "DejaVuSansMono.ttf"
+    if not font_fixture.is_file():
+        pytest.skip(f"fixture font absent: {font_fixture}")
+
+    delivery = PostProfile(
+        name="delivery-with-font",
+        semver="1.0.0",
+        overlay=PostProfileOverlay(
+            camera_id="CAM 01",
+            clock_epoch=1131984000,
+            fontsize=16,
+            font_relative="assets/fonts/overlay.ttf",
+        ),
+        encode=PostProfileEncode(preset="fast", crf=24, pix_fmt="yuv420p", threads=1),
+    )
+    fixture = _fixture(tmp_path, delivery_profile=delivery)
+    fixture["root"].write_bytes("assets/fonts/overlay.ttf", font_fixture.read_bytes())
+    store = fixture["store"]
+    encoder = fixture["encoder"]
+
+    explicit = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="pause", start_sec=0.0, duration_sec=1.0),
+            TimelineEntry(type="card", ref="Title card", start_sec=1.0, duration_sec=2.0),
+            TimelineEntry(type="shot", ref=_LOWLIGHT_SHOT, start_sec=3.0, duration_sec=3.0),
+            TimelineEntry(type="shot", ref="shot-dvr", start_sec=6.0, duration_sec=3.0),
+        ],
+    )
+    assert first_cut_shot_id(store, _EPISODE_ID, timeline=explicit) == _LOWLIGHT_SHOT
+
+    tied = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="shot", ref="shot-consumer", start_sec=0.0, duration_sec=1.0),
+            TimelineEntry(type="shot", ref="shot-dvr", start_sec=0.0, duration_sec=1.0),
+        ],
+    )
+    assert first_cut_shot_id(store, _EPISODE_ID, timeline=tied) == "shot-consumer"
+
+    cards_only = Timeline(
+        episode_id=_EPISODE_ID,
+        entries=[
+            TimelineEntry(type="pause", start_sec=0.0, duration_sec=1.0),
+            TimelineEntry(type="card", ref="Card only", start_sec=1.0, duration_sec=2.0),
+        ],
+    )
+    assert first_cut_shot_id(store, _EPISODE_ID, timeline=cards_only) is None
+
+    receipt = assemble_episode(
+        store, encoder, episode_id=_EPISODE_ID, timeline=explicit, output_id="cut-leading-card",
+    )
+    assert receipt.storage_resolution == (352, 288)
+    assert receipt.output_fps == 10
+    assert receipt.sample_aspect_ratio == "12/11"
+
+
+def test_persisted_timeline_does_not_override_current_script_order_in_default_assembly(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.service.timeline import assemble_episode, first_cut_shot_id
+
+    font_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "fonts" / "DejaVuSansMono.ttf"
+    if not font_fixture.is_file():
+        pytest.skip(f"fixture font absent: {font_fixture}")
+
+    root = ProjectRoot(tmp_path)
+    store = ProjectStore(root)
+    font_relative = "assets/fonts/overlay.ttf"
+    root.write_bytes(font_relative, font_fixture.read_bytes())
+
+    delivery = PostProfile(
+        name="delivery",
+        semver="1.0.0",
+        overlay=PostProfileOverlay(
+            camera_id="CAM 01",
+            clock_epoch=1131984000,
+            fontsize=16,
+            font_relative=font_relative,
+        ),
+        encode=PostProfileEncode(preset="fast", crf=22, pix_fmt="yuv420p", threads=1),
+    )
+    store.save(Project(project_id="project-1", title="Persisted vs Script", output_profile="delivery"),
+               expected_version=0)
+    store.save(delivery, expected_version=0)
+    store.save(
+        Episode(
+            episode_id=_EPISODE_ID,
+            project_id="project-1",
+            number=1,
+            duration_target_sec=4,
+            shot_ids=("shot-wide", "shot-narrow"),
+        ),
+        expected_version=0,
+    )
+    asset_bytes = b"cc-by-4.0 fixture asset"
+    asset_relative = "assets/models/chair.glb"
+    root.write_bytes(asset_relative, asset_bytes)
+    store.save(
+        Asset(
+            asset_id="ccby-chair",
+            type="model",
+            generated=False,
+            license="CC-BY-4.0",
+            attribution="Chair Artist",
+            source_url="https://example.org/chair",
+            reuse_scope="commercial",
+            file_path=asset_relative,
+            checksum=hashlib.sha256(asset_bytes).hexdigest(),
+        ),
+        expected_version=0,
+    )
+    wide_cam = _camera("cam-wide", resolution=(640, 480), fps=24, sar="1/1")
+    narrow_cam = _camera("cam-narrow", resolution=(320, 240), fps=15, sar="1/1")
+    store.create(wide_cam)
+    store.create(narrow_cam)
+
+    for shot_id, cam, fps in (("shot-wide", wide_cam, 24), ("shot-narrow", narrow_cam, 15)):
+        shot = Shot(
+            shot_id=shot_id,
+            episode_id=_EPISODE_ID,
+            camera_profile=cam.camera_id,
+            duration_sec=2.0,
+        )
+        store.create(shot)
+        shot = _approve_fixture_shot(store, shot)
+        scene = primitive_scene()
+        scene = scene.model_copy(
+            update={
+                "objects": (
+                    *scene.objects,
+                    ObjectSpec(
+                        name="Chair",
+                        kind="box",
+                        asset_id="ccby-chair",
+                        location=(0.0, 0.0, 0.0),
+                        dimensions=(0.5, 0.5, 0.8),
+                        material=scene.materials[0].name,
+                    ),
+                ),
+            }
+        )
+        request = RenderRequest(
+            shot_id=shot_id,
+            shot_version=shot.version,
+            run_id=f"scene-{shot_id}",
+            degrade_seed=shot.degrade_seed,
+            duration_sec=shot.duration_sec,
+            camera_profile=cam,
+            scene=scene,
+            location_structure=structure_binding(),
+            asset_bindings={
+                "ccby-chair": AssetBinding(
+                    asset_id="ccby-chair",
+                    file_path=asset_relative,
+                    checksum=hashlib.sha256(asset_bytes).hexdigest(),
+                ),
+            },
+        )
+        scene_relative = f"scenes/{shot_id}/v{shot.version:04d}/mix/scene.json"
+        scene_bytes = json.dumps(
+            {"schema_version": 1, "plan": build_scene_plan(request)}, sort_keys=True,
+        ).encode("utf-8")
+        root.write_bytes(scene_relative, scene_bytes)
+        store.append_shot_output(
+            ShotOutput(
+                output_id=f"scene-{shot_id}",
+                episode_id=_EPISODE_ID,
+                shot_id=shot_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.SCENE,
+                relative_path=scene_relative,
+                content_sha256=hashlib.sha256(scene_bytes).hexdigest(),
+            ),
+            expected_version=0,
+        )
+        clip_relative = f"delivered/{shot_id}.mp4"
+        clip_bytes = f"clip-{shot_id}".encode()
+        root.write_bytes(clip_relative, clip_bytes)
+        _c, _b, derived = derive_postprofile_spec_for_shot(store, shot)
+        store.append_shot_output(
+            ShotOutput(
+                output_id=f"degraded-{shot_id}",
+                episode_id=_EPISODE_ID,
+                shot_id=shot_id,
+                record_version=shot.version,
+                kind=ShotOutputKind.DEGRADED,
+                relative_path=clip_relative,
+                content_sha256=hashlib.sha256(clip_bytes).hexdigest(),
+                profile_semver="1.0.0",
+                filter_graph_hash="a" * 64,
+                postprofile_spec_sha256=postprofile_spec_sha256(derived),
+                pinned_binaries={"ffmpeg": "fixture-build"},
+                frame_count=2 * fps,
+                output_fps=fps,
+            ),
+            expected_version=1,
+        )
+
+    encoder = _FakeEncoder(store, root)
+    # Assemble once in episode order (shot-wide -> shot-narrow), persisting that Timeline.
+    initial = assemble_episode(store, encoder, episode_id=_EPISODE_ID, output_id="cut-initial")
+    assert initial.storage_resolution == (640, 480)
+    assert [e.ref for e in store.load(Timeline, _EPISODE_ID).entries] == [
+        "shot-wide", "shot-narrow",
+    ]
+
+    # Now add a Script that puts shot-narrow before shot-wide; persisted Timeline is stale.
+    store.create(Script(
+        script_id="script-reorder",
+        episode_id=_EPISODE_ID,
+        logline="narrow first",
+        beats=[
+            Beat(beat_id="b1", target_sec=2, subtlety=1),
+            Beat(beat_id="b2", target_sec=2, subtlety=2),
+        ],
+        beat_to_shot={"b1": "shot-narrow", "b2": "shot-wide"},
+    ))
+    assert first_cut_shot_id(store, _EPISODE_ID) == "shot-narrow"
+
+    rebuilt = assemble_episode(store, encoder, episode_id=_EPISODE_ID, output_id="cut-rebuilt")
+    assert rebuilt.storage_resolution == (320, 240)
+    assert rebuilt.output_fps == 15
+    assert [e.ref for e in store.load(Timeline, _EPISODE_ID).entries] == [
+        "shot-narrow", "shot-wide",
+    ]
+    assert encoder.card_text_files[-1] is not None
+    assert next(iter(encoder.card_text_files[-1].values()))[1] == 13

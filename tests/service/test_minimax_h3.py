@@ -18,7 +18,7 @@ def source(tmp_path):
 def seed_source(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id='p1', title='H3 contract'), expected_version=0)
+    store.save(Project(project_id='p1', title='H3 contract', output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id='ep1', project_id='p1', number=1, duration_target_sec=30), expected_version=0)
     shot = Shot(shot_id='s1', episode_id='ep1', camera_profile='cam1', duration_sec=8)
     store.create(shot)
@@ -185,7 +185,7 @@ def test_real_queue_h3_never_changes_shot_episode_or_normal_outputs(env, monkeyp
     seeded = seed_source(env.root.path)
     enabled = Settings.model_validate({**env.settings.model_dump(), 'minimax_h3': {
         'enabled': True, 'required_vram_gb': 1.0, 'required_ram_gb': 1.0,
-        'required_disk_gb': 1.0, 'throughput_floor_per_second': 0.01}})
+        'required_disk_gb': 1.0}})
     env.settings.minimax_h3 = enabled.minimax_h3
     request = compose(seeded)
     before_shot = env.store.load(Shot, 's1', episode_id='ep1').model_dump(mode='json')

@@ -39,10 +39,25 @@ resolution and will stretch or letterbox incorrectly if SAR is ignored.
 
 Requirements:
 
-1. **The episode declares one delivery spec**, and every shot is conformed to it. Default
-   it to the `PostProfile` named by `Project.output_profile`, which already carries
-   `storage_resolution`, `output_fps` and `sample_aspect_ratio`. Do not invent a new
-   resolution.
+1. **The episode declares one delivery spec**, and every shot is conformed to it.
+   `storage_resolution`, `output_fps`, `sample_aspect_ratio` and `codec` come from the
+   `CameraProfile` of the **first shot in the edit** (timeline order), while the `PostProfile`
+   named by `Project.output_profile` supplies the filter chain, encoder quality (`preset`,
+   `crf`, `pix_fmt`, `threads`), overlay and delivery font. Do not invent a new project-level
+   resolution setting.
+
+   **"First shot in the edit" (exact rule, owned by `first_cut_shot_id`):**
+   - For an explicit `Timeline`, "first" is the earliest `shot` entry in timeline order
+     (`start_sec` ascending). Leading `card` or `pause` entries before the first `shot` do
+     not count. Valid timelines forbid overlapping entries (`duration_sec > 0` and
+     `start_sec >= previous end`), so start times are strictly increasing; if two `shot`
+     entries ever share `start_sec`, the earlier index in `Timeline.entries` wins. A
+     timeline with no `shot` entries is refused.
+   - When `assemble_episode` is called without an explicit `Timeline`, it builds the edit
+     from the current `Episode` and `Script` ordering (ignoring any previously persisted
+     `Timeline`). Preflight (`_episode_cut_resolution`), cut format derivation, and
+     credit-card sizing all use `first_cut_shot_id` so they always agree on the cut's first
+     shot.
 2. **Conform on display aspect ratio, never on storage dimensions.** §4.2's aspect rule
    and §12.2 both insist on this, and the 352×288 / 12:11 case is exactly where a storage
    comparison gives the wrong answer. A shot whose display AR already matches is scaled;
@@ -83,7 +98,7 @@ Requirements:
 
 ## Out of scope
 
-Audio; the review UI; FR-15 location reuse; the rubric scorer; `Location`; static cards
+Audio; the review UI; FR-15 location reuse; `Location`; static cards
 beyond a minimal black-card-with-text, if you implement them at all — say which you did.
 
 ## Test rules
@@ -94,8 +109,9 @@ beyond a minimal black-card-with-text, if you implement them at all — say whic
   file at the delivery spec, and the 352×288 12:11 shot is not stretched.** Assert on
   display aspect ratio.
 - Required cases: a timeline is persisted before encoding and names the shots in order; a
-  shot without a delivered artifact fails loudly naming the shot; the delivery spec comes
-  from the project's profile; the frame-rate policy is applied; the episode receipt hashes
+  shot without a delivered artifact fails loudly naming the shot; the delivery format comes
+  from the first shot's camera while the filter chain, encoder quality and font come from the
+  project's profile; the frame-rate policy is applied; the episode receipt hashes
   the produced file; conforming does not alter a shot whose spec already matches.
 - Every assertion carries a message saying what was observed.
 

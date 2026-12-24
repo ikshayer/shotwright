@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from orchestrator.api import cli as cli_module
-from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan, synthetic_interior
+from orchestrator.adapters.blender.scene import RenderRequest, build_scene_plan
 from orchestrator.domain.base import ShotStatus
 from orchestrator.domain.entities import (
     CameraProfile,
@@ -42,12 +42,15 @@ from orchestrator.domain.entities import (
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
-from orchestrator.platform.settings import Settings
+from orchestrator.api.app import create_app
+from orchestrator.platform.settings import Settings, parse_settings
 from orchestrator.service.compose import derive_postprofile_spec_for_shot, postprofile_spec_sha256
 from orchestrator.store.json_store import ProjectStore
 from tests.service.test_timeline_assembly_contract import _approve_fixture_shot
+from tests.location_support import primitive_scene, structure_binding
 
-from .conftest import TOKEN, TOKEN_HEADER, make_app
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app
+from .test_mcp_adapter import _all_ready_setup_status
 
 PID = "p1"
 EP = "ep1"
@@ -134,9 +137,8 @@ def long_clip(tmp_path_factory: pytest.TempPathFactory) -> bytes:
 
 def delivery_profile(fmt: dict[str, Any]) -> PostProfile:
     return PostProfile(
-        name="delivery-test", semver="1.0.0", output_fps=fmt["fps"],
-        storage_resolution=fmt["size"], sample_aspect_ratio="1/1",
-        encode=PostProfileEncode(codec="libx264", preset=fmt["preset"], crf=24,
+        name="delivery-test", semver="1.0.0",
+        encode=PostProfileEncode(preset=fmt["preset"], crf=24,
                                  pix_fmt="yuv420p", threads=1))
 
 
@@ -184,8 +186,8 @@ def add_scene_receipt(store: ProjectStore, shot: Shot) -> ShotOutput:
     request = RenderRequest(
         shot_id=shot.shot_id, shot_version=shot.version, run_id=f"scene-{shot.shot_id}",
         degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
-        camera_profile=CameraProfile(camera_id=f"camera-{shot.shot_id}", profile_name="fixture"),
-        scene=synthetic_interior())
+        camera_profile=CameraProfile(camera_id=f"camera-{shot.shot_id}", profile_name="fixture", camera_mode="cctv"),
+        scene=primitive_scene(), location_structure=structure_binding())
     relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/cut-test/scene.json"
     data = json.dumps({"schema_version": 1, "plan": build_scene_plan(request)},
                       sort_keys=True).encode("utf-8")
@@ -232,10 +234,10 @@ def build_project(world: World, shots: dict[str, ShotStatus], clip: bytes | None
     width, height = fmt["size"]
     store.create(CameraProfile(
         camera_id="dvr-2005", profile_name="Fixture camera", fps=float(fmt["fps"]),
-        storage_resolution=fmt["size"], display_aspect_ratio=f"{width}:{height}",
+        storage_resolution=fmt["size"], display_aspect_ratio=f"{width}:{height}", camera_mode="cctv",
     ))
     for shot_id, status in shots.items():
-        created = Shot(shot_id=shot_id, episode_id=EP, post_profile=profile.name, duration_sec=1)
+        created = Shot(shot_id=shot_id, episode_id=EP, post_profile=profile.name, duration_sec=1, camera_profile="dvr-2005")
         store.create(created)
         shot = put_shot_in(store, created, status)
         if shot_id not in without_scene:
@@ -255,9 +257,9 @@ def get(client: TestClient, url: str) -> Any:
 
 
 def jobs(client: TestClient) -> list[dict[str, Any]]:
-    response = get(client, JOBS_URL)
+    response = get(client, f"{JOBS_URL}?limit=100")
     assert response.status_code == 200, response.text
-    return response.json()
+    return response.json()["jobs"]
 
 
 def job_files(world: World) -> list[Path]:
@@ -491,12 +493,12 @@ def test_a1_a_failure_mid_encode_leaves_no_ffmpeg_and_quarantines_partials(
     original_check = TimelineAssembler._check_running
     seen_alive_at: list[float] = []
 
-    def failing_check(self: Any, deadline: float, context: str) -> None:
+    def failing_check(self: Any, context: str) -> None:
         if any(p.poll() is None for p in encode.encoders()):
             seen_alive_at.append(time.monotonic())
             if time.monotonic() - seen_alive_at[0] > 1.5:
                 raise JobError(JobErrorKind.INTERNAL, "injected failure mid-encode")
-        original_check(self, deadline, context)
+        original_check(self, context)
 
     monkeypatch.setattr(TimelineAssembler, "_check_running", failing_check)
     job_id = submit(client)
@@ -680,7 +682,7 @@ def test_r1_other_statuses_are_refused_at_submission_naming_shot_and_status(
 
 
 def test_missing_episode_is_404_and_creates_no_job(client: TestClient, world: World) -> None:
-    world.store.save(Project(project_id=PID, title="Cut assembly"), expected_version=0)
+    world.store.save(Project(project_id=PID, title="Cut assembly", output_profile="dvr-2005"), expected_version=0)
     response = post(client, f"/projects/{PID}/episodes/ghost/cut/assemble")
     assert response.status_code == 404, response.text
     assert job_files(world) == []
@@ -823,11 +825,20 @@ def test_assemble_cut_is_an_async_adapter_operation() -> None:
     assert "assemble_cut" in ASYNC_ADAPTER_OPERATIONS
 
 
+@pytest.fixture
+def all_ready_client(settings: Settings) -> Iterator[TestClient]:
+    app = create_app(
+        settings=settings, token=TOKEN, setup_status_provider=_all_ready_setup_status,
+    )
+    with TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False) as client:
+        yield client
+
+
 def test_assemble_cut_is_in_the_manifest_without_the_creator_setting(
-    client: TestClient,
+    all_ready_client: TestClient,
 ) -> None:
     """Not creator-only: it is discoverable with ``agent_may_approve`` off."""
-    response = client.get("/tool-manifest")
+    response = all_ready_client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     tools = {tool["name"]: tool for tool in response.json()["tools"]}
     assert "assemble_cut" in tools
@@ -850,17 +861,13 @@ def test_assemble_cut_openapi_route() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_r4_cut_assembly_budget_defaults_to_900_seconds() -> None:
-    assert Settings().budget.cut_assembly_wall_clock_seconds == 900.0
+def test_r4_job_budget_settings_are_removed() -> None:
+    assert not hasattr(Settings(), "budget")
 
 
-def test_r4_cut_assembly_budget_must_be_positive() -> None:
-    from pydantic import ValidationError
-
-    from orchestrator.platform.settings import BudgetSettings
-
-    with pytest.raises(ValidationError):
-        BudgetSettings(cut_assembly_wall_clock_seconds=0)
+def test_r4_legacy_cut_assembly_budget_is_ignored() -> None:
+    settings = parse_settings({"budget": {"cut_assembly_wall_clock_seconds": 0, "gpu_minutes_per_shot": 0}})
+    assert not hasattr(settings, "budget")
 
 
 # --------------------------------------------------------------------------

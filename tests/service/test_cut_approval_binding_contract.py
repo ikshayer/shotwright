@@ -63,12 +63,12 @@ from tests.service.test_approval_integrity_contract import approved_shot
 from tests.service.test_approval_integrity_contract import swap_first_two_shots
 from tests.service.test_timeline_assembly_contract import _FakeEncoder
 from tests.service.test_timeline_assembly_contract import _fixture as _assembly_fixture
+from tests.location_support import make_location
 
 EP = "episode-1"
 PROJECT = "project-1"
 _TOKEN = "cut-binding-token"
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
-_REFUSED = {400, 404, 409, 422}
 
 
 @pytest.fixture
@@ -234,7 +234,9 @@ def test_attack_export_refuses_the_byte_identical_cut_the_approval_does_not_name
 
     response = _export(fixture, "cut-a2")
 
-    assert response.status_code in _REFUSED, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "cut-a2" in response.text and "cut-b" in response.text
     _assert_no_export(fixture)
 
@@ -247,11 +249,14 @@ def test_attack_export_ships_only_the_approved_cut(tmp_path: Path) -> None:
     _append_cut(fixture, "cut-a2", cut_a)
 
     refused = _export(fixture, "cut-a2")
-    assert refused.status_code in _REFUSED, refused.text
+    assert refused.status_code == 200, refused.text
+    assert refused.json()["state"] == "failed", refused.text
+    assert refused.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, refused.text
     _assert_no_export(fixture)
 
     accepted = _export(fixture, "cut-b")
     assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["state"] == "completed", accepted.text
 
 
 def _setup_with_real_variant(tmp_path: Path, cut_a: bytes) -> Any:
@@ -343,16 +348,16 @@ def test_r1_revise_location_cascade_clears_all_three_fields(tmp_path: Path) -> N
     store.save(episode.model_copy(update={
         "approved_cut_version": 1, "approved_cut_output_id": "cut-a",
         "approval_review_id": "gate"}), expected_version=token)
-    location = Location(location_id="loc1", geometry_provenance="initial")
+    location = make_location(location_id="loc1", build_script="initial")
     store.create(location)
     revise_location(store, location.model_copy(update={
-        **location.next_version(), "geometry_provenance": "revised"}), expected_version=1)
+        **location.next_version(), "build_script": "revised"}), expected_version=1)
     assert_approval_cleared(store.load(Episode, "ep1"))
 
 
 def test_r1_propose_shots_on_an_approved_episode_clears_all_three_fields(world: World) -> None:
     _approved_world_episode(world)
-    propose_shots(world.store, [Shot(shot_id="extra", episode_id=EP, duration_sec=3)])
+    propose_shots(world.store, [Shot(shot_id="extra", episode_id=EP, duration_sec=3, camera_profile="dvr-2005")])
     assert_approval_cleared(world.episode)
 
 
@@ -522,7 +527,9 @@ def test_r3_export_refuses_a_legacy_approval_without_a_cut_id(tmp_path: Path) ->
 
     response = _export(fixture, fixture.cut.output_id)
 
-    assert response.status_code in _REFUSED, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "approve_cut" in response.text
     _assert_no_export(fixture)
 
@@ -536,7 +543,9 @@ def test_r3_export_refuses_a_different_cut_of_the_approved_version_naming_both_i
 
     response = _export(fixture, "other-cut")
 
-    assert response.status_code in _REFUSED, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "failed", response.text
+    assert response.json()["error_kind"] == JobErrorKind.INVALID_MANIFEST.value, response.text
     assert "other-cut" in response.text and fixture.cut.output_id in response.text
     _assert_no_export(fixture)
 
@@ -551,12 +560,15 @@ def test_r3_export_accepts_a_byte_identical_reassembly_of_the_approved_cut(
     response = _export(fixture, "reassembled")
 
     assert response.status_code == 200, response.text
+    assert response.json()["state"] == "completed", response.text
 
 
 def test_r3_export_still_accepts_the_approved_cut_itself(tmp_path: Path) -> None:
     cut = _offline_media(ProjectRoot(tmp_path), "mixed-cut.mp4", audio=True)
     fixture = _export_setup(tmp_path, cut)
-    assert _export(fixture, fixture.cut.output_id).status_code == 200
+    response = _export(fixture, fixture.cut.output_id)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "completed", response.text
 
 
 # --------------------------------------------------------------------------

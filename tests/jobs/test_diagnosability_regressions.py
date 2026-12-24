@@ -11,6 +11,7 @@ surface the defect was observed on.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,9 @@ from tests.jobs.test_queue import build, make_job
 
 
 def _report(root: ProjectRoot, job_id: str) -> dict[str, Any]:
-    reports = OperationContext._read_job_reports(object(), "project", root=root)
+    reports = OperationContext._read_job_reports(
+        SimpleNamespace(job_runner=SimpleNamespace()), "project", root=root, limit=100
+    )["jobs"]
     matches = [item for item in reports if item.get("job_id") == job_id]
     assert len(matches) == 1, f"expected one report for {job_id}, observed {len(matches)}"
     return matches[0]
@@ -230,16 +233,9 @@ def test_the_pid_is_recorded_from_acquisition_not_from_the_running_transition(
     env = build(tmp_path)
     job = make_job()
 
-    # `run` calls preflight twice: once before the loop, where no lease is held, and again
-    # after acquiring it. Only the second can fail while holding the lease, so the first
-    # must pass or this test exercises the wrong path entirely.
-    admitted = iter([True])
-    original_preflight = env.queue.preflight
-
     def preflight_once(checked_job: Job) -> None:
-        if next(admitted, False):
-            original_preflight(checked_job)
-            return
+        assert checked_job is job
+        assert env.lease._owned, "resource admission must run only after the GPU lease is acquired"
         raise JobError(JobErrorKind.DISK_EXHAUSTED, "free space fell away after admission")
 
     def refuse_release(*_args: object, **_kwargs: object) -> None:

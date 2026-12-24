@@ -53,6 +53,47 @@ class ModelPin(_Frozen):
         return value
 
 
+_Z_IMAGE_ALLOWED_MODELS: dict[str, set[str]] = {
+    "diffusion": {"z_image_int8_convrot.safetensors"},
+    "text_encoder": {"qwen_3_4b.safetensors"},
+    "vae": {"ae.safetensors"},
+    "lora": {"realgen_v2.safetensors"},
+}
+
+
+def _resolve_default_steps(value: object) -> object:
+    if not isinstance(value, dict):
+        return value
+    resolved = dict(value)
+    if resolved.get("steps") is None:
+        resolved["steps"] = 25
+    return resolved
+
+
+def _validate_z_image_pins(
+    models: tuple[ModelPin, ...],
+    precision: str,
+    lora_strength: float | None,
+    family: str,
+) -> None:
+    roles = [pin.role for pin in models]
+    expected = {"diffusion", "text_encoder", "vae"}
+    if "lora" in roles:
+        expected.add("lora")
+    if set(roles) != expected or len(roles) != len(expected):
+        raise ValueError(f"exactly one model pin for each {family} role is required")
+    for pin in models:
+        if pin.path.name not in _Z_IMAGE_ALLOWED_MODELS[pin.role]:
+            raise ValueError(f"unsupported measured {pin.role} model name: {pin.path.name}")
+    if precision != "default":
+        raise ValueError("z_image requires default precision")
+    if "lora" in roles:
+        if lora_strength is None or not 0 < lora_strength <= 2:
+            raise ValueError("a lora pin requires lora_strength in (0, 2]")
+    elif lora_strength is not None:
+        raise ValueError("lora_strength requires a lora pin")
+
+
 class ImageRequest(_Frozen):
     shot_id: str
     shot_version: int = Field(ge=1)
@@ -60,7 +101,7 @@ class ImageRequest(_Frozen):
     prompt: str
     degrade_seed: int = Field(ge=0)
     models: tuple[ModelPin, ...]
-    family: Literal["flux2_klein", "z_image"] = "flux2_klein"
+    family: Literal["z_image"] = "z_image"
     width: int = 1280
     height: int = 960
     steps: int | None = Field(None, ge=1, le=100)
@@ -72,12 +113,7 @@ class ImageRequest(_Frozen):
     @model_validator(mode="before")
     @classmethod
     def _resolve_steps(cls, value: object) -> object:
-        if not isinstance(value, dict):
-            return value
-        resolved = dict(value)
-        if resolved.get("steps") is None:
-            resolved["steps"] = 25 if resolved.get("family", "flux2_klein") == "z_image" else 4
-        return resolved
+        return _resolve_default_steps(value)
 
     @field_validator("shot_id", "run_id")
     @classmethod
@@ -113,33 +149,7 @@ class ImageRequest(_Frozen):
 
     @model_validator(mode="after")
     def _pins(self) -> ImageRequest:
-        roles = [pin.role for pin in self.models]
-        expected = {"diffusion", "text_encoder", "vae"}
-        if self.family == "z_image" and "lora" in roles:
-            expected.add("lora")
-        if set(roles) != expected or len(roles) != len(expected):
-            raise ValueError(f"exactly one model pin for each {self.family} role is required")
-        names = {pin.role: pin.path.name for pin in self.models}
-        if self.family == "flux2_klein":
-            allowed = {"diffusion": {"flux-2-klein-4b.safetensors"},
-                       "text_encoder": {"qwen_3_4b_fp4_flux2.safetensors", "qwen_3_4b.safetensors"},
-                       "vae": {"flux2-vae.safetensors"}}
-        else:
-            allowed = {"diffusion": {"z_image_int8_convrot.safetensors"},
-                       "text_encoder": {"qwen_3_4b.safetensors"},
-                       "vae": {"ae.safetensors"},
-                       "lora": {"realgen_v2.safetensors"}}
-        for role, name in names.items():
-            if name not in allowed[role]:
-                raise ValueError(f"unsupported measured {role} model name: {name}")
-        has_lora = "lora" in roles
-        if self.family == "z_image" and self.precision != "default":
-            raise ValueError("z_image requires default precision")
-        if has_lora:
-            if self.lora_strength is None or not 0 < self.lora_strength <= 2:
-                raise ValueError("a lora pin requires lora_strength in (0, 2]")
-        elif self.lora_strength is not None:
-            raise ValueError("lora_strength requires a lora pin")
+        _validate_z_image_pins(self.models, self.precision, self.lora_strength, self.family)
         return self
 
 
@@ -155,7 +165,7 @@ class PropImageRequest(_Frozen):
     prompt: str
     seed: StrictInt = Field(ge=0, le=2**31 - 1)
     models: tuple[ModelPin, ...]
-    family: Literal["flux2_klein", "z_image"] = "z_image"
+    family: Literal["z_image"] = "z_image"
     width: int = 768
     height: int = 768
     steps: int | None = Field(None, ge=1, le=100)
@@ -167,12 +177,7 @@ class PropImageRequest(_Frozen):
     @model_validator(mode="before")
     @classmethod
     def _resolve_steps(cls, value: object) -> object:
-        if not isinstance(value, dict):
-            return value
-        resolved = dict(value)
-        if resolved.get("steps") is None:
-            resolved["steps"] = 25 if resolved.get("family", "z_image") == "z_image" else 4
-        return resolved
+        return _resolve_default_steps(value)
 
     @field_validator("asset_id")
     @classmethod
@@ -215,39 +220,11 @@ class PropImageRequest(_Frozen):
 
     @model_validator(mode="after")
     def _pins(self) -> PropImageRequest:
-        roles = [pin.role for pin in self.models]
-        expected = {"diffusion", "text_encoder", "vae"}
-        if self.family == "z_image" and "lora" in roles:
-            expected.add("lora")
-        if set(roles) != expected or len(roles) != len(expected):
-            raise ValueError(f"exactly one model pin for each {self.family} role is required")
-        names = {pin.role: pin.path.name for pin in self.models}
-        if self.family == "flux2_klein":
-            allowed = {"diffusion": {"flux-2-klein-4b.safetensors"},
-                       "text_encoder": {"qwen_3_4b_fp4_flux2.safetensors", "qwen_3_4b.safetensors"},
-                       "vae": {"flux2-vae.safetensors"}}
-        else:
-            allowed = {"diffusion": {"z_image_int8_convrot.safetensors"},
-                       "text_encoder": {"qwen_3_4b.safetensors"},
-                       "vae": {"ae.safetensors"},
-                       "lora": {"realgen_v2.safetensors"}}
-        for role, name in names.items():
-            if name not in allowed[role]:
-                raise ValueError(f"unsupported measured {role} model name: {name}")
-        has_lora = "lora" in roles
-        if self.family == "z_image" and self.precision != "default":
-            raise ValueError("z_image requires default precision")
-        if has_lora:
-            if self.lora_strength is None or not 0 < self.lora_strength <= 2:
-                raise ValueError("a lora pin requires lora_strength in (0, 2]")
-        elif self.lora_strength is not None:
-            raise ValueError("lora_strength requires a lora pin")
+        _validate_z_image_pins(self.models, self.precision, self.lora_strength, self.family)
         return self
 
 
-NODE_TYPES = ("UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode", "ConditioningZeroOut",
-              "CFGGuider", "Flux2Scheduler", "KSamplerSelect", "RandomNoise",
-              "EmptyFlux2LatentImage", "SamplerCustomAdvanced", "VAEDecodeTiled", "SaveImage",
+NODE_TYPES = ("UNETLoader", "CLIPLoader", "VAELoader", "CLIPTextEncode", "VAEDecodeTiled", "SaveImage",
               "ModelSamplingAuraFlow", "EmptySD3LatentImage", "KSampler", "LoraLoaderModelOnly")
 
 
@@ -281,48 +258,31 @@ def _build_workflow(
             or any(not re.fullmatch(r"[A-Za-z0-9_-]+", part) or ntpath.basename(part).upper() in reserved for part in parts)):
         raise _invalid("output_prefix must be a safe relative POSIX path")
     pins = {pin.role: pin for pin in request.models}
-    if request.family == "flux2_klein":
-        graph: dict[str, dict] = {
-            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": pins["diffusion"].path.name, "weight_dtype": request.precision}},
-            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": pins["text_encoder"].path.name, "type": "flux2", "device": "default"}},
-            "3": {"class_type": "VAELoader", "inputs": {"vae_name": pins["vae"].path.name}},
-            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": request.prompt, "clip": ["2", 0]}},
-            "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
-            "6": {"class_type": "CFGGuider", "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "cfg": 1.0}},
-            "7": {"class_type": "Flux2Scheduler", "inputs": {"steps": request.steps, "width": request.width, "height": request.height}},
-            "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-            "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
-            "10": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": request.width, "height": request.height, "batch_size": 1}},
-            "11": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["9", 0], "guider": ["6", 0], "sampler": ["8", 0], "sigmas": ["7", 0], "latent_image": ["10", 0]}},
-            "12": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["11", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64}},
-            "13": {"class_type": "SaveImage", "inputs": {"images": ["12", 0], "filename_prefix": output_prefix}},
-        }
-    else:
-        graph = {
-            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": pins["diffusion"].path.name, "weight_dtype": "default"}},
-            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": pins["text_encoder"].path.name, "type": "lumina2", "device": "default"}},
-            "3": {"class_type": "VAELoader", "inputs": {"vae_name": pins["vae"].path.name}},
-            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": request.prompt, "clip": ["2", 0]}},
-            "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
-            "7": {"class_type": "ModelSamplingAuraFlow", "inputs": {
-                "model": ["6", 0] if "lora" in pins else ["1", 0], "shift": 3.0}},
-            "8": {"class_type": "EmptySD3LatentImage", "inputs": {
-                "width": request.width, "height": request.height, "batch_size": 1}},
-            "9": {"class_type": "KSampler", "inputs": {
-                "model": ["7", 0], "positive": ["4", 0], "negative": ["5", 0],
-                "latent_image": ["8", 0],
-                "seed": seed,
-                "steps": request.steps, "cfg": 4.0, "sampler_name": "res_multistep",
-                "scheduler": "simple", "denoise": 1.0}},
-            "12": {"class_type": "VAEDecodeTiled", "inputs": {
-                "samples": ["9", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64}},
-            "13": {"class_type": "SaveImage", "inputs": {
-                "images": ["12", 0], "filename_prefix": output_prefix}},
-        }
-        if "lora" in pins:
-            graph["6"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
-                "model": ["1", 0], "lora_name": pins["lora"].path.name,
-                "strength_model": _required_lora_strength(request)}}
+    graph: dict[str, dict] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": pins["diffusion"].path.name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": pins["text_encoder"].path.name, "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": pins["vae"].path.name}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": request.prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "7": {"class_type": "ModelSamplingAuraFlow", "inputs": {
+            "model": ["6", 0] if "lora" in pins else ["1", 0], "shift": 3.0}},
+        "8": {"class_type": "EmptySD3LatentImage", "inputs": {
+            "width": request.width, "height": request.height, "batch_size": 1}},
+        "9": {"class_type": "KSampler", "inputs": {
+            "model": ["7", 0], "positive": ["4", 0], "negative": ["5", 0],
+            "latent_image": ["8", 0],
+            "seed": seed,
+            "steps": request.steps, "cfg": 4.0, "sampler_name": "res_multistep",
+            "scheduler": "simple", "denoise": 1.0}},
+        "12": {"class_type": "VAEDecodeTiled", "inputs": {
+            "samples": ["9", 0], "vae": ["3", 0], "tile_size": 512, "overlap": 64}},
+        "13": {"class_type": "SaveImage", "inputs": {
+            "images": ["12", 0], "filename_prefix": output_prefix}},
+    }
+    if "lora" in pins:
+        graph["6"] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["1", 0], "lora_name": pins["lora"].path.name,
+            "strength_model": _required_lora_strength(request)}}
     for node in graph.values():
         cls = node["class_type"]
         schema = object_info.get(cls)
@@ -392,26 +352,24 @@ def _invalid(message: str) -> JobError:
 
 
 def graph_seed(graph: dict[str, dict]) -> int:
-    """Return the family-specific graph seed from the shared sampler node."""
+    """Return the graph seed from sampler node 9."""
     node = graph.get("9")
     inputs = node.get("inputs") if isinstance(node, dict) else None
     if not isinstance(inputs, dict):
         raise _invalid("workflow graph lacks sampler seed node 9")
-    seed = inputs.get("noise_seed", inputs.get("seed"))
+    seed = inputs.get("seed")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise _invalid("workflow graph has no integer sampler seed")
     return seed
 
 
-def family_sampler(family: Literal["flux2_klein", "z_image"]) -> str:
-    if family == "flux2_klein":
-        return "euler"
+def family_sampler(family: Literal["z_image"]) -> str:
     if family == "z_image":
         return "res_multistep"
     raise ValueError(f"unknown image family: {family}")
 
 
-def _required_lora_strength(request: ImageRequest) -> float:
+def _required_lora_strength(request: ImageRequest | PropImageRequest) -> float:
     # The model validator guarantees this whenever node 6 is present.
     if request.lora_strength is None:
         raise _invalid("LoRA graph node requires a lora_strength")

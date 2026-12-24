@@ -44,10 +44,11 @@ route at all to fail.
 
 **Binding:**
 
-1. Add `create_camera_profile` and `create_post_profile`, following `create_episode`
-   exactly: persist an agent-authored entity, creation not revision, entering the service
-   boundary under the command lock with no cascade, conflict rather than overwrite, and
-   URL/body identifier matching. Both reachable from HTTP **and** CLI (AT-10), and both
+1. Add `create_camera_profile` and `create_post_profile`, following `create_episode`:
+   persist a domain-validated entity, creation not revision, entering the service boundary
+   under the command lock with no cascade, conflict rather than overwrite (`create_camera_profile`
+   clones `based_on` and merges `overrides` with `camera_id` from the path; `create_post_profile`
+   checks URL/body identifier matching). Both reachable from HTTP **and** CLI (AT-10), and both
    must appear in the operation table and `orchestrator/api/CONTRACT.md`.
 2. **`create_project` materialises the named defaults into the project.** `Project` already
    carries `output_profile: "dvr-2005"`, and the PRD names that profile, so a text-only
@@ -57,7 +58,7 @@ route at all to fail.
    from so it is traceable.
 3. The defaults' *content* comes from what is already measured. `dvr-2005` is named
    throughout the PRD; spike 01 measured the degradation chain and
-   `spikes/01_postprofile_determinism/post_profile.json` holds a real profile. **Use the
+   `orchestrator/service/data/post_profile.json` (promoted from spike 01) holds a real profile. **Use the
    measured file; do not compose a new chain by hand.** If a field has no measured value,
    say so rather than inventing one.
 
@@ -83,23 +84,26 @@ route at all to fail.
 Composition supplies the **base** `degrade_seed` only. Deriving it here would duplicate the
 derivation and break determinism's single source (invariant 5).
 
-### The `SceneSpec`, and the honest limit
+### SceneSpec and Location structure
 
-`blender/scene.py` exposes **`synthetic_interior()`**, the measured spike room. For a
-text-only Phase 1 shot that is the scene source: use it.
-
-Say plainly in your design note that this is **not** FR-04's "builds a believable hallway
-from a text brief" — a real procedural builder driven by the Script is later work. Wiring
-the measured room is what makes a shot reachable now; pretending it reads the brief would
-be a lie in the provenance.
+Every Shot requires a Location. Its current successful, hash-verified GenerationRun
+provides the structure .blend; composition binds that receipt to RenderRequest and
+places separately sourced props, materials, environment, and Shot direction in the typed
+request. build_scene opens the structure, applies those bindings, performs geometry
+checks against Blender's evaluated structure, and saves the shot scene. Rendering uses the
+saved shot scene. A missing or stale Location build fails with a request to run
+build_location first. Structure scripts and their asset helper are documented in
+shotwright://references/location-scripts.
 
 ### `PostProfileSpec` (FR-21, for degradation)
 
-`identity` is the `PostProfile` record named by `Project.output_profile`. `output_fps`,
-`storage_resolution`, `artifact_schedule`, `overlay` and `encode` come from that record and
-from the measured profile. FR-21 supports **frame-indexed drop/freeze and `in_recording`
-overlays only** — timestamp-unstable events and `on_playback` are deferred to P1 by creator
-decision, so do not compose either.
+`identity` is the `PostProfile` record named by `Shot.post_profile` or `Project.output_profile`.
+`overlay` and encoder quality (`preset`, `crf`, `pix_fmt`, `threads`) come from that
+`PostProfile` record, while `output_fps`, `storage_resolution`, `sample_aspect_ratio`,
+`artifact_schedule`, and `encode.codec` come directly from the `CameraProfile` passed to
+`compose_post_profile_spec`. FR-21 supports **frame-indexed drop/freeze and `in_recording`
+overlays only** — timestamp-unstable events are deferred to P1 by creator decision (`on_playback`
+overlays were later implemented at cut assembly).
 
 ## Out of scope, and why
 
@@ -123,8 +127,10 @@ Report it; do not build it. A pinned manifest is its own piece of work.
   `PostProfileSpec` composes from the project's named profile; and composition performs no
   writes.
 - Creation cases for both new operations mirror `create_episode`'s: creates, conflicts
-  rather than overwrites, identifier mismatch is 400, invalid payload is 422 from the
-  entity's own validators, API/CLI parity driven from the route table.
+  rather than overwrites, invalid payload is 422 from the entity's own validators,
+  API/CLI parity driven from the route table (with URL/body identifier mismatch 400 on
+  `create_post_profile`, and `camera_id` taken from the path and refused in `overrides` on
+  `create_camera_profile`).
 - One case must assert `create_project` materialised the defaults, and that a render can be
   composed on a freshly created project **without any profile authoring**.
 
@@ -165,14 +171,17 @@ Suite after reconciliation: **1323 passed, 33 skipped**, ruff clean.
   run ids, every other field identical.
 - **`PostProfile` was extended in the domain**, with `PostProfileOverlay` and
   `PostProfileEncode`, rather than composition reading the measured spike JSON at call
-  time. The test author found that gap (`PostProfileSpec` needs fps, resolution and encode
-  settings that `PostProfile` had nowhere to put) and the implementer closed it in the right
-  layer, with the spike files' hashes recorded as provenance.
+  time. Under Option B (2026-12-13), `output_fps`, `storage_resolution`,
+  `sample_aspect_ratio`, `artifact_schedule`, and `encode.codec` were removed from
+  `PostProfile`/`PostProfileEncode` so they live solely on `CameraProfile`, while
+  `PostProfile` retains `PostProfileOverlay` and `PostProfileEncode` quality settings
+  (`preset`, `crf`, `pix_fmt`, `threads`) and `compose_post_profile_spec` derives the
+  format/cadence/schedule/codec fields directly from the `CameraProfile`.
 - `compose.py` performs no writes, takes no lock and derives no stage seeds; it supplies the
   base `Shot.degrade_seed` only, leaving `domain/seeds.py` the single source of derivation.
-- The design note states plainly that `synthetic_interior()` is **not** FR-04's "builds a
-  believable hallway from a text brief" — the Script and story brief do not drive its
-  geometry. That honesty belongs in the provenance.
+- Location structure is created by the owning Script's Blender build script and recorded
+  by a version-bound GenerationRun; Shot composition requires its matching verified
+  receipt and never supplies built-in geometry.
 
 ### Three test reconciliations, all toward the implementation
 
@@ -183,7 +192,12 @@ incomplete fixture, not a routing fault. Its `r"degrad|post.?profile"` matcher a
 And the profile had to be written with `store.create()`, since `CameraProfile` is a
 `VersionedEntity` and the store refuses `save()` with a message that says exactly that.
 
-### What the pipeline hits now, and it is not the adapter
+### Historical diagnosis: watchdog false failures (superseded by Round 1a)
+
+The following log and analysis record a past failure mode; they are retained as historical
+debugging evidence and do not define current job termination behavior. Round 1a removed
+throughput/stall termination. Current jobs continue until completion or AI cancellation,
+subject to genuine resource admission and dead-process checks.
 
 ```
 error_kind: budget_exceeded
@@ -193,22 +207,19 @@ error_origin: null
 states: queued, queued, queued, running, queued, failed, failed
 ```
 
-**The throughput watchdog is killing a healthy render.** Two distinct defects:
+At the time, the throughput watchdog killed a healthy render. Two defects were found:
 
-1. **A render reports no progress, so it is indistinguishable from a stall.** The floor
-   exists to catch VRAM thrash. Once the startup allowance lapses, a job whose `progress`
-   stays at `0.0` is failed — and the Blender adapter does not report progress during the
+1. **A render reported no progress, so it was indistinguishable from a stall.** The floor
+   attempted to catch VRAM thrash. Once the startup allowance lapsed, a job whose `progress`
+   stayed at `0.0` was failed — and the Blender adapter did not report progress during the
    render. §8.4 measures 0.56–0.63 s/frame, so a 12-second shot at a 60 fps master is
    several minutes of legitimate silence.
 
-   Note what this means: the original adapter reviews demanded `throughput_floor_per_second=0`
-   for exactly this reason. FR-12 made the queue startup-aware and the floor pass made the
-   adapters pass an allowance, but **neither made an adapter report progress**, so the floor
-   is still unusable for a real render — it now fails later rather than immediately. Either
-   the adapter reports progress per frame, or the floor stays off for render-class work.
-   Deciding that is the next piece.
+   At that point, adapter reviews requested `throughput_floor_per_second=0` because real
+   render progress was not yet reported. Round 1a removed the throughput floor and stall
+   watchdog; progress remains observational and informs the AI.
 
-2. **The startup allowance has no margin.** `resources.startup_allowance_seconds` defaults
+2. **Historical startup-allowance finding.** `resources.startup_allowance_seconds` then defaulted
    to `74.0`, and §8.4's measured cold Blender shader cache is **~74 s**. A bound equal to
    its own measurement fails about half the time. This is the same error already corrected
    once for ComfyUI, where a 33.5 s clean-boot figure was used as a bound for work that also
@@ -216,8 +227,8 @@ states: queued, queued, queued, running, queued, failed, failed
 
 3. **`error_origin` is `null` for queue-raised failures that are not `INTERNAL`.** The
    diagnosability work sets `job_queue` only when the kind is `INTERNAL`, so a
-   `BUDGET_EXCEEDED` raised by the watchdog names no layer. Any queue-raised failure should
-   say `job_queue`.
+   queue-raised `BUDGET_EXCEEDED` failures named no layer. That watchdog failure path has
+   been removed; unrelated queue-raised failures still identify `job_queue` as their origin.
 
 ### Still open
 

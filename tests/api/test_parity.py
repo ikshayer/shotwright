@@ -13,9 +13,35 @@ import importlib
 import re
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from .conftest import Op, operations
+from .conftest import TOKEN, TOKEN_HEADER, Op, operations
+
+
+def _all_ready_setup_status(settings: Any) -> dict[str, Any]:
+    del settings
+    from orchestrator.platform.setup import STAGE_REGISTRY
+
+    return {
+        "stages": [
+            {"stage": spec.stage_id, "status": "ready", "reason": "test status override"}
+            for spec in STAGE_REGISTRY
+        ]
+    }
+
+
+@pytest.fixture
+def app(settings: Any) -> FastAPI:
+    """Keep parity assertions over the full route table independent of machine setup."""
+    module = importlib.import_module("orchestrator.api.app")
+    return module.create_app(
+        settings=settings,
+        token=TOKEN,
+        setup_status_provider=_all_ready_setup_status,
+    )
+
 
 # Contract operation tables, every row. A sanity check that the route table is complete
 # against the contracts; the parity tests themselves iterate the route table, not this.
@@ -35,8 +61,6 @@ CONTRACT_OPERATIONS = {
     "assemble cut": r"assemble.*cut|cut.*assemble",
     "sample references": r"sample|reference",
     "report jobs": r"job",
-    "apply feedback": r"feedback",
-    "score rubric": r"rubric|score",
     "record review": r"record.*review",
     "list reviews": r"list.*review",
     "approve framing": r"approve.*framing|framing.*approve",
@@ -49,8 +73,6 @@ CONTRACT_OPERATIONS = {
     "list cuts": r"list.*cut|cuts",
     "inspect output": r"inspect.*output|output.*inspect",
     "contact sheet": r"contact.*sheet|sheet.*contact",
-    "rubric sample": r"rubric.*sample|sample.*rubric",
-    "evaluate rubric": r"evaluate.*rubric|rubric.*evaluate",
     "measure output": r"measure.*output|output.*measure",
     "measure asset": r"measure.*asset|asset.*measure",
     "review audio": r"review.*audio|audio.*review",
@@ -61,9 +83,9 @@ CONTRACT_OPERATIONS = {
 }
 
 
-# Sanctioned CLI-only commands (AUDIO_SOURCES_CONTRACT A1.11, SETUP_CONTRACT):
-# interactive OAuth login and local setup must never be HTTP routes or MCP tools.
-CLI_ONLY_COMMANDS = {"freesound-login", "setup"}
+# Sanctioned CLI-only commands: setup/login and explicit server lifecycle controls are not
+# HTTP operations or MCP tools.
+CLI_ONLY_COMMANDS = {"freesound-login", "setup", "start", "stop"}
 
 
 def _cli() -> Any:
@@ -174,12 +196,29 @@ def test_manifest_is_derived_from_the_route_table(app: FastAPI, op: Op) -> None:
     # creator-only (and so hiding it from MCP) fails here.
     creator_only = {
         "approve_framing", "approve_shot", "approve_cut", "approve_style_bible",
-        "force_recover_job",
     }
     expected = op.name not in creator_only or app.state.settings.approvals.agent_may_approve
     assert (op.name.lower() in names) is expected, (
         f"{op.key} manifest presence should be {expected}; tools are {sorted(names)}"
     )
+
+
+def test_force_recovery_operation_is_absent_from_http_and_cli(
+    app: FastAPI, client: TestClient,
+) -> None:
+    path = "/projects/{project_id}/jobs/{job_id}/force-recover"
+    assert all(op.name != "force_recover_job" for op in operations(app))
+    assert path not in app.openapi()["paths"]
+
+    response = client.post(
+        path.format(project_id="p1", job_id="legacy"),
+        headers={TOKEN_HEADER: TOKEN},
+        json={"confirm_owner_stopped": True},
+    )
+    assert response.status_code == 404, response.text
+
+    command_names = _command_names(_cli())
+    assert not command_names.intersection({"force_recover_job", "force-recover-job"})
 
 
 def test_manifest_gains_a_new_route_without_a_second_edit(app: FastAPI) -> None:

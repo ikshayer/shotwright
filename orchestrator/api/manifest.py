@@ -9,7 +9,12 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
 
 
-def build_manifest(app: FastAPI) -> dict[str, Any]:
+_TOOL_PERMITTING_STAGE_STATUSES = frozenset({"ready", "unverified"})
+
+
+def build_manifest(
+    app: FastAPI, *, setup_status_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Derive agent tools from the same registered routes that generate OpenAPI.
 
     The schema is regenerated from ``app.routes`` rather than read through
@@ -29,6 +34,29 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         for operation in getattr(app.state, "operations", ())
         if getattr(operation, "creator_only", False)
     }
+    status_provider = getattr(app.state, "setup_status_provider", None)
+    if setup_status_override is not None:
+        setup_status = setup_status_override
+    elif callable(status_provider):
+        setup_status = status_provider(settings)
+    else:
+        # Apps assembled outside create_app have no server settings source. Fail closed
+        # for stage-dependent tools while leaving stage-independent tools available.
+        setup_status = {"stages": []}
+    stage_rows = {
+        row.get("stage"): row
+        for row in setup_status.get("stages", [])
+        if isinstance(row, dict) and isinstance(row.get("stage"), str)
+    } if isinstance(setup_status, dict) else {}
+    operation_requirements = {
+        operation.name: tuple(getattr(operation, "requires_stages", ()))
+        for operation in getattr(app.state, "operations", ())
+    }
+    operation_any_requirements = {
+        operation.name: tuple(getattr(operation, "requires_any_stages", ()))
+        for operation in getattr(app.state, "operations", ())
+    }
+    hidden_tools: dict[str, list[dict[str, str]]] = {}
     returns_images = {
         operation.name
         for operation in getattr(app.state, "operations", ())
@@ -42,6 +70,65 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
         if not isinstance(route, APIRoute) or not route.include_in_schema:
             continue
         if route.name in creator_only and not agent_may_approve:
+            continue
+        blockers: list[dict[str, str]] = []
+        tool_warnings: list[dict[str, str]] = []
+        for stage_id in operation_requirements.get(route.name, ()):
+            row = stage_rows.get(stage_id)
+            if row is None:
+                blockers.append({
+                    "stage": stage_id,
+                    "status": "misconfigured",
+                    "reason": "setup status did not report this stage",
+                })
+            elif row.get("status") not in _TOOL_PERMITTING_STAGE_STATUSES:
+                blockers.append({
+                    "stage": stage_id,
+                    "status": str(row.get("status", "misconfigured")),
+                    "reason": str(row.get("reason", "no readiness reason was reported")),
+                })
+            elif row.get("status") == "unverified":
+                tool_warnings.append({
+                    "stage": stage_id,
+                    "status": "unverified",
+                    "reason": str(row.get("reason", "binary is present but unverified")),
+                    "next_step": str(row.get("next_step", "Run `shotwright doctor` to verify.")),
+                })
+        alternatives = operation_any_requirements.get(route.name, ())
+        if alternatives and not any(
+            stage_rows.get(stage_id, {}).get("status") in _TOOL_PERMITTING_STAGE_STATUSES
+            for stage_id in alternatives
+        ):
+            alternative_reasons = []
+            for stage_id in alternatives:
+                row = stage_rows.get(stage_id)
+                if row is None:
+                    alternative_reasons.append(f"{stage_id}: setup status did not report this stage")
+                else:
+                    alternative_reasons.append(
+                        f"{stage_id}: {row.get('status', 'misconfigured')} — "
+                        f"{row.get('reason', 'no readiness reason was reported')}"
+                    )
+            blockers.append({
+                "stage": "one of " + " or ".join(alternatives),
+                "status": "misconfigured",
+                "reason": "no alternative stage is ready; " + "; ".join(alternative_reasons),
+            })
+        elif alternatives and not any(
+            stage_rows.get(stage_id, {}).get("status") == "ready"
+            for stage_id in alternatives
+        ):
+            for stage_id in alternatives:
+                row = stage_rows.get(stage_id)
+                if isinstance(row, dict) and row.get("status") == "unverified":
+                    tool_warnings.append({
+                        "stage": stage_id,
+                        "status": "unverified",
+                        "reason": str(row.get("reason", "binary is present but unverified")),
+                        "next_step": str(row.get("next_step", "Run `shotwright doctor` to verify.")),
+                    })
+        if blockers:
+            hidden_tools[route.name] = blockers
             continue
         path_item = paths.get(route.path, {})
         for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
@@ -111,10 +198,37 @@ def build_manifest(app: FastAPI) -> dict[str, Any]:
                 },
                 "asynchronous": route.status_code == 202,
             }
+            requirements = operation_requirements.get(route.name, ())
+            if requirements:
+                # Internal metadata for the MCP adapter; tools_from_manifest does not
+                # expose it in the client's tool schema.
+                tool["requires_stages"] = list(requirements)
+            any_requirements = operation_any_requirements.get(route.name, ())
+            if any_requirements:
+                tool["requires_any_stages"] = list(any_requirements)
+            if tool_warnings:
+                tool["stage_warnings"] = tool_warnings
             if route.name in returns_images:
                 tool["returns_images"] = True
             tools.append(tool)
     # A body schema is a "$ref" into the generated components, so the components travel
     # with the manifest. Without them the references dangle and a tool definition cannot
     # be resolved into a callable shape by whoever reads it.
-    return {"tools": tools, "components": schema.get("components", {})}
+    stage_warnings = [
+        {
+            "stage": stage_id,
+            "status": "unverified",
+            "reason": str(row.get("reason", "binary is present but unverified")),
+            "next_step": str(row.get("next_step", "Run `shotwright doctor` to verify.")),
+        }
+        for stage_id, row in stage_rows.items()
+        if row.get("status") == "unverified"
+    ]
+    return {
+        "tools": tools,
+        "components": schema.get("components", {}),
+        # Kept out of MCP tool definitions, but lets direct calls to a hidden tool
+        # explain the current blockers instead of misreporting it as unknown.
+        "hidden_tools": hidden_tools,
+        "warnings": stage_warnings,
+    }

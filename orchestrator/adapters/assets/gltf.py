@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import re
 import struct
 import zipfile
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
@@ -34,6 +36,7 @@ class GlbInfo:
     face_count: int
     buffer_count: int
     size_bytes: int
+    buffers: tuple[bytes, ...] = ()
 
 
 def validate_glb(raw: bytes, *, max_bytes: int) -> None:
@@ -217,7 +220,371 @@ def inspect_glb(
         face_count=face_count,
         buffer_count=len(buffers),
         size_bytes=len(raw),
+        buffers=tuple(buffer_data),
     )
+
+
+def measure_native_bounds(
+    info: GlbInfo,
+    *,
+    allow_vertex_scan: bool = False,
+) -> dict[str, object] | None:
+    """Measure model bounds from validated POSITION accessors, without Blender.
+
+    Acquisition uses the cheap accessor min/max metadata. ``measure_asset`` may
+    enable a bounded scan of the already validated accessor bytes when a provider
+    omitted min/max. Bounds are transformed through the default glTF scene and into
+    Shotwright's Blender Z-up Location axes.
+    """
+    document = info.document
+    meshes = document.get("meshes", [])
+    accessors = document.get("accessors", [])
+    views = document.get("bufferViews", [])
+    if not isinstance(meshes, list) or not isinstance(accessors, list) or not isinstance(views, list):
+        return None
+    mesh_bounds: list[tuple[tuple[float, float, float], tuple[float, float, float]] | None] = []
+    scanned_vertices = False
+    for mesh in meshes:
+        if not isinstance(mesh, dict) or not isinstance(mesh.get("primitives"), list):
+            return None
+        points_min: list[float] | None = None
+        points_max: list[float] | None = None
+        for primitive in mesh["primitives"]:
+            attributes = primitive.get("attributes") if isinstance(primitive, dict) else None
+            accessor_index = attributes.get("POSITION") if isinstance(attributes, dict) else None
+            if type(accessor_index) is not int or not 0 <= accessor_index < len(accessors):
+                continue
+            bounds = _position_accessor_bounds(
+                accessors[accessor_index], views, info.buffers,
+                allow_vertex_scan=allow_vertex_scan,
+            )
+            if bounds is None:
+                return None
+            lower, upper, used_scan = bounds
+            scanned_vertices = scanned_vertices or used_scan
+            if points_min is None:
+                points_min, points_max = list(lower), list(upper)
+            else:
+                points_min = [min(a, b) for a, b in zip(points_min, lower)]
+                points_max = [max(a, b) for a, b in zip(points_max or (), upper)]
+        mesh_bounds.append(
+            (tuple(points_min), tuple(points_max))
+            if points_min is not None and points_max is not None else None
+        )
+    if not any(bounds is not None for bounds in mesh_bounds):
+        return None
+
+    try:
+        transformed = _default_scene_bounds(document, mesh_bounds)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if transformed is None:
+        return None
+    minimum, maximum = transformed
+    # glTF uses +Y-up and +Z-forward; Blender's glTF importer maps those to
+    # Location +Z-up and -Y-forward. Semantic model front remains unknown.
+    location_min = (minimum[0], -maximum[2], minimum[1])
+    location_max = (maximum[0], -minimum[2], maximum[1])
+    dimensions = tuple(high - low for low, high in zip(location_min, location_max))
+    if any(not math.isfinite(value) for value in (*location_min, *location_max, *dimensions)):
+        return None
+    return {
+        "bounds_min_m": location_min,
+        "bounds_max_m": location_max,
+        "dimensions_m": dimensions,
+        "up_axis": "+Z",
+        "front_axis": None,
+        "forward_axis_convention": (
+            "glTF +Z maps to Location -Y by the Blender glTF import convention; semantic front unknown"
+        ),
+        "coordinate_system": "Shotwright Location axes (Blender Z-up)",
+        "measurement_source": (
+            "GLB POSITION accessor min/max" if not scanned_vertices
+            else "GLB POSITION accessor vertex scan"
+        ),
+    }
+
+
+def _position_accessor_bounds(
+    accessor: object,
+    views: list,
+    buffers: tuple[bytes, ...],
+    *,
+    allow_vertex_scan: bool,
+) -> tuple[tuple[float, float, float], tuple[float, float, float], bool] | None:
+    if not isinstance(accessor, dict) or accessor.get("type") != "VEC3":
+        return None
+    lower = accessor.get("min")
+    upper = accessor.get("max")
+    if (
+        isinstance(lower, list) and len(lower) == 3
+        and isinstance(upper, list) and len(upper) == 3
+        and all(type(value) in {int, float} and math.isfinite(value) for value in (*lower, *upper))
+        and all(low <= high for low, high in zip(lower, upper))
+    ):
+        return tuple(float(value) for value in lower), tuple(float(value) for value in upper), False
+    if not allow_vertex_scan:
+        return None
+    try:
+        accessor_index = accessor.get("bufferView")
+        if type(accessor_index) is not int or not 0 <= accessor_index < len(views):
+            return None
+        view = views[accessor_index]
+        buffer_index = view.get("buffer", 0)
+        if type(buffer_index) is not int or not 0 <= buffer_index < len(buffers):
+            return None
+        count = accessor.get("count")
+        component_type = accessor.get("componentType")
+        formats = {5120: ("b", 1), 5121: ("B", 1), 5122: ("h", 2), 5123: ("H", 2),
+                   5125: ("I", 4), 5126: ("f", 4)}
+        component = formats.get(component_type)
+        if type(count) is not int or count < 1 or component is None:
+            return None
+        fmt, size = component
+        element_size = size * 3
+        stride = view.get("byteStride", element_size)
+        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        source = buffers[buffer_index]
+        if (type(stride) is not int or type(start) is not int or stride < element_size
+                or start < 0 or start + (count - 1) * stride + element_size > len(source)):
+            return None
+        normalized = accessor.get("normalized") is True
+        lows = [math.inf, math.inf, math.inf]
+        highs = [-math.inf, -math.inf, -math.inf]
+        for index in range(count):
+            values = list(struct.unpack_from("<" + fmt * 3, source, start + index * stride))
+            if normalized:
+                if component_type == 5120:
+                    values = [max(value / 127.0, -1.0) for value in values]
+                elif component_type == 5121:
+                    values = [value / 255.0 for value in values]
+                elif component_type == 5122:
+                    values = [max(value / 32767.0, -1.0) for value in values]
+                elif component_type == 5123:
+                    values = [value / 65535.0 for value in values]
+                elif component_type == 5125:
+                    values = [value / 4294967295.0 for value in values]
+            for axis, value in enumerate(values):
+                if not math.isfinite(value):
+                    return None
+                lows[axis] = min(lows[axis], value)
+                highs[axis] = max(highs[axis], value)
+        return tuple(lows), tuple(highs), True
+    except (KeyError, TypeError, ValueError, struct.error, OverflowError):
+        return None
+
+
+def _default_scene_bounds(
+    document: dict,
+    mesh_bounds: list[tuple[tuple[float, float, float], tuple[float, float, float]] | None],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    nodes = document.get("nodes", [])
+    scenes = document.get("scenes", [])
+    if not isinstance(nodes, list) or not isinstance(scenes, list):
+        return None
+    if not nodes:
+        if scenes:
+            return None
+        return _union_transformed_bounds(
+            ((bounds, _identity_matrix()) for bounds in mesh_bounds if bounds is not None)
+        )
+    node_count = len(nodes)
+    # A forest over N nodes has at most N roots, N node visits, and N child
+    # edges. The no-scene fallback also scans all nodes once to infer roots.
+    # Keep a shared, explicit work budget across those scans and both passes.
+    work_limit = 8 * node_count
+    work_done = 0
+
+    def consume_work() -> bool:
+        nonlocal work_done
+        work_done += 1
+        return work_done <= work_limit
+
+    selected_scene = document.get("scene", 0)
+    if isinstance(scenes, list) and scenes:
+        if type(selected_scene) is not int or not 0 <= selected_scene < len(scenes):
+            return None
+        scene = scenes[selected_scene]
+        roots = scene.get("nodes") if isinstance(scene, dict) else None
+        if not isinstance(roots, list):
+            return None
+    else:
+        child_indices: set[int] = set()
+        for node in nodes:
+            if not consume_work():
+                return None
+            if not isinstance(node, dict):
+                continue
+            children = node.get("children", [])
+            if not isinstance(children, list):
+                return None
+            for child in children:
+                if not consume_work() or type(child) is not int or not 0 <= child < node_count:
+                    return None
+                child_indices.add(child)
+        roots = []
+        for index in range(node_count):
+            if not consume_work():
+                return None
+            if index not in child_indices:
+                roots.append(index)
+
+    # Validate the selected graph before measuring it. Mark roots up front so
+    # a root referenced as a child is rejected just like a shared child or cycle.
+    if len(roots) > node_count:
+        return None
+    discovered: set[int] = set()
+    validation_stack: list[int] = []
+    for root in roots:
+        if (
+            not consume_work()
+            or type(root) is not int
+            or not 0 <= root < node_count
+            or root in discovered
+            or not isinstance(nodes[root], dict)
+        ):
+            return None
+        discovered.add(root)
+        validation_stack.append(root)
+    validated_nodes = 0
+    while validation_stack:
+        if not consume_work():
+            return None
+        node_index = validation_stack.pop()
+        validated_nodes += 1
+        if validated_nodes > node_count:
+            return None
+        node = nodes[node_index]
+        children = node.get("children", [])
+        if not isinstance(children, list):
+            return None
+        for child in children:
+            if (
+                not consume_work()
+                or type(child) is not int
+                or not 0 <= child < node_count
+                or child in discovered
+                or not isinstance(nodes[child], dict)
+            ):
+                return None
+            discovered.add(child)
+            validation_stack.append(child)
+
+    # The scene is now known to be a forest. Propagate world matrices
+    # iteratively and union each mesh immediately, keeping only O(node_count)
+    # traversal state and one mesh's transformed corners at a time.
+    bounds_min: tuple[float, float, float] | None = None
+    bounds_max: tuple[float, float, float] | None = None
+    traversal_stack: list[tuple[int, tuple]] = [
+        (root, _identity_matrix()) for root in reversed(roots)
+    ]
+    measured_nodes = 0
+    while traversal_stack:
+        if not consume_work():
+            return None
+        node_index, parent = traversal_stack.pop()
+        measured_nodes += 1
+        if measured_nodes > node_count:
+            return None
+        node = nodes[node_index]
+        world = _multiply_matrix(parent, _node_matrix(node))
+        mesh_index = node.get("mesh")
+        if mesh_index is not None:
+            if type(mesh_index) is not int or not 0 <= mesh_index < len(mesh_bounds):
+                return None
+            bounds = mesh_bounds[mesh_index]
+            if bounds is not None:
+                transformed = _union_transformed_bounds([(bounds, world)])
+                if transformed is not None:
+                    low, high = transformed
+                    if bounds_min is None or bounds_max is None:
+                        bounds_min, bounds_max = low, high
+                    else:
+                        bounds_min = tuple(min(a, b) for a, b in zip(bounds_min, low))
+                        bounds_max = tuple(max(a, b) for a, b in zip(bounds_max, high))
+        children = node.get("children", [])
+        for child in reversed(children):
+            if not consume_work():
+                return None
+            traversal_stack.append((child, world))
+    if bounds_min is None or bounds_max is None:
+        # With a node/scene graph, only meshes instantiated in the selected scene
+        # belong to the imported model. Unreferenced mesh definitions are not geometry.
+        return None
+    return bounds_min, bounds_max
+
+
+def _identity_matrix() -> tuple[tuple[float, ...], ...]:
+    return ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+
+
+def _node_matrix(node: dict) -> tuple[tuple[float, ...], ...]:
+    matrix = node.get("matrix")
+    if matrix is not None:
+        if not isinstance(matrix, list) or len(matrix) != 16 or any(
+            type(value) not in {int, float} or not math.isfinite(value) for value in matrix
+        ):
+            raise ValueError("invalid node matrix")
+        return tuple(tuple(float(matrix[column * 4 + row]) for column in range(4)) for row in range(4))
+    translation = node.get("translation", [0.0, 0.0, 0.0])
+    scale = node.get("scale", [1.0, 1.0, 1.0])
+    rotation = node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+    if (
+        not isinstance(translation, list) or len(translation) != 3
+        or not isinstance(scale, list) or len(scale) != 3
+        or not isinstance(rotation, list) or len(rotation) != 4
+        or any(type(value) not in {int, float} or not math.isfinite(value)
+               for value in (*translation, *scale, *rotation))
+    ):
+        raise ValueError("invalid node TRS")
+    x, y, z, w = (float(value) for value in rotation)
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm <= 1e-12:
+        raise ValueError("invalid node rotation")
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    rotation_rows = (
+        (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+        (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+        (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+    )
+    return tuple(
+        tuple(rotation_rows[row][column] * float(scale[column]) for column in range(3))
+        + (float(translation[row]),)
+        for row in range(3)
+    ) + ((0.0, 0.0, 0.0, 1.0),)
+
+
+def _multiply_matrix(left: tuple, right: tuple) -> tuple[tuple[float, ...], ...]:
+    return tuple(
+        tuple(sum(left[row][index] * right[index][column] for index in range(4))
+              for column in range(4))
+        for row in range(4)
+    )
+
+
+def _union_transformed_bounds(
+    items: Iterable[tuple],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    lower: list[float] | None = None
+    upper: list[float] | None = None
+    for (low, high), matrix in items:
+        for x in (low[0], high[0]):
+            for y in (low[1], high[1]):
+                for z in (low[2], high[2]):
+                    point = tuple(
+                        matrix[row][0] * x + matrix[row][1] * y + matrix[row][2] * z + matrix[row][3]
+                        for row in range(3)
+                    )
+                    if lower is None or upper is None:
+                        lower, upper = list(point), list(point)
+                    else:
+                        for axis in range(3):
+                            lower[axis] = min(lower[axis], point[axis])
+                            upper[axis] = max(upper[axis], point[axis])
+    if lower is None or upper is None:
+        return None
+    return (lower[0], lower[1], lower[2]), (upper[0], upper[1], upper[2])
 
 
 def _mesh_face_count(meshes: list, accessors: list, views: list) -> int:

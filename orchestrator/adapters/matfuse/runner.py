@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +31,7 @@ from orchestrator.jobs.queue import JobQueue
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .worker import EXIT_DISK_EXHAUSTED
 
@@ -63,7 +63,7 @@ class MatFuseResult:
 
 
 class MatFuseAdapter:
-    """Own one subprocess per request, with one absolute deadline per invocation."""
+    """Own one subprocess per request."""
 
     def __init__(
         self,
@@ -88,8 +88,6 @@ class MatFuseAdapter:
         stops_seen = self.control.stop_count()
         if not self._lock.acquire(blocking=False):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "MatFuse adapter already has an active run")
-        started = time.monotonic()
-        deadline = started + self.settings.matfuse.execution_timeout_seconds
         attempt: WorkerAttempt | None = None
         process = None
         log_stream = None
@@ -145,6 +143,9 @@ class MatFuseAdapter:
                 "TORCH_HOME": str(temp / "cache" / "torch"),
                 "CUDA_CACHE_PATH": str(temp / "cache" / "cuda"),
             })
+            environment = scrub_worker_environment(
+                environment, sensitive_names=self.settings.credentials.values(),
+            )
 
             def spawn():
                 try:
@@ -166,7 +167,6 @@ class MatFuseAdapter:
             returncode = wait_for_worker(
                 process, attempt, cancel=lambda: self._cancelled(cancel),
                 cancellation_message="MatFuse generation cancelled",
-                deadline=lambda: (deadline, "MatFuse execution_timeout_seconds exceeded"),
                 job=job,
             )
             if returncode != 0:

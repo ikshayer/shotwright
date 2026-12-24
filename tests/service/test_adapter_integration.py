@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.adapters.blender.scene import build_scene_plan
+from tests.location_support import create_built_location, render_request
 from orchestrator.adapters.postprofile.runner import DegradeRequest
 from orchestrator.adapters.timeline.runner import (
     MediaInfo,
@@ -65,6 +66,29 @@ def _advance_shot(store: ProjectStore, shot: Shot, target: ShotStatus) -> Shot:
     return shot
 
 
+@pytest.fixture(autouse=True)
+def _render_payloads(env) -> None:
+    """Scene and render jobs now carry a real RenderRequest bound to a built Location.
+
+    Recording re-validates the payload and re-checks the Location structure it names, so
+    a default ``{}`` payload no longer describes a job the runner can record.
+    """
+    base_request = env.request
+
+    def request(kind=None, *, payload=None, **kwargs):
+        effective = kind or env.AdapterKind.RENDER
+        if payload is None and effective in (env.AdapterKind.SCENE, env.AdapterKind.RENDER):
+            payload = render_request(
+                shot_id=kwargs.get("record_id", "s1"),
+                shot_version=kwargs.get("record_version", 1),
+                run_id="run-payload", duration_sec=5, mode="master",
+                camera_profile=CameraProfile(camera_id="dvr-2005", profile_name="Fixture DVR camera", camera_mode="cctv"),
+            )
+        return base_request(kind, payload=payload, **kwargs)
+
+    env.request = request
+
+
 def _shot(
     store: ProjectStore,
     shot_id: str = "s1",
@@ -72,14 +96,15 @@ def _shot(
     status: ShotStatus = ShotStatus.BLOCKING,
     frame_drop_schedule: tuple[ArtifactScheduleEntry, ...] = (),
 ) -> Shot:
-    store.save(Project(project_id="p1", title="Test project"), expected_version=0)
+    store.save(Project(project_id="p1", title="Test project", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1,
                        duration_target_sec=30), expected_version=0)
     store.create(CameraProfile(
         camera_id="dvr-2005", profile_name="Fixture DVR camera",
-        frame_drop_schedule=list(frame_drop_schedule),
+        frame_drop_schedule=list(frame_drop_schedule), camera_mode="cctv",
     ))
-    shot = Shot(shot_id=shot_id, episode_id="ep1", duration_sec=5)
+    create_built_location(store)
+    shot = Shot(shot_id=shot_id, episode_id="ep1", location_id="loc-test", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     return _advance_shot(store, shot, status)
 
@@ -95,12 +120,11 @@ def _seed_degrade_inputs(
     root = store._root
     output_token = 0
     if with_scene:
-        request = compose_render_request(
-            store,
-            shot_id=shot.shot_id,
-            episode_id=shot.episode_id,
-            run_id="seed-scene",
-            mode="preview",
+        # The shot carries no Location here, so build the plan from a primitive scene.
+        request = render_request(
+            shot_id=shot.shot_id, shot_version=shot.version, run_id="seed-scene",
+            degrade_seed=shot.degrade_seed, duration_sec=shot.duration_sec,
+            camera_profile=store.load(CameraProfile, shot.camera_profile), mode="preview",
         )
         plan = build_scene_plan(request)
         scene_relative = f"scenes/{shot.shot_id}/v{shot.version:04d}/seed-scene/scene.json"
@@ -125,10 +149,6 @@ def _seed_degrade_inputs(
         PostProfile(
             name="dvr-2005",
             semver="1.0.0",
-            output_fps=12,
-            storage_resolution=(640, 480),
-            sample_aspect_ratio="1/1",
-            artifact_schedule=list(artifact_schedule),
             overlay=PostProfileOverlay(
                 camera_id="CAM 03",
                 clock_epoch=1131984000,
@@ -136,7 +156,7 @@ def _seed_degrade_inputs(
                 font_relative=font_relative,
             ),
             encode=PostProfileEncode(
-                codec="libx264", preset="medium", crf=30,
+                preset="medium", crf=30,
                 pix_fmt="yuv420p", threads=1,
             ),
             provenance="service integration fixture",
@@ -322,13 +342,14 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     shot = _shot(env.store, status=ShotStatus.BUILDING, frame_drop_schedule=(drop,))
     _seed_degrade_inputs(env.store, shot, artifact_schedule=(drop,), with_scene=True)
     profile = env.store.load(PostProfile, "dvr-2005")
+    camera = env.store.load(CameraProfile, shot.camera_profile)
 
-    planned_frames = int(shot.duration_sec * profile.output_fps)
+    planned_frames = int(shot.duration_sec * camera.fps)
     dropped_frames = sum(
-        event.count for event in profile.artifact_schedule if event.type == "drop"
+        event.count for event in camera.frame_drop_schedule if event.type == "drop"
     )
     delivered_frames = planned_frames - dropped_frames
-    assert (shot.duration_sec, profile.output_fps, delivered_frames) == (5.0, 12, 54)
+    assert (shot.duration_sec, int(camera.fps), delivered_frames) == (5.0, 24, 114)
 
     # The fake adapter stands in for PostProfileAdapter's measured result. Compose
     # the actual typed request so the scheduled profile crosses the runner unchanged.
@@ -339,7 +360,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         run_id="run-dropped-frames",
     )
     assert isinstance(degrade_request, DegradeRequest)
-    assert degrade_request.profile.output_fps == 12
+    assert degrade_request.profile.output_fps == 24
     assert degrade_request.profile.artifact_schedule == (drop,)
 
     # The profile schedule and adapter result meet at JobRunner's receipt writer.
@@ -351,9 +372,9 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         filter_graph_hash="a" * 64,
         postprofile_spec_sha256=postprofile_spec_sha256(derived_spec),
         pinned_binaries={"ffmpeg": "fixture-build"},
-        artifact_schedule=tuple(profile.artifact_schedule),
+        artifact_schedule=tuple(camera.frame_drop_schedule),
         frame_count=delivered_frames,
-        output_fps=profile.output_fps,
+        output_fps=int(camera.fps),
     )
     env.adapter.release.set()
     job = env.runner.submit(
@@ -367,13 +388,13 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     assert env.persisted_job(job.job_id).state == "completed"
     captured_request = env.adapter.requests[-1].payload
     assert isinstance(captured_request, DegradeRequest)
-    assert captured_request.profile.output_fps == 12
+    assert captured_request.profile.output_fps == 24
     assert captured_request.profile.artifact_schedule == (drop,)
 
     receipt, = env.store.list_shot_outputs(
         shot.shot_id, episode_id=shot.episode_id, kind=ShotOutputKind.DEGRADED,
     )
-    assert (receipt.frame_count, receipt.output_fps) == (54, 12)
+    assert (receipt.frame_count, receipt.output_fps) == (114, 24)
 
     review_id = "review-s1"
     env.store.save(
@@ -408,7 +429,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
     timeline = compose_timeline(env.store, episode_id="ep1")
     entry, = timeline.entries
     assert entry.ref == shot.shot_id
-    assert entry.duration_sec == pytest.approx(4.5)
+    assert entry.duration_sec == pytest.approx(4.75)
     assert entry.duration_sec != shot.duration_sec
 
     class _DeliveredMediaEncoder:
@@ -429,7 +450,7 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         ) -> TimelineAssemblyResult:
             del font_relative, budget_seconds
             output = shot_outputs[shot.shot_id]
-            assert output.frame_count == 54 and output.output_fps == 12
+            assert output.frame_count == 114 and output.output_fps == 24
             self.media = MediaInfo(
                 width=640,
                 height=480,
@@ -465,10 +486,10 @@ def test_dropped_frames_flow_from_delivery_receipt_into_assembled_timeline(env) 
         env.store, encoder, episode_id="ep1", timeline=timeline,
     )
     assert encoder.media is not None
-    assert encoder.media.duration == Fraction(54, 12)
-    assert encoder.media.frame_rate == 12
+    assert encoder.media.duration == Fraction(114, 24)
+    assert encoder.media.frame_rate == 24
     assert encoder.command is not None
-    assert "trim=duration=4.5" in " ".join(encoder.command)
+    assert "trim=duration=4.75" in " ".join(encoder.command)
     assert env.root.resolve(episode_output.relative_path).is_file()
 
 
@@ -619,18 +640,22 @@ def test_adapter_failure_releases_gpu_lease_and_does_not_attach_partial_result(e
     assert failed.error_kind == JobErrorKind.INTERNAL.value
 
 
-def test_preflight_refusal_surfaces_closed_job_error_and_remediation(env) -> None:
+def test_gpu_admission_shortage_is_reported_after_submission_at_job_start(env) -> None:
     env.host.ram_gb = 0
     _shot(env.store)
 
-    with pytest.raises(JobError) as caught:
-        env.runner.submit("p1", env.request(required_ram_gb=1.0))
+    job = env.runner.submit("p1", env.request(required_ram_gb=1.0))
 
-    assert caught.value.kind is JobErrorKind.OUT_OF_MEMORY
-    assert caught.value.retryable is True
-    assert caught.value.remediation
+    assert job.state == "queued", "a transient RAM shortage must not refuse GPU work at submit"
+    env.runner.drain()
+    failed = env.persisted_job(job.job_id)
+    assert failed.state == "failed"
+    assert failed.error_kind == JobErrorKind.OUT_OF_MEMORY.value
+    assert "free host RAM" in (failed.error_message or "")
+    assert failed.error_message
+    assert env.adapter.invocations == 0, "the worker must not start below its RAM reservation"
     jobs = env.root.resolve("state/jobs")
-    assert not jobs.exists() or not list(jobs.glob("*.json"))
+    assert jobs.exists() and list(jobs.glob("*.jsonl")), "accepted jobs must leave a durable record"
 
 
 def test_cancel_after_submit_before_adapter_start_is_terminal(env) -> None:

@@ -19,11 +19,10 @@ from typing import Any, Callable, Literal
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, UnidentifiedImageError
 
+from orchestrator.adapters.assets import gltf
 from orchestrator.domain.entities import (
     Asset,
     EpisodeOutput,
-    RubricScores,
-    Shot,
     ShotOutput,
     ShotOutputKind,
 )
@@ -53,7 +52,6 @@ _SUBPROCESS_STDERR_TAIL_BYTES = 64 * 1024
 _SILENCE_THRESHOLD_DB = -50
 _SILENCE_MIN_SECONDS = 0.5
 _SCENE_THRESHOLD = 0.3
-_CREDIT_MANIFEST_SCHEMA = 1
 _METRIC_UNITS = {
     "duration_sec": "seconds",
     "overall_bitrate_bps": "bits per second",
@@ -365,165 +363,6 @@ def contact_sheet(
     return result
 
 
-def rubric_sample(
-    store: ProjectStore,
-    *,
-    episode_id: str,
-    output_id: str,
-    _deadline: _Deadline | None = None,
-) -> dict[str, Any]:
-    """Build the deterministic FR-22 sample plan for one immutable cut."""
-    deadline = _deadline or _Deadline()
-    output = _find_output(store, episode_id, output_id)
-    deadline.check("rubric_sample")
-    if not isinstance(output, EpisodeOutput):
-        raise PerceptionInvalid("rubric_sample requires a cut from list_cuts")
-    timeline = store.load_timeline_at(episode_id, output.timeline_store_version)
-    deadline.check("rubric_sample")
-    narrative_duration = timeline.total_duration_sec
-    if not math.isfinite(narrative_duration) or narrative_duration <= 0:
-        raise PerceptionInvalid("the cut Timeline must have a positive finite narrative duration")
-
-    pinned_versions, source = _cut_shot_versions(store, output, deadline=deadline)
-    shot_entries = sorted(
-        (entry for entry in timeline.entries if entry.type == "shot" and entry.ref),
-        key=lambda entry: (entry.start_sec, entry.ref or ""),
-    )
-    shot_records: dict[str, Shot] = {}
-    for entry in shot_entries:
-        shot_id = entry.ref
-        if shot_id in shot_records:
-            continue
-        if source == "credit_manifest" and shot_id not in pinned_versions:
-            raise JobError(
-                JobErrorKind.INVALID_MANIFEST,
-                f"cut credit manifest has no pinned Shot version for {shot_id!r}",
-            )
-        version = pinned_versions.get(shot_id)
-        shot_records[shot_id] = store.load(
-            Shot, shot_id, episode_id=episode_id, version=version,
-        )
-        deadline.check("rubric_sample")
-
-    anomalies = sorted(
-        (
-            (entry.start_sec + shot_records[entry.ref].event_sec, entry.ref)
-            for entry in shot_entries
-            if entry.ref in shot_records
-            and shot_records[entry.ref].anomaly is not None
-            and shot_records[entry.ref].event_sec is not None
-        ),
-        key=lambda item: (item[0], item[1]),
-    )
-    samples: list[dict[str, Any]] = []
-
-    def add(time_sec: float, reason: str, shot_id: str | None) -> None:
-        samples.append({
-            "index": len(samples),
-            "time_sec": round(time_sec, 6),
-            "reason": reason,
-            "shot_id": shot_id,
-        })
-
-    for step in range(math.ceil(narrative_duration / 3.0)):
-        time_sec = step * 3.0
-        if time_sec < narrative_duration:
-            add(time_sec, "every_3s", _shot_at(shot_entries, time_sec))
-
-    if anomalies:
-        anomaly_time, _anomaly_shot_id = anomalies[0]
-        for time_sec in _sequence_times(anomaly_time, narrative_duration):
-            add(time_sec, "first_anomaly", _shot_at(shot_entries, time_sec))
-
-    bounds = [0.0, *(time for time, _ in anomalies), narrative_duration]
-    spans = [(right - left, left, right) for left, right in zip(bounds, bounds[1:])]
-    _span, neutral_start, neutral_end = max(spans, key=lambda item: (item[0], -item[1]))
-    neutral_midpoint = (neutral_start + neutral_end) / 2
-    for time_sec in _sequence_times(neutral_midpoint, narrative_duration):
-        add(time_sec, "longest_neutral", _shot_at(shot_entries, time_sec))
-    deadline.check("rubric_sample")
-
-    interpretation = (
-        "The plan includes one sample every 3 seconds before the narrative end, a five-frame "
-        "sequence at 0.5-second spacing around the first anomaly when one exists, and a "
-        "five-frame sequence at 0.5-second spacing around the longest neutral interval. "
-        "Sequences are shifted/clamped to remain within the narrative. "
-        + ("No anomaly exists, so the first-anomaly sequence is omitted." if not anomalies
-           else "The anomaly sequence uses the Shot version pinned by this cut's credit manifest when available.")
-        + " To review: use contact_sheet with the sequence times (or inspect_output for each sample), "
-        "submit them to evaluate_rubric, then record the outcome with record_review."
-    )
-    return {
-        "output_id": output_id,
-        "narrative_duration_sec": narrative_duration,
-        "shot_versions_source": source,
-        "samples": samples,
-        "interpretation": interpretation,
-    }
-
-
-def evaluate_rubric(
-    store: ProjectStore,
-    *,
-    episode_id: str,
-    output_id: str,
-    scores: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Evaluate submitted binary scores against the immutable cut's sample indices."""
-    deadline = _Deadline()
-    plan = rubric_sample(store, episode_id=episode_id, output_id=output_id, _deadline=deadline)
-    expected = {row["index"] for row in plan["samples"]}
-    actual_indices = [row.get("index") for row in scores]
-    index_counts = Counter(actual_indices)
-    duplicates = {index for index, count in index_counts.items() if count > 1}
-    provided = set(actual_indices)
-    missing = sorted(expected - provided)
-    extra = sorted((provided - expected) | duplicates, key=lambda item: (item is None, str(item)))
-    if missing or extra:
-        bits = []
-        if missing:
-            bits.append(f"missing indices {missing}")
-        if extra:
-            bits.append(f"extra or duplicate indices {extra}")
-        raise PerceptionInvalid("scores must contain exactly one entry for every rubric sample index: " + "; ".join(bits))
-
-    validated: dict[int, RubricScores] = {}
-    for row in scores:
-        index = row["index"]
-        try:
-            validated[index] = RubricScores.model_validate(row["scores"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise PerceptionInvalid(f"scores[{index}] must contain a valid RubricScores object: {exc}") from exc
-    per_sample = [
-        {"index": index, "passed": validated[index].passed()}
-        for index in sorted(expected)
-    ]
-    passing_samples = sum(row["passed"] for row in per_sample)
-    sample_count = len(per_sample)
-    pass_ratio = passing_samples / sample_count if sample_count else 0.0
-    criterion_3_failures = sorted(
-        index for index, score in validated.items() if not score.no_unmotivated_movement
-    )
-    passed = (
-        sample_count > 0
-        and passing_samples / sample_count >= 0.8
-        and not criterion_3_failures
-    )
-    deadline.check("evaluate_rubric")
-    return {
-        "passed": passed,
-        "samples": sample_count,
-        "passing_samples": passing_samples,
-        "pass_ratio": pass_ratio,
-        "criterion_3_failures": criterion_3_failures,
-        "per_sample": per_sample,
-        "next_step": (
-            "Record this outcome with record_review (target_kind='episode_cut', include rubric_scores, "
-            "and include the creator's waiver_text if the cut failed)."
-        ),
-    }
-
-
 def measure_output(
     store: ProjectStore,
     *,
@@ -600,10 +439,33 @@ def measure_asset(
     ffmpeg_exe: str | Path,
     ffprobe_exe: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Measure an audio Asset after checking its project-local checksum."""
+    """Measure local GLB geometry or audio metrics after checksum verification."""
     deadline = _Deadline()
     asset = store.load(Asset, asset_id)
     deadline.check("measure_asset")
+    if asset.type in {"model", "geometry", "mesh"}:
+        if not asset.file_path or Path(asset.file_path).suffix.casefold() != ".glb":
+            raise PerceptionInvalid(
+                f"measure_asset can measure model Asset {asset_id!r} only when it has a local GLB file_path"
+            )
+        source = _verify_asset_file(store, asset, deadline=deadline)
+        try:
+            info = gltf.inspect_glb(
+                source, require_mesh_texture=False, allow_data_uris=True,
+            )
+            geometry = gltf.measure_native_bounds(info, allow_vertex_scan=True)
+        except gltf.GltfError as exc:
+            raise PerceptionInvalid(f"model Asset {asset_id!r} has an unreadable GLB: {exc}") from exc
+        if geometry is None:
+            raise PerceptionInvalid(
+                f"model Asset {asset_id!r} has no measurable POSITION geometry; measure its bounds in Blender"
+            )
+        deadline.check("measure_asset")
+        return {
+            "asset_id": asset_id,
+            "model_geometry": geometry,
+            "units": {"length": "metres"},
+        }
     if asset.type not in _AUDIO_ASSET_TYPES or not asset.file_path:
         raise PerceptionInvalid("measure_asset accepts only audio Assets with a project-local file_path")
     suffix = Path(asset.file_path).suffix.lower()
@@ -614,6 +476,18 @@ def measure_asset(
             f"accepted extensions are {', '.join(sorted(_AUDIO_DEMUXERS))}"
         )
     source = _verify_asset_file(store, asset, deadline=deadline)
+    ffmpeg_setup_message = "FFmpeg is not set up; run shotwright setup --stage ffmpeg"
+    configured_ffmpeg = Path(ffmpeg_exe)
+    if not configured_ffmpeg.is_file() and shutil.which(str(configured_ffmpeg)) is None:
+        raise PerceptionInvalid(ffmpeg_setup_message)
+    if ffprobe_exe is not None and shutil.which(str(ffprobe_exe)) is None:
+        raise PerceptionInvalid(ffmpeg_setup_message)
+    try:
+        _ffprobe_executable(ffmpeg_exe, ffprobe_exe)
+    except JobError as exc:
+        if exc.kind == JobErrorKind.WORKER_UNREACHABLE:
+            raise PerceptionInvalid(ffmpeg_setup_message) from exc
+        raise
     probe = _probe_media(
         source, demuxer=demuxer, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe,
         deadline=deadline, require_video=False,
@@ -1513,61 +1387,3 @@ def _parse_rate(primary: Any, fallback: Any) -> float:
     if not math.isfinite(rate) or rate <= 0:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT, f"ffprobe returned non-positive frame rate: {value!r}")
     return rate
-
-
-def _cut_shot_versions(
-    store: ProjectStore,
-    output: EpisodeOutput,
-    *,
-    deadline: _Deadline,
-) -> tuple[dict[str, int], str]:
-    if output.credit_manifest_path is None:
-        return {}, "current"
-    try:
-        manifest_bytes = store._root.read_bytes(output.credit_manifest_path)
-        deadline.check("rubric_sample manifest verification")
-    except (ContainmentError, OSError) as exc:
-        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
-                       f"cannot read cut credit manifest {output.credit_manifest_path!r}: {exc}", cause=exc) from exc
-    if hashlib.sha256(manifest_bytes).hexdigest() != output.credit_manifest_sha256:
-        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
-                       f"cut credit manifest checksum mismatch: {output.credit_manifest_path}")
-    try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema_version") != _CREDIT_MANIFEST_SCHEMA:
-            raise ValueError("manifest must be a schema-1 JSON object")
-        rows = manifest["shot_versions"]
-        if not isinstance(rows, list):
-            raise ValueError("shot_versions must be an array")
-        versions: dict[str, int] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("shot_versions contains a non-object row")
-            shot_id, version = row.get("shot_id"), row.get("shot_version")
-            if not isinstance(shot_id, str) or not shot_id or type(version) is not int or version < 1:
-                raise ValueError("shot_versions rows need shot_id and positive shot_version")
-            if shot_id in versions:
-                raise ValueError(f"shot_versions repeats {shot_id!r}")
-            versions[shot_id] = version
-        return versions, "credit_manifest"
-    except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
-                       f"cut credit manifest has invalid shot_versions: {exc}", cause=exc) from exc
-
-
-def _sequence_times(moment: float, duration: float) -> list[float]:
-    if duration >= 2.0:
-        center = min(max(moment, 1.0), duration - 1.0)
-        first = center - 1.0
-        candidates = [first + index * 0.5 for index in range(5)]
-    else:
-        candidates = [moment + (index - 2) * 0.5 for index in range(5)]
-    last_in_narrative = max(0.0, duration - 0.000001)
-    return [round(min(max(value, 0.0), last_in_narrative), 6) for value in candidates]
-
-
-def _shot_at(entries: list[Any], time_sec: float) -> str | None:
-    for entry in entries:
-        if entry.start_sec <= time_sec < entry.start_sec + entry.duration_sec:
-            return entry.ref
-    return None

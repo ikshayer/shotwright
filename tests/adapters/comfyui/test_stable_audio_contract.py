@@ -442,14 +442,12 @@ def audio_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pyte
         sa.checkpoint_path, sa.text_encoder_path = weights["checkpoint"], weights["text_encoder"]
         if max_seconds is not None:
             sa.max_seconds = max_seconds
-        if execution_timeout is not None:
-            sa.execution_timeout_seconds = execution_timeout
         if max_audio_bytes is not None:
             s.upload = UploadLimits(max_audio_bytes=max_audio_bytes)
-        env.store.save(Project(project_id="p1", title="Stable Audio contract"), expected_version=0)
+        env.store.save(Project(project_id="p1", title="Stable Audio contract", output_profile="dvr-2005"), expected_version=0)
         env.store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                        expected_version=0)
-        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        env.store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
 
         info = object_info()
         if info_edit is not None:
@@ -971,15 +969,20 @@ def _asset_type():
 
 
 # ---------------------------------------------------------------------------------------
-# Cancel and deadline
+# Cancellation
 # ---------------------------------------------------------------------------------------
 
 
-def test_deadline_stops_the_child_and_publishes_nothing(audio_harness) -> None:
-    h = audio_harness(mode="hold", execution_timeout=0.4)
-    payload, job = h.submit()
-    assert job.state == "failed"
-    assert job.error_kind == JobErrorKind.BUDGET_EXCEEDED.value, (job.error_kind, job.error_message)
+def test_cancellation_stops_the_child_and_publishes_nothing(audio_harness) -> None:
+    h = audio_harness(mode="hold")
+    response = h.post()
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    assert h.transport.submitted.wait(10), "the prompt was never submitted"
+    h.env.runner.cancel("p1", payload["job_id"])
+    job = h.env.runner.wait("p1", payload["job_id"])
+    assert job.state == "cancelled", (job.state, job.error_message)
+    assert job.error_kind == JobErrorKind.CANCELLED.value
     assert h.popen.calls and h.popen.calls[0][2].poll() is not None, "the owned child must be stopped"
     assert not h.env.lease._owned
     assert not any(h.project_path.rglob("*.wav"))
@@ -1033,5 +1036,5 @@ def test_cancel_before_start_launches_nothing(audio_harness, monkeypatch) -> Non
         release.set()
     job = h.env.runner.wait("p1", job_id)
     assert job.state in {"cancelled", "failed"}
-    assert job.error_kind in {JobErrorKind.CANCELLED.value, JobErrorKind.BUDGET_EXCEEDED.value}
+    assert job.error_kind == JobErrorKind.CANCELLED.value
     assert not h.prompts(), "a prompt was submitted after cancellation"

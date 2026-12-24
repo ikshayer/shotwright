@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -31,6 +32,7 @@ from orchestrator.api import cli as cli_module
 from orchestrator.api import manifest as manifest_module
 from orchestrator.api import mcp
 from orchestrator.api.app import OperationContext
+from orchestrator.api.routes import OPERATIONS as ROUTE_OPERATIONS
 from orchestrator.domain.base import FramingStatus, ShotStatus
 from orchestrator.domain.entities import (
     CameraProfile,
@@ -56,8 +58,9 @@ from tests.service.conftest import bind_cut_receipt
 from tests.service.test_h3_promotion import RUN as H3_RUN
 from tests.service.test_h3_promotion import _setup as _h3_setup
 
-from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app
+from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, make_app, operations
 from .test_mcp_adapter import AppTransport, _rpc, _tool_result
+from tests.location_support import make_location
 
 PID = "p1"
 EP = "ep1"
@@ -97,15 +100,13 @@ OPERATIONS = {
     "revise_camera_profile": (
         "post", "/projects/{project_id}/camera-profiles/{camera_id}/revise"),
     "cancel_job": ("post", "/projects/{project_id}/jobs/{job_id}/cancel"),
-    "force_recover_job": (
-        "post", "/projects/{project_id}/jobs/{job_id}/force-recover"),
     "list_shot_outputs": (
         "get", "/projects/{project_id}/episodes/{episode_id}/shots/{shot_id}/outputs"),
     "list_cuts": ("get", "/projects/{project_id}/episodes/{episode_id}/cuts"),
     "inspect_output": (
         "get", "/projects/{project_id}/episodes/{episode_id}/outputs/{output_id}/frame"),
 }
-CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut", "force_recover_job"]
+CREATOR_ONLY = ["approve_framing", "approve_shot", "approve_cut"]
 
 
 # --------------------------------------------------------------------------
@@ -128,7 +129,7 @@ def world(settings: Settings) -> World:
     base = ProjectRoot(settings.project_root)
     base.make_dir(PID)
     store = ProjectStore(ProjectRoot(base.resolve(PID)))
-    store.save(Project(project_id=PID, title="Finishing steps"), expected_version=0)
+    store.save(Project(project_id=PID, title="Finishing steps", output_profile="dvr-2005"), expected_version=0)
     return World(settings, store)
 
 
@@ -187,7 +188,8 @@ def episode_token(store: ProjectStore, episode_id: str = EP) -> int:
 
 def add_shot(store: ProjectStore, shot_id: str = "s1", episode_id: str = EP, **fields: Any) -> Shot:
     ensure_episode(store, episode_id)
-    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4, **fields)
+    shot = Shot(shot_id=shot_id, episode_id=episode_id, duration_sec=4,
+                **({"camera_profile": "dvr-2005"} | fields))
     store.create(shot)
     return shot
 
@@ -207,7 +209,7 @@ def framing_fixture(store: ProjectStore) -> None:
     """A BLOCKING shot with pending framing, a matching preview and its CameraProfile."""
     ensure_episode(store)
     if not store.versions(CameraProfile, "cam1"):
-        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+        store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     panel = f"previews/{EP}/s1/panel.png"
     data = b"panel bytes"
     store._root.write_bytes(panel, data)
@@ -518,7 +520,7 @@ def prepare_body_only(world: World, kind: str, **extra: Any) -> tuple[str, dict[
 
 
 def _manifest_names(client: TestClient) -> set[str]:
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     return {tool["name"] for tool in response.json()["tools"]}
 
@@ -576,7 +578,7 @@ def targets(world: World) -> World:
     add_shot(world.store)
     world.store.save(timeline(), expected_version=0)
     world.store.create(StyleBible(project_id=PID))
-    world.store.create(Location(location_id="loc1"))
+    world.store.create(make_location(location_id="loc1"))
     return world
 
 
@@ -596,17 +598,15 @@ def test_r3_record_review_stores_each_kind(
 ) -> None:
     response = post(client, REVIEWS_URL, review_body(
         target_kind=kind, target_id=target, target_version=version, episode_id=episode,
-        approval_state="rejected", comment="needs work", waiver_text="because"))
+        approval_state="rejected", comment="needs work"))
     assert response.status_code in (200, 201), response.text
     body = response.json()
     assert (body["target_kind"], body["target_id"], body["target_version"],
             body["episode_id"]) == (kind, target, version, episode)
     assert body["approval_state"] == "rejected"
     assert body["comment"] == "needs work"
-    assert body["waiver_text"] == "because"
     stored = targets.store.load(Review, body["review_id"])
     assert stored.actor == "agent"
-    assert stored.rubric_scores == []
     # Recording an opinion never changes approval state.
     assert targets.store.load(Shot, "s1", episode_id=EP).status is ShotStatus.DRAFT
 
@@ -669,7 +669,7 @@ def test_r3_a_missing_target_is_refused_and_named(
 
 
 def _seed_reviews(world: World) -> None:
-    """Three scoped Reviews recorded out of order, plus one legacy Review."""
+    """Three scoped Reviews recorded out of order."""
     store = world.store
     add_shot(store, "s1")
     add_shot(store, "s2")
@@ -685,9 +685,6 @@ def _seed_reviews(world: World) -> None:
     record_review(store, target_kind="framing", target_id="s1", target_version=1,
                   episode_id="ep2", actor="agent", approval_state=ShotStatus.APPROVED,
                   review_id="z", now=base + timedelta(hours=1))
-    store.save(Review(review_id="legacy", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 1, 1, tzinfo=UTC),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
 
 
 def _listed(client: TestClient, **params: str) -> list[str]:
@@ -708,24 +705,13 @@ def test_r3_list_reviews_orders_by_created_at_then_review_id(
     client: TestClient, world: World,
 ) -> None:
     _seed_reviews(world)
-    assert _listed(client) == ["legacy", "z", "a", "b"]
-
-
-def test_r3_list_reviews_lists_legacy_reviews_unchanged(
-    client: TestClient, world: World,
-) -> None:
-    _seed_reviews(world)
-    legacy = next(r for r in get(client, REVIEWS_URL).json() if r["review_id"] == "legacy")
-    assert legacy["target_kind"] is None
-    assert legacy["actor"] is None
-    assert legacy["episode_id"] is None
-    assert legacy["target_id"] == "s1"
+    assert _listed(client) == ["z", "a", "b"]
 
 
 @pytest.mark.parametrize(("params", "expected"), [
     ({"target_kind": "shot"}, ["a", "b"]),
     ({"target_kind": "framing"}, ["z"]),
-    ({"target_id": "s1"}, ["legacy", "z", "b"]),
+    ({"target_id": "s1"}, ["z", "b"]),
     ({"target_id": "s2"}, ["a"]),
     ({"episode_id": EP}, ["a", "b"]),
     ({"episode_id": "ep2"}, ["z"]),
@@ -939,9 +925,9 @@ def test_r4_only_approve_cut_takes_a_cut_output_id(permissive_client: TestClient
 
 
 def _pending_plan(store: ProjectStore, location_id: str = "hall") -> str:
-    before = Location(location_id=location_id)
+    before = make_location(location_id=location_id)
     store.create(before)
-    after = before.model_copy(update={**before.next_version(), "geometry_provenance": "revised"})
+    after = before.model_copy(update={**before.next_version(), "build_script": "revised"})
     plan = {
         "cascade_id": uuid.uuid4().hex,
         "entity_type": "Location", "before": before.model_dump(mode="json"),
@@ -986,7 +972,7 @@ def _camera_world(world: World) -> CameraProfile:
         ensure_episode(world.store, episode_id)
     for episode_id, shot_id, camera in (("ep1", "hit1", "cam1"), ("ep2", "hit2", "cam1"),
                                          ("ep2", "miss", "cam2")):
-        add_shot(world.store, shot_id, episode_id, camera_id=camera)
+        add_shot(world.store, shot_id, episode_id, camera_id=camera, camera_profile=camera)
         shot = world.store.load(Shot, shot_id, episode_id=episode_id)
         for status in (ShotStatus.PLANNED, ShotStatus.BLOCKING, ShotStatus.BUILDING,
                        ShotStatus.REVIEW):
@@ -996,6 +982,7 @@ def _camera_world(world: World) -> CameraProfile:
             shot = shot.model_copy(update=update)
             world.store.update(shot, expected_version=shot_token(world.store, shot_id, episode_id))
         world.store.save(Review(review_id=f"r-{shot_id}", target_id=shot_id, target_version=1,
+                                target_kind="shot", episode_id=episode_id, actor="creator",
                                 created_at=NOW, approval_state=ShotStatus.APPROVED),
                          expected_version=0)
         shot = world.store.load(Shot, shot_id, episode_id=episode_id)
@@ -1003,14 +990,15 @@ def _camera_world(world: World) -> CameraProfile:
             shot.model_copy(update={"status": ShotStatus.APPROVED,
                                     "approval_review_id": f"r-{shot_id}"}),
             expected_version=shot_token(world.store, shot_id, episode_id))
-    world.store.create(CameraProfile(camera_id="cam1", profile_name="CCTV"))
+    world.store.create(CameraProfile(camera_id="cam1", profile_name="CCTV", camera_mode="cctv"))
     return world.store.load(CameraProfile, "cam1")
 
 
 def _camera_request(before: CameraProfile, **overrides: Any) -> dict[str, Any]:
-    revised = before.model_copy(update={**before.next_version(), "field_of_view_mm": 16})
-    body: dict[str, Any] = {"camera_profile": revised.model_dump(mode="json"),
-                            "expected_version": 1}
+    body: dict[str, Any] = {
+        "changes": {"field_of_view_mm": 16},
+        "expected_version": before.version,
+    }
     body.update(overrides)
     return body
 
@@ -1026,18 +1014,41 @@ def test_r5_revise_camera_profile_invalidates_shots_across_episodes(
     assert set(body["invalidated"]) == {"hit1", "hit2"}
     assert body["camera_profile"]["camera_id"] == "cam1"
     assert body["camera_profile"]["version"] == 2
+    assert body["camera_profile"]["supersedes"] == 1
     assert world.store.load(CameraProfile, "cam1").field_of_view_mm == 16
     assert world.store.load(Shot, "hit2", episode_id="ep2").status is ShotStatus.STALE
     assert world.store.load(Shot, "miss", episode_id="ep2").status is ShotStatus.APPROVED
 
 
-def test_r5_revise_camera_profile_path_mismatch_is_400(client: TestClient,
-                                                        world: World) -> None:
+def test_r5_revise_camera_profile_missing_camera_is_404(
+    client: TestClient, world: World,
+) -> None:
     before = _camera_world(world)
     snapshot = tree_bytes(world.root)
     response = post(client, f"/projects/{PID}/camera-profiles/other/revise",
                     _camera_request(before))
-    assert response.status_code == 400, response.text
+    assert response.status_code == 404, response.text
+    assert tree_bytes(world.root) == snapshot
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    ["camera_id", "version", "supersedes", "schema_version"],
+)
+def test_r5_revise_camera_profile_refuses_server_managed_keys_in_changes(
+    client: TestClient, world: World, forbidden_key: str,
+) -> None:
+    before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
+    response = post(
+        client,
+        f"/projects/{PID}/camera-profiles/cam1/revise",
+        _camera_request(before, changes={forbidden_key: "other" if forbidden_key == "camera_id" else 2}),
+    )
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload.get("error") == "validation_error", payload
+    assert forbidden_key in payload.get("message", ""), payload
     assert tree_bytes(world.root) == snapshot
 
 
@@ -1045,9 +1056,48 @@ def test_r5_revise_camera_profile_stale_expected_version_is_409(
     client: TestClient, world: World,
 ) -> None:
     before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
     response = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
                     _camera_request(before, expected_version=9))
     assert response.status_code == 409, response.text
+    assert tree_bytes(world.root) == snapshot
+
+
+def test_r5_revise_camera_profile_stale_expected_version_against_newer_head_is_409(
+    client: TestClient, world: World,
+) -> None:
+    before = _camera_world(world)
+    first = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={"sharpening": 0.5}))
+    assert first.status_code == 200, first.text
+    snapshot = tree_bytes(world.root)
+    stale = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={"sharpening": 1.0}, expected_version=1))
+    assert stale.status_code == 409, stale.text
+    assert stale.json().get("expected") == 1
+    assert stale.json().get("actual") == 2
+    assert tree_bytes(world.root) == snapshot
+
+
+def test_r5_revise_camera_profile_rejects_empty_changes_and_allows_rename(
+    client: TestClient, world: World,
+) -> None:
+    before = _camera_world(world)
+    snapshot = tree_bytes(world.root)
+    empty = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                 _camera_request(before, changes={}))
+    assert empty.status_code == 422, empty.text
+    assert tree_bytes(world.root) == snapshot
+
+    renamed = post(client, f"/projects/{PID}/camera-profiles/cam1/revise",
+                   _camera_request(before, changes={"profile_name": "Hallway CCTV"}))
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["camera_profile"]["profile_name"] == "Hallway CCTV"
+    assert renamed.json()["camera_profile"]["version"] == 2
+    assert renamed.json()["invalidated"] == []
+    assert world.store.load(CameraProfile, "cam1").profile_name == "Hallway CCTV"
+    assert world.store.load(Shot, "hit1", episode_id="ep1").status is ShotStatus.APPROVED
+    assert world.store.load(Shot, "hit2", episode_id="ep2").status is ShotStatus.APPROVED
 
 
 def test_r5_revise_camera_profile_rejects_extra_fields(client: TestClient,
@@ -1101,7 +1151,7 @@ def test_r5_cancel_job_reports_an_active_cancellation_request(
     monkeypatch.setattr(
         runner,
         "cancel",
-        lambda *_args: Job(job_id="active1", type="generate_media", state="running"),
+        lambda *_args, **_kwargs: Job(job_id="active1", type="generate_media", state="running"),
     )
 
     response = _cancel(client, "active1")
@@ -1138,29 +1188,10 @@ def test_r5_cancel_job_rejects_extra_fields(client: TestClient, world: World) ->
 def test_r5_cancel_job_is_not_creator_only(client: TestClient, world: World) -> None:
     _job(world, "queued3", "queued")
     runner = client.app.state.context.job_runner
-    runner.cancel = lambda *_args: Job(
+    runner.cancel = lambda *_args, **_kwargs: Job(
         job_id="queued3", type="generate_media", state="cancelled",
     )
     assert _cancel(client, "queued3").status_code == 200
-
-
-def test_r5_force_recovery_route_requires_token_and_is_creator_only(
-    client: TestClient, world: World,
-) -> None:
-    _job(world, "legacy-force-token", "queued")
-    journal = world.store._root.resolve("state/jobs/legacy-force-token.jsonl")
-    before = journal.read_bytes()
-    url = f"/projects/{PID}/jobs/legacy-force-token/force-recover"
-    body = {"confirm_owner_stopped": True}
-
-    unauthenticated = client.post(url, json=body)
-    assert unauthenticated.status_code == 401, unauthenticated.text
-    assert journal.read_bytes() == before
-
-    authenticated = client.post(url, json=body, headers=AUTH)
-    assert authenticated.status_code == 403, authenticated.text
-    assert authenticated.json()["error"] == "creator_only"
-    assert journal.read_bytes() == before
 
 
 # --------------------------------------------------------------------------
@@ -1665,24 +1696,29 @@ def test_hardening_a_1080p_video_frame_keeps_its_aspect_within_a_pixel(
     assert abs(height - round(width * 1080 / 1920)) <= 1
 
 
-def test_hardening_list_reviews_reads_a_naive_created_at_as_utc(
-    client: TestClient, world: World,
-) -> None:
-    store = world.store
-    add_shot(store)
-    store.save(Review(review_id="naive-early", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 11, 21, 11, 0),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
-    store.save(Review(review_id="naive-late", target_id="s1", target_version=1,
-                      created_at=datetime(2026, 11, 21, 13, 0),
-                      approval_state=ShotStatus.APPROVED), expected_version=0)
-    record_review(store, target_kind="shot", target_id="s1", target_version=1, episode_id=EP,
-                  actor="agent", approval_state=ShotStatus.APPROVED, review_id="aware",
-                  now=NOW)
-    assert _listed(client) == ["naive-early", "aware", "naive-late"]
-
-
 def test_hardening_openapi_declares_image_png_for_inspect_output(app: Any) -> None:
     method, path = OPERATIONS["inspect_output"]
     ok = app.openapi()["paths"][path][method]["responses"]["200"]
     assert "image/png" in ok["content"]
+
+
+def test_rubric_operations_and_review_fields_are_removed(
+    app: FastAPI, client: TestClient, targets: World,
+) -> None:
+    removed = {"score_rubric", "rubric_sample", "evaluate_rubric"}
+    assert {op.name for op in ROUTE_OPERATIONS}.isdisjoint(removed)
+    assert {op.name for op in operations(app)}.isdisjoint(removed)
+
+    manifest_response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
+    assert manifest_response.status_code == 200, manifest_response.text
+    assert {tool["name"] for tool in manifest_response.json()["tools"]}.isdisjoint(removed)
+
+    listing = mcp.McpServer(AppTransport(client)).handle(_rpc("tools/list"))
+    assert listing is not None
+    mcp_names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert mcp_names.isdisjoint(removed | {f"{mcp.TOOL_PREFIX}{name}" for name in removed})
+
+    for field, value in (("rubric_scores", []), ("waiver_text", "waived")):
+        response = post(client, REVIEWS_URL, review_body(**{field: value}))
+        assert response.status_code == 422, f"{field}: {response.text}"
+        assert field in response.text

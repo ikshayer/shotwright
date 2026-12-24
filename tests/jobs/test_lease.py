@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import json
+import logging
 import os
 import threading
 import time
@@ -12,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import orchestrator.jobs.lease as lease_module
+from orchestrator.jobs.gpu_slot import GpuExecutionSlot, GpuSlotBusy
 from orchestrator.jobs.lease import (
     GpuLease,
     MemoryReading,
@@ -409,3 +413,179 @@ def test_lease_driven_by_the_real_probe_class(root: ProjectRoot) -> None:
     lease = GpuLease(root, make_settings(), nvml=probe, worker=worker, clock=Clock(), pid_alive=lambda _p: True)
     lease.acquire(1.0)
     assert probe.device_memory().free_mb > 0
+
+
+# --- try_reclaim_hold cleanup under Windows sharing conflicts ------------------------
+
+
+def inject_lease_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+    root: ProjectRoot,
+    place: str,
+    *,
+    transient_failures: int | None,
+) -> SimpleNamespace:
+    """Inject PermissionError on gpu_lease.lock open, gpu_lease.json read, or unlink."""
+    lock_target = os.path.normcase(os.path.abspath(str(root.resolve("jobs/gpu_lease.lock"))))
+    lease_target = os.path.normcase(os.path.abspath(str(root.resolve("jobs/gpu_lease.json"))))
+    state = SimpleNamespace(active=False, blocking=True, remaining=transient_failures)
+
+    def should_fail() -> bool:
+        if not state.active:
+            return False
+        if state.remaining is None:
+            return state.blocking
+        if state.remaining > 0:
+            state.remaining -= 1
+            return True
+        return False
+
+    if place == "lock_open":
+        real_open = builtins.open
+
+        def flaky_open(file, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if isinstance(file, (str, os.PathLike)):
+                resolved = os.path.normcase(os.path.abspath(os.fspath(file)))
+                if resolved == lock_target and should_fail():
+                    raise PermissionError("sharing conflict on gpu_lease.lock")
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", flaky_open)
+    elif place == "lease_read":
+        real_path_open = Path.open
+
+        def flaky_path_open(self: Path, mode: str = "r", *args, **kwargs):  # type: ignore[no-untyped-def]
+            if (
+                os.path.normcase(os.path.abspath(str(self))) == lease_target
+                and "r" in mode
+                and should_fail()
+            ):
+                raise PermissionError("sharing conflict reading gpu_lease.json")
+            return real_path_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", flaky_path_open)
+    elif place == "lease_unlink":
+        real_unlink = Path.unlink
+
+        def flaky_unlink(self: Path, *args, **kwargs) -> None:
+            if os.path.normcase(os.path.abspath(str(self))) == lease_target and should_fail():
+                raise PermissionError("sharing conflict deleting gpu_lease.json")
+            real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    else:
+        raise ValueError(f"unknown place: {place}")
+    return state
+
+
+@pytest.mark.parametrize("place", ["lock_open", "lease_read", "lease_unlink"])
+@pytest.mark.parametrize("exit_mode", ["success", "exception", "cancelled"])
+def test_try_reclaim_hold_transient_permission_error_releases_record_and_slot(
+    root: ProjectRoot, monkeypatch: pytest.MonkeyPatch, place: str, exit_mode: str,
+) -> None:
+    clock = Clock()
+    nvml = FakeNvml()
+    slot = GpuExecutionSlot(root)
+    lease = GpuLease(
+        root, make_settings(), nvml=nvml, worker=FakeWorker(nvml),
+        pid_alive=lambda _p: True, clock=clock, execution_slot=slot,
+    )
+    # Six faked failures must fit in the retry window even on a loaded machine; the length of
+    # the window itself is not what this test checks.
+    monkeypatch.setattr(lease_module, "_RECLAIM_CLEANUP_RETRY_SECONDS", 30.0)
+    fault = inject_lease_permission_error(monkeypatch, root, place, transient_failures=6)
+
+    def run_hold() -> None:
+        with lease.try_reclaim_hold() as got:
+            assert got is True
+            fault.active = True
+            if exit_mode == "exception":
+                raise RuntimeError("reclaim body failed")
+            if exit_mode == "cancelled":
+                raise JobError(JobErrorKind.CANCELLED, "cancelled during reclaim")
+
+    if exit_mode == "exception":
+        with pytest.raises(RuntimeError, match="reclaim body failed"):
+            run_hold()
+    elif exit_mode == "cancelled":
+        with pytest.raises(JobError) as exc_info:
+            run_hold()
+        assert exc_info.value.kind is JobErrorKind.CANCELLED
+    else:
+        run_hold()
+
+    assert not root.resolve("jobs/gpu_lease.json").exists()
+    assert not slot.is_held()
+    contender_nvml = FakeNvml()
+    contender = GpuLease(
+        root, make_settings(), nvml=contender_nvml, worker=FakeWorker(contender_nvml, pid=888),
+        pid_alive=lambda _p: True, clock=clock, execution_slot=slot,
+    )
+    contender.acquire(0.2)
+    contender.release(FLOOR_MB, 0.5)
+
+
+@pytest.mark.parametrize("place", ["lock_open", "lease_read", "lease_unlink"])
+@pytest.mark.parametrize("exit_mode", ["success", "exception", "cancelled"])
+def test_try_reclaim_hold_lasting_permission_error_retains_slot_until_cleared(
+    root: ProjectRoot,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    place: str,
+    exit_mode: str,
+) -> None:
+    clock = Clock()
+    nvml = FakeNvml()
+    slot = GpuExecutionSlot(root)
+    lease = GpuLease(
+        root, make_settings(), nvml=nvml, worker=FakeWorker(nvml),
+        pid_alive=lambda _p: True, clock=clock, execution_slot=slot,
+    )
+    fault = inject_lease_permission_error(monkeypatch, root, place, transient_failures=None)
+    retained: list[tuple[object, Exception]] = []
+
+    with caplog.at_level(logging.WARNING):
+        def run_hold() -> None:
+            with lease.try_reclaim_hold(on_retain=lambda attempt, err: retained.append((attempt, err))) as got:
+                assert got is True
+                fault.active = True
+                if exit_mode == "exception":
+                    raise RuntimeError("reclaim body failed")
+                if exit_mode == "cancelled":
+                    raise JobError(JobErrorKind.CANCELLED, "cancelled during reclaim")
+
+        if exit_mode == "exception":
+            with pytest.raises(RuntimeError, match="reclaim body failed"):
+                run_hold()
+        elif exit_mode == "cancelled":
+            with pytest.raises(JobError) as exc_info:
+                run_hold()
+            assert exc_info.value.kind is JobErrorKind.CANCELLED
+        else:
+            run_hold()
+
+    assert len(retained) == 1
+    assert any("GPU lease cleanup failed after memory reclaim" in rec.message for rec in caplog.records)
+    # Never release the slot while the live lease record still exists.
+    assert root.resolve("jobs/gpu_lease.json").exists()
+    assert slot.is_held()
+    attempt, err = retained[0]
+    assert lease.mark_retained(attempt, job_id="cpu-job", lease_holder_pid=WORKER_PID, reason=str(err))  # type: ignore[arg-type]
+
+    contender_nvml = FakeNvml()
+    contender = GpuLease(
+        root, make_settings(), nvml=contender_nvml, worker=FakeWorker(contender_nvml, pid=889),
+        pid_alive=lambda _p: True, clock=clock, execution_slot=slot,
+    )
+    with pytest.raises((GpuSlotBusy, JobError)):
+        contender.acquire(0.05)
+
+    fault.blocking = False
+    with lease.retained_attempt(attempt) as release:  # type: ignore[arg-type]
+        assert release is not None
+        release(unload_worker=False, open_retry_seconds=0.0)
+
+    assert not root.resolve("jobs/gpu_lease.json").exists()
+    assert not slot.is_held()
+    contender.acquire(0.2)
+    contender.release(FLOOR_MB, 0.5)

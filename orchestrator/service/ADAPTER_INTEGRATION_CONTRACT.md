@@ -11,11 +11,17 @@ adapter never revises/approves domain records or bypasses their mutation tokens.
 file is that design. Phase 1 cannot exit until it exists, because the finished-shot
 acceptance run is precisely an end-to-end pass through it.
 
+**Current job-lifetime rule (Round 1a):** jobs continue until their worker completes or the
+AI cancels them. Progress, phase, elapsed time and actual GPU use are observations; they do
+not trigger a stop. Admission still refuses genuine RAM, disk or VRAM shortages, and the
+runner still detects an owned process that has exited. The historical watchdog and
+startup-allowance proposals below are superseded wherever they describe runtime policy.
+
 ## The fact that shapes everything here
 
 **There is no asynchronous job execution in this system yet.** `JobQueue.run(job,
 worker_fn)` is synchronous: it performs admission control, takes the GPU lease, supervises
-deadlines and cancellation, and calls `worker_fn` inline. There is no enqueue and no
+the owned process and cancellation, and calls `worker_fn` inline. There is no enqueue and no
 dequeue. Meanwhile `Job.state` defaults to `"queued"`, `Job.progress` exists, and the API
 already exposes `report_jobs` reading persisted job records — so the *intent* is
 asynchronous and only the intent is present.
@@ -138,19 +144,20 @@ recorded as an amendment there, with the `202` added to the error/response table
 
 Failures keep the existing single error-body shape via `orchestrator/api/errors.py`:
 
-- Admission refusal from `JobQueue.preflight` (insufficient VRAM, RAM or disk) is a
-  `JobError`, already mapped — 409 if retryable, 422 if terminal, carrying `kind`,
-  `retryable` and the remediation hint.
+- A statically impossible GPU VRAM reservation can be refused synchronously by the
+  submit-time capacity check. Dynamic GPU VRAM/RAM and foreign-use admission runs after
+  the GPU lease; its refusal is journalled as a failed job with the normal `JobError`
+  fields and remediation. CPU RAM/disk submit refusals remain synchronous, with the same
+  409 retryable / 422 terminal mapping.
 - A missing adapter stays `501` with its `adapter` key. An adapter that exists but is
   misconfigured is **not** a missing adapter and must not borrow that status.
 - Cancellation is the existing taxonomy value the adapters already use; it is not an
   error-free outcome and not a generic failure.
 
-**The throughput floor.** Both existing adapters currently demand
-`throughput_floor_per_second=0` because the stall watchdog cannot tell startup from a
-stall. A startup-aware watchdog is being built in parallel. This layer must not hard-code
-a zero floor to work around it: read the floor from `Settings` and pass it through. If the
-watchdog lands first, the runner inherits a working floor for free.
+**Job lifetime and observations (Round 1a).** Do not read, forward or enforce a throughput
+floor or startup allowance. A healthy worker continues until completion or AI cancellation;
+progress, phase, elapsed time and actual GPU use remain visible for the AI to judge. Keep
+preflight RAM/disk/VRAM checks, the GPU lease, and dead-owned-process detection.
 
 ## Settings
 
@@ -290,10 +297,9 @@ it is an entity-invariant decision, and it is the parent's.
   is injected, so the four operations still answer `501` by default, contradicting
   Amendment 1. The amended status contract is not met until the default app wires a
   runner.
-- **Blender and ComfyUI still reject a positive throughput floor.** Three passes have now
-  routed around this: FR-12 fixed the queue but was barred from the adapters, and this
-  pass was barred too. The partition keeps excluding the fix. Whoever takes it next must
-  be allowed inside the two adapters.
+- **Historical implementation status (superseded by Round 1a):** Blender and ComfyUI
+  rejected positive throughput floors while the old watchdog was present. The floor and
+  watchdog are removed; this note no longer describes current behavior.
 - **FFmpeg degradation has no cancellation hook** in FR-21's signature, so cancellation is
   incomplete for that operation. It needs an adapter change, not a runner workaround.
 - **The `CameraProfile` to `PostProfileSpec` mapping is partial**, and font provenance for
@@ -344,9 +350,12 @@ forces the caller to poll to discover a `404`-shaped failure.
 
 - A missing project or bound record at submit time is **`404`**, mapped from
   `RecordNotFound` as the error table already requires.
-- A `JobQueue.preflight` admission refusal surfaces **synchronously from `submit`** as a
-  `JobError`, mapped 409 retryable / 422 terminal with its remediation hint. Admission is
-  checked before a job id is issued.
+- A GPU submit check rejects only a declared VRAM reservation larger than the device's
+  physical total. Transient free VRAM, foreign usage, and RAM are checked only after the
+  job acquires the GPU lease; this lets Shotwright jobs queue behind one another. A real
+  shortage then fails through the job's terminal status with a clear remediation hint.
+  CPU jobs retain their existing synchronous RAM/disk submit admission and start-time
+  recheck.
 - `202` therefore means *accepted and queued*, not merely *received*.
 - Tests for the wired routes must create the project (and shot) first. The `202`
   assertion does not move; the setup was incomplete.
@@ -390,10 +399,9 @@ alone.
   CLI waits for its job by default, reporting the result, with an explicit opt-out for
   fire-and-forget. A CLI that returns before its work survives is worse than one that
   blocks.
-- **`JobQueue` has no CPU-only preflight path**, so degradation avoids the GPU lease but
-  still probes GPU resources during admission. A CPU-only job can therefore be refused for
-  GPU reasons. That is a jobs-layer change and is not this layer's to make; it is recorded
-  as a follow-up.
+- **Resolved:** `JobQueue.preflight_cpu` is wired for degradation and other CPU kinds.
+  GPU work uses the static total-VRAM check at submit and live resource admission only
+  after acquiring the GPU lease.
 
 Also still open, from FR-21 rather than from here: the PostProfile adapter cannot stop
 FFmpeg mid-run, so a cancelled degradation is recognised only after the process returns
@@ -503,14 +511,13 @@ would be worth less than this failing test.
   should say so, or outputs need a non-shot owner. This needs deciding before FR-10.
 - FR-21 still has no FFmpeg cancellation hook, so a cancelled degradation is noticed only
   after the process returns and its artifact is discarded.
-- `JobRunner` must select `preflight_cpu` for `AdapterKind.degrade`. That path landed in
-  `6256a48` and the runner was explicitly barred from touching the jobs layer while it was
-  in flight, so the two have not been joined up yet.
+- `JobRunner` selects `preflight_cpu` for `AdapterKind.degrade`; GPU submit checks only
+  physical total VRAM and defers free VRAM/RAM admission until after lease acquisition.
 
 ## Amendment 6 — scene assembly is CPU-only; render reports frame progress
 
-This amendment supersedes Amendment 3's lease classification and Amendment 5's 74-second
-Blender startup allowance.
+This amendment supersedes Amendment 3's lease classification. Its earlier startup-allowance
+proposal is historical and is no longer an active limit.
 
 - **`AdapterKind.SCENE` assembles a project-local scene plan.** It composes the
   `RenderRequest`, calls `build_scene_plan()`, and writes one JSON artifact containing
@@ -532,13 +539,9 @@ Blender startup allowance.
   plan's `frame_end`.** The adapter updates the job on its monitor loop while Blender is
   running, resolves the frames directory through `ProjectRoot`, and does not parse
   stdout. Progress is monotonic and capped at 1.0; an unavailable plan field or
-  unresolvable/unreadable frames directory fails with a named `JobError`.
-- The startup allowance default is **150 seconds**, a derived watchdog bound rather
-  than a measurement: just over twice the measured ~74-second cold shader/kernel cache
-  cost in PRD §8.4. Progress reporting means this allowance only needs to reach the
-  first frame. Under the `JobRunner`-managed service path, the preview hard deadline is
-  the configured startup allowance plus its existing 10-second render/verification
-  window, so a cold first frame is not killed before the watchdog allowance expires.
+  unresolvable/unreadable frames directory fails with a named `JobError`. Progress is
+  informational and does not impose a render deadline. The measured ~74-second cold
+  shader/kernel-cache cost in PRD §8.4 remains historical context, not a cutoff.
 - Queue-raised failures default to diagnostic origin `job_queue` for every
   `JobErrorKind`. An explicit lower-layer origin remains intact. The vocabulary remains
   the existing `DIAGNOSTIC_ORIGINS` set.

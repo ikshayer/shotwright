@@ -9,16 +9,21 @@ import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 
 from orchestrator.domain.entities import Episode, EpisodeOutput, Export, Project, Review, Timeline
 from orchestrator.domain.state import (
     ReviewApprovalError,
     check_cut_approval,
+    check_dependency_freshness,
     check_review_approval,
 )
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.service.approval import dependency_fences
+from orchestrator.service.credits import cut_publication_blockers
+from orchestrator.service.dependencies import validated_cascades
 from orchestrator.service.timeline import (
     validate_cut_input_manifest,
     validate_cut_input_manifest_identity,
@@ -27,6 +32,11 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionC
 
 from .package_media import DeliveryEvidence, encode_delivery
 from .snapshot import SnapshotFile, plan_snapshot
+
+if TYPE_CHECKING:
+    from orchestrator.domain.entities import Job
+    from orchestrator.jobs.queue import JobQueue
+    from orchestrator.service.runner import AdapterRequest
 
 _DELIVERY = "delivery.mp4"
 
@@ -42,20 +52,61 @@ class BoundCut:
     input_manifest_sha256: str
 
 
+class ProjectExportAdapter:
+    """Run the portable package export in an Episode-bound CPU job."""
+
+    def __init__(self, root: ProjectRoot, settings: Settings) -> None:
+        self.root, self.settings = root, settings
+
+    def invoke(
+        self, request: AdapterRequest, job: Job, *, queue: JobQueue,
+        cancel: Callable[[], bool] | None, begin_finalization: Callable[[], bool] | None,
+    ) -> dict[str, object]:
+        def progress(phase: str, fraction: float) -> None:
+            job.current_phase, job.progress = phase, fraction
+            queue._persist(job)
+
+        try:
+            return export_project(
+                ProjectStore(self.root), self.settings, episode_id=request.record_id,
+                cut_output_id=request.payload["cut_output_id"], expected_version=request.record_version,
+                cancel=cancel, begin_finalization=begin_finalization, progress=progress,
+            )
+        except (RecordNotFound, VersionConflict) as exc:
+            # The runner checks the token on submission. A later change invalidates
+            # this job's inputs and cannot be returned as an HTTP conflict anymore.
+            raise _invalid(f"export inputs are missing or changed: {exc}") from exc
+
+
+def _check_cancel(cancel: Callable[[], bool] | None) -> None:
+    if cancel is not None and cancel():
+        raise JobError(JobErrorKind.CANCELLED, "export was cancelled before publication")
+
+
 def export_project(
     store: ProjectStore, settings: Settings, *, episode_id: str, cut_output_id: str,
-    expected_version: int,
-) -> dict[str, str]:
+    expected_version: int, cancel: Callable[[], bool] | None = None,
+    begin_finalization: Callable[[], bool] | None = None,
+    progress: Callable[[str, float], None] | None = None,
+) -> dict[str, object]:
     """Stage a source snapshot and delivery, then publish after a fresh CAS check."""
+    def phase(name: str, fraction: float) -> None:
+        _check_cancel(cancel)
+        if progress is not None:
+            progress(name, fraction)
+
     if type(expected_version) is not int or expected_version <= 0:
         raise _invalid("export expected_version must be a positive Episode mutation token")
     root = store._root
+    checks = {"checkpoint": lambda: _check_cancel(cancel)} if cancel is not None else {}
+    phase("planning_snapshot", 0.0)
     with store.command():
         project = store.load(Project)
         selected = _bind_cut(
             store, episode_id, cut_output_id, expected_version,
-            agent_may_approve=settings.approvals.agent_may_approve,
+            agent_may_approve=settings.approvals.agent_may_approve, **checks,
         )
+        publication_blockers = cut_publication_blockers(store, selected.output)
         if project.project_id != selected.episode.project_id:
             raise _invalid("the selected Episode belongs to a different Project")
         retained_cut_sidecars = tuple(
@@ -65,11 +116,15 @@ def export_project(
             if cut.input_manifest_path is not None
             and cut.input_manifest_sha256 is not None
         )
-        files = plan_snapshot(store, extra_files=(item for _, item in retained_cut_sidecars))
+        sidecars = (item for _, item in retained_cut_sidecars)
+        files = plan_snapshot(store, extra_files=sidecars, **checks)
         for cut, _item in retained_cut_sidecars:
+            _check_cancel(cancel)
             validate_cut_input_manifest_identity(store, cut)
     _validate_snapshot_plan(files, selected)
 
+    # Track six stages, with bounded journal updates for large project snapshots.
+    phase("copying_snapshot", 1 / 6)
     export_id = uuid.uuid4().hex
     package = f"exports/{export_id}"
     stage = f"exports/.{export_id}"
@@ -82,12 +137,22 @@ def export_project(
         raise JobError.from_exception(exc) from exc
     try:
         staged_root = ProjectRoot(root.make_dir(f"{stage}/project"))
-        copied = [_copy_file(root, staged_root, item) for item in files]
+        copied = []
+        for index, item in enumerate(files):
+            _check_cancel(cancel)
+            copied.append(
+                _copy_file(root, staged_root, item) if cancel is None
+                else _copy_file(root, staged_root, item, cancel=cancel)
+            )
+            if (index + 1) * 10 // len(files) > index * 10 // len(files):
+                phase("copying_snapshot", (1 + (index + 1) / len(files)) / 6)
+        phase("verifying_snapshot", 2 / 6)
         _verify_reopen(
             staged_root, project, selected, expected_version,
-            agent_may_approve=settings.approvals.agent_may_approve,
+            agent_may_approve=settings.approvals.agent_may_approve, **checks,
         )
 
+        phase("encoding_delivery", 3 / 6)
         temporary = root.make_dir(f"{stage}/.media-tmp")
         output_path = staged_root.write_with(_DELIVERY, lambda path: None)
         evidence = encode_delivery(
@@ -99,10 +164,12 @@ def export_project(
             expected_frame_rate=selected.output.output_fps,
             expected_sar=selected.output.sample_aspect_ratio,
             timeline_has_audio=bool(selected.timeline.audio_tracks),
-            budget_seconds=settings.budget.per_shot_wall_clock_seconds,
+            sensitive_names=tuple(settings.credentials.values()),
+            cancel=cancel,
         )
+        phase("writing_manifest", 4 / 6)
         _remove_stage_directory(root, f"{stage}/.media-tmp")
-        copied.append(_file_evidence(staged_root, _DELIVERY))
+        copied.append(_file_evidence(staged_root, _DELIVERY, cancel=cancel))
         validation = {
             "project_reopened": True,
             "timeline_receipt_verified": True,
@@ -134,10 +201,11 @@ def export_project(
         record = receipt.model_dump(mode="json") | {"_store_version": 1}
         root.write_bytes(f"{stage}/export.json", _json_bytes(record))
 
+        phase("publishing", 5 / 6)
         with store.command():
             current = _bind_cut(
                 store, episode_id, cut_output_id, expected_version,
-                agent_may_approve=settings.approvals.agent_may_approve,
+                agent_may_approve=settings.approvals.agent_may_approve, **checks,
             )
             if current != selected:
                 raise _invalid("the Episode, Timeline, cut receipt, or approval changed during export")
@@ -146,7 +214,11 @@ def export_project(
             def publish(target: Path) -> None:
                 if target.exists():
                     raise FileExistsError(f"export already exists: {package}")
-                os.rename(_canonical_path(root, stage), target)
+                source = _canonical_path(root, stage)
+                _check_cancel(cancel)
+                if begin_finalization is not None and not begin_finalization():
+                    raise JobError(JobErrorKind.CANCELLED, "export was cancelled before publication")
+                os.rename(source, target)
 
             root.write_with(package, publish)
     except BaseException as exc:
@@ -163,12 +235,13 @@ def export_project(
         "output_path": receipt.output_path,
         "manifest_path": f"{package}/manifest.json",
         "receipt_path": f"{package}/export.json",
+        "publication_blockers": publication_blockers,
     }
 
 
 def _bind_cut(
     store: ProjectStore, episode_id: str, cut_output_id: str, expected_version: int,
-    *, agent_may_approve: bool,
+    *, agent_may_approve: bool, checkpoint: Callable[[], None] | None = None,
 ) -> BoundCut:
     episode, token = store.load_with_version(Episode, episode_id)
     if token != expected_version:
@@ -228,10 +301,15 @@ def _bind_cut(
     except ReviewApprovalError as exc:
         raise _invalid(f"gate-C approval Review does not match the selected cut: {exc}") from exc
     _shots, input_manifest_path, input_manifest_sha256 = validate_cut_input_manifest(
-        store, selected, timeline,
+        store, selected, timeline, checkpoint=checkpoint,
     )
+    pending_ids = {p["cascade_id"] for p in store.cascades(pending_only=True)}
+    pending = any(p["cascade_id"] in pending_ids for p in validated_cascades(store))
+    fences = dependency_fences(store)
     try:
-        check_cut_approval(pending=False, shots=_shots)
+        check_cut_approval(pending=pending, shots=_shots)
+        for shot in _shots:
+            check_dependency_freshness(shot, invalidated=fences)
     except ReviewApprovalError as exc:
         raise _invalid(f"gate-C approval is blocked by a Shot state: {exc}") from exc
     return BoundCut(
@@ -264,7 +342,10 @@ def _canonical_path(root: ProjectRoot, relative: str) -> Path:
     return path
 
 
-def _copy_file(source_root: ProjectRoot, destination_root: ProjectRoot, item: SnapshotFile) -> dict[str, object]:
+def _copy_file(
+    source_root: ProjectRoot, destination_root: ProjectRoot, item: SnapshotFile,
+    *, cancel: Callable[[], bool] | None = None,
+) -> dict[str, object]:
     source = _canonical_path(source_root, item.relative_path)
     _canonical_path(destination_root, item.relative_path)
     digest = hashlib.sha256()
@@ -281,6 +362,7 @@ def _copy_file(source_root: ProjectRoot, destination_root: ProjectRoot, item: Sn
         with source.open("rb") as stream, target.open("xb") as staged:
             before = os.fstat(stream.fileno())
             while chunk := stream.read(1024 * 1024):
+                _check_cancel(cancel)
                 staged.write(chunk)
                 digest.update(chunk)
                 count += len(chunk)
@@ -298,11 +380,16 @@ def _copy_file(source_root: ProjectRoot, destination_root: ProjectRoot, item: Sn
     return {"path": item.relative_path, "sha256": sha256, "size_bytes": count}
 
 
-def _file_evidence(root: ProjectRoot, relative: str) -> dict[str, object]:
+def _file_evidence(
+    root: ProjectRoot, relative: str, *, cancel: Callable[[], bool] | None = None,
+) -> dict[str, object]:
+    digest = hashlib.sha256()
     with _canonical_path(root, relative).open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            _check_cancel(cancel)
+            digest.update(chunk)
         size = os.fstat(stream.fileno()).st_size
-    return {"path": relative, "sha256": digest, "size_bytes": size}
+    return {"path": relative, "sha256": digest.hexdigest(), "size_bytes": size}
 
 
 def _verify_reopen(
@@ -312,6 +399,7 @@ def _verify_reopen(
     expected_version: int,
     *,
     agent_may_approve: bool,
+    checkpoint: Callable[[], None] | None = None,
 ) -> None:
     reopened = ProjectStore(destination)
     if reopened.load(Project) != expected:
@@ -319,7 +407,7 @@ def _verify_reopen(
                        "the packaged project does not reopen as the snapshotted Project")
     rebound = _bind_cut(
         reopened, cut.episode.episode_id, cut.output.output_id, expected_version,
-        agent_may_approve=agent_may_approve,
+        agent_may_approve=agent_may_approve, checkpoint=checkpoint,
     )
     if rebound != cut:
         raise JobError(JobErrorKind.CORRUPT_ARTIFACT,

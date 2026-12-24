@@ -1,30 +1,9 @@
-"""Audio review contract: tests from ``orchestrator/api/AUDIO_REVIEW_CONTRACT.md``.
+"""Qwen-specific audio review compatibility and lifecycle tests.
 
-Authored from the contract alone, without reading the implementation. Where these tests and
-the implementation disagree, the contract decides and the disagreement is a finding.
-
-Media is real (FFmpeg generates a clip with a tone, a video-only clip, WAV/FLAC/M4A/OGG
-audio, a PNG); inference is not: the helper's injectable ``Backend`` is replaced by
-``ManagedFakeBackend`` (tests/adapters/qwen/test_managed_contract.py), installed by wrapping
-``QwenAdapter.__init__`` so that whatever ``orchestrator/adapters/qwen/job.py`` constructs
-runs against the fake. The production queue composition is kept: ``_DefaultRuntime`` builds
-the adapter and a real ``GpuLease`` holding the real ``GpuExecutionSlot``; only NVML, host
-resources and the queue clock are substituted.
-
-Production names and seams these tests assume (everything else is existing code):
-
-* ``AdapterKind.AUDIO_REVIEW`` (``"qwen_audio_review"``) in ``service.runner._GPU_KINDS``
-* ``Settings.qwen_review`` with the six R4 fields
-* the three operations at the R1 paths; ``review_audio`` answers 202 ``{job_id, state}``
-* job adapter built by ``_DefaultRuntime.adapter_for`` that constructs ``QwenAdapter(...)``
-  (the fake backend is injected into that constructor) and exposes ``.worker``
-* project report at ``<project>/audio_reviews/<audio_review_id>.json``; ``audio_review_id``
-  equals ``Job.run_id``
-* the stored request snapshot is ``AdapterRequest.payload`` as passed to ``JobRunner.submit``
-  (read tolerantly: the contract does not name its keys)
-
-Interpretations the contract leaves open are marked ``AMBIGUOUS`` in the docstring of the
-test that encodes them.
+These tests exercise the existing Qwen GPU adapter with synthetic media and a fake native
+backend. Their request helpers now explicitly select backend="qwen" so this suite continues
+to verify Qwen's lease and report shape independently of the new agy-first auto policy.
+A separate agy suite covers backend selection, agy staging, parsing and comparison.
 """
 
 from __future__ import annotations
@@ -51,7 +30,7 @@ from fastapi.testclient import TestClient
 from orchestrator.adapters.export.snapshot import plan_snapshot
 import orchestrator.adapters.qwen.job as job_module
 from orchestrator.adapters.qwen.core import QwenRequestError, QwenSetupError
-from orchestrator.adapters.qwen.runner import QwenAdapter
+from orchestrator.adapters.qwen.runner import Backend, QwenAdapter
 from orchestrator.api import cli as cli_module
 from orchestrator.api.app import create_app
 from orchestrator.domain.entities import (
@@ -76,6 +55,7 @@ from orchestrator.store.json_store import ProjectStore
 from tests.adapters.qwen.test_managed_contract import ManagedFakeBackend, failure
 
 from .conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, find_key
+from .test_mcp_adapter import _all_ready_setup_status
 
 # orchestrator.api re-exports the CLI as `app`, shadowing the module attribute.
 app_module = importlib.import_module("orchestrator.api.app")
@@ -237,8 +217,16 @@ class Env:
 
         monkeypatch.setattr(app_module, "JobQueue", ClockedQueue)
 
-        def injected_init(self: QwenAdapter, root: Any = None, *, backend: Any = None) -> None:
-            _ORIGINAL_QWEN_INIT(self, root, backend=env.fake)
+        def injected_init(
+            self: QwenAdapter,
+            root: ProjectRoot | None = None,
+            *,
+            backend: Backend | None = None,
+            settings: Settings | None = None,
+        ) -> None:
+            _ORIGINAL_QWEN_INIT(
+                self, root, backend=env.fake if backend is None else backend, settings=settings,
+            )
             env.fake.root = self.root
             self.native = False
 
@@ -250,11 +238,13 @@ class Env:
 
         monkeypatch.setattr(JobRunner, "submit", spying_submit)
 
-        self.store.save(Project(project_id=PID, title="Audio review"), expected_version=0)
+        self.store.save(Project(project_id=PID, title="Audio review", output_profile="dvr-2005"), expected_version=0)
         self.store.save(Episode(episode_id=EP, project_id=PID, number=1, duration_target_sec=30),
                         expected_version=0)
-        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=4))
-        self.app = create_app(self.settings, TOKEN)
+        self.store.create(Shot(shot_id="s1", episode_id=EP, duration_sec=4, camera_profile="dvr-2005"))
+        self.app = create_app(
+            self.settings, TOKEN, setup_status_provider=_all_ready_setup_status,
+        )
         self.client = TestClient(self.app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
         self.client.__enter__()
         self.runner: JobRunner = self.app.state.context.job_runner
@@ -275,7 +265,7 @@ class Env:
             event.set()
         def close_runner() -> None:
             with contextlib.suppress(Exception):
-                self.runner.close()
+                self.runner.shutdown()
 
         closer = threading.Thread(target=close_runner, daemon=True)
         closer.start()
@@ -338,12 +328,19 @@ class Env:
         return self.client.get(url, headers=AUTH, params=params or None)
 
     def jobs(self) -> list[dict[str, Any]]:
-        response = self.get(JOBS_URL)
+        response = self.get(f"{JOBS_URL}?limit=100")
         assert response.status_code == 200, response.text
-        return response.json()
+        return response.json()["jobs"]
 
     def job(self, job_id: str) -> dict[str, Any]:
         return next(job for job in self.jobs() if job["job_id"] == job_id)
+
+    def job_detail(self, job_id: str) -> dict[str, Any]:
+        response = self.get(JOBS_URL, job_id=job_id, detail=True)
+        assert response.status_code == 200, response.text
+        jobs = response.json()["jobs"]
+        assert len(jobs) == 1 and jobs[0]["job_id"] == job_id, response.text
+        return jobs[0]
 
     def wait(self, job_id: str, timeout: float = 90.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
@@ -417,11 +414,12 @@ def env(make_env: Callable[..., Env]) -> Env:
 
 def output_body(output_id: str = "out1", **over: Any) -> dict[str, Any]:
     return {"target": {"kind": "output", "episode_id": EP, "output_id": output_id},
-            "brief": BRIEF, **over}
+            "brief": BRIEF, "backend": "qwen", **over}
 
 
 def asset_body(asset_id: str = "aud1", **over: Any) -> dict[str, Any]:
-    return {"target": {"kind": "asset", "asset_id": asset_id}, "brief": BRIEF, **over}
+    return {"target": {"kind": "asset", "asset_id": asset_id}, "brief": BRIEF,
+            "backend": "qwen", **over}
 
 
 _CURRENT_REPO: list[Path] = []
@@ -631,7 +629,8 @@ def test_r2_a_cut_is_a_valid_target(env: Env, media: dict[str, bytes]) -> None:
     body = _with(output_body("cut-1"), mode="joint")
     job, review_id = env.run_review(body)
     assert job["state"] == "completed", job
-    assert job["episode_id"] == EP and job["shot_id"] is None
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["episode_id"] == EP and detailed_job["shot_id"] is None
     assert env.projection(review_id).json()["target"]["output_id"] == "cut-1"
 
 
@@ -701,7 +700,9 @@ def test_r3_the_job_runs_under_the_production_lease_and_holds_the_execution_slot
     assert observed["owned"] is True
     assert observed["slot_busy"] == "GpuSlotBusy", "the lease did not hold GpuExecutionSlot during the helper run"
     assert job["type"] == "qwen_audio_review"
-    assert job["lease_holder_pid"] is None, "the lease was not released with the job"
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["lease_holder_pid"] is None, "the GPU lease holder was not cleared after the job"
+    assert detailed_job["gpu_slot_retained"] is False, "the GPU execution slot remained retained after the job"
 
 
 def test_r3_the_job_queues_behind_a_held_gpu_slot(env: Env) -> None:
@@ -724,25 +725,25 @@ def test_r3_an_output_job_has_no_shot_but_its_episode_and_changes_no_shot_state(
     }
     job, _review_id = env.run_review(output_body())
     assert job["state"] == "completed", job
-    assert job["shot_id"] is None
-    assert job["episode_id"] == EP
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["shot_id"] is None
+    assert detailed_job["episode_id"] == EP
     assert store.load_with_version(Shot, "s1", episode_id=EP) == before["shot"]
     assert store.list_shot_outputs("s1", episode_id=EP) == before["outputs"]
     assert store.load_with_version(Episode, EP) == before["episode"]
     assert sorted(str(p) for p in (env.root.path / "assets").rglob("*")) == before["assets"],         "an Asset was registered"
     assert store.list_reviews() == before["reviews"] == [], "a Review was created"
-    budgets = json.loads((env.root.path / "jobs" / "budgets.json").read_text(encoding="utf-8"))
-    assert EP in budgets["episode_seconds"], "GPU-seconds were not charged to the episode"
-    assert job["job_id"] in budgets["shot_seconds"]
+    assert job["resource_metrics"]["gpu_seconds"] >= 0, "GPU-seconds were not recorded on the job"
+    assert not (env.root.path / "jobs" / "budgets.json").exists(), "the removed budget ledger was written"
 
 
-def test_r3_an_asset_job_has_neither_shot_nor_episode_and_is_charged_under_its_job_id(env: Env) -> None:
+def test_r3_an_asset_job_has_neither_shot_nor_episode_and_records_its_own_gpu_seconds(env: Env) -> None:
     job, _review_id = env.run_review(asset_body())
     assert job["state"] == "completed", job
-    assert job["shot_id"] is None and job["episode_id"] is None
-    budgets = json.loads((env.root.path / "jobs" / "budgets.json").read_text(encoding="utf-8"))
-    assert job["job_id"] in budgets["shot_seconds"]
-    assert EP not in budgets["episode_seconds"]
+    detailed_job = env.job_detail(job["job_id"])
+    assert detailed_job["shot_id"] is None and detailed_job["episode_id"] is None
+    assert job["resource_metrics"]["gpu_seconds"] >= 0, "GPU-seconds were not recorded on the job"
+    assert not (env.root.path / "jobs" / "budgets.json").exists(), "the removed budget ledger was written"
 
 
 def test_r3_the_helper_reads_only_a_hash_checked_staged_copy_and_it_is_removed(
@@ -910,16 +911,15 @@ def test_r4_settings_defaults() -> None:
     assert section.required_vram_gb == 8.0
     assert section.required_ram_gb == 6.0
     assert section.required_disk_gb == 8.0
-    assert section.startup_allowance_seconds == 960
-    assert section.wall_clock_seconds == 1800  # contract A1
+    assert not hasattr(section, "startup_allowance_seconds")
+    assert not hasattr(section, "wall_clock_seconds")
     assert section.max_interval_seconds == 120  # contract A1
 
 
 @pytest.mark.parametrize("bad", [
     {"required_vram_gb": 0}, {"required_ram_gb": -1}, {"required_disk_gb": 0},
-    {"startup_allowance_seconds": 0}, {"wall_clock_seconds": -5}, {"max_interval_seconds": 0},
-    {"wall_clock_seconds": float("nan")}, {"max_interval_seconds": float("inf")},
-    {"required_vram_gb": True}, {"wall_clock_seconds": "2700"}, {"unknown_field": 1},
+    {"max_interval_seconds": 0}, {"max_interval_seconds": float("inf")},
+    {"required_vram_gb": True}, {"unknown_field": 1},
 ])
 def test_r4_invalid_settings_are_rejected_at_load(bad: dict[str, Any]) -> None:
     """AMBIGUOUS: the contract says only "following indextts2's shape"; that section rejects
@@ -931,7 +931,7 @@ def test_r4_invalid_settings_are_rejected_at_load(bad: dict[str, Any]) -> None:
 def test_r4_valid_overrides_are_accepted() -> None:
     settings = parse_settings({"qwen_review": {"wall_clock_seconds": 120, "max_interval_seconds": 30,
                                                "required_vram_gb": 6.5}})
-    assert settings.qwen_review.wall_clock_seconds == 120
+    assert not hasattr(settings.qwen_review, "wall_clock_seconds")
     assert settings.qwen_review.max_interval_seconds == 30
     assert settings.qwen_review.required_vram_gb == 6.5
 
@@ -954,16 +954,13 @@ def test_r4_a_reservation_the_gpu_cannot_meet_is_refused_at_submission(make_env:
     assert env.jobs() == []
 
 
-def test_r4_the_watchdog_does_not_fail_a_long_batch_that_is_within_its_limits(
+def test_r4_a_long_unprogressed_batch_completes_without_a_watchdog(
         env: Env, media: dict[str, bytes]) -> None:
-    """Two batches of 550 s with no progress inside either: the first gap is longer than the
-    generic 150 s startup allowance, and progress per second after the first batch is under
-    the generic 0.001 floor. The native supervisor's own limit is 900 s per batch."""
+    """Large elapsed-time jumps with little progress do not stop advisory review work."""
     env.add_asset("long", media["long_wav"], "assets/audio/long.wav")
 
     def long_batch(number: int, windows: Any) -> None:
         env.clock.advance(550)
-        time.sleep(0.4)  # let the 10 ms watchdog poll observe the jump before progress moves
 
     env.fake.on_infer = long_batch
     job, review_id = env.run_review(asset_body("long"))
@@ -973,9 +970,9 @@ def test_r4_the_watchdog_does_not_fail_a_long_batch_that_is_within_its_limits(
     assert env.record(review_id)["status"] == "completed"
 
 
-def test_r4_wall_clock_exhaustion_requests_a_queue_stop_and_fails_budget_exceeded(
+def test_r4_elapsed_time_does_not_stop_advisory_review(
         make_env: Callable[..., Env], media: dict[str, bytes]) -> None:
-    env = make_env(wall_clock_seconds=100)
+    env = make_env()
     env.add_asset("long", media["long_wav"], "assets/audio/long.wav")
     worker = env.worker()
     stops: list[float] = []
@@ -987,17 +984,15 @@ def test_r4_wall_clock_exhaustion_requests_a_queue_stop_and_fails_budget_exceede
 
     worker.request_queue_stop = spying_stop
 
-    def blow_the_budget(number: int, windows: Any) -> None:
+    def long_batch(number: int, windows: Any) -> None:
         if number == 1:
             env.clock.advance(150)
-            time.sleep(0.6)  # the watchdog polls every 10 ms and sees the deadline here
 
-    env.fake.on_infer = blow_the_budget
+    env.fake.on_infer = long_batch
     job, _review_id = env.run_review(asset_body("long"))
-    assert job["state"] == "failed"
-    assert job["error_kind"] == "budget_exceeded"
-    assert stops, "the worker was not stopped through request_queue_stop"
-    assert env.fake.batches == [[1, 2, 3]], "a batch was launched after the budget was exhausted"
+    assert job["state"] == "completed"
+    assert not stops, "elapsed-time monitoring stopped the review"
+    assert env.fake.batches == [[1, 2, 3], [4, 5]]
 
 
 # --------------------------------------------------------------------------
@@ -1018,6 +1013,7 @@ def test_r5_the_project_report_is_written_with_every_listed_field(env: Env) -> N
     assert record["audio_review_id"] == review_id
     assert record["job_id"] == job["job_id"]
     assert record["advisory"] is True
+    assert record["backend"] == "qwen"
     assert record["mode"] == "audio"
     assert record["brief_actor"] == "agent"
     assert record["status"] == "completed"
@@ -1114,7 +1110,9 @@ def test_r5_the_list_is_newest_first_and_each_entry_has_its_four_fields(env: Env
     assert response.status_code == 200, response.text
     entries = response.json()
     assert [entry["audio_review_id"] for entry in entries] == list(reversed(ids))
-    assert all(set(entry) >= {"audio_review_id", "status", "target", "created_at"} for entry in entries)
+    assert all(set(entry) >= {"audio_review_id", "status", "target", "created_at", "backend"}
+               for entry in entries)
+    assert {entry["backend"] for entry in entries} == {"qwen"}
     stamps = [entry["created_at"] for entry in entries]
     assert stamps == sorted(stamps, reverse=True)
     assert {entry["status"] for entry in entries} == {"completed"}
@@ -1150,7 +1148,7 @@ def test_r5_failed_runs_are_listed_too(env: Env) -> None:
 def test_r5_reports_are_not_part_of_export_packages(tmp_path: Path) -> None:
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="px", title="Export"), expected_version=0)
+    store.save(Project(project_id="px", title="Export", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id=EP, project_id="px", number=1, duration_target_sec=30), expected_version=0)
     root.write_text("audio_reviews/r1.json", json.dumps({"audio_review_id": "r1", "advisory": True}))
     planned = [item.relative_path for item in plan_snapshot(store)]
@@ -1178,39 +1176,52 @@ def summary_of(env: Env, name: str) -> str:
 
 @pytest.mark.parametrize("name", sorted(SUMMARY_ROUTES))
 def test_r6_operations_are_in_the_tool_manifest_and_not_creator_only(env: Env, name: str) -> None:
-    response = env.client.get("/tool-manifest")
+    response = env.client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     assert name in {tool["name"] for tool in response.json()["tools"]}
 
 
 @pytest.mark.parametrize("name", sorted(SUMMARY_ROUTES))
-def test_r6_each_summary_meets_the_description_standard_and_reaches_the_cli_help(env: Env, name: str) -> None:
-    assert len(summary_of(env, name).split()) >= 15, summary_of(env, name)
+def test_r6_each_summary_is_short_and_reaches_the_cli_help(env: Env, name: str) -> None:
+    summary = summary_of(env, name)
+    assert 1 <= len(summary.split()) <= 55, summary
     command = cli_module.app.commands.get(name) or cli_module.app.commands[name.replace("_", "-")]
-    assert command.help and len(command.help.split()) >= 15
+    assert command.help and len(command.help.split()) <= 80
 
 
-def test_r6_the_review_summary_places_the_step_and_says_it_is_never_an_approval(env: Env) -> None:
-    text = summary_of(env, "review_audio")
-    lowered = text.lower()
-    for fragment in ("measure_asset", "measure_output", "get_audio_review", "record_review"):
-        assert fragment in text, f"review_audio does not mention {fragment}: {text!r}"
-    assert "advisory" in lowered
-    assert "approv" in lowered and ("never" in lowered or "not" in lowered)
-    assert "brief" in lowered
-    assert "minute" in lowered, "the duration (minutes) is not stated"
-    assert "gpu" in lowered or "queue" in lowered
+def test_r6_review_summary_is_backend_neutral_and_states_timing_and_trust(env: Env) -> None:
+    text = summary_of(env, "review_audio").lower()
+    assert "agy" in text and "qwen" in text
+    assert "3.5" in text and "7" in text and "min" in text
+    assert "timing" in text and "identity" in text
+    assert "text" in text and "number" in text
+    assert "brief" in text and "advisory" in text
+    assert "never" in text and "approval" in text
 
 
-def test_r6_the_read_summaries_say_what_they_return(env: Env) -> None:
+def test_r6_get_and_list_summaries_only_describe_their_own_operation(env: Env) -> None:
     got = summary_of(env, "get_audio_review").lower()
-    assert "advisory" in got or "unverified" in got
     listed = summary_of(env, "list_audio_reviews").lower()
+    assert "review" in got or "record" in got
     assert "newest" in listed and "target_kind" in listed
+    for summary in (got, listed):
+        assert not any(fragment in summary for fragment in
+                       ("measure_asset", "measure_output", "review_audio", "record_review", "listening"))
 
 
 def test_r6_the_cli_waits_and_prints_job_id_state_and_audio_review_id(
-        env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+        env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # The CLI builds its own OperationContext; give its new backend readiness check the
+    # same deterministic ready-stage fixture as the HTTP environment, leaving the fake
+    # worker to exercise the actual queued operation.
+    monkeypatch.setattr(
+        app_module,
+        "get_setup_status_for_stages",
+        lambda _settings, stage_ids: [
+            {"stage": stage, "status": "ready", "reason": "test override"}
+            for stage in stage_ids
+        ],
+    )
     code = cli_module.main(["review-audio", "--project-id", PID, "--data", json.dumps(output_body()),
                             "--json"], settings=env.settings)
     captured = capsys.readouterr()
@@ -1225,7 +1236,16 @@ def test_r6_the_cli_waits_and_prints_job_id_state_and_audio_review_id(
     assert not staged_files(printed["audio_review_id"])
 
 
-def test_r6_the_cli_reports_a_failed_job_as_a_failure(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+def test_r6_the_cli_reports_a_failed_job_as_a_failure(
+        env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(
+        app_module,
+        "get_setup_status_for_stages",
+        lambda _settings, stage_ids: [
+            {"stage": stage, "status": "ready", "reason": "test override"}
+            for stage in stage_ids
+        ],
+    )
     env.fake.raise_in_probe = QwenSetupError("runtime missing")
     code = cli_module.main(["review-audio", "--project-id", PID, "--data", json.dumps(output_body()),
                             "--json"], settings=env.settings)

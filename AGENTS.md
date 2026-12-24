@@ -8,10 +8,10 @@ guidance. For agreed product requirements and the first milestone, read the
 production plan (`PRODUCTION_PLAN.md`) before proposing or changing production behavior.
 
 **Authoritative spec:** `Shotwright_PRD_v1.2.md`. Start with its
-current requirements section. It supersedes conflicting historical CCTV requirements.
+current requirements section, which supersedes older requirements that conflict with it.
 Where this file and the PRD disagree, tell the human. The PRD governs.
 
-**Measured facts live in §8.4 and `spikes/*/FINDINGS.md`.** Five Phase 0 spikes measured
+**Measured facts live in §8.4 and `docs/SPIKE_FINDINGS.md`.** Five Phase 0 spikes measured
 this machine. Do not re-derive those numbers from documentation, and do not invent one:
 if a value is needed and not recorded, say so.
 
@@ -45,17 +45,22 @@ These are load-bearing. Violating one silently produces a system that looks corr
 
 ## This machine
 
-Measured 2026-11-03/04. Paths are literal.
+Measured 2026-11-03/04; paths re-checked 2026-12-12 after a drive reorganisation moved
+everything except Blender to `E:`. Paths are literal. The repo itself is at
+`E:\Projects\AI-ML\shotwright`.
 
 | | |
 |---|---|
 | Blender | `D:\Blender\blender.exe` — **5.2.0 LTS**, engine id is `BLENDER_EEVEE` (4.4's `BLENDER_EEVEE_NEXT` does **not** work here) |
-| ComfyUI | `D:\ComfyUI_0.44.0\ComfyUI_windows_portable` — **0.44.0**, embedded Python 3.13, torch 2.14.1+cu130. The old 0.21.1 tree at `D:\ComfyUI_3` is retained, untouched |
-| Image weights | `D:\Work\pipeline-models` — hard links to the seven pinned FLUX.2 klein / Z-Image / RealGen files (`orchestrator/adapters/comfyui/profiles.py`) |
+| ComfyUI | `E:\AI\ComfyUI_0.44.0\ComfyUI_windows_portable` — **0.44.0**, embedded Python 3.13, torch 2.14.1+cu130; the version the code pins. The old 0.21.1 tree at `E:\AI\ComfyUI_3` holds the creator's own workflows and is retained, untouched; it cannot replace 0.44.0 |
+| Image weights | `E:\AI\pipeline-models` — the four pinned Z-Image / RealGen files (`orchestrator/adapters/comfyui/profiles.py`), plain copies matching their pinned SHA-256 (checked 2026-12-12). Three FLUX.2 klein files (12 GB) remain beside them, unused since FLUX was removed |
+| TRELLIS | `E:\AI\comfyui-trellis` (its own ComfyUI 0.44.0 and `.venv`, which also runs MatFuse); GGUF weights in `E:\AI\trellis2-gguf`, joined by junctions under `ComfyUI\models\Trellis2\` |
 | FFmpeg | 8.1.1-full (Gyan), on PATH |
 | GPU | RTX 5070 Ti Laptop, 11.94 GB, sm_120. Foreign baseline drifts 1.3–2.7 GB |
 | RAM | 31.1 GB, and a browser routinely holds 9+ GB |
 | Orchestrator env | `.venv` in this repo |
+| Location sandbox | Agent-written Blender scripts run in a Windows AppContainer (profile `Shotwright.LocationBuilds`, kept between runs): no network, no access outside the per-run folder, a wall-clock limit and **no memory limit** (a Job Object memory limit also counts CUDA VRAM). `D:\Blender` is granted `ALL APPLICATION PACKAGES` read/execute (done once, elevated, 2026-12-14). OptiX, CUDA and EEVEE run inside it at full speed once warm |
+| Review backend | agy (Antigravity CLI) is the audio/video reviewer, Qwen Omni the fallback (see below) |
 
 **The ComfyUI tree is immutable.** Never `pip install` into `python_embeded`. The
 orchestrator keeps its own `.venv` and owns ComfyUI's lifecycle, launching it with
@@ -69,6 +74,8 @@ Cycles enables the iGPU by default).
 
 ## Working rules
 
+- **Before building, improving or briefing a scene, read `docs/SCENE_LESSONS.md`.** It is
+  short, and it is advice from earlier scenes, not a set of rules.
 - **Search before adding an abstraction.** Extend what exists rather than creating a
   parallel one. Do not create a file merely to make files smaller — only at a real
   responsibility boundary.
@@ -89,13 +96,18 @@ Cycles enables the iGPU by default).
 ```
 Shotwright_PRD_v1.2.md    the spec
 references/             REF-001 and the style bible (frames are gitignored, third-party)
-spikes/0N_*/            Phase 0 measurements; each has FINDINGS.md and is reproducible
-  01 determinism  02 render budget  03 flux fit  04 geometry conditioning  05 voice
+docs/SPIKE_FINDINGS.md  measured findings of every research spike (spike code is in git history)
+docs/filmmaking-knowledge/ filmmaking research: source register, technique cards, execution notes
+docs/SCENE_LESSONS.md   what helped and what wasted time in earlier scene builds; guidance, not rules
+spikes/                 only ignored `_work/` runtimes and assets remain; no tracked files
 .venv/                  orchestrator environment (gitignored)
 ```
 
-`_work/` directories are disposable spike output and gitignored. `D:\Work\index-tts` is a
-sibling checkout, not vendored here.
+`_work/` directories are spike output and gitignored, but some are not disposable: several
+hold live runtimes (the IndexTTS-2 checkout and venv at `spikes/05_voice/_work/index-tts`,
+the MiniMax H3 runtime under `spikes/22_minimax_h3_workflows/_work/`) and the elevator
+pilot's assets (`spikes/30_at18_found_footage/_work/`). Never delete a `_work/` folder
+without checking what depends on it.
 
 ## Conventions
 
@@ -111,21 +123,45 @@ holds the session is an orchestrator first: it designs, dispatches, verifies and
 decides. It does not hand-write what a sub-agent can write, and it does not accept a
 sub-agent's report as fact.
 
-**Spawning sub-agents.** Any agent with a shell can spawn one by calling `codex exec`
-recursively:
+**Roles.**
+
+| Role | Agent |
+|---|---|
+| Implementation, including review-finding fixes | chosen per task: **agy Gemini 4 Hydrogen (high)** is the stronger implementer, for hard work (subtle correctness, security, concurrency, large redesigns); **Codex `gpt-6-luna` at `max`** has far more usage, for routine and small fix rounds, or when Hydrogen quota is short |
+| Tests | a different agent from the implementer, writing from the spec (Claude Sonnet when Claude Code drives) |
+| Review | Codex `gpt-6.1-sol` at `high` |
+| Orchestrator | writes briefs, adjudicates, runs the real end-to-end checks, commits. It does not fix findings itself |
+
+**Spawning sub-agents.** Any agent with a shell can spawn one. Codex:
 
 ```powershell
-$env:CODEX_HOME = "$HOME\.codex-alt"
-Get-Content prompt.txt -Raw | codex exec -m <model> --sandbox read-only -C <repo> -o out.txt
+$env:CODEX_HOME = "$HOME\.codex"   # main account only; never .codex-alt
+Get-Content -Raw brief.md | codex exec -m <model> -c model_reasoning_effort="<effort>" `
+  --sandbox read-only|workspace-write -C <repo> -o out.md -
 ```
 
-- Pass long prompts on **stdin**, never as an argument. PowerShell 5.1 mangles native
-  arguments somewhere above ~500 characters and Codex then rejects them.
+- **Use the main Codex account only** (`CODEX_HOME=$HOME\.codex`). Do not use
+  `.codex-alt`; if main is out of quota, switch implementer or wait.
+- **Always pass `-c model_reasoning_effort=`.** `~/.codex/config.toml` sets Sol and
+  `high` globally, so a `-m gpt-6-luna` launch without it silently runs Luna at `high`.
+- **Pipe prompts on stdin** (prompt argument `-`), never as an argument: PowerShell 5.1
+  word-splits a multi-line argument containing an apostrophe (`don't` became
+  `error: unexpected argument 'don't' found`) and mangles long arguments.
 - `-o` writes only the final message, so a whole-package review costs a few lines of
   the orchestrator's context. This is the main lever for working cheaply.
 - `--sandbox read-only` for review, `workspace-write` for implementation.
-- Models: `gpt-6-luna` implements, `gpt-6.1-sol` reviews. Claude models are reached
-  through the Agent tool when the session is Claude Code.
+
+agy (Hydrogen), from the repo root, prompt on stdin, in agy's default mode (in print mode
+`--mode accept-edits` soft-denies every shell command):
+
+```powershell
+cmd /c "agy --model gemini-4-hydrogen-high --sandbox --disable-slash-commands < brief.md > final.md 2> err.txt"
+```
+
+Make every agy brief run pytest with `-o faulthandler_timeout=300
+-o faulthandler_exit_on_timeout=true` (a pytest inside agy's sandbox once hung for 8 h),
+and run the long `tests/api` and `tests/service` suites outside its sandbox. Check quota
+with `agy usage`.
 
 **Rules that were learned the hard way here.**
 
@@ -146,11 +182,37 @@ Get-Content prompt.txt -Raw | codex exec -m <model> --sandbox read-only -C <repo
    sub-agent report, and have repeatedly exposed gaps in the contract itself.
 7. **Review is cheaper than rework.** One read-only review pass returned 18 HIGH
    findings; one discarded package cost far more than several reviews.
+8. **A green suite is not enough where real tools are involved.** After every
+   implementation round that touches Blender, the sandbox or another real runtime, run
+   `ruff check --select F821,F841,F811,F401` on the changed files and a real end-to-end
+   run through the API. On the script-built locations work the full suite passed
+   through an undefined name, an NTFS permission bug (a file moved into place keeps the
+   ACL of the folder it was created in, so a rewritten sandbox input lost its grant) and
+   a Blender 5.2 property that does not exist; only real runs caught them.
 
 
-## Local Qwen audio/video helper (advisory)
+## Audio/video review: agy first, Qwen fallback (advisory)
 
-Qwen Omni is available as a local perceptual helper for reference analysis and generated-audio review. This is useful when the driving agent cannot listen directly. Read `orchestrator/adapters/qwen/README.md` and `spikes/23_joint_av_analyzer/CREATOR_INTENT_AND_REVIEW.md`.
+`review_audio` uses agy (Antigravity CLI, Gemini) when its setup stage is ready, and the
+local Qwen Omni helper otherwise; see `orchestrator/adapters/agy/CONTRACT.md`. agy needs a
+one-time consent in setup, because review audio and frames go to Google through the user's
+own agy sign-in. It hears `.wav`/`.mp3` and sees images, not `.mp4`, so Shotwright sends the
+whole clip's audio as one file plus extracted frames. If agy runs out of quota the review
+fails with the reset time; it never silently switches to Qwen.
+
+How far to trust it (measured on the elevator pilot, 2026-12):
+
+- **Trust** agy's timings for clear, prominent sounds and its realism critique (too-clean
+  noise floor, dry clicks, abrupt starts).
+- **Verify** what it says a sound *is* (it heard synthetic breaths as static, and invented
+  screams), and treat a sound it did not hear as unknown, not absent. Pass the planned
+  sound events so Shotwright lists matched, unplanned and unheard events.
+- **Verify every picture claim**, on-screen text and numbers first: it read the twist
+  floor "3" as "33".
+
+Qwen Omni, the fallback, is far weaker (it invented events and truncated at its token
+limit). Read `orchestrator/adapters/qwen/README.md` and
+`orchestrator/adapters/qwen/CREATOR_INTENT_AND_REVIEW.md` before using it directly.
 
 From this checkout, use the existing orchestrator Python with `-B -m orchestrator.adapters.qwen`:
 
@@ -164,7 +226,7 @@ Read the saved JSON/Markdown paths returned by the CLI. Retain raw Qwen text, wi
 
 ## MiniMax H3 production requirements and adapter controls
 
-- Before using H3, read `orchestrator/adapters/minimax_h3/README.md`, the adapter contract, and `spikes/22_minimax_h3_workflows/CREATOR_PROMPT_RUN.md`. Preserve the creator prompt byte-for-byte after UTF-8 decoding and keep the mode video-plus-prompt only.
+- Before using H3, read `orchestrator/adapters/minimax_h3/README.md`, the adapter contract, and `orchestrator/adapters/minimax_h3/CREATOR_PROMPT_RUN.md`. Preserve the creator prompt byte-for-byte after UTF-8 decoding and keep the mode video-plus-prompt only.
 - Bind the source to a hash-matching MASTER or DEGRADED receipt for the requested historical Shot version; never use references or unbound video. `expected_version` is the current mutation token, separate from `shot_version`.
 - H3 is required for captured narrative footage in the agreed production design. The adapter stays disabled until positive operator VRAM/RAM/disk reservations and throughput floor are configured. Check the live schema and `_BASELINE_SHAPES` in `orchestrator/adapters/minimax_h3/core.py`. Other shapes require `experimental=true` and all existing guards. The pilot handoff uses the 8-second, 384x288, 24 fps, 20-step baseline.
 - Obtain creator approval of the first representative look and the episode H3 budget. Within that budget, Claude can proceed when the preview validates the shot. Escalate material look changes, a key event that cannot be preserved, or a request exceeding the budget.

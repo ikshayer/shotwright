@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+from importlib.resources import files
 import json
+import re
+import types
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal, TypeVar, Union, get_args, get_origin
 
-from orchestrator.domain.base import LEGACY_SCHEMA_VERSION, ShotStatus, VersionedEntity
+from pydantic import BaseModel
+from pydantic.fields import FieldInfo
+
+from orchestrator.domain.base import ShotStatus, VersionedEntity
 from orchestrator.domain.entities import (
     ArtifactScheduleEntry,
-    CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
+    Asset,
+    CAMERA_PROFILE_SCHEMA_VERSION,
     CameraProfile,
     Episode,
+    GenerationRun,
     Location,
     PostProfile,
     PostProfileEncode,
@@ -32,7 +41,12 @@ from orchestrator.domain.state import TransitionContext, check_revision, check_t
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.containment import ContainmentError
 from orchestrator.platform.ffmpeg_identity import normalize_ffmpeg_identity
-from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    ProjectStore,
+    RecordNotFound,
+    VersionConflict,
+    migrate_camera_profile_payload,
+)
 
 DEFAULT_OVERLAY_FONT_PATH = (
     Path(__file__).resolve().parents[1] / "assets" / "fonts" / "DejaVuSansMono.ttf"
@@ -45,17 +59,234 @@ DEFAULT_OVERLAY_FONT_RELATIVE = "assets/fonts/overlay.ttf"
 DEFAULT_OVERLAY_FONT_PROJECT_LICENSE = "assets/fonts/LICENSE-DejaVu.txt"
 
 _ENTITY_TYPES = {"Script": Script, "Location": Location, "CameraProfile": CameraProfile, "Shot": Shot}
-_LEGACY_CAMERA_CASCADE_SCHEMAS = (LEGACY_SCHEMA_VERSION, CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION)
 
 
-def _cascade_entity_payload(cls: type[VersionedEntity], payload: dict[str, Any]) -> VersionedEntity:
-    """Validate a journal entity using its written schema."""
-    context = None
-    if cls is CameraProfile and payload.get("schema_version") in _LEGACY_CAMERA_CASCADE_SCHEMAS:
-        context = {
-            "legacy_camera_profile_schema": CAMERA_PROFILE_LEGACY_ANALOG_SCHEMA_VERSION,
-        }
-    return cls.model_validate(payload, context=context)
+E = TypeVar("E", bound=BaseModel)
+
+
+class PatchRequestError(ValueError):
+    """Invalid entity creation override or partial revision patch."""
+
+
+class CameraProfileRequestError(PatchRequestError):
+    """Invalid CameraProfile creation override or partial revision patch."""
+
+
+class DefaultOverlayFontConflict(ValueError):
+    """An existing overlay font or licence file does not match the pinned bundled copy."""
+
+    def __init__(self, relative: str, *, existing_sha256: str, expected_sha256: str) -> None:
+        self.relative = relative
+        self.existing_sha256 = existing_sha256
+        self.expected_sha256 = expected_sha256
+        super().__init__(
+            f"refusing to overwrite {relative}; existing SHA-256 {existing_sha256} differs from "
+            f"pinned SHA-256 {expected_sha256}"
+        )
+
+
+_CAMERA_PROFILE_SERVER_MANAGED_KEYS = frozenset({
+    "camera_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "render_semantics_version",
+})
+SCRIPT_SERVER_MANAGED_KEYS = frozenset({
+    "script_id",
+    "episode_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "approval_review_id",
+})
+SHOT_SERVER_MANAGED_KEYS = frozenset({
+    "shot_id",
+    "episode_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "status",
+    "approval_review_id",
+})
+LOCATION_SERVER_MANAGED_KEYS = frozenset({
+    "location_id",
+    "version",
+    "supersedes",
+    "schema_version",
+    "owner_script_id",
+    "owner_episode_id",
+})
+
+
+def _unwrap_annotated(annotation: Any) -> tuple[Any, str | None]:
+    """Unwrap ``Annotated`` wrappers, returning ``(inner_type, discriminator)``."""
+    discriminator: str | None = None
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        current = args[0]
+        for meta in args[1:]:
+            disc = getattr(meta, "discriminator", None)
+            if isinstance(disc, str) and discriminator is None:
+                discriminator = disc
+    return current, discriminator
+
+
+def _discriminated_union_spec(
+    field_info: FieldInfo,
+) -> tuple[str, dict[Any, type[BaseModel]]] | None:
+    """Return ``(discriminator, value_to_model)`` when ``field_info`` is a discriminated union."""
+    discriminator = field_info.discriminator if isinstance(field_info.discriminator, str) else None
+    inner, ann_disc = _unwrap_annotated(field_info.annotation)
+    if discriminator is None:
+        discriminator = ann_disc
+
+    if get_origin(inner) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+        if len(non_none) == 1:
+            inner, sub_disc = _unwrap_annotated(non_none[0])
+            if discriminator is None:
+                discriminator = sub_disc
+
+    if get_origin(inner) not in (Union, types.UnionType) or discriminator is None:
+        return None
+
+    variants: dict[Any, type[BaseModel]] = {}
+    for branch in get_args(inner):
+        if branch is type(None):
+            continue
+        branch_cls, _ = _unwrap_annotated(branch)
+        if not (isinstance(branch_cls, type) and issubclass(branch_cls, BaseModel)):
+            return None
+        disc_field = branch_cls.model_fields.get(discriminator)
+        if disc_field is None:
+            return None
+        disc_type, _ = _unwrap_annotated(disc_field.annotation)
+        if get_origin(disc_type) is Literal:
+            for literal_val in get_args(disc_type):
+                variants[literal_val] = branch_cls
+    return (discriminator, variants) if variants else None
+
+
+def _single_model_type(field_info: FieldInfo) -> type[BaseModel] | None:
+    """Return the ``BaseModel`` class when ``field_info`` is typed as a single (possibly optional) model."""
+    inner, _ = _unwrap_annotated(field_info.annotation)
+    if get_origin(inner) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+        if len(non_none) != 1:
+            return None
+        inner, _ = _unwrap_annotated(non_none[0])
+    if isinstance(inner, type) and issubclass(inner, BaseModel):
+        return inner
+    return None
+
+
+def _deep_merge_for_model(
+    model_cls: type[BaseModel],
+    base: dict[str, Any],
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge ``patch`` onto ``base`` following ``model_cls`` field annotations.
+
+    Non-empty objects merge recursively into model-typed fields (and matching-
+    discriminator union fields); ``{}``, mappings (``dict[...]``), lists, scalars,
+    ``null``, and union objects switching discriminator replace whole.
+    """
+    merged = dict(base)
+    for key, value in patch.items():
+        existing = merged.get(key)
+        field_info = model_cls.model_fields.get(key)
+        if (
+            field_info is None
+            or not isinstance(existing, dict)
+            or not isinstance(value, dict)
+            or not value
+        ):
+            merged[key] = copy.deepcopy(value)
+            continue
+
+        union_spec = _discriminated_union_spec(field_info)
+        if union_spec is not None:
+            discriminator, variants = union_spec
+            head_disc = existing.get(discriminator)
+            # Switching to a different discriminator value replaces the union value whole.
+            if discriminator in value and value[discriminator] != head_disc:
+                merged[key] = copy.deepcopy(value)
+                continue
+            target_model = variants.get(head_disc)
+            if target_model is None:
+                merged[key] = copy.deepcopy(value)
+                continue
+            merged[key] = _deep_merge_for_model(target_model, existing, value)
+            continue
+
+        nested_model = _single_model_type(field_info)
+        if nested_model is not None:
+            merged[key] = _deep_merge_for_model(nested_model, existing, value)
+            continue
+
+        # Mappings (dict[...]), lists, scalars, etc. replace whole.
+        merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def merge_entity_patch(
+    base: E,
+    patch: Mapping[str, Any],
+    *,
+    refused_keys: AbstractSet[str] = (),
+    fixed_fields: Mapping[str, Any] | None = None,
+    error_cls: type[ValueError] = PatchRequestError,
+    entity_label: str | None = None,
+) -> E:
+    """Merge a partial JSON patch onto a base entity and validate the result.
+
+    Non-empty objects merge recursively into model-typed fields (and matching-
+    discriminator union fields); ``{}``, mappings, lists, scalars, ``null``, and
+    union objects switching discriminator replace whole.
+    """
+    if not isinstance(patch, Mapping):
+        raise error_cls("patch must be a JSON object")
+    refused = set(refused_keys)
+    forbidden_keys = sorted(str(key) for key in patch if key in refused)
+    if forbidden_keys:
+        names = ", ".join(forbidden_keys)
+        label = entity_label or type(base).__name__
+        raise error_cls(
+            f"server-managed {label} field(s) cannot be set in patch: {names}"
+        )
+    merged = _deep_merge_for_model(type(base), base.model_dump(mode="json"), dict(patch))
+    if fixed_fields:
+        merged.update(fixed_fields)
+    return type(base).model_validate(merged)
+
+
+def merge_camera_profile_patch(
+    base: CameraProfile,
+    patch: Mapping[str, Any],
+    *,
+    allow_profile_name: bool,
+    fixed_fields: Mapping[str, Any] | None = None,
+) -> CameraProfile:
+    """Merge a partial field patch onto a base CameraProfile and validate the result.
+
+    Non-empty objects merge recursively into model-typed fields; ``{}``, mappings,
+    lists, scalars, and ``null`` replace whole (``{}`` takes model defaults — off
+    for the four top-level effect fields, on with defaults for an ``analog_artifacts``
+    group — while ``null`` switches an ``analog_artifacts`` group off).
+    """
+    refused = set(_CAMERA_PROFILE_SERVER_MANAGED_KEYS)
+    if not allow_profile_name:
+        refused.add("profile_name")
+    return merge_entity_patch(
+        base,
+        patch,
+        refused_keys=refused,
+        fixed_fields=fixed_fields,
+        error_cls=CameraProfileRequestError,
+        entity_label="CameraProfile",
+    )
 
 
 class ShotProposalWriteFailure(RuntimeError):
@@ -83,10 +314,47 @@ class CameraProfileRevisionResult(tuple):
     """The invalidated Shot ids (a plain tuple, as before) plus the overlay-fit assessment."""
 
     overlay_fit: dict[str, Any]
+    camera_profile: CameraProfile
 
-    def __new__(cls, shot_ids: Iterable[str], overlay_fit: dict[str, Any]):
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        overlay_fit: dict[str, Any],
+        camera_profile: CameraProfile,
+    ):
         result = super().__new__(cls, tuple(shot_ids))
         result.overlay_fit = overlay_fit
+        result.camera_profile = camera_profile
+        return result
+
+
+class ScriptRevisionResult(tuple):
+    """The invalidated Shot ids (a plain tuple, as before) plus the revised Script."""
+
+    script: Script
+
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        script: Script,
+    ):
+        result = super().__new__(cls, tuple(shot_ids))
+        result.script = script
+        return result
+
+
+class LocationRevisionResult(tuple):
+    """The invalidated Shot ids (a plain tuple) plus the revised Location."""
+
+    location: Location
+
+    def __new__(
+        cls,
+        shot_ids: Iterable[str],
+        location: Location,
+    ):
+        result = super().__new__(cls, tuple(shot_ids))
+        result.location = location
         return result
 
 
@@ -95,6 +363,28 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
     plans = store.cascades()
     for plan in plans:
         entity_type = plan["entity_type"]
+        if entity_type == "LocationStructure":
+            try:
+                _validate_location_structure_cascade(store, plan)
+            except Exception as exc:
+                cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"cascade {plan['cascade_id']} has invalid Location structure payload; cause: {cause}",
+                    cause=cause,
+                ) from exc
+            continue
+        if entity_type == "MasterInvalidation":
+            try:
+                _validate_master_invalidation_cascade(store, plan)
+            except Exception as exc:
+                cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"cascade {plan['cascade_id']} has invalid master invalidation payload; cause: {cause}",
+                    cause=cause,
+                ) from exc
+            continue
         cls = _ENTITY_TYPES.get(entity_type)
         if cls is None:
             raise JobError(
@@ -102,29 +392,74 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 f"cascade {plan['cascade_id']} has unknown entity type {entity_type!r}",
             )
         try:
-            before = store.validate_entity_payload(_cascade_entity_payload(cls, plan["before"]))
-            after = store.validate_entity_payload(_cascade_entity_payload(cls, plan["after"]))
+            raw_before_payload = plan["before"]
+            raw_after_payload = plan["after"]
+            before_payload = raw_before_payload
+            after_payload = raw_after_payload
+            if entity_type == "CameraProfile":
+                before_payload = migrate_camera_profile_payload(before_payload)
+                after_payload = migrate_camera_profile_payload(after_payload)
+            before = store.validate_entity_payload(cls.model_validate(before_payload))
+            after = store.validate_entity_payload(cls.model_validate(after_payload))
+            # Normalize only the in-memory plan. Older journals can omit fields that
+            # were added with defaults (including nested AssetPlacement.weathering);
+            # comparisons must use the same current-schema payload as retained history.
+            # `store.cascades()` returns freshly decoded dicts, so the durable journal
+            # remains byte-for-byte untouched.
+            plan["before"] = before.model_dump(mode="json")
+            plan["after"] = after.model_dump(mode="json")
             check_revision(before, after)
             record_id = _record_id(before)
             episode_id = getattr(before, "episode_id", None)
             stored_before, stored_token = store.load_with_version(
                 cls, record_id, episode_id=episode_id, version=before.version,
             )
-            if (not _same(stored_before, plan["before"])
+            if (not _same(stored_before, before.model_dump(mode="json"))
                     or stored_token != plan["expected_version"]):
                 raise ValueError("planned before payload or mutation token does not match retained history")
             # Exercise domain impact validation as well as successor validation;
             # this keeps journal payloads subject to the same accepted entity set.
             revision_impact(before, after, ())
             diff = diff_camera_profile(before, after) if isinstance(before, CameraProfile) else None
+            legacy_post_fields = {"storage_resolution", "display_aspect_ratio", "fps"}
+            raw_profile_changes: set[str] = set()
+            raw_v4_profile_revision = False
+            if entity_type == "CameraProfile":
+                raw_v4_profile_revision = (
+                    isinstance(raw_before_payload, dict)
+                    and isinstance(raw_after_payload, dict)
+                    and raw_before_payload.get("schema_version") == 4
+                    and raw_after_payload.get("schema_version") == 4
+                )
+                if raw_v4_profile_revision:
+                    excluded = {"schema_version", "version", "supersedes", "profile_name"}
+                    raw_profile_changes = {
+                        name
+                        for name in raw_before_payload.keys() | raw_after_payload.keys()
+                        if name not in excluded
+                        and raw_before_payload.get(name) != raw_after_payload.get(name)
+                    }
+                    if diff is not None:
+                        legacy_post_fields.update(diff.post_only)
+            legacy_post_scope_valid = (
+                raw_v4_profile_revision
+                and bool(raw_profile_changes)
+                and raw_profile_changes <= legacy_post_fields
+            )
             for row in plan.get("affected", ()):
                 scope = row.get("scope", "rebuild")
                 if scope not in {"post", "rebuild"}:
                     raise ValueError(f"unknown cascade scope {scope!r}")
                 if scope == "post" and not (
-                    diff is not None and diff.post_only and not diff.requires_rebuild
+                    diff is not None
+                    and (
+                        (diff.post_only and not diff.requires_rebuild)
+                        or legacy_post_scope_valid
+                    )
                 ):
                     raise ValueError("post scope requires a post-only CameraProfile revision")
+                if scope == "location_structure":
+                    raise ValueError("location_structure scope requires a LocationStructure cascade")
         except Exception as exc:
             cause = exc.__cause__ if isinstance(exc, JobError) and exc.__cause__ is not None else exc
             raise JobError(
@@ -133,6 +468,94 @@ def validated_cascades(store: ProjectStore) -> tuple[dict[str, Any], ...]:
                 cause=cause,
             ) from exc
     return plans
+
+
+def _validate_master_invalidation_cascade(
+    store: ProjectStore,
+    plan: dict[str, Any],
+) -> None:
+    """Validate a master-triggered Shot/cut invalidation cascade."""
+    before = plan["before"]
+    episode_id = before["episode_id"]
+    shot_id = before["shot_id"]
+    shot_version = before["shot_version"]
+    store.load(Episode, episode_id)
+    store.load(Shot, shot_id, episode_id=episode_id, version=shot_version)
+
+
+def _validate_location_structure_cascade(
+    store: ProjectStore,
+    plan: dict[str, Any],
+) -> None:
+    """Validate a build-triggered cascade without inventing a Location revision."""
+    before, after = plan.get("before"), plan.get("after")
+    if (
+        not isinstance(before, dict)
+        or set(before) != {"location_id", "location_version", "prior_structure_sha256s"}
+        or not isinstance(after, dict)
+        or set(after) != {
+            "location_id", "location_version", "build_run_id", "blend_path", "structure_sha256",
+        }
+    ):
+        raise ValueError("LocationStructure before/after payloads have invalid fields")
+    location_id = before.get("location_id")
+    location_version = before.get("location_version")
+    if (
+        not isinstance(location_id, str) or not location_id
+        or type(location_version) is not int or location_version < 1
+        or after.get("location_id") != location_id
+        or after.get("location_version") != location_version
+    ):
+        raise ValueError("LocationStructure identity or content version changed")
+    prior_hashes = before.get("prior_structure_sha256s")
+    new_hash = after.get("structure_sha256")
+    run_id = after.get("build_run_id")
+    blend_path = after.get("blend_path")
+    if (
+        not isinstance(prior_hashes, list) or not prior_hashes
+        or prior_hashes != sorted(set(prior_hashes))
+        or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in prior_hashes)
+        or not isinstance(new_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", new_hash)
+        or not isinstance(run_id, str) or not run_id
+        or not isinstance(blend_path, str) or not blend_path
+    ):
+        raise ValueError("LocationStructure build or hash identity is invalid")
+    if not plan.get("affected") or any(
+        row.get("scope") != "location_structure" for row in plan["affected"]
+    ):
+        raise ValueError("LocationStructure cascade requires affected rows with location_structure scope")
+
+    historical_location, historical_token = store.load_with_version(
+        Location, location_id, version=location_version,
+    )
+    if (
+        historical_location.location_id != location_id
+        or historical_location.version != location_version
+        or historical_token != plan.get("expected_version")
+    ):
+        raise ValueError("LocationStructure cascade no longer matches its Location version token")
+
+    try:
+        store._root.resolve(blend_path)
+    except Exception as exc:
+        raise ValueError(f"LocationStructure blend path is not contained: {exc}") from exc
+
+    try:
+        run = store.load(GenerationRun, run_id)
+    except RecordNotFound:
+        # The journal is intentionally durable before the run receipt is saved. Recovery
+        # may roll it forward after a crash in that window; without the GenerationRun the
+        # planned structure still cannot be accepted by build_scene or package export.
+        return
+    from orchestrator.service.compose import location_build_matches_historical_location
+
+    if (
+        run.target_kind != "location" or run.target_id != location_id
+        or run.status != "completed"
+        or not location_build_matches_historical_location(run, historical_location)
+        or blend_path not in run.output_paths or run.output_hashes.get(blend_path) != new_hash
+    ):
+        raise ValueError("LocationStructure cascade does not match its successful build run")
 
 
 def _record_id(entity: VersionedEntity) -> str:
@@ -169,6 +592,361 @@ def _shots(store: ProjectStore, episode_ids: Iterable[str]) -> list[Shot]:
     return result
 
 
+def _resolve_cut_first_camera(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    camera_override: CameraProfile | None = None,
+) -> tuple[str | None, CameraProfile | None]:
+    """Resolve the first shot id and CameraProfile of an episode's default cut."""
+    from orchestrator.service.compose import resolve_camera_profile_for_shot
+    from orchestrator.service.timeline import first_cut_shot_id
+
+    try:
+        first_shot_id = first_cut_shot_id(
+            store,
+            episode_id,
+            episode_override=episode_override,
+            script_override=script_override,
+        )
+    except (JobError, RecordNotFound, ValueError):
+        return None, None
+    if first_shot_id is None:
+        return None, None
+    try:
+        if shot_overrides is not None and first_shot_id in shot_overrides:
+            first_shot = shot_overrides[first_shot_id]
+        else:
+            first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+    except RecordNotFound:
+        return first_shot_id, None
+    override = (
+        camera_override
+        if camera_override is not None and first_shot.camera_profile == camera_override.camera_id
+        else None
+    )
+    try:
+        first_camera = resolve_camera_profile_for_shot(
+            store, first_shot, profile_override=override,
+        )
+    except (RecordNotFound, JobError):
+        return first_shot_id, None
+    return first_shot_id, first_camera
+
+
+def _episode_cut_resolution(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    camera: CameraProfile,
+) -> tuple[int, int] | None:
+    """Resolve an episode's cut resolution from the first shot of its default edit."""
+    _, first_camera = _resolve_cut_first_camera(
+        store, episode_id, camera_override=camera,
+    )
+    return first_camera.storage_resolution if first_camera is not None else None
+
+
+def _check_shot_overlay_fit(
+    store: ProjectStore,
+    shot: Shot,
+    *,
+    camera_override: CameraProfile | None = None,
+    active_overlay_model: bool | None = None,
+    cut_resolution: tuple[int, int] | None = None,
+    cut_resolution_getter: Callable[[], tuple[int, int] | None] | None = None,
+    check_recording: bool = True,
+    check_playback: bool = True,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[bool, list[str]]:
+    """Validate recording and/or playback overlays for a single Shot."""
+    from orchestrator.adapters.postprofile.overlay_fit import (
+        OverlayFitError,
+        has_in_recording_overlays,
+        has_on_playback_overlays,
+        validate_in_recording_overlays,
+        validate_on_playback_overlays,
+    )
+    from orchestrator.service.compose import derive_postprofile_spec_for_shot
+
+    uses_override = (
+        camera_override is not None and shot.camera_profile == camera_override.camera_id
+    )
+    override = camera_override if uses_override else None
+    try:
+        resolved, base, derived = derive_postprofile_spec_for_shot(
+            store, shot, profile_override=override,
+        )
+    except RecordNotFound as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because its "
+            f"{'PostProfile' if uses_override else 'CameraProfile or PostProfile'} "
+            f"cannot be resolved ({exc})"
+        ]
+    if active_overlay_model is not None:
+        shot_has_active_overlay = active_overlay_model
+    elif check_playback and not check_recording:
+        shot_has_active_overlay = resolved.overlay_model.placement == "on_playback"
+    else:
+        shot_has_active_overlay = any(
+            getattr(resolved.overlay_model, name) is not None
+            for name in (
+                "camera_id_text", "clock_epoch", "clock_format", "fontsize", "x", "y", "placement",
+            )
+        )
+    if base.identity.overlay is None:
+        if shot_has_active_overlay:
+            return False, [
+                f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
+                "has no clock overlay"
+            ]
+        return False, []
+    recording_overlay = check_recording and has_in_recording_overlays(derived)
+    playback_overlay = check_playback and has_on_playback_overlays(derived)
+    if not recording_overlay and not playback_overlay:
+        if shot_has_active_overlay:
+            return False, [
+                f"Shot {shot.shot_id!r}: overlay fit undecidable because the derived "
+                "PostProfile has no matching clock overlay stage"
+            ]
+        return False, []
+    font_relative = base.identity.overlay.font_relative
+    if not font_relative:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because PostProfile "
+            f"{base.identity.name!r} has no overlay.font_relative path. create_project already "
+            f"installs the default font at {DEFAULT_OVERLAY_FONT_RELATIVE!r} (or run "
+            "install_default_overlay_font), and an authored PostProfile must set "
+            f"overlay.font_relative (e.g. {DEFAULT_OVERLAY_FONT_RELATIVE!r}) at create_post_profile time."
+        ]
+    try:
+        font_path = store._root.resolve(font_relative)
+    except ContainmentError as exc:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"PostProfile font path {font_relative!r} is invalid: {exc}",
+            cause=exc,
+        ) from exc
+    try:
+        font_exists = font_path.is_file()
+    except OSError as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
+            f"{font_relative!r} could not be inspected ({exc})"
+        ]
+    if not font_exists:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
+            f"{font_relative!r} is missing"
+        ]
+    try:
+        if recording_overlay:
+            validate_in_recording_overlays(
+                derived,
+                font_path,
+                font_filter_path=font_relative,
+                working_directory=store._root.path,
+                ffmpeg_exe=ffmpeg_exe,
+                duration_sec=shot.duration_sec,
+            )
+        if playback_overlay:
+            resolved_cut_resolution = (
+                cut_resolution_getter() if cut_resolution_getter is not None else cut_resolution
+            )
+            if resolved_cut_resolution is None:
+                return False, [
+                    f"Shot {shot.shot_id!r}: on_playback overlay fit undecidable because "
+                    "the episode's cut resolution cannot be resolved"
+                ]
+            validate_on_playback_overlays(
+                derived,
+                font_path,
+                target_resolution=resolved_cut_resolution,
+                font_filter_path=font_relative,
+                working_directory=store._root.path,
+                ffmpeg_exe=ffmpeg_exe,
+                duration_sec=shot.duration_sec,
+            )
+    except OverlayFitError as exc:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Shot {shot.shot_id!r} ({shot.episode_id}): {exc}",
+            shot_id=shot.shot_id,
+            cause=exc,
+        ) from exc
+    except (OSError, ValueError) as exc:
+        return False, [
+            f"Shot {shot.shot_id!r}: overlay fit undecidable because the project font "
+            f"{font_relative!r} could not be measured ({exc})"
+        ]
+    return True, []
+
+
+def check_episode_cut_playback_overlays(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    camera_override: CameraProfile | None = None,
+    shot_ids: Iterable[str] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[list[str], list[str]]:
+    """Check on_playback overlays in an episode's cut against its cut resolution."""
+    if episode_override is not None:
+        episode = episode_override
+    else:
+        try:
+            episode = store.load(Episode, episode_id)
+        except RecordNotFound:
+            return [], []
+    _first_shot_id, first_camera = _resolve_cut_first_camera(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+        camera_override=camera_override,
+    )
+    cut_resolution = first_camera.storage_resolution if first_camera is not None else None
+    target_ids = set(shot_ids) if shot_ids is not None else None
+    checked: list[str] = []
+    notes: list[str] = []
+    for shot_id in dict.fromkeys(episode.shot_ids):
+        if target_ids is not None and shot_id not in target_ids:
+            continue
+        if shot_overrides is not None and shot_id in shot_overrides:
+            shot = shot_overrides[shot_id]
+        else:
+            try:
+                shot = store.load(Shot, shot_id, episode_id=episode_id)
+            except RecordNotFound:
+                continue
+        shot_checked, shot_notes = _check_shot_overlay_fit(
+            store,
+            shot,
+            camera_override=camera_override,
+            cut_resolution=cut_resolution,
+            check_recording=False,
+            check_playback=True,
+            ffmpeg_exe=ffmpeg_exe,
+        )
+        if shot_checked:
+            checked.append(shot.shot_id)
+        for note in shot_notes:
+            if note not in notes:
+                notes.append(note)
+    return checked, notes
+
+
+def _cut_format_state(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+) -> tuple[str | None, str | None, tuple[int, int] | None]:
+    """Return (first_shot_id, first_camera_id, cut_resolution) for an episode's cut."""
+    first_shot_id, first_camera = _resolve_cut_first_camera(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+    )
+    if first_shot_id is None:
+        return None, None, None
+    if first_camera is not None:
+        return first_shot_id, first_camera.camera_id, first_camera.storage_resolution
+    try:
+        if shot_overrides is not None and first_shot_id in shot_overrides:
+            first_shot = shot_overrides[first_shot_id]
+        else:
+            first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+    except RecordNotFound:
+        return first_shot_id, None, None
+    return first_shot_id, first_shot.camera_profile, None
+
+
+def _preflight_cut_format_change(
+    store: ProjectStore,
+    episode_id: str,
+    *,
+    episode_override: Episode | None = None,
+    script_override: Script | None = None,
+    shot_overrides: Mapping[str, Shot] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> None:
+    """Refuse a mutation that breaks an on_playback overlay against the cut resolution."""
+    _before_shot_id, _before_camera_id, before_resolution = _cut_format_state(
+        store, episode_id,
+    )
+    after_shot_id, _after_camera_id, after_resolution = _cut_format_state(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+    )
+    if after_shot_id is None or after_resolution is None:
+        return
+    if before_resolution != after_resolution:
+        check_episode_cut_playback_overlays(
+            store,
+            episode_id,
+            episode_override=episode_override,
+            script_override=script_override,
+            shot_overrides=shot_overrides,
+            ffmpeg_exe=ffmpeg_exe,
+        )
+        return
+    if episode_override is not None:
+        after_episode = episode_override
+        try:
+            before_shot_ids = set(store.load(Episode, episode_id).shot_ids)
+        except RecordNotFound:
+            before_shot_ids = set()
+    else:
+        try:
+            after_episode = store.load(Episode, episode_id)
+        except RecordNotFound:
+            return
+        before_shot_ids = set(after_episode.shot_ids)
+
+    changed_camera_shot_ids: list[str] = []
+    for shot_id in dict.fromkeys(after_episode.shot_ids):
+        if shot_id not in before_shot_ids:
+            changed_camera_shot_ids.append(shot_id)
+            continue
+        if shot_overrides is None or shot_id not in shot_overrides:
+            continue
+        after_shot = shot_overrides[shot_id]
+        try:
+            before_shot = store.load(Shot, shot_id, episode_id=episode_id)
+        except RecordNotFound:
+            changed_camera_shot_ids.append(shot_id)
+            continue
+        if before_shot.camera_profile != after_shot.camera_profile:
+            changed_camera_shot_ids.append(shot_id)
+
+    if not changed_camera_shot_ids:
+        return
+    check_episode_cut_playback_overlays(
+        store,
+        episode_id,
+        episode_override=episode_override,
+        script_override=script_override,
+        shot_overrides=shot_overrides,
+        shot_ids=changed_camera_shot_ids,
+        ffmpeg_exe=ffmpeg_exe,
+    )
+
+
 def _camera_profile_overlay_fit(
     store: ProjectStore, camera: CameraProfile, *, ffmpeg_exe: Path | str,
 ) -> dict[str, Any]:
@@ -176,14 +954,9 @@ def _camera_profile_overlay_fit(
     from orchestrator.adapters.postprofile.overlay_fit import (
         OverlayFitError,
         has_on_playback_overlays,
-        has_in_recording_overlays,
-        validate_in_recording_overlays,
         validate_on_playback_overlays,
     )
-    from orchestrator.service.compose import (
-        compose_post_profile_spec,
-        derive_postprofile_spec_for_shot,
-    )
+    from orchestrator.service.compose import compose_post_profile_spec
     from orchestrator.service.runner import postprofile_spec_from_camera
 
     notes: list[str] = []
@@ -195,114 +968,90 @@ def _camera_profile_overlay_fit(
         )
     )
     active_playback_overlay = camera.overlay_model.placement == "on_playback"
-    try:
-        default_profile = compose_post_profile_spec(store)
-        cut_resolution = default_profile.storage_resolution
-    except (RecordNotFound, ValueError):
-        default_profile = None
-        cut_resolution = None
+    episode_cut_resolutions: dict[str, tuple[int, int] | None] = {}
     matching_shots = 0
+
+    def append_note(note: str) -> None:
+        if note not in notes:
+            notes.append(note)
+
     for episode_id in store.episode_directories():
+        first_shot_id, _first_camera = _resolve_cut_first_camera(
+            store, episode_id, camera_override=camera,
+        )
+        is_first_shot_camera = False
+        cut_shot_ids: set[str] = set()
+        if first_shot_id is not None:
+            try:
+                first_shot = store.load(Shot, first_shot_id, episode_id=episode_id)
+                episode = store.load(Episode, episode_id)
+            except RecordNotFound:
+                pass
+            else:
+                is_first_shot_camera = first_shot.camera_profile == camera.camera_id
+                cut_shot_ids = set(episode.shot_ids)
+
+        if is_first_shot_camera:
+            ep_checked, ep_notes = check_episode_cut_playback_overlays(
+                store, episode_id, camera_override=camera, ffmpeg_exe=ffmpeg_exe,
+            )
+            checked.extend(ep_checked)
+            for note in ep_notes:
+                append_note(note)
+
+        def get_cut_resolution(ep_id: str = episode_id) -> tuple[int, int] | None:
+            if ep_id not in episode_cut_resolutions:
+                episode_cut_resolutions[ep_id] = _episode_cut_resolution(
+                    store, ep_id, camera=camera,
+                )
+            return episode_cut_resolutions[ep_id]
+
         for shot_id in store.ids(Shot, episode_id=episode_id):
             shot = store.load(Shot, shot_id, episode_id=episode_id)
             if shot.camera_profile != camera.camera_id:
                 continue
             matching_shots += 1
-            try:
-                _resolved, base, derived = derive_postprofile_spec_for_shot(
-                    store, shot, profile_override=camera,
+            in_checked_cut = is_first_shot_camera and shot_id in cut_shot_ids
+            if in_checked_cut:
+                shot_active = (
+                    active_overlay_model
+                    and camera.overlay_model.placement != "on_playback"
                 )
-            except RecordNotFound as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
-                    f"cannot be resolved ({exc})"
+                shot_checked, shot_notes = _check_shot_overlay_fit(
+                    store,
+                    shot,
+                    camera_override=camera,
+                    active_overlay_model=shot_active,
+                    check_recording=True,
+                    check_playback=False,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
-                continue
-            if base.identity.overlay is None:
-                if active_overlay_model:
-                    notes.append(
-                        f"Shot {shot.shot_id!r}: overlay fit undecidable because its PostProfile "
-                        "has no clock overlay"
-                    )
-                continue
-            recording_overlay = has_in_recording_overlays(derived)
-            playback_overlay = has_on_playback_overlays(derived)
-            if not recording_overlay and not playback_overlay:
-                if active_overlay_model:
-                    notes.append(
-                        f"Shot {shot.shot_id!r}: overlay fit undecidable because the derived "
-                        "PostProfile has no matching clock overlay stage"
-                    )
-                continue
-            font_relative = base.identity.overlay.font_relative
-            if not font_relative:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because the PostProfile "
-                    "has no project font path"
+            else:
+                shot_checked, shot_notes = _check_shot_overlay_fit(
+                    store,
+                    shot,
+                    camera_override=camera,
+                    active_overlay_model=active_overlay_model,
+                    cut_resolution_getter=get_cut_resolution,
+                    check_recording=True,
+                    check_playback=True,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
-                continue
-            try:
-                font_path = store._root.resolve(font_relative)
-            except ContainmentError as exc:
-                raise JobError(
-                    JobErrorKind.INVALID_MANIFEST,
-                    f"PostProfile font path {font_relative!r} is invalid: {exc}",
-                    cause=exc,
-                ) from exc
-            try:
-                font_exists = font_path.is_file()
-            except OSError as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
-                    f"{font_relative!r} could not be inspected ({exc})"
-                )
-                continue
-            if not font_exists:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because project font "
-                    f"{font_relative!r} is missing"
-                )
-                continue
-            try:
-                if recording_overlay:
-                    validate_in_recording_overlays(
-                        derived,
-                        font_path,
-                        font_filter_path=font_relative,
-                        working_directory=store._root.path,
-                        ffmpeg_exe=ffmpeg_exe,
-                        duration_sec=shot.duration_sec,
-                    )
-                if playback_overlay:
-                    if cut_resolution is None:
-                        notes.append(
-                            f"Shot {shot.shot_id!r}: on_playback overlay fit undecidable because "
-                            "the project's cut resolution cannot be resolved"
-                        )
-                        continue
-                    validate_on_playback_overlays(
-                        derived,
-                        font_path,
-                        target_resolution=cut_resolution,
-                        font_filter_path=font_relative,
-                        working_directory=store._root.path,
-                        ffmpeg_exe=ffmpeg_exe,
-                        duration_sec=shot.duration_sec,
-                    )
-            except OverlayFitError as exc:
-                raise JobError(JobErrorKind.INVALID_MANIFEST, str(exc), cause=exc) from exc
-            except (OSError, ValueError) as exc:
-                notes.append(
-                    f"Shot {shot.shot_id!r}: overlay fit undecidable because the project font "
-                    f"{font_relative!r} could not be measured ({exc})"
-                )
-                continue
-            checked.append(shot.shot_id)
+            if shot_checked:
+                checked.append(shot.shot_id)
+            for note in shot_notes:
+                append_note(note)
     if active_playback_overlay and matching_shots == 0:
+        try:
+            default_profile = compose_post_profile_spec(store, camera)
+            cut_resolution = default_profile.storage_resolution
+        except (RecordNotFound, ValueError):
+            default_profile = None
+            cut_resolution = None
         if default_profile is None:
             notes.append(
                 f"CameraProfile {camera.camera_id!r}: on_playback overlay fit undecidable because "
-                "the project's default PostProfile and cut resolution cannot be resolved"
+                "the project's output_profile PostProfile and cut resolution cannot be resolved"
             )
         else:
             try:
@@ -325,7 +1074,9 @@ def _camera_profile_overlay_fit(
                 elif not font_relative:
                     notes.append(
                         f"CameraProfile {camera.camera_id!r}: on_playback overlay fit undecidable "
-                        "because the project default PostProfile has no font path"
+                        f"because the project default PostProfile {default_profile.name!r} has no "
+                        f"overlay.font_relative path (create_project installs the default font at "
+                        f"{DEFAULT_OVERLAY_FONT_RELATIVE!r}; set overlay.font_relative on a PostProfile)"
                     )
                 else:
                     try:
@@ -386,9 +1137,8 @@ def _plan(store: ProjectStore, before: VersionedEntity, after: VersionedEntity,
         elif diff.post_only:
             from orchestrator.service.compose import resolve_camera_profile_for_shot
 
-            # revision_impact intentionally returns a broad candidate set. Resolve each
-            # Shot's selected profile through the same code used by DEGRADE before the
-            # post-only comparison; camera_id is descriptive and may disagree with it.
+            # Resolve each Shot's selected profile through the same code used by DEGRADE
+            # before the post-only comparison; camera_id is descriptive and may disagree.
             selected_candidates = []
             for shot in candidates:
                 try:
@@ -458,16 +1208,7 @@ def _derived_postprofile_sha256(
 
 
 def _same(entity: VersionedEntity, payload: dict[str, Any]) -> bool:
-    # Compare the full stored value in the journal's schema without changing its bytes.
-    schema_version = payload.get("schema_version")
-    stored = (entity.schema_v1_payload() if schema_version == LEGACY_SCHEMA_VERSION
-              else entity.model_dump(mode="json"))
-    if isinstance(entity, CameraProfile) and schema_version in _LEGACY_CAMERA_CASCADE_SCHEMAS:
-        if entity.analog_artifacts.active:
-            return False  # Active typed settings first appeared in schema 4.
-        # The serializer preserves flat values, and neutral settings serialize as {}.
-        stored["schema_version"] = schema_version
-    return stored == payload
+    return entity.model_dump(mode="json") == payload
 
 
 def _revoke_gates(store: ProjectStore, plan: dict[str, Any], revoked: list[str]) -> None:
@@ -487,8 +1228,8 @@ def _revoke_gates(store: ProjectStore, plan: dict[str, Any], revoked: list[str])
 
 def _commit_upstream(store: ProjectStore, plan: dict[str, Any]) -> bool:
     cls = _ENTITY_TYPES[plan["entity_type"]]
-    after = _cascade_entity_payload(cls, plan["after"])
-    before = _cascade_entity_payload(cls, plan["before"])
+    after = cls.model_validate(plan["after"])
+    before = cls.model_validate(plan["before"])
     record_id = _record_id(after)
     episode_id = getattr(after, "episode_id", None)
     current, token = store.load_with_version(cls, record_id, episode_id=episode_id)
@@ -530,11 +1271,172 @@ def _stale_affected(store: ProjectStore, plan: dict[str, Any], changed: list[str
             continue
         if current.status is ShotStatus.STALE:
             continue
-        if current.status in {ShotStatus.APPROVED, ShotStatus.POST_STALE}:
+        if current.status in {ShotStatus.REVIEW, ShotStatus.APPROVED, ShotStatus.POST_STALE}:
             check_transition(current.status, ShotStatus.STALE, TransitionContext())
             store.update(current.model_copy(update={"status": ShotStatus.STALE}), expected_version=token)
             changed.append(current.shot_id)
-        # Review and draft records retain their lifecycle state; the journal fences them.
+        # Unrendered states retain their lifecycle state; the journal fences them.
+
+
+def stale_scenes_for_location_structure(
+    store: ProjectStore,
+    *,
+    location_id: str,
+    location_version: int,
+    build_run_id: str,
+    structure_blend_path: str,
+    structure_sha256: str,
+) -> tuple[str, ...]:
+    """Prepare and execute a recoverable LocationStructure cascade.
+
+    Call inside a ProjectStore command after the successful GenerationRun is stored.
+    Production calls should instead use prepare/execute around the GenerationRun write to
+    keep the plan durable before the new build becomes visible.
+    """
+    cascade_id = prepare_location_structure_invalidation(
+        store,
+        location_id=location_id,
+        location_version=location_version,
+        build_run_id=build_run_id,
+        structure_blend_path=structure_blend_path,
+        structure_sha256=structure_sha256,
+    )
+    if cascade_id is None:
+        return ()
+    return execute_location_structure_invalidation(store, cascade_id)
+
+
+def prepare_location_structure_invalidation(
+    store: ProjectStore,
+    *,
+    location_id: str,
+    location_version: int,
+    build_run_id: str,
+    structure_blend_path: str,
+    structure_sha256: str,
+) -> str | None:
+    """Persist a LocationStructure cascade before its successful GenerationRun.
+
+    Call inside the enclosing ProjectStore command. A process crash after this journal
+    write leaves approvals fenced and lets normal cascade recovery finish invalidation.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", structure_sha256):
+        raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "new Location structure has no valid SHA-256")
+    if not build_run_id or type(location_version) is not int or location_version < 1:
+        raise JobError(JobErrorKind.INVALID_MANIFEST, "Location structure build identity is invalid")
+
+    location, location_token = store.load_with_version(Location, location_id)
+    if location.version != location_version:
+        raise JobError(
+            JobErrorKind.INVALID_MANIFEST,
+            f"Location {location_id!r} changed before structure invalidation was journaled",
+        )
+    try:
+        canonical_blend = store._root.resolve(structure_blend_path)
+        if canonical_blend != store._root.path.joinpath(*structure_blend_path.split("/")):
+            raise ValueError("path is not canonical")
+        with canonical_blend.open("rb") as stream:
+            actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual_hash != structure_sha256:
+            raise ValueError("structure blend content does not match its supplied SHA-256")
+    except Exception as exc:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"new Location structure path {structure_blend_path!r} is not contained",
+            cause=exc,
+        ) from exc
+
+    affected: list[dict[str, Any]] = []
+    episode_ids: set[str] = set()
+    prior_hashes: set[str] = set()
+    root = store._root
+    from orchestrator.adapters.blender.scene import structure_is_current
+    from orchestrator.service.compose import selected_scene_output
+
+    for episode_id in store.episode_ids():
+        for shot_id in store.ids(Shot, episode_id=episode_id):
+            shot = store.load(Shot, shot_id, episode_id=episode_id)
+            if shot.location_id != location_id:
+                continue
+            output = selected_scene_output(store, shot)
+            if output is None:
+                continue
+            try:
+                artifact = json.loads(root.read_text(output.relative_path, encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"cannot verify selected scene output {output.relative_path!r} while applying a new Location structure",
+                    cause=exc,
+                ) from exc
+            binding = artifact.get("location_structure") if isinstance(artifact, dict) else None
+            if not isinstance(binding, dict) and isinstance(artifact, dict):
+                plan = artifact.get("plan")
+                binding = plan.get("location_structure") if isinstance(plan, dict) else None
+            bound_hash = binding.get("sha256") if isinstance(binding, dict) else None
+            if not isinstance(bound_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", bound_hash):
+                raise JobError(
+                    JobErrorKind.CORRUPT_ARTIFACT,
+                    f"selected scene output {output.relative_path!r} has no valid Location structure hash",
+                )
+            if not structure_is_current(
+                binding, location_id=location_id, location_version=location_version,
+                sha256=structure_sha256,
+            ):
+                affected.append({
+                    "episode_id": episode_id,
+                    "shot_id": shot_id,
+                    "version": shot.version,
+                    "scope": "location_structure",
+                })
+                episode_ids.add(episode_id)
+                prior_hashes.add(bound_hash)
+    if not affected:
+        return None
+
+    plan = {
+        "cascade_id": uuid.uuid4().hex,
+        "entity_type": "LocationStructure",
+        "before": {
+            "location_id": location_id,
+            "location_version": location_version,
+            "prior_structure_sha256s": sorted(prior_hashes),
+        },
+        "after": {
+            "location_id": location_id,
+            "location_version": location_version,
+            "build_run_id": build_run_id,
+            "blend_path": structure_blend_path,
+            "structure_sha256": structure_sha256,
+        },
+        "expected_version": location_token,
+        "episode_ids": sorted(episode_ids),
+        "affected": sorted(affected, key=lambda row: (row["episode_id"], row["shot_id"], row["version"])),
+    }
+    try:
+        store.record_cascade(plan)
+    except Exception as exc:
+        cause = exc.__cause__ or exc
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location structure cascade {plan['cascade_id']} could not be journaled before build receipt: {cause}",
+            cause=cause,
+        ) from exc
+    return plan["cascade_id"]
+
+
+def execute_location_structure_invalidation(
+    store: ProjectStore,
+    cascade_id: str,
+) -> tuple[str, ...]:
+    """Roll a prepared LocationStructure cascade forward under the same command lock."""
+    plans = validated_cascades(store)
+    plan = next((item for item in plans if item["cascade_id"] == cascade_id), None)
+    if plan is None or plan["entity_type"] != "LocationStructure":
+        raise JobError(JobErrorKind.INVALID_MANIFEST, f"unknown Location structure cascade {cascade_id!r}")
+    if cascade_id not in {item["cascade_id"] for item in store.cascades(pending_only=True)}:
+        return ()
+    return _roll_forward(store, plan)
 
 
 def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
@@ -545,7 +1447,10 @@ def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
     try:
         _revoke_gates(store, plan, revoked)
         phase = "upstream commit"
-        upstream_committed = _commit_upstream(store, plan)
+        upstream_committed = (
+            False if plan["entity_type"] in {"LocationStructure", "MasterInvalidation"}
+            else _commit_upstream(store, plan)
+        )
         phase = "Shot staleness"
         _stale_affected(store, plan, affected_ids)
         phase = "completion marker"
@@ -577,8 +1482,13 @@ def _roll_forward(store: ProjectStore, plan: dict[str, Any]) -> tuple[str, ...]:
 def resume_invalidations(store: ProjectStore) -> tuple[str, ...]:
     """Roll all pending cascade plans forward under the shared service command lock."""
     with store.command():
-        validated_cascades(store)
-        plans = store.cascades(pending_only=True)
+        validated_by_id = {
+            plan["cascade_id"]: plan for plan in validated_cascades(store)
+        }
+        pending_ids = tuple(
+            plan["cascade_id"] for plan in store.cascades(pending_only=True)
+        )
+        plans = tuple(validated_by_id[cascade_id] for cascade_id in pending_ids)
         for plan in plans:
             for episode_id in plan["episode_ids"]:
                 try:
@@ -613,22 +1523,212 @@ def _revise(store: ProjectStore, revised: VersionedEntity, expected_version: int
     return _roll_forward(store, plan)
 
 
-def revise_script(store: ProjectStore, revised: Script, *, expected_version: int) -> tuple[str, ...]:
+def _revise_script_locked(
+    store: ProjectStore,
+    revised: Script,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> ScriptRevisionResult:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    revised = store.validate_entity_payload(revised)
+    _preflight_cut_format_change(
+        store,
+        revised.episode_id,
+        script_override=revised,
+        ffmpeg_exe=ffmpeg_exe,
+    )
+    invalidated = _revise(store, revised, expected_version)
+    return ScriptRevisionResult(invalidated, revised)
+
+
+def revise_script(
+    store: ProjectStore,
+    revised: Script,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[str, ...]:
     with store.command():
-        return _revise(store, revised, expected_version)
+        return tuple(
+            _revise_script_locked(
+                store,
+                revised,
+                expected_version=expected_version,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+        )
+
+
+def revise_script_fields(
+    store: ProjectStore,
+    episode_id: str,
+    script_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> ScriptRevisionResult:
+    """Merge partial field changes onto the named head Script after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
+        _pending_error(store)
+        store.load(Episode, episode_id)
+        head, token = store.load_with_version(Script, script_id, episode_id=episode_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"episodes/{episode_id}/scripts/{script_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=SCRIPT_SERVER_MANAGED_KEYS,
+            fixed_fields={**head.next_version(), "approval_review_id": None},
+            entity_label="Script",
+        )
+        return _revise_script_locked(
+            store,
+            revised,
+            expected_version=expected_version,
+            ffmpeg_exe=ffmpeg_exe,
+        )
 
 
 def revise_location(store: ProjectStore, revised: Location, *, expected_version: int) -> tuple[str, ...]:
-    from orchestrator.service.props import validate_surface_detail
-
     with store.command():
         _pending_error(store)
+        current = store.load(Location, revised.location_id)
+        if (
+            current.owner_script_id != revised.owner_script_id
+            or current.owner_episode_id != revised.owner_episode_id
+        ):
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "Location Script and Episode ownership is immutable; create a new Location or reuse the "
+                "existing Location explicitly from another Script",
+            )
         store.validate_revision(revised, expected_version=expected_version)
         revised = store.validate_entity_payload(revised)
-        for placement in revised.placements:
-            if placement.surface_detail is not None:
-                validate_surface_detail(store, placement.surface_detail)
+        _validate_location_assets(store, revised)
         return _revise(store, revised, expected_version, store.episode_directories())
+
+
+def revise_location_fields(
+    store: ProjectStore,
+    location_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+) -> LocationRevisionResult:
+    """Merge partial field changes onto the head Location after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
+        _pending_error(store)
+        head, token = store.load_with_version(Location, location_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"locations/{location_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=LOCATION_SERVER_MANAGED_KEYS,
+            fixed_fields=head.next_version(),
+            entity_label="Location",
+        )
+        store.validate_revision(revised, expected_version=expected_version)
+        revised = store.validate_entity_payload(revised)
+        _validate_location_assets(store, revised)
+        invalidated = _revise(store, revised, expected_version, store.episode_directories())
+        return LocationRevisionResult(invalidated, revised)
+
+
+def _validate_location_assets(store: ProjectStore, location: Location) -> None:
+    """Verify every registered file bound to this Location, including structure inputs."""
+    from orchestrator.service.props import validate_surface_detail
+
+    for asset_id in location.structure_asset_ids:
+        asset = store.load(Asset, asset_id)
+        if asset.type in {"model", "geometry", "mesh"}:
+            store.verify_asset(asset_id, usage="geometry")
+        elif asset.type == "texture":
+            store.verify_asset(asset_id, usage="texture")
+        elif asset.type == "hdri":
+            store.verify_asset(asset_id, usage="environment")
+        else:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location structure Asset {asset_id!r} has unsupported type {asset.type!r}; "
+                "structure scripts may read only registered models, textures, and HDRIs",
+            )
+
+    for placement in location.placements:
+        asset = store.verify_asset(placement.asset_id, usage="geometry")
+        if asset.type not in {"model", "geometry", "mesh"}:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location geometry binding {placement.asset_id!r} has wrong type {asset.type!r}",
+            )
+        if placement.surface_detail is not None:
+            validate_surface_detail(store, placement.surface_detail)
+
+    for textures in location.material_overrides.values():
+        for asset_id in textures.maps.values():
+            asset = store.verify_asset(asset_id, usage="texture")
+            if asset.type != "texture":
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    f"Location map binding {asset_id!r} has wrong type {asset.type!r}",
+                )
+
+    if location.environment is not None:
+        asset = store.verify_asset(location.environment.asset_id, usage="environment")
+        if asset.type != "hdri":
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"Location environment {asset.asset_id!r} has wrong type {asset.type!r}",
+            )
+
+def _revise_camera_profile_locked(
+    store: ProjectStore,
+    revised: CameraProfile,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileRevisionResult:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    head = store.load(CameraProfile, revised.camera_id)
+    # Keep the semantics marker server-managed. Legacy profiles retain their fixed
+    # master defaults for label-only and post-only edits; the first real rebuild edit
+    # upgrades them and the normal dependency cascade stales the shots using that profile.
+    revised = revised.model_copy(update={
+        "render_semantics_version": head.render_semantics_version,
+    })
+    if (
+        head.render_semantics_version == 1
+        and diff_camera_profile(head, revised).requires_rebuild
+    ):
+        revised = revised.model_copy(update={"render_semantics_version": 2})
+    # validate_revision checks a model_copy payload, but returns only the head and
+    # token. Revalidate into a typed instance before reading nested overlay fields.
+    revised = store.validate_entity_payload(revised)
+    overlay_fit = _camera_profile_overlay_fit(store, revised, ffmpeg_exe=ffmpeg_exe)
+    invalidated = _revise(store, revised, expected_version, store.episode_directories())
+    return CameraProfileRevisionResult(invalidated, overlay_fit, revised)
 
 
 def revise_camera_profile(
@@ -636,33 +1736,151 @@ def revise_camera_profile(
     ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileRevisionResult:
     with store.command():
-        _pending_error(store)
-        store.validate_revision(revised, expected_version=expected_version)
-        # validate_revision checks a model_copy payload, but returns only the head and
-        # token. Revalidate into a typed instance before reading nested overlay fields.
-        revised = store.validate_entity_payload(revised)
-        overlay_fit = _camera_profile_overlay_fit(store, revised, ffmpeg_exe=ffmpeg_exe)
-        invalidated = _revise(store, revised, expected_version, store.episode_directories())
-        return CameraProfileRevisionResult(invalidated, overlay_fit)
+        return _revise_camera_profile_locked(
+            store, revised, expected_version=expected_version, ffmpeg_exe=ffmpeg_exe,
+        )
 
 
-def revise_shot(store: ProjectStore, revised: Shot, *, expected_version: int) -> Shot:
+def revise_camera_profile_fields(
+    store: ProjectStore,
+    camera_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileRevisionResult:
+    """Merge partial field changes onto the head CameraProfile after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise CameraProfileRequestError("changes must be a JSON object")
+    if not changes:
+        raise CameraProfileRequestError("changes must not be empty")
     with store.command():
-        _revise(store, revised, expected_version, [revised.episode_id])
-        return revised
+        _pending_error(store)
+        head, token = store.load_with_version(CameraProfile, camera_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"camera_profiles/{camera_id}", expected_version, token, head,
+            )
+        revised = merge_camera_profile_patch(
+            head,
+            changes,
+            allow_profile_name=True,
+            fixed_fields=head.next_version(),
+        )
+        return _revise_camera_profile_locked(
+            store, revised, expected_version=expected_version, ffmpeg_exe=ffmpeg_exe,
+        )
+
+
+def _revise_shot_locked(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> Shot:
+    _pending_error(store)
+    store.validate_revision(revised, expected_version=expected_version)
+    revised = store.validate_entity_payload(revised)
+    if preflight_cut_format:
+        _preflight_cut_format_change(
+            store,
+            revised.episode_id,
+            shot_overrides={revised.shot_id: revised},
+            ffmpeg_exe=ffmpeg_exe,
+        )
+    _revise(store, revised, expected_version, [revised.episode_id])
+    return revised
+
+
+def _revise_shot_impl(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> Shot:
+    with store.command():
+        return _revise_shot_locked(
+            store,
+            revised,
+            expected_version=expected_version,
+            ffmpeg_exe=ffmpeg_exe,
+            preflight_cut_format=preflight_cut_format,
+        )
+
+
+def revise_shot(
+    store: ProjectStore,
+    revised: Shot,
+    *,
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Shot:
+    return _revise_shot_impl(
+        store,
+        revised,
+        expected_version=expected_version,
+        ffmpeg_exe=ffmpeg_exe,
+        preflight_cut_format=True,
+    )
+
+
+def revise_shot_fields(
+    store: ProjectStore,
+    episode_id: str,
+    shot_id: str,
+    *,
+    changes: Mapping[str, Any],
+    expected_version: int,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Shot:
+    """Merge partial field changes onto the head Shot after CAS on expected_version."""
+    if not isinstance(changes, Mapping):
+        raise PatchRequestError("changes must be a JSON object")
+    if not changes:
+        raise PatchRequestError("changes must not be empty")
+    with store.command():
+        _pending_error(store)
+        head, token = store.load_with_version(Shot, shot_id, episode_id=episode_id)
+        if token != expected_version:
+            raise VersionConflict(
+                f"episodes/{episode_id}/shots/{shot_id}",
+                expected_version,
+                token,
+                head,
+            )
+        revised = merge_entity_patch(
+            head,
+            changes,
+            refused_keys=SHOT_SERVER_MANAGED_KEYS,
+            fixed_fields={
+                **head.next_version(),
+                "status": ShotStatus.DRAFT,
+                "approval_review_id": None,
+            },
+            entity_label="Shot",
+        )
+        return _revise_shot_locked(
+            store,
+            revised,
+            expected_version=expected_version,
+            ffmpeg_exe=ffmpeg_exe,
+            preflight_cut_format=True,
+        )
 
 
 def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
-    """Materialize the spike's measured DVR profile without rebuilding its values."""
-    repository = Path(__file__).resolve().parents[2]
-    profile_path = repository / "spikes" / "01_postprofile_determinism" / "post_profile.json"
-    results_path = repository / "spikes" / "01_postprofile_determinism" / "results_dvr-2005.json"
-    profile_bytes = profile_path.read_bytes()
-    results_bytes = results_path.read_bytes()
+    """Materialize the packaged measured DVR profile without rebuilding its values."""
+    measured_data = files("orchestrator.service").joinpath("data")
+    profile_bytes = measured_data.joinpath("post_profile.json").read_bytes()
+    results_bytes = measured_data.joinpath("results_dvr-2005.json").read_bytes()
     measured = json.loads(profile_bytes)
     results = json.loads(results_bytes)
     if measured.get("profile_id") != "dvr-2005":
-        raise ValueError(f"measured default profile id is not dvr-2005: {measured.get('profile_id')!r}")
+        raise ValueError(f"measured dvr-2005 profile id mismatch: {measured.get('profile_id')!r}")
 
     schedule = [ArtifactScheduleEntry.model_validate(item)
                 for item in measured["artifact_schedule"]]
@@ -687,7 +1905,9 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
             composite_stage="in_recording" if is_overlay else None,
         ))
 
-    encode = PostProfileEncode.model_validate(measured["encode"])
+    encode = PostProfileEncode.model_validate({
+        key: value for key, value in measured["encode"].items() if key != "codec"
+    })
     profile_digest = hashlib.sha256(profile_bytes).hexdigest()
     results_digest = hashlib.sha256(results_bytes).hexdigest()
     provenance = (
@@ -705,10 +1925,6 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
         stages=stages,
         pinned_binaries={"ffmpeg": normalize_ffmpeg_identity(results["ffmpeg_full_identity"])},
         filter_graph_hash=results["filter_graph_hash"],
-        output_fps=measured["output_fps"],
-        storage_resolution=tuple(measured["storage_resolution"]),
-        sample_aspect_ratio=measured["sample_aspect_ratio"],
-        artifact_schedule=schedule,
         overlay=overlay,
         encode=encode,
         provenance=provenance,
@@ -717,7 +1933,8 @@ def _measured_dvr_2005_defaults() -> tuple[CameraProfile, PostProfile]:
         camera_id=measured["profile_id"],
         profile_name=measured["profile_id"],
         camera_mode="cctv",
-        codec=encode.codec,
+        field_of_view_mm=12.0,
+        codec=measured["encode"]["codec"],
         storage_resolution=tuple(measured["storage_resolution"]),
         display_aspect_ratio=measured["display_aspect_ratio"],
         fps=measured["output_fps"],
@@ -783,48 +2000,45 @@ def _unmeasured_low_light_bw_defaults(*, ffmpeg_identity: str) -> tuple[CameraPr
         PostStage(name="set_sar", filter="setsar", params={"sar": sample_aspect_ratio}),
     ]
     encode = PostProfileEncode(
-        codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
     )
     post_profile = PostProfile(
         name=profile_id,
         semver="0.1.0",
         stages=stages,
         pinned_binaries={"ffmpeg": ffmpeg_identity},
-        output_fps=output_fps,
-        storage_resolution=storage_resolution,
-        sample_aspect_ratio=sample_aspect_ratio,
-        artifact_schedule=[],
         overlay=overlay,
         encode=encode,
         provenance=(
             "Built from PRD §4.2: 352x288 storage, 4:3 display, 8-12 fps, monochrome night, "
             "strong shadow noise, and clipped infrared-like highlights only if justified. "
-            "UNMEASURED PLACEHOLDER values for this profile: fps=10; noise alls=24; "
-            "scale flags=bicubic and noise allf=t+u (inherited from the measured DVR chain "
-            "but unmeasured for this profile); "
-            "profile semver=0.1.0; encode codec=libx264, preset=medium, crf=30, "
-            "pix_fmt=yuv420p, threads=1; overlay camera_id=CAM 03, clock_epoch=1131984000, "
-            "clock fontsize=16 at (8,h-24), and battery/REC fontsize=12 at (8,8), with "
-            "display text 'REC [||||]'. The overlay font path is the existing project-local "
-            "assets/fonts/overlay.ttf convention. Drawtext styling fontcolor=white, box=1, "
-            "boxcolor=black@0.4 is inherited and unmeasured for this profile. The font file "
-            "must be supplied project-locally. Rebuild-triggering optics and practical "
-            "lighting inherit CameraProfile domain defaults and are UNMEASURED PLACEHOLDERS: "
-            "field_of_view_mm=12, barrel_distortion=0, exposure_ev=0, "
-            "practical_light_color_k=3200, practical_light_intensity=1.0; the unused "
-            "CameraProfile bitrate_kbps=800 and its zero/empty post-only defaults are also "
-            "UNMEASURED PLACEHOLDERS and do not override the PostProfile chain. "
-            "No highlight clipping is enabled by default. The FFmpeg executable identity "
-            "is the machine measurement recorded by spike 01; no profile-specific visual "
-            "or encoding result has been measured."
+            "UNMEASURED PLACEHOLDER values: noise alls=24; scale flags=bicubic and noise "
+            "allf=t+u (inherited from the measured DVR chain but unmeasured for this profile); "
+            "profile semver=0.1.0; encode preset=medium, crf=30, pix_fmt=yuv420p, threads=1; "
+            "overlay camera_id=CAM 03, clock_epoch=1131984000, clock fontsize=16 at (8,h-24), "
+            "and battery/REC fontsize=12 at (8,8), with display text 'REC [||||]'. The paired "
+            "CameraProfile carries storage_resolution=(352,288), display_aspect_ratio='4:3' "
+            "(SAR 12/11), fps=10.0, codec='libx264', and empty frame_drop_schedule. "
+            "The overlay font path is the existing project-local assets/fonts/overlay.ttf "
+            "convention. Drawtext styling fontcolor=white, box=1, boxcolor=black@0.4 is "
+            "inherited and unmeasured for this profile. The font file must be supplied "
+            "project-locally. Rebuild-triggering optics and practical lighting inherit "
+            "CameraProfile domain defaults and are UNMEASURED PLACEHOLDERS: "
+            "field_of_view_mm=12 (CCTV starter lens), barrel_distortion=0, exposure_ev=0, "
+            "practical_light_color_k=3200, practical_light_intensity=1.0; the CameraProfile "
+            "zero/empty post-only defaults are also UNMEASURED PLACEHOLDERS and do not "
+            "override the PostProfile stage chain. No highlight clipping is enabled by default. "
+            "The FFmpeg executable identity is the machine measurement recorded by spike 01; "
+            "no profile-specific visual or encoding result has been measured."
         ),
     )
     camera_profile = CameraProfile(
         camera_id=profile_id,
         profile_name=profile_id,
         camera_mode="cctv",
+        field_of_view_mm=12.0,
         monochrome_night=True,
-        codec=encode.codec,
+        codec="libx264",
         storage_resolution=storage_resolution,
         display_aspect_ratio="4:3",
         fps=float(output_fps),
@@ -837,7 +2051,6 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
     profile_id = "consumer-2002"
     output_fps = 30
     storage_resolution = (640, 480)
-    sample_aspect_ratio = "1/1"
     noise_strength = 24
 
     stages = [
@@ -853,43 +2066,40 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
                   seed_source="shot_degrade_seed"),
     ]
     encode = PostProfileEncode(
-        codec="libx264", preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
+        preset="medium", crf=30, pix_fmt="yuv420p", threads=1,
     )
     post_profile = PostProfile(
         name=profile_id,
         semver="0.1.0",
         stages=stages,
         pinned_binaries={"ffmpeg": ffmpeg_identity},
-        output_fps=output_fps,
-        storage_resolution=storage_resolution,
-        sample_aspect_ratio=sample_aspect_ratio,
-        artifact_schedule=[],
         overlay=None,
         encode=encode,
         provenance=(
-            "Built from PRD §4.2: Non-CCTV poor handheld camera, 640x480 storage, "
+            "Built from PRD §4.2: Handheld consumer camcorder, 640x480 storage, "
             "4:3 display, 15-30 fps, autofocus hunting, rolling movement, and sensor noise; "
             "this profile is rebuild-triggering. The spec supplies the resolution, display "
             "ratio, frame-rate range, intended handheld mode, and no default timestamp. "
-            "UNMEASURED PLACEHOLDER values: output_fps=30 (integer selected from the "
-            "specified range); sensor_noise alls=24 and allf=t+u; scale flags=bicubic; "
-            "semver=0.1.0; encode codec=libx264, preset=medium, crf=30, "
-            "pix_fmt=yuv420p, threads=1. Storage sample aspect ratio 1/1 follows the "
-            "spec's square-pixel 640x480 rule. The profile has no burned-in overlay: "
-            "overlay=None and no drawtext stage. analog_artifacts remains empty/off. "
+            "UNMEASURED PLACEHOLDER values: sensor_noise alls=24 and allf=t+u; scale "
+            "flags=bicubic; semver=0.1.0; encode preset=medium, crf=30, pix_fmt=yuv420p, "
+            "threads=1. The paired CameraProfile carries storage_resolution=(640,480), "
+            "display_aspect_ratio='4:3' (square-pixel SAR 1/1), fps=30.0 (integer selected "
+            "from the specified range), codec='libx264', and empty frame_drop_schedule. "
+            "The profile has no burned-in overlay: overlay=None and no drawtext stage. "
+            "analog_artifacts remains empty/off. "
             "The FFmpeg identity is the machine pin measured by spike 01, not a "
             "Consumer-2002 behavior measurement. CameraProfile's rebuild-triggering "
-            "optics and lighting retain unmeasured domain defaults: field_of_view_mm=12, "
+            "optics and lighting retain unmeasured domain defaults: field_of_view_mm=35, "
             "barrel_distortion=0, exposure_ev=0, practical_light_color_k=3200, "
             "practical_light_intensity=1.0, camera_position=None, depth_of_field=None, "
-            "and monochrome_night=False. Its post-only bitrate_kbps=800, "
+            "and monochrome_night=False. Its post-only bitrate_kbps=None, "
             "noise_model={}, chroma_smearing=0, block_artifacts=0, sharpening=0, "
-            "grade_white_balance={}, overlay_model={}, decimation_pattern=None, and "
-            "frame_drop_schedule=[] are inherited/empty defaults and are also "
-            "UNMEASURED PLACEHOLDERS. camera_mode='non_cctv' enables deterministic, "
-            "profile-derived camera sway; camera_mount='handheld' remains descriptive and "
-            "does not drive motion. Motion bounds: maximum positional drift=0.025 m, "
-            "yaw=±0.35 degrees, pitch=±0.25 degrees, keyframe interval=2.0-4.0 seconds. "
+            "grade_white_balance={}, overlay_model={}, and decimation_pattern=None are "
+            "inherited/empty defaults and are also UNMEASURED PLACEHOLDERS. "
+            "camera_mode='non_cctv' enables deterministic, profile-derived camera sway; "
+            "camera_mount='handheld' remains descriptive and does not drive motion. "
+            "Motion bounds: maximum positional drift=0.025 m, yaw=±0.35 degrees, "
+            "pitch=±0.25 degrees, keyframe interval=2.0-4.0 seconds. "
             "These deliberately small bounds represent a standing operator and have not "
             "been measured against reference footage. "
             "No profile-specific image, motion, noise, or encoding result has been measured."
@@ -900,7 +2110,7 @@ def _unmeasured_consumer_2002_defaults(*, ffmpeg_identity: str) -> tuple[CameraP
         profile_name=profile_id,
         camera_mode="non_cctv",
         camera_mount="handheld",
-        codec=encode.codec,
+        codec="libx264",
         storage_resolution=storage_resolution,
         display_aspect_ratio="4:3",
         fps=float(output_fps),
@@ -919,22 +2129,44 @@ def _default_overlay_font_payload() -> tuple[bytes, bytes]:
     return font_bytes, DEFAULT_OVERLAY_FONT_LICENSE_PATH.read_bytes()
 
 
-def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_bytes: bytes) -> dict[str, str]:
+def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_bytes: bytes) -> dict[str, Any]:
     root = store._root
     files = (
         (DEFAULT_OVERLAY_FONT_RELATIVE, font_bytes),
         (DEFAULT_OVERLAY_FONT_PROJECT_LICENSE, license_bytes),
     )
-    for relative, _data in files:
+    missing_files: list[tuple[str, bytes]] = []
+    for relative, data in files:
         path = root.resolve(relative)
+        expected_sha256 = hashlib.sha256(data).hexdigest()
         if path.exists():
-            existing = hashlib.sha256(root.read_bytes(relative)).hexdigest()
-            raise ValueError(
-                f"refusing to overwrite {relative}; existing SHA-256 is {existing}"
-            )
+            existing_bytes = root.read_bytes(relative)
+            existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha256 != expected_sha256 or existing_bytes != data:
+                raise DefaultOverlayFontConflict(
+                    relative,
+                    existing_sha256=existing_sha256,
+                    expected_sha256=expected_sha256,
+                )
+        else:
+            missing_files.append((relative, data))
+
+    if not missing_files:
+        return {
+            "font_relative": DEFAULT_OVERLAY_FONT_RELATIVE,
+            "font_sha256": DEFAULT_OVERLAY_FONT_SHA256,
+            "license_relative": DEFAULT_OVERLAY_FONT_PROJECT_LICENSE,
+            "already_installed": True,
+            "message": (
+                f"Default overlay font is already installed at {DEFAULT_OVERLAY_FONT_RELATIVE} "
+                "(matches pinned SHA-256). Set PostProfile.overlay.font_relative to this path."
+            ),
+        }
 
     root.make_dir("assets/fonts")
-    for relative, data in files:
+    for relative, data in missing_files:
+        expected_sha256 = hashlib.sha256(data).hexdigest()
+
         def write_exclusive(target: Path, payload: bytes = data) -> None:
             with target.open("xb") as stream:
                 stream.write(payload)
@@ -942,10 +2174,14 @@ def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_
         try:
             root.write_with(relative, write_exclusive)
         except FileExistsError as exc:
-            existing = hashlib.sha256(root.read_bytes(relative)).hexdigest()
-            raise ValueError(
-                f"refusing to overwrite {relative}; existing SHA-256 is {existing}"
-            ) from exc
+            existing_bytes = root.read_bytes(relative)
+            existing_sha256 = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha256 != expected_sha256 or existing_bytes != data:
+                raise DefaultOverlayFontConflict(
+                    relative,
+                    existing_sha256=existing_sha256,
+                    expected_sha256=expected_sha256,
+                ) from exc
 
     installed_font = root.read_bytes(DEFAULT_OVERLAY_FONT_RELATIVE)
     installed_license = root.read_bytes(DEFAULT_OVERLAY_FONT_PROJECT_LICENSE)
@@ -961,11 +2197,16 @@ def _write_default_overlay_font(store: ProjectStore, font_bytes: bytes, license_
         "font_relative": DEFAULT_OVERLAY_FONT_RELATIVE,
         "font_sha256": digest,
         "license_relative": DEFAULT_OVERLAY_FONT_PROJECT_LICENSE,
+        "already_installed": False,
+        "message": (
+            f"Installed default overlay font at {DEFAULT_OVERLAY_FONT_RELATIVE}. "
+            "Set PostProfile.overlay.font_relative to this path."
+        ),
     }
 
 
-def install_default_overlay_font(store: ProjectStore) -> dict[str, str]:
-    """Install the pinned default font into an existing project without replacing files."""
+def install_default_overlay_font(store: ProjectStore) -> dict[str, Any]:
+    """Install the pinned default font into an existing project (idempotent when identical)."""
     font_bytes, license_bytes = _default_overlay_font_payload()
     with store.command():
         store.load(Project)
@@ -973,7 +2214,7 @@ def install_default_overlay_font(store: ProjectStore) -> dict[str, str]:
 
 
 def create_project(store: ProjectStore, project: Project) -> Project:
-    """Create a project with the measured DVR and unmeasured Low-light/Consumer pairs."""
+    """Create a project with the three starter camera/post profiles (consumer-2002, dvr-2005, low-light-bw)."""
     font_bytes, license_bytes = _default_overlay_font_payload()
     camera_profile, post_profile = _measured_dvr_2005_defaults()
     low_light_camera, low_light_post = _unmeasured_low_light_bw_defaults(
@@ -995,31 +2236,101 @@ def create_project(store: ProjectStore, project: Project) -> Project:
         return project
 
 
+def _create_camera_profile_locked(
+    store: ProjectStore,
+    profile: CameraProfile,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileCreationResult:
+    profile = store.validate_entity_payload(profile)
+    store.load(Project)
+    overlay_fit = _camera_profile_overlay_fit(store, profile, ffmpeg_exe=ffmpeg_exe)
+    store.create(profile)
+    return CameraProfileCreationResult(profile, overlay_fit)
+
+
 def create_camera_profile(
     store: ProjectStore, profile: CameraProfile, *, ffmpeg_exe: Path | str = "ffmpeg",
 ) -> CameraProfileCreationResult:
     """Persist a CameraProfile after checking any currently decidable overlay fits."""
     with store.command():
-        profile = store.validate_entity_payload(profile)
+        return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)
+
+
+def create_camera_profile_from_base(
+    store: ProjectStore,
+    camera_id: str,
+    *,
+    profile_name: str,
+    based_on: str | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> CameraProfileCreationResult:
+    """Create a version-1 CameraProfile from based_on (or the model defaults) plus overrides."""
+    if not isinstance(profile_name, str) or not profile_name.strip():
+        raise CameraProfileRequestError("profile_name must be a non-empty string")
+    patch: Mapping[str, Any] = {} if overrides is None else overrides
+    with store.command():
         store.load(Project)
-        overlay_fit = _camera_profile_overlay_fit(store, profile, ffmpeg_exe=ffmpeg_exe)
-        store.create(profile)
-        return CameraProfileCreationResult(profile, overlay_fit)
+        if based_on is None:
+            if not isinstance(patch, Mapping):
+                raise CameraProfileRequestError("patch must be a JSON object")
+            if patch.get("camera_mode") is None:
+                raise CameraProfileRequestError(
+                    "overrides.camera_mode is required when based_on is omitted: choose 'cctv' "
+                    "or 'non_cctv'"
+                )
+            base = CameraProfile(
+                camera_id=camera_id, profile_name=profile_name, camera_mode=patch["camera_mode"],
+            )
+        else:
+            base = store.load(CameraProfile, based_on)
+        profile = merge_camera_profile_patch(
+            base,
+            patch,
+            allow_profile_name=False,
+            fixed_fields={
+                "schema_version": CAMERA_PROFILE_SCHEMA_VERSION,
+                "camera_id": camera_id,
+                "profile_name": profile_name,
+                "version": 1,
+                "supersedes": None,
+                "render_semantics_version": 2,
+            },
+        )
+        return _create_camera_profile_locked(store, profile, ffmpeg_exe=ffmpeg_exe)
 
 
-def create_location(store: ProjectStore, location: Location) -> Location:
-    """Create a project-local Location record with placements at content version 1."""
-    from orchestrator.service.props import validate_surface_detail
-
+def create_location(
+    store: ProjectStore,
+    location: Location,
+    *,
+    owned_by_script: tuple[str, str] | None = None,
+) -> Location:
+    """Create one standalone or Script-owned Location at content version 1."""
     with store.command():
         location = store.validate_entity_payload(location)
         store.load(Project)
-        for placement in location.placements:
-            if placement.surface_detail is not None:
-                validate_surface_detail(store, placement.surface_detail)
+        if owned_by_script is None:
+            if location.owner_script_id is not None or location.owner_episode_id is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Location ownership is server-managed; standalone Locations must have no Script or Episode owner",
+                )
+        else:
+            script_id, episode_id = owned_by_script
+            script = store.load(Script, script_id, episode_id=episode_id)
+            if (
+                location.owner_script_id != script.script_id
+                or location.owner_episode_id != script.episode_id
+            ):
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "Script-owned Location owner_script_id and owner_episode_id must match the deriving Script and Episode",
+                )
+        _validate_location_assets(store, location)
         store.create(location)
         return location
-
 
 def create_post_profile(store: ProjectStore, profile: PostProfile) -> PostProfile:
     """Persist a new agent-authored PostProfile without overwriting an existing one."""
@@ -1033,28 +2344,121 @@ def create_post_profile(store: ProjectStore, profile: PostProfile) -> PostProfil
         return profile
 
 
-def create_episode(store: ProjectStore, episode: Episode) -> Episode:
+def create_episode(
+    store: ProjectStore,
+    episode: Episode,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Episode:
     """Persist a new Episode under the service command boundary."""
     with store.command():
         episode = store.validate_entity_payload(episode)
         store.load(Project, episode.project_id)
+        try:
+            current, actual = store.load_with_version(Episode, episode.episode_id)
+        except RecordNotFound:
+            pass
+        else:
+            raise VersionConflict(
+                f"episodes/{episode.episode_id}/episode.json", 0, actual, current,
+            )
+        if episode.shot_ids:
+            _preflight_cut_format_change(
+                store,
+                episode.episode_id,
+                episode_override=episode,
+                ffmpeg_exe=ffmpeg_exe,
+            )
         store.save(episode, expected_version=0)
         return episode
 
 
-def draft_script(store: ProjectStore, script: Script) -> Script:
+def draft_script(
+    store: ProjectStore,
+    script: Script,
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> Script:
     """Persist an agent-authored Script at version 1 without invalidating anything."""
     with store.command():
         script = store.validate_entity_payload(script)
         store.load(Episode, script.episode_id)
+        if script.version != 1 or script.supersedes is not None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "a new record must be version 1 with no `supersedes`",
+            )
+        if script.approval_review_id is not None:
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                "`approval_review_id` may not be set on creation; approval is set only by the approval service",
+            )
+        if store.versions(Script, script.script_id, episode_id=script.episode_id):
+            current, token = store.load_with_version(
+                Script, script.script_id, episode_id=script.episode_id,
+            )
+            raise VersionConflict(
+                f"episodes/{script.episode_id}/scripts/{script.script_id}", 0, token, current,
+            )
+        _preflight_cut_format_change(
+            store,
+            script.episode_id,
+            script_override=script,
+            ffmpeg_exe=ffmpeg_exe,
+        )
         store.create(script)
         return script
 
 
-def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
+def _require_unique_shot_ids(
+    items: Iterable[Shot | tuple[str, str]],
+    *,
+    context: str = "batch",
+) -> None:
+    """Refuse a multi-shot batch that names the same (episode_id, shot_id) more than once."""
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        key = (item.episode_id, item.shot_id) if isinstance(item, Shot) else item
+        if key in seen:
+            episode_id, shot_id = key
+            raise JobError(
+                JobErrorKind.INVALID_MANIFEST,
+                f"{context} contains duplicate Shot {shot_id!r} for episode {episode_id!r}",
+                shot_id=shot_id,
+            )
+        seen.add(key)
+
+
+def _propose_shots_impl(
+    store: ProjectStore,
+    shots: list[Shot],
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+    preflight_cut_format: bool = True,
+) -> tuple[Shot, ...]:
     """Append a set of new draft Shots; report any writes if a set fails partway."""
     with store.command():
         validated = tuple(store.validate_entity_payload(shot) for shot in shots)
+        _require_unique_shot_ids(validated, context="propose_shots")
+        for shot in validated:
+            if shot.version != 1 or shot.supersedes is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "a new record must be version 1 with no `supersedes`",
+                    shot_id=shot.shot_id,
+                )
+            if shot.approval_review_id is not None:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "`approval_review_id` may not be set on creation; approval is set only by the approval service",
+                    shot_id=shot.shot_id,
+                )
+            if shot.status is not ShotStatus.DRAFT:
+                raise JobError(
+                    JobErrorKind.INVALID_MANIFEST,
+                    "a new Shot must be draft",
+                    shot_id=shot.shot_id,
+                )
         episode_ids = {shot.episode_id for shot in validated}
         episodes: dict[str, tuple[Episode, int]] = {}
         for episode_id in sorted(episode_ids):
@@ -1069,6 +2473,28 @@ def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
                 )
                 raise VersionConflict(
                     f"episodes/{shot.episode_id}/shots/{shot.shot_id}", 0, token, current,
+                )
+
+        if preflight_cut_format:
+            by_episode: dict[str, list[Shot]] = {}
+            for shot in validated:
+                by_episode.setdefault(shot.episode_id, []).append(shot)
+            for episode_id, episode_shots in sorted(by_episode.items()):
+                episode, _token = episodes[episode_id]
+                simulated_shot_ids = list(episode.shot_ids)
+                known_ids = set(simulated_shot_ids)
+                for shot in episode_shots:
+                    if shot.shot_id not in known_ids:
+                        simulated_shot_ids.append(shot.shot_id)
+                        known_ids.add(shot.shot_id)
+                episode_override = episode.model_copy(update={"shot_ids": simulated_shot_ids})
+                shot_overrides = {shot.shot_id: shot for shot in episode_shots}
+                _preflight_cut_format_change(
+                    store,
+                    episode_id,
+                    episode_override=episode_override,
+                    shot_overrides=shot_overrides,
+                    ffmpeg_exe=ffmpeg_exe,
                 )
 
         def append_to_episode_manifest(proposed: Iterable[Shot]) -> None:
@@ -1105,3 +2531,18 @@ def propose_shots(store: ProjectStore, shots: list[Shot]) -> tuple[Shot, ...]:
 
         append_to_episode_manifest(written)
         return tuple(written)
+
+
+def propose_shots(
+    store: ProjectStore,
+    shots: list[Shot],
+    *,
+    ffmpeg_exe: Path | str = "ffmpeg",
+) -> tuple[Shot, ...]:
+    """Append a set of new draft Shots; report any writes if a set fails partway."""
+    return _propose_shots_impl(
+        store,
+        shots,
+        ffmpeg_exe=ffmpeg_exe,
+        preflight_cut_format=True,
+    )

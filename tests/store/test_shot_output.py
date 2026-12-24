@@ -16,13 +16,13 @@ from orchestrator.store.json_store import ProjectStore, RecordNotFound, VersionC
 def project(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="project-1", title="Test"), expected_version=0)
+    store.save(Project(project_id="project-1", title="Test", output_profile="dvr-2005"), expected_version=0)
     store.save(
         Episode(episode_id="episode-1", project_id="project-1", number=1,
                 duration_target_sec=10),
         expected_version=0,
     )
-    store.create(Shot(shot_id="shot-1", episode_id="episode-1", duration_sec=2))
+    store.create(Shot(shot_id="shot-1", episode_id="episode-1", duration_sec=2, camera_profile="dvr-2005"))
     return root, store
 
 
@@ -246,16 +246,3 @@ def test_listing_fails_on_token_gap(project):
     }))
     with pytest.raises(JobError):
         store.list_shot_outputs("shot-1", episode_id="episode-1")
-
-
-def test_legacy_schema_one_shot_without_metadata_reads_without_rewrite(project):
-    root, store = project
-    relative = "episodes/episode-1/shots/shot-1/v0001.json"
-    data = json.loads(root.resolve(relative).read_text(encoding="utf-8"))
-    data.pop("_mutation_token", None)
-    data.pop("_predecessor_token", None)
-    legacy_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
-    root.write_bytes(relative, legacy_bytes)
-
-    assert store.load(Shot, "shot-1", episode_id="episode-1").version == 1
-    assert root.resolve(relative).read_bytes() == legacy_bytes

@@ -62,7 +62,7 @@ def props_api(tmp_path: Path):
     app = create_app(settings=settings, token=TOKEN, job_runner=runner)
     root = ProjectRoot(project_path)
     store = ProjectStore(root)
-    store.save(Project(project_id="p1", title="Props API fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="Props API fixture", output_profile="dvr-2005"), expected_version=0)
     client = TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
     client.__enter__()
     try:
@@ -83,7 +83,7 @@ def _seed_reference(root: ProjectRoot, store: ProjectStore, *, asset_id: str = "
         asset = register_asset_record(
             store, file_path=relative, asset_id=asset_id, asset_type="reference",
             generated=True, provider="comfyui-z-image", license="Apache-2.0",
-            model_or_voice_license="Z-Image text encoder, VAE and RealGen LoRA: unverified",
+            model_or_voice_license="Z-Image text encoder, VAE and RealGen LoRA: Apache-2.0",
             reuse_scope="project", expected_version=0, expected_checksum=checksum,
         )
         store.save(GenerationRun(
@@ -136,7 +136,7 @@ def test_reference_submission_is_a_project_job_bound_to_its_asset_id(props_api) 
     # §5 / Amendment 2: reservations match generate_media, which reserves the profile's
     # VRAM and no RAM or disk unless the caller supplies them.
     assert request.required_vram_gb > 0
-    assert request.required_ram_gb == 0.0 and request.required_disk_gb == 0.0
+    assert request.required_ram_gb == 3.0 and request.required_disk_gb == 0.0
     composed = request.payload["request"].image_request
     assert composed.asset_id == "pan-reference" and composed.seed == 47
     assert "documentary product photograph" in composed.prompt.lower()
@@ -186,7 +186,7 @@ def test_mcp_reads_the_flagged_prop_image_envelope_and_strips_base64_from_text(p
     server = mcp.McpServer(AppTransport(client))
     listed = server.handle(_rpc("tools/list"))
     assert listed is not None
-    manifest_tool = client.get("/tool-manifest").json()
+    manifest_tool = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN}).json()
     raw_tool = next(item for item in manifest_tool["tools"] if item["name"] == "get_prop_reference")
     assert raw_tool["returns_images"] is True
 

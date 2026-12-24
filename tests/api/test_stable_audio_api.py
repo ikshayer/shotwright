@@ -38,6 +38,7 @@ from tests.adapters.comfyui.test_stable_audio_contract import (
     audio_harness,  # noqa: F401  (fixture)
 )
 from tests.api.conftest import LOOPBACK_BASE, TOKEN, TOKEN_HEADER, operations
+from tests.api.test_mcp_adapter import _all_ready_setup_status
 from tests.api.test_parity import _cli, _manifest, _runner_and_command
 
 INSPECT_PATH = "/models/stable-audio"
@@ -79,13 +80,16 @@ def capture_api(tmp_path: Path):
         parent = tmp_path / "projects"
         (parent / "p1").mkdir(parents=True, exist_ok=True)
         runner = CaptureRunner()
-        app = create_app(settings=settings, token=TOKEN, job_runner=runner)
+        app = create_app(
+            settings=settings, token=TOKEN, job_runner=runner,
+            setup_status_provider=_all_ready_setup_status,
+        )
         root = ProjectRoot(parent / "p1")
         store = ProjectStore(root)
-        store.save(Project(project_id="p1", title="Stable Audio contract"), expected_version=0)
+        store.save(Project(project_id="p1", title="Stable Audio contract", output_profile="dvr-2005"), expected_version=0)
         store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                    expected_version=0)
-        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10))
+        store.create(Shot(shot_id="s1", episode_id="ep1", duration_sec=10, camera_profile="dvr-2005"))
         client = TestClient(app, base_url=LOOPBACK_BASE, raise_server_exceptions=False)
         client.__enter__()
         return client, app, settings, root, runner
@@ -136,7 +140,7 @@ def test_generate_stable_audio_is_an_mcp_tool_without_a_caller_asset_id(capture_
 
     assert {"generate_stable_audio", "inspect_stable_audio"} <= {
         str(item.get("name", "")).lower().replace("-", "_") for item in _manifest(app)}
-    response = client.get("/tool-manifest")
+    response = client.get("/tool-manifest", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
     tools = {tool["name"]: tool for tool in mcp.tools_from_manifest(response.json())}
     assert "pipeline_inspect_stable_audio" in tools

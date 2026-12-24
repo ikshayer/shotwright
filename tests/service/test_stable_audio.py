@@ -278,10 +278,10 @@ def test_credits_list_generated_stable_audio_as_a_publication_blocker(tmp_path: 
 
     (tmp_path / "credits").mkdir()
     store = ProjectStore(ProjectRoot(tmp_path / "credits"))
-    store.save(Project(project_id="p1", title="credit fixture"), expected_version=0)
+    store.save(Project(project_id="p1", title="credit fixture", output_profile="dvr-2005"), expected_version=0)
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=10,
                        shot_ids=["shot1"]), expected_version=0)
-    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera"))
+    store.create(CameraProfile(camera_id="cam1", profile_name="Credit test camera", camera_mode="cctv"))
     _register(store, "used-by", license_name="CC-BY-4.0", provider="sketchfab",
               attribution="Creator Name, Model Title; licensed CC BY 4.0")
     _register(store, "used-cc0", license_name="CC0-1.0", provider="polyhaven", attribution="Poly Haven")

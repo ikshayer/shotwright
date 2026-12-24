@@ -24,15 +24,26 @@ from orchestrator.adapters.minimax_h3.core import H3RequestError, H3SetupError
 from orchestrator.adapters.postprofile.profile import ProfileValidationError
 from orchestrator.adapters.tts.core import TtsRequestError, TtsSetupError
 from orchestrator.domain.state import ReviewApprovalError, TransitionError
+from orchestrator.domain.entities import LocationSchemaError
 from orchestrator.platform.containment import ContainmentError, UploadRejected
 from orchestrator.platform.errors import JobError
 from orchestrator.service.assets import AssetRegistrationInvalid
-from orchestrator.service.dependencies import ShotProposalWriteFailure
+from orchestrator.service.dependencies import (
+    CameraProfileRequestError,
+    DefaultOverlayFontConflict,
+    PatchRequestError,
+    ShotProposalWriteFailure,
+)
 from orchestrator.service.references import ReferenceRequestError
+from orchestrator.service.runner import ResultNotFinished
 from orchestrator.service.props import PropRequestError, PropSetupError
 from orchestrator.service.freesound import FreesoundRequestError
 from orchestrator.service.stable_audio import StableAudioRequestError, StableAudioSetupError
-from orchestrator.store.json_store import RecordNotFound, VersionConflict
+from orchestrator.store.json_store import (
+    CommandDeadlineExceeded,
+    RecordNotFound,
+    VersionConflict,
+)
 
 
 class MissingAdapter(Exception):
@@ -65,6 +76,25 @@ class RequestMismatch(Exception):
         self.body_value = body_value
 
 
+class AudioReviewSetupError(Exception):
+    """A review backend is not ready; this request failure has no retry policy."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str | None = None,
+        reason: str | None = None,
+        next_step: str | None = None,
+        alternatives: list[dict[str, str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.reason = reason
+        self.next_step = next_step
+        self.alternatives = alternatives
+
+
 class AdapterRequestInvalid(Exception):
     """A routed job request lacks a valid Shot binding or resource declaration."""
 
@@ -72,45 +102,47 @@ class AdapterRequestInvalid(Exception):
 class CreatorOnly(Exception):
     """An agent attempted a creator-only operation while the override is disabled."""
 
-    def __init__(self, *, operation: str | None = None) -> None:
-        if operation == "force_recover_job":
-            message = (
-                "Force-recovering a job is restricted to the creator through the CLI. "
-                "To allow agent access to creator-only operations, set "
-                "approvals.agent_may_approve=true."
-            )
-        else:
-            message = (
-                "Approvals are made by the creator through the CLI. To allow agent approvals, "
-                "set approvals.agent_may_approve=true."
-            )
-        super().__init__(message)
-
+    def __init__(self) -> None:
+        super().__init__(
+            "Approvals are made by the creator through the CLI. To allow agent approvals, "
+            "set approvals.agent_may_approve=true."
+        )
 
 class OutputInspectionInvalid(Exception):
     """The requested output or frame position cannot produce a preview frame."""
 
 
+class ProjectStorageUnavailable(Exception):
+    """Configured project storage root is missing or unreadable (e.g. disconnected drive)."""
+
+
 #: Keys promoted to the top level of every body when the exception supplies them, so a
 #: client can read them without knowing which exception it is looking at (Amendment 1).
-_PROMOTED = ("expected", "actual", "current", "limit", "observed", "remediation")
+_PROMOTED = (
+    "expected", "actual", "expected_version", "current", "limit", "observed", "remediation",
+)
 
 #: Exception types :func:`describe` maps. Transport-specific failures (a missing token,
 #: a malformed request body) are mapped by the surface that can raise them.
 MAPPED: tuple[type[BaseException], ...] = (
-    VersionConflict, RecordNotFound, ContainmentError, UploadRejected,
+    VersionConflict, RecordNotFound, CommandDeadlineExceeded, ContainmentError, UploadRejected,
     H3RequestError, H3SetupError, TtsRequestError, TtsSetupError, AudioPostRequestError,
     FreesoundRequestError,
-    StableAudioRequestError, StableAudioSetupError,
+    StableAudioRequestError, StableAudioSetupError, AudioReviewSetupError,
     PerformanceEditRequestError,
-    TransitionError, ReviewApprovalError, JobError, MissingAdapter, RequestMismatch,
+    TransitionError, ReviewApprovalError, JobError, ResultNotFinished, MissingAdapter, RequestMismatch,
     AdapterRequestInvalid, CreatorOnly, OutputInspectionInvalid,
     AssetRegistrationInvalid,
     ReferenceRequestError,
     PropRequestError, PropSetupError,
     ProviderConfigurationError,
+    CameraProfileRequestError,
+    DefaultOverlayFontConflict,
+    PatchRequestError,
     ShotProposalWriteFailure,
     ValidationError, ProfileValidationError,
+    LocationSchemaError,
+    ProjectStorageUnavailable,
 )
 
 
@@ -136,12 +168,28 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
     ``None`` means "this is not a request failure" and must not be turned into a tidy
     response: over HTTP it stays an unhandled error, which is a 500 and a bug to fix.
     """
+    if isinstance(exc, CommandDeadlineExceeded):
+        # A request budget can expire while cancellation validates a path-bound
+        # record or waits for the project store lock. Do not expose the exception's
+        # absolute project path in an HTTP error body.
+        return 503, error_body(
+            "request_timeout",
+            "the cancellation request exceeded its time budget while waiting for project state",
+            field="cancellation",
+        )
     if isinstance(exc, ReferenceRequestError):
         return 422, error_body("validation_error", str(exc), field="reference")
     if isinstance(exc, PropRequestError):
         return 422, error_body("validation_error", str(exc), field="prop_request")
     if isinstance(exc, PropSetupError):
         return 503, error_body("prop_setup_unavailable", str(exc), field="prop_generation")
+    if isinstance(exc, AudioReviewSetupError):
+        details: dict[str, Any] = {"field": "audio_review"}
+        for name in ("stage", "reason", "next_step", "alternatives"):
+            value = getattr(exc, name, None)
+            if value is not None:
+                details[name] = value
+        return 503, error_body("audio_review_backend_not_ready", str(exc), **details)
     if isinstance(exc, TtsRequestError):
         return 422, error_body("validation_error", str(exc), field="speech_request")
     if isinstance(exc, AudioPostRequestError):
@@ -154,6 +202,8 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="stable_audio_request")
     if isinstance(exc, ProfileValidationError):
         return 422, error_body("validation_error", str(exc), field="post_profile")
+    if isinstance(exc, LocationSchemaError):
+        return 422, error_body("validation_error", str(exc), field="location")
     if isinstance(exc, TtsSetupError):
         return 503, error_body("tts_setup_unavailable", str(exc), field="tts")
     if isinstance(exc, H3RequestError):
@@ -178,6 +228,7 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 409, error_body(
             "version_conflict", str(exc), expected=exc.expected, actual=exc.actual,
             current=current, record=exc.record,
+            expected_version=exc.actual,
         )
     if isinstance(exc, CreatorOnly):
         return 403, error_body("creator_only", str(exc), field="approval")
@@ -185,6 +236,13 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
         return 422, error_body("validation_error", str(exc), field="output")
     if isinstance(exc, RecordNotFound):
         return 404, error_body("not_found", str(exc))
+    if isinstance(exc, ProjectStorageUnavailable):
+        return 503, error_body(
+            "project_storage_unavailable",
+            str(exc),
+            retryable=True,
+            remediation="Verify the configured project_root volume/directory is mounted and readable, then retry.",
+        )
     if isinstance(exc, ContainmentError):
         return 400, error_body("containment_error", str(exc), field="path", value=exc.path)
     if isinstance(exc, UploadRejected):
@@ -208,6 +266,13 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
             remediation=exc.remediation, job_id=exc.job_id, shot_id=exc.shot_id,
             run_id=exc.run_id,
         )
+    if isinstance(exc, ResultNotFinished):
+        details: dict[str, Any] = {"retryable": True}
+        for name in ("run_id", "job_id", "state", "remediation"):
+            value = getattr(exc, name, None)
+            if value is not None:
+                details[name] = value
+        return 409, error_body("not_finished", str(exc), **details)
     if isinstance(exc, MissingAdapter):
         return 501, error_body("missing_adapter", str(exc), adapter=exc.adapter)
     if isinstance(exc, RequestMismatch):
@@ -224,6 +289,17 @@ def describe(exc: BaseException) -> tuple[int, dict[str, Any]] | None:
             "partial_write", str(exc), written=list(exc.written),
             not_written=list(exc.not_written), cause=str(exc.cause),
         )
+    if isinstance(exc, DefaultOverlayFontConflict):
+        return 409, error_body(
+            "font_conflict",
+            str(exc),
+            field="overlay_font",
+            relative=exc.relative,
+            existing_sha256=exc.existing_sha256,
+            expected_sha256=exc.expected_sha256,
+        )
+    if isinstance(exc, PatchRequestError):
+        return 422, error_body("validation_error", str(exc), field="payload")
     if isinstance(exc, ValidationError):
         return 422, error_body("validation_error", str(exc), field="payload")
     return None

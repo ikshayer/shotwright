@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from orchestrator.adapters.audio_wav import inspect_audio_wav
 from orchestrator.adapters.comfyui.profiles import STABLE_AUDIO_PINS, PinSpec
+from orchestrator.adapters.worker_supervision import kill_process_tree
 from orchestrator.domain.entities import GenerationRun, Job
 from orchestrator.jobs.lease import WorkerControl
 from orchestrator.jobs.queue import JobQueue
@@ -24,13 +25,21 @@ from orchestrator.jobs.runtime_ownership import record_runtime_owner
 from orchestrator.platform.containment import ProjectRoot
 from orchestrator.platform.errors import JobError, JobErrorKind
 from orchestrator.platform.settings import Settings
+from orchestrator.platform.worker_env import scrub_worker_environment
 
 from .audio_workflow import (
     StableAudioRequest,
     build_audio_workflow,
     maximum_audio_seconds,
 )
-from .runtime import COMFYUI_VERSION, HttpTransport, OwnedComfyWorker, build_command
+from .runtime import (
+    COMFYUI_VERSION,
+    HISTORY_POLL_BACKOFF,
+    HistoryPollGuard,
+    HttpTransport,
+    OwnedComfyWorker,
+    build_command,
+)
 
 _SAVE_NODE = "8"
 _POLL_SECONDS = 0.2
@@ -65,10 +74,8 @@ class StableAudioAdapter:
         self._submitting = False
         self._blocked_tokens: set[str] = set()
         self._attempt_stop: threading.Event | None = None
-        self._overall_deadline = 0.0
-        self._queue_deadline = 0.0
-        self._execution_deadline: float | None = None
-        self._execution_queue_deadline: float | None = None
+        self._attempt_started = 0.0
+        self._generation_started: float | None = None
         self._runtime_rel = f"runtime/comfyui-stable-audio-{uuid.uuid4().hex}"
         self._gpu = 0
         self._memory = "normal"
@@ -79,6 +86,7 @@ class StableAudioAdapter:
             runtime_dir=root.resolve(self._runtime_rel),
             port=settings.binaries.comfyui_port,
             server_log=root.resolve(f"{self._runtime_rel}/server.log"),
+            sensitive_names=settings.credentials.values(),
             runtime_process_state=self._runtime_process_state,
         )
 
@@ -130,8 +138,7 @@ class StableAudioAdapter:
         epoch = self._epoch
         self._active_prompt = None
         self._submitting = False
-        self._execution_deadline = None
-        self._execution_queue_deadline = None
+        self._generation_started = None
         token: str | None = None
         try:
             if queue.root.path != self.root.path or queue.lease.worker is not self.worker or queue.settings is not self.settings:
@@ -143,8 +150,7 @@ class StableAudioAdapter:
             self.require_ready()
             self._queue = queue
             self._cancel = cancel
-            self._overall_deadline = time.monotonic() + self.settings.budget.per_shot_wall_clock_seconds
-            self._queue_deadline = queue.clock() + self.settings.budget.per_shot_wall_clock_seconds
+            self._attempt_started = time.monotonic()
             self._control.activate(epoch, lambda: queue.lease, self._interrupt)
             run_rel = _run_dir(request)
             try:
@@ -186,9 +192,6 @@ class StableAudioAdapter:
                     if (stop.is_set() or (cancel is not None and cancel())):
                         self._control.request_stop(epoch, token)
                         self._interrupt()
-                    if time.monotonic() >= self._overall_deadline or queue.clock() >= self._queue_deadline:
-                        self._control.request_stop(epoch, token)
-                        self._interrupt()
                 thread.join()
             finally:
                 if thread.is_alive():
@@ -221,8 +224,7 @@ class StableAudioAdapter:
             self._attempt_stop = None
             self._active_prompt = None
             self._submitting = False
-            self._execution_deadline = None
-            self._execution_queue_deadline = None
+            self._generation_started = None
             if quiescent and stopped:
                 if token is not None:
                     self._blocked_tokens.discard(token)
@@ -237,7 +239,8 @@ class StableAudioAdapter:
     def _run_attempt(self, request: StableAudioRequest, job: Job, queue: JobQueue,
                      run_rel: str, epoch: int, token: str, stop: threading.Event,
                      telemetry: list[float]) -> StableAudioResult:
-        attempt_rel = f"{run_rel}/attempt-0001"
+        attempt_number = max(1, job.attempts)
+        attempt_rel = f"{run_rel}/attempt-{attempt_number:04d}"
         self.root.make_dir(attempt_rel)
         runtime_rel = self._runtime_rel
         self.root.make_dir(runtime_rel)
@@ -249,7 +252,7 @@ class StableAudioAdapter:
             f"{runtime_rel}/cache/triton", f"{runtime_rel}/cache/cuda",
         ):
             self.root.make_dir(relative)
-        output_name = f"{request.shot_id}-v{request.shot_version:04d}-{request.run_id}-a0001"
+        output_name = f"{request.shot_id}-v{request.shot_version:04d}-{request.run_id}-a{attempt_number:04d}"
         output_dir_rel = f"{runtime_rel}/output/{output_name}"
         self.root.make_dir(output_dir_rel)
         self.root.write_bytes(f"{runtime_rel}/server.log", b"")
@@ -259,7 +262,7 @@ class StableAudioAdapter:
         self._fence(epoch, queue, token, stop)
         identity = tuple((role, str(path.resolve(strict=True)), pin.sha256, pin.bytes)
                          for role, (pin, path) in sorted(pins.items())) + (self._gpu, self._memory)
-        self._control.ensure_ready(identity, self._overall_deadline,
+        self._control.ensure_ready(identity,
                                    guard=lambda: self._fence(epoch, queue, token, stop))
         self._fence(epoch, queue, token, stop)
         object_info = self.transport.request("GET", "/object_info", timeout=self._remaining())
@@ -303,8 +306,7 @@ class StableAudioAdapter:
         if not isinstance(prompt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", prompt_id):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI submission lacks a safe prompt_id")
         self._active_prompt = prompt_id
-        self._execution_deadline = time.monotonic() + self.settings.stable_audio.execution_timeout_seconds
-        self._execution_queue_deadline = queue.clock() + self.settings.stable_audio.execution_timeout_seconds
+        self._generation_started = time.monotonic()
         job.progress = max(job.progress, 0.1)
 
         history = self._wait_history(prompt_id, epoch, queue, token, stop, job)
@@ -323,10 +325,14 @@ class StableAudioAdapter:
         if flac_path.is_symlink() or not flac_path.is_file() or flac_path.stat().st_size <= 0:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI Stable Audio FLAC is missing or unsafe")
 
-        self._probe_flac(flac_path)
+        checkpoint = lambda: self._fence(epoch, queue, token, stop)
+        self._probe_flac(flac_path, checkpoint=checkpoint)
         wav_rel = f"{attempt_rel}/audio.wav"
         wav_path = self.root.resolve(wav_rel)
-        self.root.write_with(wav_rel, lambda target: self._convert_flac(flac_path, target))
+        self.root.write_with(
+            wav_rel,
+            lambda target: self._convert_flac(flac_path, target, checkpoint=checkpoint),
+        )
         wav_path = self.root.resolve(wav_rel)
         if wav_path.stat().st_size > self.settings.upload.max_audio_bytes:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Stable Audio WAV exceeds upload.max_audio_bytes")
@@ -343,13 +349,15 @@ class StableAudioAdapter:
         version = str(stats.get("system", {}).get("comfyui_version", stats.get("comfyui_version", "")))
         if version != COMFYUI_VERSION:
             raise JobError(JobErrorKind.WORKER_UNREACHABLE, "ComfyUI version changed during Stable Audio")
-        generation_seconds = max(0.0, self.settings.stable_audio.execution_timeout_seconds
-                                 - self._remaining_execution())
+        generation_seconds = (
+            max(0.0, time.monotonic() - self._generation_started)
+            if self._generation_started is not None
+            else 0.0
+        )
         metrics = {
             "gpu_peak_used_mb": float(max(telemetry[1], queue.nvml.device_memory().used_mb)),
             "gpu_baseline_mb": float(telemetry[0]),
-            "wall_seconds": float(self.settings.budget.per_shot_wall_clock_seconds
-                                   - self._remaining_total()),
+            "wall_seconds": float(max(0.0, time.monotonic() - self._attempt_started)),
             "generation_seconds": float(generation_seconds),
         }
         pin_records = {
@@ -397,8 +405,7 @@ class StableAudioAdapter:
             job.progress = max(job.progress, 0.95)
 
         self._control.publish(
-            epoch, token, self._overall_deadline, publish,
-            deadline_clock=queue.clock, deadline_value=self._queue_deadline,
+            epoch, token, publish,
         )
         generation = GenerationRun(
             run_id=request.run_id,
@@ -490,7 +497,7 @@ class StableAudioAdapter:
                 "license_id": pin.license_id,
             })
         model_config = {
-            "cctv_pinned": {
+            "shotwright_pinned": {
                 "base_path": str(self.root.resolve(self._runtime_rel)),
                 "is_default": True,
                 "checkpoints": str(pins["checkpoint"][1].resolve(strict=True).parent),
@@ -507,9 +514,16 @@ class StableAudioAdapter:
 
     def _wait_history(self, prompt_id: str, epoch: int, queue: JobQueue, token: str,
                       stop: threading.Event, job: Job) -> dict:
-        while self._remaining() > 0:
+        guard = HistoryPollGuard(self.transport, self._control)
+        while True:
             self._fence(epoch, queue, token, stop)
-            response = self.transport.request("GET", f"/history/{prompt_id}", timeout=self._remaining())
+            response = guard.poll(prompt_id)
+            if response is None:
+                deadline = time.monotonic() + HISTORY_POLL_BACKOFF
+                while time.monotonic() < deadline:
+                    self._fence(epoch, queue, token, stop)
+                    time.sleep(0.25)
+                continue
             if not isinstance(response, dict):
                 raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history response is malformed")
             history = response.get(prompt_id)
@@ -518,8 +532,7 @@ class StableAudioAdapter:
                     raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ComfyUI history entry is malformed")
                 return history
             job.progress = max(job.progress, 0.15)
-            time.sleep(min(_POLL_SECONDS, self._remaining()))
-        raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Stable Audio execution deadline exceeded")
+            time.sleep(_POLL_SECONDS)
 
     def _single_flac(self, history: dict, output_prefix: str, output_name: str,
                      output_dir_rel: str) -> dict:
@@ -547,22 +560,31 @@ class StableAudioAdapter:
                            "ComfyUI FLAC path escaped its attempt output directory")
         return item
 
-    def _convert_flac(self, source: Path, output: Path) -> None:
+    def _convert_flac(
+        self, source: Path, output: Path, *, checkpoint: Callable[[], None] | None = None,
+    ) -> None:
         command = [
             str(self.settings.binaries.ffmpeg_exe), "-nostdin", "-v", "error", "-i", str(source),
             "-map", "0:a:0", "-vn", "-c:a", "pcm_s24le", "-ar", "44100", "-ac", "2", str(output),
         ]
         try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, check=False, timeout=self._remaining_budget())
+            returncode, _stdout = self._run_media_child(
+                command,
+                capture_stdout=False,
+                checkpoint=checkpoint,
+                env=scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                ),
+                failure_message="FFmpeg could not convert the Stable Audio FLAC",
+            )
         except (OSError, subprocess.SubprocessError, TimeoutError):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                            "FFmpeg could not convert the Stable Audio FLAC") from None
-        if result.returncode != 0:
+        if returncode != 0:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            "Stable Audio FLAC could not be decoded by FFmpeg")
 
-    def _probe_flac(self, source: Path) -> None:
+    def _probe_flac(self, source: Path, *, checkpoint: Callable[[], None] | None = None) -> None:
         ffmpeg = self.settings.binaries.ffmpeg_exe
         resolved_ffmpeg = ffmpeg.resolve(strict=True) if ffmpeg.is_file() else None
         if resolved_ffmpeg is None:
@@ -578,18 +600,23 @@ class StableAudioAdapter:
             "stream=codec_type,codec_name,sample_rate,channels", "-of", "json", str(source),
         ]
         try:
-            result = subprocess.run(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, encoding="utf-8", check=False, timeout=self._remaining_budget(),
+            returncode, stdout = self._run_media_child(
+                command,
+                capture_stdout=True,
+                checkpoint=checkpoint,
+                env=scrub_worker_environment(
+                    sensitive_names=self.settings.credentials.values(),
+                ),
+                failure_message="ffprobe could not inspect the Stable Audio FLAC",
             )
         except (OSError, subprocess.SubprocessError, TimeoutError):
             raise JobError(JobErrorKind.WORKER_UNREACHABLE,
                            "ffprobe could not inspect the Stable Audio FLAC") from None
-        if result.returncode != 0:
+        if returncode != 0:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "Stable Audio output is not a valid FLAC")
         try:
-            payload = json.loads(result.stdout)
-        except (TypeError, ValueError):
+            payload = json.loads(stdout.decode("utf-8"))
+        except (UnicodeDecodeError, TypeError, ValueError):
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT, "ffprobe returned malformed Stable Audio metadata") from None
         streams = payload.get("streams") if isinstance(payload, dict) else None
         if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
@@ -598,8 +625,51 @@ class StableAudioAdapter:
             raise JobError(JobErrorKind.CORRUPT_ARTIFACT,
                            "Stable Audio FLAC must contain one stereo 44.1 kHz FLAC stream")
 
+    @staticmethod
+    def _run_media_child(
+        command: list[str], *, capture_stdout: bool, checkpoint: Callable[[], None] | None,
+        env: dict[str, str], failure_message: str,
+    ) -> tuple[int, bytes]:
+        """Poll a media child so a stopped Stable Audio attempt can reap it promptly."""
+        if checkpoint is not None:
+            checkpoint()
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise JobError(JobErrorKind.WORKER_UNREACHABLE, failure_message) from None
+
+        descendants: list[Any] = []
+        try:
+            while True:
+                try:
+                    stdout, _stderr = process.communicate(timeout=_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    if checkpoint is not None:
+                        checkpoint()
+            if checkpoint is not None:
+                checkpoint()
+        except BaseException:
+            # Cancellation must not release the GPU lease while FFmpeg/ffprobe is still
+            # alive. Keep supervising until its entire owned process tree has exited.
+            while not kill_process_tree(process, known_descendants=descendants):
+                time.sleep(_POLL_SECONDS)
+            try:
+                process.communicate()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
+        return int(process.returncode or 0), stdout or b""
+
     def _write_failure(self, run_rel: str, job: Job, error: JobError) -> None:
-        attempt_rel = f"{run_rel}/attempt-0001"
+        attempt_rel = f"{run_rel}/attempt-{max(1, job.attempts):04d}"
         record = error.to_log_record()
         record.update({"job_id": job.job_id, "shot_id": job.shot_id, "run_id": job.run_id})
         try:
@@ -617,9 +687,6 @@ class StableAudioAdapter:
         if self._cancel is not None and self._cancel():
             self._interrupt()
             raise JobError(JobErrorKind.CANCELLED, "Stable Audio generation was cancelled")
-        if self._remaining() <= 0:
-            self._interrupt()
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Stable Audio generation deadline exceeded")
         lease = queue.lease
         record = getattr(lease, "_record", None)
         if not lease._owned or not isinstance(record, dict) or record.get("token") != token:
@@ -640,31 +707,7 @@ class StableAudioAdapter:
         self._fence(epoch, queue, token, stop)
 
     def _remaining(self) -> float:
-        return min(5.0, self._remaining_budget())
-
-    def _remaining_budget(self) -> float:
-        if self._queue is None:
-            return 0.0
-        values = [self._overall_deadline - time.monotonic(),
-                  self._queue_deadline - self._queue.clock()]
-        if self._execution_deadline is not None:
-            values.append(self._execution_deadline - time.monotonic())
-        if self._execution_queue_deadline is not None:
-            values.append(self._execution_queue_deadline - self._queue.clock())
-        remaining = min(values)
-        if remaining <= 0:
-            raise JobError(JobErrorKind.BUDGET_EXCEEDED, "Stable Audio deadline exceeded")
-        return remaining
-
-    def _remaining_total(self) -> float:
-        return max(0.0, min(self._overall_deadline - time.monotonic(),
-                            self._queue_deadline - self._queue.clock())) if self._queue else 0.0
-
-    def _remaining_execution(self) -> float:
-        if self._execution_deadline is None or self._queue is None or self._execution_queue_deadline is None:
-            return self.settings.stable_audio.execution_timeout_seconds
-        return max(0.0, min(self._execution_deadline - time.monotonic(),
-                            self._execution_queue_deadline - self._queue.clock()))
+        return 5.0
 
     def _interrupt(self) -> None:
         if self._control.child_pid is None:

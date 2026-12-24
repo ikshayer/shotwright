@@ -27,10 +27,10 @@ Lifecycle reads reuse the existing lifecycle-only change/transition guard, rejec
 content/artifact corruption and illegal edges. Update payloads are Pydantic-validated
 after CAS before append. Rejected writes leave bytes and tokens unchanged.
 
-Legacy schema-1 bases without metadata remain readable, including multi-version
-histories whose final lifecycle state was stored in place. Their synthetic token is
-the content version. New tracked successors must continue that token, and a legacy
-file cannot regress a newer persisted lifecycle token. Reads never rewrite history.
+Records require current schema versions (`SCHEMA_VERSION = 2` for entities,
+`CAMERA_PROFILE_SCHEMA_VERSION = 4` for `CameraProfile`) and explicit store metadata
+(`_mutation_token` and `_predecessor_token` on versioned records; `_store_version` on
+unversioned records). Schema-1 and metadata-free legacy records are refused explicitly.
 
 _journal/cascades contains immutable plans and completion markers. Completed plans
 remain dependency-freshness evidence and are validated by the service before use.
@@ -98,3 +98,17 @@ The preceding pass moved check_review_approval and Script impact selection into 
 domain, persisted real Reviews and proved mapping-only invalidation with retained
 history/artifacts and standalone reopen. It resolved policy placement, not the three
 consistency defects above. That distinction and its regression assertions are kept.
+
+
+## Current audio/video review backends
+
+`review_audio` accepts `backend="auto" | "agy" | "qwen"`. Auto selects ready agy first, then
+ready Qwen; an explicit backend must be ready at submission time. agy is the preferred
+reviewer and uses a CPU-class job with serialized invocations; Qwen remains the local GPU
+fallback. A failed agy job is reported as a typed failure and never rerun silently on Qwen.
+
+Review media sent to agy is uploaded to Google through the creator's agy sign-in after
+explicit setup consent. Setup can verify only the executable's bounded `--help` command; it
+cannot verify sign-in or remaining quota. Review output is advisory and never approves a
+version. Trust agy for sound timing and realism, but verify sound identity and every picture
+claim, especially text and numbers.

@@ -39,6 +39,7 @@ from orchestrator.adapters.postprofile.profile import (
     validate_profile,
 )
 from orchestrator.adapters.postprofile.runner import DegradeRequest, PostProfileAdapter
+from orchestrator.api.mcp import McpServer, RESOURCE_URI_PREFIX
 from orchestrator.api.routes import OPERATIONS
 from orchestrator.domain.base import Invalidation
 from orchestrator.domain.entities import (
@@ -87,7 +88,7 @@ EPOCH = 1131984000  # 2005-11-14 16:00:00 UTC, the repository's fixture clock
 def _camera(*, fps: float = 12.0, resolution: tuple[int, int] = (640, 480), **fields) -> CameraProfile:
     return CameraProfile(
         camera_id="CAM03", profile_name="dvr-2005", fps=fps, storage_resolution=resolution,
-        display_aspect_ratio="4:3", **fields,
+        display_aspect_ratio="4:3", **fields, camera_mode="cctv",
     )
 
 
@@ -201,7 +202,7 @@ def test_the_nine_fields_stay_post_only_and_never_trigger_a_rerender(field):
     if value is None:  # analog_artifacts uses nested groups; its step 3c invalidation is checked separately.
         return
     after = before.model_copy(update={field: value, "version": before.version + 1})
-    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5)
+    shot = Shot(shot_id="S003", episode_id="E01", camera_id="CAM03", duration_sec=5, camera_profile="dvr-2005")
     assert camera_profile_impact(before, after, [shot]) == ()
 
 
@@ -328,51 +329,10 @@ def test_decimation_pattern_mean_must_match_exactly_not_approximately():
     _refused_message(lambda: _checked(_derive(camera), camera, rate=60))
 
 
-# ---- legacy bitrate_kbps ---------------------------------------------------------------
-
-def _rewrite_camera_record(root: ProjectRoot, camera_id: str, **changes) -> None:
-    directory = root.resolve(f"camera_profiles/{camera_id}")
-    files = sorted(directory.glob("v*.json"))
-    assert files, "store.create wrote no camera profile file to rewrite"
-    for path in files:
-        record = json.loads(path.read_text(encoding="utf-8"))
-        record.update(changes)
-        root.write_text(path.relative_to(root.path).as_posix(), json.dumps(record))
-
-
-@pytest.mark.parametrize("legacy_schema_version", [1, 2])
-def test_camera_profile_on_disk_before_the_change_reads_bitrate_as_none(tmp_path, legacy_schema_version):
-    root = ProjectRoot(tmp_path)
-    store = ProjectStore(root)
-    store.create(CameraProfile(camera_id="legacy", profile_name="legacy"))
-    _rewrite_camera_record(root, "legacy", schema_version=legacy_schema_version, bitrate_kbps=800)
-
-    loaded = store.load(CameraProfile, "legacy")
-
-    assert loaded.bitrate_kbps is None, (
-        "a camera profile written before bitrate_kbps took effect must not start encoding "
-        "at 800 kbps silently"
-    )
-
-
-@pytest.mark.parametrize("claimed_schema_version", [1, 2])
-def test_a_request_carrying_an_old_schema_version_keeps_its_explicit_bitrate(claimed_schema_version):
-    # Found in the 2026-11-22 real run: revising a legacy profile by editing its stored
-    # JSON (schema_version 1) and setting bitrate_kbps=250 stored None. The legacy mapping
-    # belongs to the store's read of an old record, never to an incoming request.
-    record = _camera().model_dump(mode="json")
-    record.update(schema_version=claimed_schema_version, bitrate_kbps=250)
-
-    camera = CameraProfile.model_validate(record)
-
-    assert camera.bitrate_kbps == 250
-    assert camera.schema_version > 2
-
-
 def test_new_camera_profile_writes_record_the_new_schema_version_and_keep_their_bitrate(tmp_path):
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    current = CameraProfile(camera_id="fresh", profile_name="fresh", bitrate_kbps=500)
+    current = CameraProfile(camera_id="fresh", profile_name="fresh", bitrate_kbps=500, camera_mode="cctv")
     assert current.schema_version > 2, "CameraProfile's schema version must be bumped past 2"
     store.create(current)
 
@@ -383,7 +343,7 @@ def test_new_camera_profile_writes_record_the_new_schema_version_and_keep_their_
 
 def test_seeded_default_profiles_set_none_of_the_nine_fields(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     defaults = _camera().model_dump(mode="json")
     for camera_id in ("dvr-2005", "low-light-bw"):
         seeded = store.load(CameraProfile, camera_id).model_dump(mode="json")
@@ -1009,16 +969,71 @@ def test_degrade_with_every_field_active_is_byte_identical_and_follows_the_seed(
 # R4: agent-facing descriptions
 # ---------------------------------------------------------------------------------------
 
+def _camera_profile_fields_resource_text() -> str:
+    class _ForbiddenTransport:
+        def request(self, method: str, path: str, **kwargs):  # pragma: no cover
+            raise AssertionError(f"unexpected transport call: {method} {path}")
+
+    server = McpServer(_ForbiddenTransport())
+    response = server.handle({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/read",
+        "params": {"uri": RESOURCE_URI_PREFIX + "camera-profile-fields"},
+    })
+    assert response is not None and "result" in response
+    return response["result"]["contents"][0]["text"]
+
+
+def _assert_merge_rule_passages(
+    passages: list[str],
+    *,
+    checked_for_universal_claim: list[str] | None = None,
+    label: str,
+) -> None:
+    assert passages, f"{label} must state the {{}} merge rule"
+    assert any(
+        re.search(r"\bnull\b", passage)
+        and re.search(r"\banalog_artifacts\b|\bgroups?\b", passage)
+        for passage in passages
+    ), f"{label} merge rule must explain null with analog groups: {passages}"
+    for passage in checked_for_universal_claim or passages:
+        assert not re.search(
+            r"\balways\b[^.;!?\n]{0,40}(?<![-\w])neutral\b"
+            r"|(?<![-\w])neutral\b[^.;!?\n]{0,40}\balways\b",
+            passage,
+        ), f"{label} merge rule must not make a universal neutral claim: {passage}"
+
+
 @pytest.mark.parametrize("operation", ["create_camera_profile", "revise_camera_profile"])
 def test_camera_profile_operation_summaries_describe_the_nine_fields(operation):
     summary = next(op.summary for op in OPERATIONS if op.name == operation)
-    lowered = summary.lower()
-    assert re.search(r"opt[- ]in", lowered), "summary must say every field is opt-in"
-    assert "override" in lowered and "family" in lowered, "summary must say camera fields override a stage family"
+    assert RESOURCE_URI_PREFIX + "camera-profile-fields" in summary, (
+        f"{operation} summary must point to camera-profile-fields resource"
+    )
+    summary_lowered = summary.lower()
+    assert "resets a nested" not in summary_lowered
+    summary_merge = [s for s in re.split(r"(?<=[.!?])\s+", summary_lowered) if "{}" in s]
+    _assert_merge_rule_passages(summary_merge, label=f"{operation} summary")
+    assert "analog_artifacts" in summary_lowered
+
+    resource_text = _camera_profile_fields_resource_text()
+    lowered = resource_text.lower()
+    assert re.search(r"opt[- ]in", lowered), "resource must say every field is opt-in"
+    assert "override" in lowered and "family" in lowered, "resource must say camera fields override a stage family"
     assert "ntscrs" in lowered and "analog_artifacts" in lowered
     assert "neutral" in lowered
+    assert "resetting that nested setting to its neutral default" not in lowered
+    assert "resets a nested" not in lowered
+    sections = [section for section in re.split(r"(?m)^##\s+", lowered) if "{}" in section]
+    merge_passages = [section for section in sections if "merge" in section] or sections
+    _assert_merge_rule_passages(
+        merge_passages,
+        checked_for_universal_claim=sections,
+        label="camera-profile-fields resource",
+    )
     for field in NINE_FIELDS:
-        assert field in summary, f"{operation} does not describe {field}"
+        assert field in resource_text, f"camera-profile-fields resource does not describe {field}"
 
 
 # ---------------------------------------------------------------------------------------
@@ -1161,90 +1176,6 @@ def test_luma_noise_after_white_balance_lands_on_luma_not_chroma(lab):
             f"luma-only noise leaked into chroma plane {plane}")
 
 
-# ---- 3: legacy dict migration -------------------------------------------------------------
-
-def _legacy_store(tmp_path):
-    root = ProjectRoot(tmp_path)
-    store = ProjectStore(root)
-    store.create(CameraProfile(camera_id="legacy", profile_name="legacy"))
-    return root, store
-
-
-@pytest.mark.parametrize("legacy_schema_version", [1, 2])
-def test_legacy_float_valued_dict_fields_load_as_integers(tmp_path, legacy_schema_version):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=legacy_schema_version,
-                           noise_model={"luma": 4.0}, grade_white_balance={"temperature_k": 4500.0})
-
-    dumped = store.load(CameraProfile, "legacy").model_dump(mode="json")
-
-    assert dumped["noise_model"]["luma"] == 4 and type(dumped["noise_model"]["luma"]) is int
-    assert dumped["grade_white_balance"]["temperature_k"] == 4500
-    assert type(dumped["grade_white_balance"]["temperature_k"]) is int
-
-
-@pytest.mark.parametrize("field,value,named", [
-    ("noise_model", {"luma": 4.5}, "luma"),
-    ("noise_model", {"chroma": 10.25}, "chroma"),
-    ("noise_model", {"grain": 1.0}, "grain"),
-    ("grade_white_balance", {"temperature_k": 4500.5}, "temperature_k"),
-    ("grade_white_balance", {"gamma": 1.0}, "gamma"),
-], ids=lambda v: str(v)[:24])
-def test_legacy_non_integral_or_unknown_dict_values_fail_naming_the_field(tmp_path, field, value, named):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=2, **{field: value})
-
-    with pytest.raises(REFUSED) as caught:
-        store.load(CameraProfile, "legacy")
-
-    message = str(caught.value).lower()
-    assert named in message or field in message, message
-
-
-# Re-review 2 (2026-11-22): a pre-v3 record is held to the types main read it with, so
-# the migration neither revives a record main refused nor refuses one main loaded.
-@pytest.mark.parametrize("field,value", [
-    ("bitrate_kbps", 0), ("bitrate_kbps", -5), ("bitrate_kbps", "fast"),
-    ("grade_white_balance", {"temperature_k": "warm"}),
-    ("noise_model", {"luma": "loud"}),
-], ids=lambda v: str(v)[:24])
-def test_legacy_values_main_refused_stay_refused(tmp_path, field, value):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=2, **{field: value})
-
-    with pytest.raises(REFUSED) as caught:
-        store.load(CameraProfile, "legacy")
-
-    assert field in str(caught.value), caught.value
-
-
-def test_legacy_numeric_strings_main_coerced_still_load(tmp_path):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=2, overlay_model={"fontsize": "12"},
-                           noise_model={"luma": "4"}, grade_white_balance={"red_gain": "1.5"})
-
-    loaded = store.load(CameraProfile, "legacy")
-
-    assert loaded.overlay_model.fontsize == 12
-    assert loaded.noise_model.luma == 4
-    assert loaded.grade_white_balance.red_gain == 1.5
-    assert loaded.bitrate_kbps is None
-
-
-def test_legacy_numeric_strings_are_checked_exactly_and_numeric_ids_load_as_text(tmp_path):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=2, overlay_model={"fontsize": "16.0000000000000001"})
-    with pytest.raises(REFUSED) as caught:
-        store.load(CameraProfile, "legacy")
-    assert "fontsize" in str(caught.value)
-
-    _rewrite_camera_record(root, "legacy", schema_version=2,
-                           overlay_model={"camera_id_text": 123, "clock_epoch": "9007199254740993"})
-    loaded = store.load(CameraProfile, "legacy")
-    assert loaded.overlay_model.camera_id_text == "123"
-    assert loaded.overlay_model.clock_epoch == 9007199254740993
-
-
 # ---- 5: composite_stage only belongs on drawtext ------------------------------------------
 
 def _with_composite_stage(spec: PostProfileSpec, stage_name: str, side: str) -> PostProfileSpec:
@@ -1370,29 +1301,36 @@ MAIN_CLOCK_DRAWTEXT = (
 )
 
 
-def _stored_spec_from_project(store: ProjectStore, name: str) -> PostProfileSpec:
-    """The stored PostProfile as an adapter spec, built as service/compose.py builds it."""
+def _stored_spec_from_project(
+    store: ProjectStore, name: str, camera: CameraProfile,
+) -> PostProfileSpec:
+    """The stored PostProfile as an adapter spec, built from the paired CameraProfile."""
+    from orchestrator.service.compose import compose_post_profile_spec
+
     identity = store.load(PostProfile, name)
-    return PostProfileSpec(
-        identity=identity, output_fps=identity.output_fps,
-        storage_resolution=identity.storage_resolution,
-        sample_aspect_ratio=identity.sample_aspect_ratio,
-        artifact_schedule=tuple(identity.artifact_schedule),
+    spec = compose_post_profile_spec(store, camera)
+    return spec if spec.identity.name == identity.name else PostProfileSpec(
+        identity=identity, output_fps=spec.output_fps,
+        storage_resolution=spec.storage_resolution,
+        sample_aspect_ratio=spec.sample_aspect_ratio,
+        artifact_schedule=spec.artifact_schedule,
         overlay=(OverlaySpec.model_validate(identity.overlay.model_dump(
             mode="python", exclude={"schema_version": True, "font_relative": True,
                                     "indicator": {"schema_version"}}))
                  if identity.overlay is not None else None),
         encode=EncodeSpec.model_validate(
-            identity.encode.model_dump(mode="python", exclude={"schema_version"})),
+            identity.encode.model_dump(mode="python", exclude={"schema_version"})
+            | {"codec": camera.codec}
+        ),
     )
 
 
 @pytest.mark.parametrize("profile_id", ["dvr-2005", "low-light-bw", "consumer-2002"])
 def test_seeded_profiles_with_neutral_camera_fields_build_the_stored_graph_unchanged(tmp_path, profile_id):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     camera = store.load(CameraProfile, profile_id)
-    stored = _stored_spec_from_project(store, profile_id)
+    stored = _stored_spec_from_project(store, profile_id, camera)
     derived = postprofile_spec_from_camera(camera, stored)
 
     kwargs = dict(shot_id="S003", degrade_seed=20051114, font_path="font.ttf")
@@ -1413,9 +1351,9 @@ def test_the_clock_overlay_serializes_exactly_as_on_main():
 
 def test_dvr_2005_seeded_clock_overlay_serializes_exactly_as_on_main(tmp_path):
     store = ProjectStore(ProjectRoot(tmp_path))
-    create_project(store, Project(project_id="p1", title="Seeded"))
+    create_project(store, Project(project_id="p1", title="Seeded", output_profile="dvr-2005"))
     camera = store.load(CameraProfile, "dvr-2005")
-    stored = _stored_spec_from_project(store, "dvr-2005")
+    stored = _stored_spec_from_project(store, "dvr-2005", camera)
     graph = build_filter_graph(
         validate_profile(stored, camera, master_frames=3600, master_rate=Fraction(60, 1)),
         shot_id="S003", degrade_seed=20051114, font_path="font.ttf")
@@ -1433,39 +1371,6 @@ def test_a_format_stage_appears_only_when_an_rgb_stage_precedes_a_yuv_plane_stag
     graph = _graph(_derive(both), both)
     assert "format=" in graph
     assert graph.index("colortemperature") < graph.index("format=") < graph.index("noise=")
-
-
-# ---- 2: legacy schema-2 booleans and integral floats --------------------------------------
-
-@pytest.mark.parametrize("legacy_schema_version", [1, 2])
-def test_legacy_bool_valued_noise_flags_and_integral_float_overlay_fields_load(tmp_path, legacy_schema_version):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=legacy_schema_version,
-                           noise_model={"temporal": 0.0, "uniform": 1.0},
-                           overlay_model={"fontsize": 12.0, "x": 8.0})
-
-    dumped = store.load(CameraProfile, "legacy").model_dump(mode="json")
-
-    assert dumped["noise_model"]["temporal"] is False
-    assert dumped["noise_model"]["uniform"] is True
-    assert dumped["overlay_model"]["fontsize"] == 12 and type(dumped["overlay_model"]["fontsize"]) is int
-    assert dumped["overlay_model"]["x"] == 8 and type(dumped["overlay_model"]["x"]) is int
-
-
-@pytest.mark.parametrize("field,value,named", [
-    ("noise_model", {"temporal": 0.5}, "temporal"),
-    ("noise_model", {"uniform": 2}, "uniform"),
-    ("overlay_model", {"fontsize": 12.5}, "fontsize"),
-    ("overlay_model", {"x": 8.5}, "x"),
-], ids=lambda v: str(v)[:24])
-def test_legacy_fractional_flags_and_overlay_numbers_fail_naming_the_field(tmp_path, field, value, named):
-    root, store = _legacy_store(tmp_path)
-    _rewrite_camera_record(root, "legacy", schema_version=2, **{field: value})
-
-    with pytest.raises(REFUSED) as caught:
-        store.load(CameraProfile, "legacy")
-
-    assert named in str(caught.value).lower()
 
 
 # ---- 3: camera_id_text whitespace --------------------------------------------------------
@@ -1610,8 +1515,12 @@ def test_decimation_pattern_matches_uniform_decimation_in_frame_count_durations_
 
 @pytest.mark.parametrize("operation", ["create_camera_profile", "revise_camera_profile"])
 def test_camera_profile_summaries_say_block_artifacts_can_hold_the_bitrate_below_target(operation):
-    summary = next(op.summary for op in OPERATIONS if op.name == operation).lower()
-    assert re.search(r"quanti[sz]er", summary), "summary must mention the quantiser floor"
-    assert "below" in summary, "summary must say the bitrate can fall below bitrate_kbps"
-    sentence = next((s for s in re.split(r"(?<=[.;])\s", summary) if re.search(r"quanti[sz]er", s)), "")
+    summary = next(op.summary for op in OPERATIONS if op.name == operation)
+    assert RESOURCE_URI_PREFIX + "camera-profile-fields" in summary, (
+        f"{operation} summary must point to camera-profile-fields resource"
+    )
+    resource_text = _camera_profile_fields_resource_text().lower()
+    assert re.search(r"quanti[sz]er", resource_text), "resource must mention the quantiser floor"
+    assert "below" in resource_text, "resource must say the bitrate can fall below bitrate_kbps"
+    sentence = next((s for s in re.split(r"(?<=[.;])\s", resource_text) if re.search(r"quanti[sz]er", s)), "")
     assert "block_artifacts" in sentence and "bitrate" in sentence, sentence

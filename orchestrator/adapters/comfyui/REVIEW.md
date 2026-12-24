@@ -7,10 +7,11 @@ store, jobs, settings, Blender, PRD and spikes remain unchanged.
 
 ## Scope and integration
 
-P0 text-to-image FLUX.2 klein 4B only. The graph promotes spikes 03/04 with mandatory
-tiled VAE decode, explicit seed derivation, actual /object_info validation and
-recorded schema/defaults. Image inputs, arbitrary graphs, downloads, Wan/3D,
-ControlNet, reference-media conditioning and API/service wiring are excluded.
+P0 text-to-image on the initial still-image profile (since removed in favour of
+Z-Image; see `CONTRACT.md`). The graph promoted mandatory tiled VAE decode, explicit
+seed derivation, actual /object_info validation and recorded schema/defaults. Image
+inputs, arbitrary graphs, downloads, Wan/3D, ControlNet, reference-media conditioning
+and API/service wiring were excluded in this initial deliverable.
 No domain entity revision or approval happens in this adapter.
 
 Instantiate ComfyAdapter(root, settings), then GpuLease with adapter.worker and
@@ -137,29 +138,13 @@ Local evidence (ignored/disposable):
 - _work/fr06/smoke-project-20261105T061548Z-f6418616/reports/cancel-20261105T061548Z-279a31.json
 - Each project's retained runtime server.log, workflow/schema/model manifest and job evidence.
 
-## Pinned model identities and primary sources
+## Superseded initial model pins
 
-All three local file hashes were actually computed and matched upstream LFS metadata.
-Their recorded licences are Apache-2.0; Qwen's licence text and the original FLUX
-licence were inspected. The VAE's component licence is stated separately by BFL,
-not inferred from the FLUX.2-dev repository's overall tag.
+All three local file hashes for the initial 4B still-image profile were verified at the
+time of FR-06; those pins and their profile have since been removed in favour of
+Z-Image (`orchestrator/adapters/comfyui/profiles.py`).
 
-| Role | File | SHA256 |
-|---|---|---|
-| diffusion | flux-2-klein-4b.safetensors | ec3d4e733a771f61c052fb4856c48b336c55eaf2c65487c2a1faeb9bbda7a343 |
-| encoder | qwen_3_4b_fp4_flux2.safetensors | 3eab03a77adb0ee5304a4e677d5c10ac22f9049c1d7c894adca4f8bb39206ca8 |
-| VAE | flux2-vae.safetensors | 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3 |
-
-The Klein VAE hash differs from the similarly named Dev repack; filenames alone are
-not identity proof. Source URLs with revisions are in the retained model manifests.
-
-- API: https://docs.comfy.org/development/comfyui-server/comms_routes
-- Diffusion: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/blob/main/flux-2-klein-4b.safetensors
-- Encoder: https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/1f52fa6a526ff84b01520be049b63f7835fe059f/split_files/text_encoders/qwen_3_4b_fp4_flux2.safetensors
-- VAE: https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/blob/a9e4ca87c16db4c4e1a16406a9ddb300ab0ae246/split_files/vae/flux2-vae.safetensors
-- FLUX licence: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/raw/main/LICENSE.md
-- Qwen licence: https://huggingface.co/Qwen/Qwen3-4B/blob/main/LICENSE
-- VAE component licence: https://github.com/black-forest-labs/flux2#flux2-autoencoder
+Primary API reference: https://docs.comfy.org/development/comfyui-server/comms_routes
 
 Context7 was available and used (/comfy-org/comfyui, /comfy-org/docs and Pillow),
 with official primary docs and read-only inspection of the installed CLI, main,
@@ -181,8 +166,8 @@ install-tree database default; the adapter overrides it explicitly.
   physical power loss, hostile local endpoint, cross-process writers or driver-managed
   cache containment audit was run. Retry/lease-retention branches use independent fakes.
 - Installed onnxruntime still prints the known _ARRAY_API/kornia startup defect. It did
-  not block this core-only FLUX.2 path; no preprocessor repair/provider acceptance is claimed.
-- No img2img, generated-video, continuity, byte-identical image replay or creative rubric
+  not block this core-only path; no preprocessor repair/provider acceptance is claimed.
+- No img2img, generated-video, continuity, byte-identical image replay or creative
   acceptance was tested. Phase0's old ControlNet exit still conflicts with spike04/8.2;
   the parent reported it and did not rewrite the PRD.
 - API generate_media and Blender routes remain their existing 501 contract. Existing

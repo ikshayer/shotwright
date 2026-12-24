@@ -68,14 +68,14 @@ rembg_model_path = "D:/path/to/bria-rmbg.onnx"
 required_vram_gb = { clutter = 3, standard = 5, hero = 7 }
 required_ram_gb = { clutter = 6, standard = 8, hero = 11 }
 required_disk_gb = { clutter = 2, standard = 2, hero = 2 }
-startup_allowance_seconds = 300
-execution_timeout_seconds = 1200
 ```
 
-The TRELLIS port must differ from the main ComfyUI port. Startup gets the configured
-allowance; the main profile's 150-second readiness cap does not apply. The execution
-deadline resets for each invocation. `doctor` checks configured paths and runtime presence
-without hashing weights; pin hashing happens in the job before launch.
+The TRELLIS port must differ from the main ComfyUI port. Its owned worker runs until the
+request completes, the AI cancels, a real resource failure occurs, or the process exits.
+Progress, phase and elapsed time remain observable for the AI. Individual HTTP requests have
+bounded request timeouts, while polling continues as long as the owned server is alive.
+`doctor` checks configured paths and runtime presence without hashing weights; pin hashing
+happens in the job before launch.
 
 ## Retained outputs and registration
 

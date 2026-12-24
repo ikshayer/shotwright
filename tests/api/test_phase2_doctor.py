@@ -35,7 +35,9 @@ def _patch_doctor(
 ) -> list[tuple[Settings, bool]]:
     calls: list[tuple[Settings, bool]] = []
 
-    def diagnose(settings: Settings, *, deep: bool = False) -> dict[str, Any]:
+    def diagnose(
+        settings: Settings, *, deep: bool = False, include_pins: bool = False,
+    ) -> dict[str, Any]:
         calls.append((settings, deep))
         return report
 
@@ -93,7 +95,9 @@ def test_health_liveness_does_not_start_diagnostics(
     calls = _patch_doctor(monkeypatch, _report(blocked=True))
     response = client.get("/health", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok", "instance_id": None}
+    body = response.json()
+    assert body["status"] == "ok" and body["instance_id"] is None
+    assert body["service"] == "shotwright"
     assert calls == []
 
 
@@ -104,7 +108,9 @@ def test_detailed_health_returns_dependency_failures(
     calls = _patch_doctor(monkeypatch, report)
     response = client.get("/health?detailed=true", headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200, response.text
-    assert response.json() == report
+    body = response.json()
+    assert body["service"] == "shotwright"
+    assert {key: body[key] for key in report} == report
     assert calls == [(settings, False)]
 
 
@@ -122,7 +128,9 @@ def test_process_spawning_reads_require_the_loopback_token(
 def test_plain_liveness_stays_open_without_a_token(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "ok", "instance_id": None}
+    body = response.json()
+    assert body["status"] == "ok" and body["instance_id"] is None
+    assert body["service"] == "shotwright"
 
 
 def test_health_reports_configured_instance_id_without_token(settings: Settings) -> None:
@@ -132,7 +140,9 @@ def test_health_reports_configured_instance_id_without_token(settings: Settings)
     with TestClient(instance_app, base_url="http://127.0.0.1:8765") as instance_client:
         response = instance_client.get("/health")
         assert response.status_code == 200, response.text
-        assert response.json() == {"status": "ok", "instance_id": "inst-nonce-42"}
+        body = response.json()
+        assert body["status"] == "ok" and body["instance_id"] == "inst-nonce-42"
+        assert body["service"] == "shotwright"
 
 
 @pytest.mark.parametrize("blocked,exit_code", [(False, 0), (True, 1)])

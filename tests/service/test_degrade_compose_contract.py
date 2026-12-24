@@ -45,15 +45,12 @@ def _post_profile(*, font_relative: str | None = _FONT_RELATIVE) -> PostProfile:
     return PostProfile(
         name="dvr-2005",
         semver="0.2.0",
-        output_fps=12,
-        storage_resolution=(640, 480),
-        sample_aspect_ratio="1/1",
         overlay=PostProfileOverlay(
             camera_id="CAM 03", clock_epoch=1131984000, fontsize=16,
             x=8, y="h-24", placement="in_recording", font_relative=font_relative,
         ),
         encode=PostProfileEncode(
-            codec="libx264", preset="medium", crf=30,
+            preset="medium", crf=30,
             pix_fmt="yuv420p", threads=1,
         ),
         provenance="assembly composer fixture",
@@ -75,7 +72,7 @@ def _store_with_shot(
     store.save(Episode(episode_id="ep1", project_id="p1", number=1, duration_target_sec=30),
                expected_version=0)
     camera = CameraProfile(
-        camera_id="cam-1", profile_name="Distinctive post camera", fps=15.0,
+        camera_id="cam-1", profile_name="Distinctive post camera", fps=15.0, camera_mode="cctv",
     )
     store.create(camera)
     store.save(_post_profile(font_relative=font_relative), expected_version=0)
@@ -201,7 +198,8 @@ def test_degrade_composition_uses_the_shot_profile_override(
     )
     _install_real_font(root)
 
-    selected = compose_module.compose_post_profile_spec(store, shot=shot)
+    camera = compose_module.resolve_camera_profile_for_shot(store, shot)
+    selected = compose_module.compose_post_profile_spec(store, camera, shot=shot)
     request = _compose(store, shot)
 
     assert selected.identity.name == "low-light-bw"
@@ -268,22 +266,23 @@ def test_degrade_composition_rejects_a_profile_without_its_font(
         f"fontless profile error must name profile 'dvr-2005' and missing field "
         f"'font_relative', observed {message!r}"
     )
-    assert (
-        'No profile migration is registered. To repair it, set overlay.font_relative to '
-        '"assets/fonts/overlay.ttf" in post_profiles/dvr-2005.json, then place a font you '
-        'are licensed to use at assets/fonts/overlay.ttf.'
-    ) in message, f"fontless profile error omitted the explicit repair: {message!r}"
+    assert 'overlay.font_relative' in message and '"assets/fonts/overlay.ttf"' in message, (
+        f"fontless profile error omitted the explicit repair: {message!r}"
+    )
+    assert "create_project" in message, (
+        f"fontless profile error must say create_project already installs the font: {message!r}"
+    )
 
 
 def test_new_project_installs_and_composes_its_default_font(tmp_path: Path) -> None:
     root = ProjectRoot(tmp_path)
     store = ProjectStore(root)
-    project = create_project(store, Project(project_id="p1", title="New project"))
+    project = create_project(store, Project(project_id="p1", title="New project", output_profile="dvr-2005"))
     store.save(
         Episode(episode_id="ep1", project_id=project.project_id, number=1, duration_target_sec=30),
         expected_version=0,
     )
-    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5)
+    shot = Shot(shot_id="s1", episode_id="ep1", duration_sec=5, camera_profile="dvr-2005")
     store.create(shot)
     master_relative = "renders/s1/v0001/seed/master.mkv"
     master_bytes = b"fixture current master"

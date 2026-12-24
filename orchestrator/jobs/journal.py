@@ -6,7 +6,8 @@ import json
 import logging
 import os
 from contextlib import contextmanager
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 from orchestrator.domain.entities import Job
@@ -17,6 +18,50 @@ JOB_STATES = frozenset({"queued", "running", "completed", "failed", "cancelled"}
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 JOB_DIRECTORY = "state/jobs"
 _LOGGER = logging.getLogger(__name__)
+
+
+def utc_now_iso() -> str:
+    """Return an ISO 8601 UTC timestamp with a trailing ``Z``."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_utc_iso(value: Any) -> datetime | None:
+    """Parse an ISO 8601 timestamp string into an aware UTC datetime, or return None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def stamp_job_state(job: Job, state: str, *, now: str | None = None) -> None:
+    """Populate lifecycle timestamps on ``job`` when entering ``state``."""
+    stamp = now or utc_now_iso()
+    if job.created_at is None:
+        job.created_at = stamp
+    if state == "running" and job.started_at is None:
+        job.started_at = stamp
+    elif state in TERMINAL_STATES and job.finished_at is None:
+        job.finished_at = stamp
+
+
+def elapsed_seconds(
+    record: Mapping[str, Any], *, now: datetime | None = None
+) -> float:
+    """Return elapsed execution seconds for a job snapshot."""
+    started = parse_utc_iso(record.get("started_at"))
+    if started is None:
+        return 0.0
+    finished = parse_utc_iso(record.get("finished_at"))
+    end = finished if finished is not None else (now or datetime.now(timezone.utc))
+    return round(max(0.0, (end - started).total_seconds()), 3)
 
 
 class JobJournalError(ValueError):
@@ -41,29 +86,55 @@ def job_record_lock(
         yield
 
 
-def append_job(root: ProjectRoot, job: Job, *, lock_held: bool = False) -> None:
-    """Append a complete snapshot, using the per-job OS lock unless already held."""
+def append_job(
+    root: ProjectRoot,
+    job: Job,
+    *,
+    lock_held: bool = False,
+    append_deadline: float | None = None,
+) -> None:
+    """Append a snapshot. Timed callers acquire the per-job OS lock before calling."""
     if lock_held:
-        _append_job(root, job)
+        _append_job(root, job, deadline=append_deadline)
         return
+    if append_deadline is not None:
+        raise ValueError("a timed journal append requires the per-job lock to be held")
     with job_record_lock(root, job.job_id):
         _append_job(root, job)
 
 
-def _append_job(root: ProjectRoot, job: Job) -> None:
+def _append_job(root: ProjectRoot, job: Job, *, deadline: float | None = None) -> None:
     """Append one snapshot; caller holds the cross-process job-record lock."""
     job.log_path = f"{JOB_DIRECTORY}/{job.job_id}.jsonl"
     record = job.model_dump(mode="json")
     _validate_record(record)
-    root.append_line(f"{JOB_DIRECTORY}/{job.job_id}.jsonl", json.dumps(record, sort_keys=True))
+    root.append_line(job.log_path, json.dumps(record, sort_keys=True), deadline=deadline)
+
+
+def canonical_job_id(root: ProjectRoot, job_id: str) -> str:
+    """Get the Windows directory entry's spelling without replaying the journal."""
+    if os.name != "nt":
+        return job_id
+    # ProjectRoot resolves this particular filename via the OS. Do not choose
+    # among case-folded directory matches or adopt an unrelated link target's ID.
+    journal = root.resolve(f"{JOB_DIRECTORY}/{job_id}.jsonl")
+    if journal.suffix.casefold() == ".jsonl" and journal.stem.casefold() == job_id.casefold():
+        return journal.stem
+    return job_id
 
 
 def read_job(root: ProjectRoot, job_id: str) -> dict[str, Any] | None:
-    """Read a journal or untouched legacy JSON record and apply state precedence."""
+    """Read a job journal and apply state precedence."""
     journal_relative = f"{JOB_DIRECTORY}/{job_id}.jsonl"
     journal_path = root.resolve(journal_relative)
     if not journal_path.exists():
-        return _read_legacy(root, job_id)
+        legacy_relative = f"{JOB_DIRECTORY}/{job_id}.json"
+        if root.resolve(legacy_relative).exists():
+            raise JobJournalError(
+                f"legacy job record {legacy_relative!r} is no longer supported; "
+                f"expected {journal_relative!r}"
+            )
+        return None
 
     data = journal_path.read_bytes()
     lines = data.splitlines(keepends=True)
@@ -84,7 +155,9 @@ def read_job(root: ProjectRoot, job_id: str) -> dict[str, Any] | None:
             continue
         snapshots.append(parsed)
     if not snapshots:
-        return _read_legacy(root, job_id, damaged_journal=True)
+        raise JobJournalError(
+            f"job journal for {job_id!r} ({journal_relative}) contains no complete snapshot"
+        )
 
     resolved_snapshot: dict[str, Any] | None = None
     for snapshot in snapshots:
@@ -140,23 +213,27 @@ def _resolve_recorded_failure(
     return failure
 
 
-def _read_legacy(
-    root: ProjectRoot, job_id: str, *, damaged_journal: bool = False
-) -> dict[str, Any] | None:
-    legacy = root.resolve(f"{JOB_DIRECTORY}/{job_id}.json")
-    if not legacy.exists():
-        if damaged_journal:
-            raise JobJournalError(
-                f"job journal for {job_id!r} contains no complete snapshot and no legacy record exists"
-            )
-        return None
-    record = json.loads(legacy.read_text(encoding="utf-8"))
-    _validate_record(record)
-    return record
+def discover_job_ids(root: ProjectRoot) -> list[str]:
+    """Return sorted job IDs from top-level files under ``state/jobs/``.
+
+    Enumerates both ``*.jsonl`` journals and unsupported old ``*.json`` records so
+    discovery surfaces old records through ``read_job`` instead of skipping them.
+    Subdirectories such as ``state/jobs/requests/`` are ignored.
+    """
+    jobs_path = root.resolve(JOB_DIRECTORY)
+    if not jobs_path.is_dir():
+        return []
+    job_ids = {
+        path.stem
+        for pattern in ("*.jsonl", "*.json")
+        for path in jobs_path.glob(pattern)
+        if path.is_file()
+    }
+    return sorted(job_ids)
 
 
 def read_job_records(root: ProjectRoot, job_ids: list[str]) -> list[dict[str, Any]]:
-    """Read each requested job once, preferring its journal over a legacy file."""
+    """Read each requested job journal once."""
     records = []
     canonical_ids: dict[str, str] = {}
     for job_id in sorted(set(job_ids)):
