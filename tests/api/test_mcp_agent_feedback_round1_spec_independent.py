@@ -690,17 +690,17 @@ def test_unknown_field_inside_resources_is_rejected(
 
 
 @pytest.mark.parametrize("name", PAYLOAD_LESS)
-def test_description_says_payload_may_be_empty_and_names_optional_fields(name: str) -> None:
+def test_description_says_payload_is_optional_and_names_optional_fields(name: str) -> None:
     description = _operation(name).summary
     if name in RENDER_OPTION_FIELDS:
         # The render operations document their optional render options instead of the
-        # reservation fields; master also says the payload may be empty.
+        # reservation fields; master also says the payload is optional.
         for option in ("width", "height", "display_aspect_ratio", "fps"):
             assert option in description
         if name == "render_master":
-            assert "empty" in description.lower()
+            assert "payload is optional" in description.lower()
         return
-    assert "empty" in description.lower()
+    assert "payload is optional" in description.lower()
     assert "required_ram_gb" in description
     assert "resources" in description
     if name == "degrade_media":

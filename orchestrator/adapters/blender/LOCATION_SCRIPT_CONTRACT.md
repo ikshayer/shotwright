@@ -10,8 +10,8 @@ are positioned through `AssetPlacement`.
 `structure_asset_ids` is the allowlist of registered models, textures, and HDRIs that the
 script may read. The sandbox exposes only `shotwright_location.asset_path(asset_id)` for
 those staged assets. `placements`, `material_overrides`, and `environment` remain separate
-Location inputs. Material override names must exist in the latest successful structure
-report.
+Location inputs. Material override names must exist in a successful structure report
+whose script and bound-asset hashes match the current Location.
 
 ## Ownership and reuse
 

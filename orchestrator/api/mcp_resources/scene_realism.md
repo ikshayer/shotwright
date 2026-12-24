@@ -87,6 +87,11 @@ by more than 1 cm, or extending beyond the XY footprint by more than 1 cm. Place
 outside all declared regions are treated as unassigned, since the Location may also contain
 exterior placements. The checks are warnings and do not refuse a build.
 
+After editing a Location, call `build_scene` again so the Shot receives its current
+placements, material bindings, environment, and dimensions. `build_scene` reuses the
+hash-verified Location structure when its script and declared structure assets still match;
+changed script or bound assets need `build_location` first.
+
 ## Weathering downloaded and generated props
 
 Downloaded and generated models arrive with the materials in their source file, so a
@@ -123,7 +128,8 @@ turntable. `saturation` below 1 also mutes toward luminance.
 
 TRELLIS sometimes marks a painted body as bare metal (metallic about 0.9), which renders
 silver. Set `shading_overrides: {"metallic": 0}` (and optionally `roughness`) on that
-`AssetPlacement` to force constant values onto the placed model's materials.
+`AssetPlacement` to force constant values onto the placed model's materials. If every
+provided override value is `null`, Shotwright treats it as no overrides.
 
 Put dust and grime on an object with `weathering`; do not make a thin alpha-blended film
 plane over a table, sill, appliance or other prop. Those planes read as floating screens in

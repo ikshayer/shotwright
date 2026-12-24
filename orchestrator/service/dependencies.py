@@ -547,9 +547,12 @@ def _validate_location_structure_cascade(
         # may roll it forward after a crash in that window; without the GenerationRun the
         # planned structure still cannot be accepted by build_scene or package export.
         return
+    from orchestrator.service.compose import location_build_matches_historical_location
+
     if (
         run.target_kind != "location" or run.target_id != location_id
-        or run.target_version != location_version or run.status != "completed"
+        or run.status != "completed"
+        or not location_build_matches_historical_location(run, historical_location)
         or blend_path not in run.output_paths or run.output_hashes.get(blend_path) != new_hash
     ):
         raise ValueError("LocationStructure cascade does not match its successful build run")

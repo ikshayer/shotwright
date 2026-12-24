@@ -3676,9 +3676,8 @@ def get_location_build_report(
         raise ValueError("objects_offset must be non-negative")
     if objects_limit < 1 or objects_limit > 200:
         raise ValueError("objects_limit must be in [1, 200]")
-    try:
-        generation = store.load(GenerationRun, run_id)
-    except RecordNotFound:
+
+    def raise_for_job_record() -> None:
         job_record = next((
             record for record in read_job_records(store._root, discover_job_ids(store._root))
             if record.get("type") == AdapterKind.LOCATION_BUILD.value
@@ -3686,28 +3685,61 @@ def get_location_build_report(
             and record.get("run_id") == run_id
         ), None)
         if job_record is None:
-            raise RecordNotFound(f"Location build run {run_id!r} does not exist") from None
+            return
         state = job_record.get("state")
+        job_id = job_record.get("job_id")
         if state in {"queued", "running"}:
             raise ResultNotFinished(
-                f"build {run_id} is still {state}; call wait_for_job and try again when it has finished",
-                job_id=job_record.get("job_id"),
+                f"Location build {run_id!r} is still {state} in job {job_id!r}; "
+                "call wait_for_job and try again when it has finished",
+                job_id=job_id,
                 run_id=run_id,
                 state=state,
                 remediation="Call wait_for_job and try again when the build has finished.",
             )
+        if state == "failed":
+            error_kind = job_record.get("error_kind")
+            try:
+                kind = JobErrorKind(error_kind) if isinstance(error_kind, str) else JobErrorKind.INTERNAL
+            except ValueError:
+                kind = JobErrorKind.INTERNAL
+            error_message = job_record.get("error_message")
+            detail = f": {error_message}" if isinstance(error_message, str) and error_message else ""
+            raise JobError(
+                kind,
+                f"Location build {run_id!r} failed in job {job_id!r}{detail}",
+                job_id=job_id,
+                run_id=run_id,
+            ) from None
+        if state in {"cancelled", "stale"}:
+            raise JobError(
+                JobErrorKind.CANCELLED,
+                f"Location build {run_id!r} has no report because job {job_id!r} is {state}",
+                job_id=job_id,
+                run_id=run_id,
+            ) from None
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
-            f"Location build {run_id!r} finished with job state {state!r} but no build report was recorded; "
+            f"Location build {run_id!r} has no report although job {job_id!r} has state {state!r}; "
             "check report_jobs for the terminal error",
-            job_id=job_record.get("job_id"),
+            job_id=job_id,
             run_id=run_id,
         ) from None
+
+    try:
+        generation = store.load(GenerationRun, run_id)
+    except RecordNotFound:
+        raise_for_job_record()
+        raise RecordNotFound(f"Location build run {run_id!r} does not exist") from None
     if generation.target_kind != "location" or generation.target_id != location_id:
         raise RecordNotFound(
             f"Location build run {run_id!r} does not belong to Location {location_id!r}"
         )
+    if generation.status in {"pending", "running"}:
+        raise_for_job_record()
     if not generation.output_hashes:
+        if generation.status not in {"pending", "running", "completed"}:
+            raise_for_job_record()
         if generation.status in {"pending", "running"}:
             raise ResultNotFinished(
                 f"build {run_id} is still {generation.status}; call wait_for_job and try again when it has finished",
@@ -3757,6 +3789,8 @@ def get_location_build_report(
         or report_path not in generation.output_hashes
         or report_path not in generation.output_paths
     ):
+        if generation.status != "completed":
+            raise_for_job_record()
         raise JobError(
             JobErrorKind.CORRUPT_ARTIFACT,
             f"Location build run {run_id!r} does not declare its build report",

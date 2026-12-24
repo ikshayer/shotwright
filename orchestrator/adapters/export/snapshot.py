@@ -547,11 +547,23 @@ class _Snapshot:
             run = self.store.load(GenerationRun, run_id)
         except Exception as exc:
             raise _invalid(f"scene manifest {scene_path!r} references missing Location build {run_id!r}", cause=exc) from exc
+        try:
+            location = self.store.load(Location, location_id, version=location_version)
+        except Exception as exc:
+            raise _invalid(
+                f"scene manifest {scene_path!r} references missing Location {location_id!r} version {location_version}",
+                cause=exc,
+            ) from exc
+        from orchestrator.service.compose import location_build_matches_historical_location
+
         if (
             run.target_kind != "location" or run.target_id != location_id
-            or run.target_version != location_version or run.status != "completed"
+            or run.status != "completed"
+            or not location_build_matches_historical_location(run, location)
         ):
-            raise _invalid(f"scene manifest {scene_path!r} references a mismatched or unsuccessful Location build")
+            raise _invalid(
+                f"scene manifest {scene_path!r} references a mismatched or unsuccessful Location build"
+            )
         if run.output_hashes.get(blend_path) != blend_hash or blend_path not in run.output_paths:
             raise _invalid(f"Location build {run_id!r} does not receipt the bound structure blend")
         report_path, _cleanup_report_path = _location_report_paths(run)

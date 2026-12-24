@@ -273,12 +273,12 @@ because the 501 it produces is part of the error contract. An exception the tabl
 not cover returns `None` and stays an unhandled 500: it is a bug, not a request failure,
 and must not be dressed up as one.
 
-### Mutating request bodies are required
+### Body omission follows the model's required fields
 
-An optional body publishes `anyOf[model, null]`, which erases the model's own fields
-from the route's schema — invisible to the generated manifest, to the OpenAPI document
-and to any test that reads either. A mutating operation's body is therefore declared as
-the model itself. Non-mutating operations keep an optional body.
+A mutating request body with any required model field stays required. When every model
+field has a default, callers may omit the body; preserve the direct model schema in
+OpenAPI and the tool manifest so its optional fields remain visible. Do not publish an
+`anyOf[model, null]` for that case. Non-mutating operations keep an optional body.
 
 ### The manifest is keyed on the route name and never reads a cached schema
 

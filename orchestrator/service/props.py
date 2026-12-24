@@ -653,6 +653,10 @@ def get_prop_reference(store: ProjectStore, asset_id: str) -> dict[str, Any]:
     try:
         asset, generation, image_path, image_data, mime_type = _load_prop_reference_for_read(store, asset_id)
     except RecordNotFound:
+        _raise_for_pending_prop_output(
+            store, kind="prop_reference", target_id=asset_id,
+            output_label=f"prop reference {asset_id!r}",
+        )
         raise
     try:
         image = _inspect_still(image_data, max_side=4096, allowed_modes={"RGB", "RGBA"})
@@ -896,7 +900,18 @@ def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, 
     try:
         generation = store.load(GenerationRun, turntable_run_id)
     except RecordNotFound:
+        _raise_for_pending_prop_output(
+            store, kind="prop_turntable", target_id=turntable_run_id,
+            run_id=turntable_run_id,
+            output_label=f"prop turntable {turntable_run_id!r}",
+        )
         raise
+    if generation.status != "completed":
+        _raise_for_pending_prop_output(
+            store, kind="prop_turntable", target_id=turntable_run_id,
+            run_id=turntable_run_id,
+            output_label=f"prop turntable {turntable_run_id!r}",
+        )
     if generation.tool != "blender" or generation.status != "completed":
         raise _invalid(f"turntable run {turntable_run_id!r} is not a completed Blender turntable")
     sidecar_path = next((path for path in generation.output_paths if path.endswith("/turntable.json")), None)
@@ -937,6 +952,63 @@ def get_prop_turntable(store: ProjectStore, turntable_run_id: str) -> dict[str, 
             "data_base64": base64.b64encode(image_data).decode("ascii"),
         }],
     }
+
+
+def _raise_for_pending_prop_output(
+    store: ProjectStore,
+    *,
+    kind: str,
+    target_id: str,
+    output_label: str,
+    run_id: str | None = None,
+) -> None:
+    """Name the job that will produce a prop output that is not available yet."""
+    from orchestrator.jobs.journal import discover_job_ids, read_job_records
+    from orchestrator.service.runner import AdapterKind, ResultNotFinished
+
+    adapter_kind = AdapterKind(kind)
+    records = [
+        record for record in read_job_records(store._root, discover_job_ids(store._root))
+        if record.get("type") == adapter_kind.value
+        and record.get("target_id") == target_id
+        and (run_id is None or record.get("run_id") == run_id)
+    ]
+    if not records:
+        return
+    record = max(records, key=lambda item: str(item.get("created_at", "")))
+    state = record.get("state")
+    job_id = record.get("job_id")
+    record_run_id = record.get("run_id")
+    if state in {"queued", "running"}:
+        raise ResultNotFinished(
+            f"{output_label} is still being produced by job {job_id!r} ({state}); "
+            "call wait_for_job and try again when it has finished",
+            job_id=job_id,
+            run_id=record_run_id,
+            state=state,
+            remediation="Call wait_for_job and retry this read after the job finishes.",
+        )
+    if state == "failed":
+        error_kind = record.get("error_kind")
+        try:
+            kind_value = JobErrorKind(error_kind) if isinstance(error_kind, str) else JobErrorKind.INTERNAL
+        except ValueError:
+            kind_value = JobErrorKind.INTERNAL
+        error_message = record.get("error_message")
+        detail = f": {error_message}" if isinstance(error_message, str) and error_message else ""
+        raise JobError(
+            kind_value,
+            f"{output_label} was not created because job {job_id!r} failed{detail}",
+            job_id=job_id,
+            run_id=record_run_id,
+        )
+    if state in {"cancelled", "stale"}:
+        raise JobError(
+            JobErrorKind.CANCELLED,
+            f"{output_label} was not created because job {job_id!r} is {state}",
+            job_id=job_id,
+            run_id=record_run_id,
+        )
 
 
 def load_verified_material_manifest(store: ProjectStore, material_asset_id: str) -> MaterialManifest:
@@ -1452,6 +1524,12 @@ def _load_generated_prop_reference(
         generation = store.load(GenerationRun, run_id)
     except RecordNotFound as exc:
         raise _invalid(f"prop reference Asset {asset_id!r} has no GenerationRun", cause=exc) from exc
+    if generation.status != "completed":
+        _raise_for_pending_prop_output(
+            store, kind="prop_reference", target_id=asset_id,
+            run_id=run_id,
+            output_label=f"prop reference {asset_id!r}",
+        )
     if (
         generation.status != "completed" or generation.tool != "comfyui"
         or asset.file_path not in generation.output_paths

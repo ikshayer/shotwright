@@ -1018,6 +1018,16 @@ class AssetPlacement(BaseModel):
         ),
     )
 
+    @field_validator("shading_overrides", mode="before")
+    @classmethod
+    def empty_shading_overrides_are_absent(cls, value: object) -> object:
+        if isinstance(value, dict) and set(value) <= {"metallic", "roughness"}:
+            if not value or all(item is None for item in value.values()):
+                return None
+        if isinstance(value, ShadingOverrides) and value.metallic is None and value.roughness is None:
+            return None
+        return value
+
     @field_validator("asset_id")
     @classmethod
     def nonempty_asset_id(cls, value: str) -> str:

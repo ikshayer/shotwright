@@ -320,35 +320,65 @@ def location_build_input_hashes(store: ProjectStore, location: Location) -> dict
     return hashes
 
 
+def location_build_matches_historical_location(run: GenerationRun, location: Location) -> bool:
+    """Check a retained build against a Location snapshot without reading current assets."""
+    if run.target_version == location.version:
+        return True
+
+    input_hashes = run.input_hashes
+    if not isinstance(input_hashes, dict):
+        return False
+    expected_script_hash = hashlib.sha256(location.build_script.encode("utf-8")).hexdigest()
+    recorded_asset_keys = {
+        key for key in input_hashes if isinstance(key, str) and key.startswith("asset:")
+    }
+    expected_asset_keys = {f"asset:{asset_id}" for asset_id in location.structure_asset_ids}
+    return (
+        input_hashes.get("script") == expected_script_hash
+        and recorded_asset_keys == expected_asset_keys
+    )
+
+
 def load_current_location_build(store: ProjectStore, location: Location) -> GenerationRun:
-    """Resolve one successful GenerationRun receipt for the exact Location content."""
+    """Resolve a verified build whose script and bound structure assets match the Location."""
     expected_inputs = location_build_input_hashes(store, location)
-    candidates = [
+    completed = [
         run for run in store.list_generation_runs()
         if run.target_kind == "location"
         and run.target_id == location.location_id
-        and run.target_version == location.version
         and run.status == "completed"
-        and run.input_hashes == expected_inputs
     ]
+    candidates = [run for run in completed if run.input_hashes == expected_inputs]
     if not candidates:
+        changed_inputs: list[str] = []
+        if completed:
+            latest_version = max(run.target_version for run in completed)
+            latest_version_runs = [run for run in completed if run.target_version == latest_version]
+            latest = max(
+                latest_version_runs,
+                key=lambda run: run.completion_order if run.completion_order is not None else -1,
+            )
+            previous_inputs = latest.input_hashes
+            for name in sorted(set(previous_inputs) | set(expected_inputs)):
+                if previous_inputs.get(name) == expected_inputs.get(name):
+                    continue
+                if name == "script":
+                    changed_inputs.append("build_script")
+                elif name.startswith("asset:"):
+                    changed_inputs.append(f"bound structure asset {name.removeprefix('asset:')!r}")
+                else:
+                    changed_inputs.append(name)
+        detail = (
+            f"; changed build input(s): {', '.join(changed_inputs)}"
+            if changed_inputs else ""
+        )
         raise JobError(
             JobErrorKind.INVALID_MANIFEST,
             f"Location {location.location_id!r} version {location.version} has no successful "
-            "structure build for its current script and assets; run build_location first",
+            f"structure build for its current script and assets{detail}; run build_location first",
         )
     ordered = [run for run in candidates if run.completion_order is not None]
-    if len(ordered) != len(candidates):
-        if len(candidates) == 1:
-            # A single pre-ordering receipt is unambiguous. Once there is another
-            # successful build, every candidate must carry an explicit order.
-            run = candidates[0]
-        else:
-            raise JobError(
-                JobErrorKind.CORRUPT_ARTIFACT,
-                f"Location {location.location_id!r} has multiple successful builds and at least one has no persisted completion order; run build_location again",
-            )
-    else:
+    if ordered:
         latest_order = max(run.completion_order for run in ordered)
         latest = [run for run in ordered if run.completion_order == latest_order]
         if len(latest) != 1:
@@ -357,6 +387,15 @@ def load_current_location_build(store: ProjectStore, location: Location) -> Gene
                 f"Location {location.location_id!r} has multiple successful builds at completion order {latest_order}",
             )
         run = latest[0]
+    elif len(candidates) == 1:
+        # A single pre-ordering receipt is unambiguous. If only legacy receipts
+        # remain, a new ordered build resolves their relative completion order.
+        run = candidates[0]
+    else:
+        raise JobError(
+            JobErrorKind.CORRUPT_ARTIFACT,
+            f"Location {location.location_id!r} has multiple successful builds and no persisted completion order; run build_location again",
+        )
     blend_path = _structure_blend_path(run)
     _verified_generation_output(store, run, blend_path)
     return run
@@ -850,8 +889,10 @@ def _scene_build_run(store: ProjectStore, shot: Shot, current: GenerationRun) ->
     try:
         artifact = json.loads(store._root.read_text(output.relative_path, encoding="utf-8"))
         bound = artifact.get("location_structure") or artifact["plan"]["location_structure"]
+        current_location = store.load(Location, current.target_id)
         if not structure_is_current(
-            bound, location_id=current.target_id, location_version=current.target_version,
+            bound, location_id=current_location.location_id,
+            location_version=current_location.version,
             sha256=_structure_blend_sha256(current),
         ):
             return current
@@ -860,7 +901,7 @@ def _scene_build_run(store: ProjectStore, shot: Shot, current: GenerationRun) ->
         return current  # the binding check reports what is wrong with the receipt
     if (
         built.target_kind != "location" or built.target_id != current.target_id
-        or built.target_version != current.target_version or built.status != "completed"
+        or built.status != "completed" or built.input_hashes != current.input_hashes
         or _structure_blend_sha256(built) != _structure_blend_sha256(current)
     ):
         return current

@@ -4,13 +4,16 @@ A Location is any interior or exterior place. Its structure is produced by the L
 inline Blender Python `build_script` (UTF-8, at most 256 KiB). `structure_asset_ids` names
 the registered assets that script may read. Props remain separately sourced or generated
 and are positioned through `AssetPlacement`. `material_overrides` targets material names
-in the latest successful structure build; Blender validates those names when building a
-shot scene. `environment` retains its registered asset binding.
+in a successful structure build with matching script and bound assets; Blender validates
+those names when building a shot scene. `environment` retains its registered asset binding.
 
-`build_script`, `structure_asset_ids`, placements, material overrides, and environment are
-rebuild-triggering. Every declared structure asset is checksum-verified and is a Location
-dependency. Changing the script or any declared input invalidates dependent Shots through
-the existing dependency graph. There is no separate Location artifact store.
+`build_script`, `structure_asset_ids`, placements, material overrides, and environment
+participate in Location versioning and invalidate dependent Shot scenes. The structure
+receipt is bound to the script and checksummed `structure_asset_ids`; a change to either
+requires `build_location`. Placements, material overrides, and environment are applied
+when composing the new Shot scene and do not change the structure bytes. Every declared
+structure asset is checksum-verified and is a Location dependency. There is no separate
+Location artifact store.
 
 ## Script ownership and reuse
 
@@ -34,8 +37,11 @@ changed by revision.
 `GenerationRun` tied to `(target_kind="location", target_id, target_version)`. Its
 `input_hashes` keys are `script` and `asset:<asset_id>`; `output_paths` and `output_hashes`
 receipt `structure.blend`, the report, and previews. A Shot scene requires a completed,
-hash-valid receipt for the current Location version and current input hashes. If it is
-missing or stale, Shotwright asks for `build_location` first.
+hash-valid receipt whose script and bound-asset hashes match the current Location. A
+matching receipt can be reused across Location versions when only placements, material
+overrides, environment, or other scene bindings changed. If the script or a bound asset
+changed, Shotwright names that build input and asks for `build_location` first. The new
+scene always composes the current Location version and its current scene bindings.
 
 When a successful Location structure build supersedes the structure used by a selected
 Shot scene, Shotwright first persists a recoverable `LocationStructure` cascade containing

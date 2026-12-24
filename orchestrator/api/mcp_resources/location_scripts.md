@@ -11,8 +11,8 @@ or check `pipeline_report_jobs` for `elapsed_sec` and `current_phase`, or cancel
 with the job's `run_id` to read the verified report and preview images. Build the Location
 before its Shot scene. The accepted request stays bound to that Location version if you
 revise the Location while the build is queued or running; the report says whether it was
-still current at completion. A build for an older version remains available as history and
-does not replace the newer version's build.
+still current at completion. A later `build_scene` can reuse the verified structure when
+its `build_script` and bound `structure_asset_ids` still match the build receipt.
 
 Embedded Location blueprints belong to their Script. To use a Location owned by another
 Script or a standalone Location, add an explicit reuse reference; Script derivation never
@@ -20,8 +20,8 @@ revises a reused Location.
 
 ## Inspecting and revising a Location
 
-Call `pipeline_get_location` before editing. Its compact response includes the current version,
-placements, `structure_asset_ids`, material and environment bindings, and the build script
+Call `pipeline_get_location` before editing. Its response includes the current version,
+all placements, `structure_asset_ids`, material and environment bindings, and the build script
 path and full SHA-256. Its `expected_version` is the mutation token for
 `pipeline_revise_location`, and may differ from the content `version`. The script contains
 the structure and practical-light definitions; pass `include_script=true` to return its
@@ -42,8 +42,22 @@ and removals use indices from the same original list; additions are appended aft
 `changes.placements` and `location.placements` replace the full list. Other non-empty
 model objects recursively merge; lists, mappings, scalars, and null replace their values.
 Placement operations may accompany `changes` for other Location fields, but not a full
-`placements` replacement, `location`, or `script_patch`. Every successful revision creates
-the next Location version and invalidates its dependent Shots.
+`placements` replacement, `location`, or `script_patch`. A small revise reply reports
+`location_id`, `version`, `expected_version`, `changed_fields`, `build_script_fingerprint`,
+`placement_count`, and only `changed_placements: [{index, placement}]`; call
+`get_location` for all placements.
+
+To reuse a build script, set `script_source_location_id`; optionally set
+`script_source_version` to a historical content version (omitted uses the current version).
+The source must be another Location in this project. At submission, its `build_script`,
+`structure_asset_ids`, and `material_overrides` are copied. Any missing bound asset is named
+in the error. On `create_location`, omit `location.build_script`; `script_patch` can be
+sent with the source on create or revise, and each exact replacement applies to the copied
+script. Fields supplied in `location` or `changes` override copied fields; placement
+operations apply to the current head placements. The reply's `script_source` names the
+source `location_id` and content `version`; later source edits do not alter this copy.
+Every successful revision creates the next Location version and invalidates its dependent
+Shots, so call `build_scene` again to include the current placements and other bindings.
 
 ## What the script builds
 
@@ -140,8 +154,10 @@ expected job times (jobs run until done or cancelled — inspect `elapsed_sec`, 
 dressing rules. The script also does not create cameras, figures, anomalies, or shot
 animation; Shotwright adds placements, material overrides, the environment, shot-specific
 figure/anomaly elements, and the shot camera after opening the structure. Name each
-material intended for `material_overrides`; those names are checked against the latest
-successful build for the current Location version.
+material intended for `material_overrides`; those names are checked against a verified
+build whose script and bound structure assets match this Location. A placement-only
+Location revision reuses the same hash-verified structure; script or bound-asset changes
+require `build_location` before `build_scene`.
 
 ## Available helper
 

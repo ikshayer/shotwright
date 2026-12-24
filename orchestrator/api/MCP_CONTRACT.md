@@ -573,6 +573,36 @@ and the stored material texture prompt have a 300-character limit. The optional
 300-character limit, and measurements in its text tend to produce diagrams instead of
 photographs.
 
+## Part G — Round S11b: revise Locations with less repeated input
+
+`create_location` and `revise_location` accept `script_source_location_id` and optional
+`script_source_version` (current source version when omitted). The source must be another
+Location in the same project. At submission, copy its `build_script`,
+`structure_asset_ids`, and `material_overrides`; validate every bound asset and name any
+missing asset in the error. The response's `script_source` is `{location_id, version}`.
+On both create and revise, `script_patch` may accompany the source and applies to the
+copied script; each `old_text` must match exactly once. Fields sent in `location` or
+`changes` override copied fields, and placement operations apply to the current head list.
+
+`revise_location` keeps the `{location, invalidated}` response. `location` is compact and
+contains `location_id`, `version`, `expected_version`, `changed_fields`,
+`build_script_fingerprint`, `placement_count`, and `changed_placements` as
+`[{index, placement}]`. It does not include the full placement list; `get_location` still
+does.
+
+A mutating tool body may be omitted when its request model has no required fields. Its
+`payload` remains in the tool schema as optional, with the model's object schema intact.
+This includes `cancel_job` and other no-required-field bodies.
+
+If a prop reference, prop turntable, or Location build report is requested before its
+producer finishes, return the standard `not_finished` error with `job_id` and `state` in
+`details`; its message names both. A failed producer names its job. `build_scene` reuses
+a verified prior Location structure when the current script and bound structure assets
+match. It still builds a new Shot scene with the current
+placements, materials, environment, and dimensions. A structure-input mismatch refuses
+with the changed input named. An `AssetPlacement.shading_overrides` object whose values
+are all `null` means no overrides.
+
 ## Test rules
 
 - No GPU, Blender, ComfyUI or network beyond loopback.

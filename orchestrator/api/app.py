@@ -1104,13 +1104,31 @@ class OperationContext:
                 _, token = store.load_with_version(Episode, created.episode_id)
             return _entity_head(created, token)
         if operation == "create_location":
-            location = Location.model_validate(data["location"])
+            source_info, source_fields = _location_script_source(
+                self._store(data["project_id"]),
+                target_location_id=data["location"]["location_id"],
+                source_location_id=data.get("script_source_location_id"),
+                source_version=data.get("script_source_version"),
+            )
+            location_payload = data["location"]
+            location_fields = {**source_fields, **location_payload}
+            if data.get("script_patch") is not None:
+                source_script = source_fields.get("build_script")
+                if not isinstance(source_script, str):
+                    raise PatchRequestError("script_patch requires a copied source build_script")
+                location_fields["build_script"] = _apply_location_script_patch(
+                    source_script, data["script_patch"],
+                )
+            location = Location.model_validate(location_fields)
             _require_path_match(data, "location_id", location.location_id)
             store = self._store(data["project_id"])
             with store._store_lock():
                 created = create_location(store, location)
                 _, token = store.load_with_version(Location, created.location_id)
-            return _summarize_location_response(created, expected_version=token)
+            response = _summarize_location_response(created, expected_version=token)
+            if source_info is not None:
+                response["script_source"] = source_info
+            return response
         if operation == "get_location":
             location, token = self._store(data["project_id"]).load_with_version(
                 Location, data["location_id"],
@@ -1233,78 +1251,47 @@ class OperationContext:
             return {"profiles": profiles}
         if operation == "revise_location":
             store = self._store(data["project_id"])
+            head, current_token = store.load_with_version(Location, data["location_id"])
+            if current_token != data["expected_version"]:
+                raise VersionConflict(
+                    f"locations/{data['location_id']}",
+                    data["expected_version"],
+                    current_token,
+                    head,
+                )
+            source_info, source_fields = _location_script_source(
+                store,
+                target_location_id=data["location_id"],
+                source_location_id=data.get("script_source_location_id"),
+                source_version=data.get("script_source_version"),
+            )
+            placement_edits = data.get("placement_edits")
+            placement_additions = data.get("placement_additions")
+            placement_removals = data.get("placement_removals")
+            has_placement_ops = any(value is not None for value in (
+                placement_edits, placement_additions, placement_removals,
+            ))
+
             if data.get("script_patch") is not None:
-                head, current_token = store.load_with_version(Location, data["location_id"])
-                if current_token != data["expected_version"]:
-                    raise VersionConflict(
-                        f"locations/{data['location_id']}",
-                        data["expected_version"],
-                        current_token,
-                        head,
-                    )
-                revised_script = head.build_script
-                for index, replacement in enumerate(data["script_patch"], start=1):
-                    old_text = (
-                        replacement.old_text if hasattr(replacement, "old_text")
-                        else replacement.get("old_text") if isinstance(replacement, dict)
-                        else None
-                    )
-                    new_text = (
-                        replacement.new_text if hasattr(replacement, "new_text")
-                        else replacement.get("new_text") if isinstance(replacement, dict)
-                        else None
-                    )
-                    if not isinstance(old_text, str) or not old_text:
-                        raise PatchRequestError(f"script_patch[{index - 1}].old_text must be a non-empty exact string")
-                    match_offsets = []
-                    search_from = 0
-                    while True:
-                        match_offset = revised_script.find(old_text, search_from)
-                        if match_offset < 0:
-                            break
-                        match_offsets.append(match_offset)
-                        # Advance by one character so overlapping matches are
-                        # treated as ambiguous too (e.g. "aba" in "ababa").
-                        search_from = match_offset + 1
-                    if len(match_offsets) != 1:
-                        reason = "missing" if not match_offsets else f"ambiguous ({len(match_offsets)} matches)"
-                        raise PatchRequestError(
-                            f"script_patch[{index - 1}] {reason}: old_text must occur exactly once in the current script"
-                        )
-                    if not isinstance(new_text, str) or "\x00" in old_text or "\x00" in new_text:
-                        raise PatchRequestError(f"script_patch[{index - 1}] replacement text must be strings without NUL")
-                    match_offset = match_offsets[0]
-                    revised_script = (
-                        revised_script[:match_offset]
-                        + new_text
-                        + revised_script[match_offset + len(old_text):]
-                    )
+                revised_script = source_fields.get("build_script", head.build_script)
+                revised_script = _apply_location_script_patch(revised_script, data["script_patch"])
+                changes = {**source_fields, "build_script": revised_script}
                 with store._store_lock():
                     result = revise_location_fields(
                         store,
                         data["location_id"],
-                        changes={"build_script": revised_script},
+                        changes=changes,
                         expected_version=data["expected_version"],
                     )
                     current, token = store.load_with_version(Location, data["location_id"])
-                return {
-                    "location": _summarize_location_response(current, expected_version=token),
-                    "invalidated": list(result),
-                }
-            placement_edits = data.get("placement_edits")
-            placement_additions = data.get("placement_additions")
-            placement_removals = data.get("placement_removals")
-            if any(value is not None for value in (
-                placement_edits, placement_additions, placement_removals,
-            )):
-                head, current_token = store.load_with_version(Location, data["location_id"])
-                if current_token != data["expected_version"]:
-                    raise VersionConflict(
-                        f"locations/{data['location_id']}",
-                        data["expected_version"],
-                        current_token,
-                        head,
-                    )
+                response = _location_revision_response(
+                    head, current, token, result, placement_indexes=(),
+                )
+                if source_info is not None:
+                    response["script_source"] = source_info
+                return response
+
+            if has_placement_ops:
                 placements = _apply_location_placement_edits(
                     store,
                     head,
@@ -1312,7 +1299,7 @@ class OperationContext:
                     additions=placement_additions or [],
                     removals=placement_removals or [],
                 )
-                changes = dict(data.get("changes") or {})
+                changes = {**source_fields, **dict(data.get("changes") or {})}
                 changes["placements"] = placements
                 with store._store_lock():
                     result = revise_location_fields(
@@ -1322,24 +1309,45 @@ class OperationContext:
                         expected_version=data["expected_version"],
                     )
                     current, token = store.load_with_version(Location, data["location_id"])
-                return {
-                    "location": _summarize_location_response(current, expected_version=token),
-                    "invalidated": list(result),
-                }
-            if data.get("changes") is not None:
+                indexes = _location_placement_edit_indexes(
+                    head, current,
+                    edits=placement_edits or [],
+                    additions=placement_additions or [],
+                    removals=placement_removals or [],
+                )
+                response = _location_revision_response(
+                    head, current, token, result, placement_indexes=indexes,
+                )
+                if source_info is not None:
+                    response["script_source"] = source_info
+                return response
+
+            if data.get("changes") is not None or (
+                source_info is not None and data.get("location") is None
+            ):
+                changes = {**source_fields, **dict(data.get("changes") or {})}
                 with store._store_lock():
                     result = revise_location_fields(
                         store,
                         data["location_id"],
-                        changes=data["changes"],
+                        changes=changes,
                         expected_version=data["expected_version"],
                     )
                     current, token = store.load_with_version(Location, data["location_id"])
-                return {
-                    "location": _summarize_location_response(current, expected_version=token),
-                    "invalidated": list(result),
-                }
-            raw_location = dict(data["location"])
+                response = _location_revision_response(
+                    head,
+                    current,
+                    token,
+                    result,
+                    placement_indexes=_location_placement_edit_indexes(
+                        head, current, replacement="placements" in changes,
+                    ),
+                )
+                if source_info is not None:
+                    response["script_source"] = source_info
+                return response
+
+            raw_location = {**source_fields, **dict(data["location"])}
             if "location_id" in raw_location:
                 _require_path_match(
                     {"location_id": raw_location["location_id"]},
@@ -1404,10 +1412,15 @@ class OperationContext:
                     expected_version=data["expected_version"],
                 )
                 current, token = store.load_with_version(Location, data["location_id"])
-            return {
-                "location": _summarize_location_response(current, expected_version=token),
-                "invalidated": list(result),
-            }
+            placement_indexes = _location_placement_edit_indexes(
+                head, current, replacement="placements" in raw_location,
+            )
+            response = _location_revision_response(
+                head, current, token, result, placement_indexes=placement_indexes,
+            )
+            if source_info is not None:
+                response["script_source"] = source_info
+            return response
         if operation == "draft_script":
             script = _ScriptDraftPayload.model_validate({"script": data["script"]}).script
             _require_path_match(data, "episode_id", script.episode_id)
@@ -3526,6 +3539,146 @@ def _summarize_location_response(
     return payload
 
 
+def _location_script_fingerprint(location: Location) -> str:
+    return hashlib.sha256(location.build_script.encode("utf-8")).hexdigest()[:12]
+
+
+def _location_script_source(
+    store: ProjectStore,
+    *,
+    target_location_id: str,
+    source_location_id: str | None,
+    source_version: int | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Load one same-project script source and its build-time asset bindings."""
+    if source_location_id is None:
+        return None, {}
+    if source_location_id == target_location_id:
+        raise PatchRequestError(
+            f"script_source_location_id {source_location_id!r} must identify another Location"
+        )
+    try:
+        source = (
+            store.load(Location, source_location_id, version=source_version)
+            if source_version is not None
+            else store.load(Location, source_location_id)
+        )
+    except RecordNotFound as exc:
+        version_label = f"version {source_version}" if source_version is not None else "current version"
+        raise PatchRequestError(
+            f"script source Location {source_location_id!r} {version_label} does not exist"
+        ) from exc
+    fields = source.model_dump(
+        mode="python",
+        include={"build_script", "structure_asset_ids", "material_overrides"},
+    )
+    return {"location_id": source.location_id, "version": source.version}, fields
+
+
+def _apply_location_script_patch(script: str, replacements: list[Any]) -> str:
+    """Apply ordered exact-text replacements to one copied or current Location script."""
+    revised_script = script
+    for index, replacement in enumerate(replacements, start=1):
+        old_text = (
+            replacement.old_text if hasattr(replacement, "old_text")
+            else replacement.get("old_text") if isinstance(replacement, dict)
+            else None
+        )
+        new_text = (
+            replacement.new_text if hasattr(replacement, "new_text")
+            else replacement.get("new_text") if isinstance(replacement, dict)
+            else None
+        )
+        if not isinstance(old_text, str) or not old_text:
+            raise PatchRequestError(f"script_patch[{index - 1}].old_text must be a non-empty exact string")
+        match_offsets = []
+        search_from = 0
+        while True:
+            match_offset = revised_script.find(old_text, search_from)
+            if match_offset < 0:
+                break
+            match_offsets.append(match_offset)
+            # Advance by one character so overlapping matches are treated as ambiguous
+            # too (e.g. "aba" in "ababa").
+            search_from = match_offset + 1
+        if len(match_offsets) != 1:
+            reason = "missing" if not match_offsets else f"ambiguous ({len(match_offsets)} matches)"
+            raise PatchRequestError(
+                f"script_patch[{index - 1}] {reason}: old_text must occur exactly once in the current script"
+            )
+        if not isinstance(new_text, str) or "\x00" in old_text or "\x00" in new_text:
+            raise PatchRequestError(f"script_patch[{index - 1}] replacement text must be strings without NUL")
+        match_offset = match_offsets[0]
+        revised_script = (
+            revised_script[:match_offset]
+            + new_text
+            + revised_script[match_offset + len(old_text):]
+        )
+    return revised_script
+
+
+def _location_revision_response(
+    before: Location,
+    after: Location,
+    expected_version: int,
+    invalidated: tuple[str, ...],
+    *,
+    placement_indexes: tuple[int, ...] | list[int],
+) -> dict[str, Any]:
+    """Return the compact head and only placements edited or added by this call."""
+    changed_fields = [
+        name for name in Location.model_fields
+        if name not in LOCATION_SERVER_MANAGED_KEYS
+        and getattr(before, name) != getattr(after, name)
+    ]
+    return {
+        "location": {
+            "location_id": after.location_id,
+            "version": after.version,
+            "expected_version": expected_version,
+            "changed_fields": changed_fields,
+            "build_script_fingerprint": _location_script_fingerprint(after),
+            "placement_count": len(after.placements),
+            "changed_placements": [
+                {
+                    "index": index,
+                    "placement": after.placements[index].model_dump(mode="json"),
+                }
+                for index in placement_indexes
+            ],
+        },
+        "invalidated": list(invalidated),
+    }
+
+
+def _location_placement_edit_indexes(
+    before: Location,
+    after: Location,
+    *,
+    edits: list[Any] | None = None,
+    additions: list[Any] | None = None,
+    removals: list[int] | None = None,
+    replacement: bool = False,
+) -> tuple[int, ...]:
+    if replacement:
+        return tuple(
+            index for index, placement in enumerate(after.placements)
+            if index >= len(before.placements) or before.placements[index] != placement
+        )
+    removed = set(removals or [])
+    edited = {
+        item.index if hasattr(item, "index") else item["index"]
+        for item in (edits or [])
+    }
+    indexes = {
+        index - sum(1 for removed_index in removed if removed_index < index)
+        for index in edited
+    }
+    first_added = len(before.placements) - len(removed)
+    indexes.update(range(first_added, first_added + len(additions or [])))
+    return tuple(sorted(indexes))
+
+
 def _entity_head(entity: Any, expected_version: int) -> dict[str, Any]:
     """Serialize one persisted head with its store mutation token."""
     return entity.model_dump(mode="json") | {"expected_version": expected_version}
@@ -4281,12 +4434,23 @@ def _register_operation(app: FastAPI, operation: Operation, context: OperationCo
                                         model_field.annotation, Query(**query_options),
                                     ]))
     elif operation.request_model is not None:
-        # A mutating body is required, so its schema is the model itself rather than
-        # "model or null". An optional body publishes anyOf[model, null], which hides
-        # the model's own fields from every consumer that reads the route's schema.
-        if operation.mutating:
+        # Keep a direct model schema for mutating bodies. Models with required fields
+        # require the body; models whose fields all default use a default model instance
+        # so callers can omit the body without publishing a model-or-null union.
+        if operation.mutating and any(
+            model_field.is_required()
+            for model_field in operation.request_model.model_fields.values()
+        ):
             params.append(Parameter(
                 "payload", Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=Annotated[operation.request_model, Body()],
+            ))
+        elif operation.mutating:
+            # Keep the model as the request schema, but default it at the route
+            # boundary so clients may omit a body with no required fields.
+            params.append(Parameter(
+                "payload", Parameter.POSITIONAL_OR_KEYWORD,
+                default=operation.request_model(),
                 annotation=Annotated[operation.request_model, Body()],
             ))
         else:
