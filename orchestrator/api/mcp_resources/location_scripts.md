@@ -51,11 +51,15 @@ To reuse a build script, set `script_source_location_id`; optionally set
 `script_source_version` to a historical content version (omitted uses the current version).
 The source must be another Location in this project. At submission, its `build_script`,
 `structure_asset_ids`, and `material_overrides` are copied. Any missing bound asset is named
-in the error. On `create_location`, omit `location.build_script`; `script_patch` can be
-sent with the source on create or revise, and each exact replacement applies to the copied
-script. Fields supplied in `location` or `changes` override copied fields; placement
-operations apply to the current head placements. The reply's `script_source` names the
-source `location_id` and content `version`; later source edits do not alter this copy.
+in the error. On `revise_location`, target-only `structure_asset_ids` are kept after the
+source's list without duplicates unless `structure_asset_ids` is supplied explicitly
+(`create_location` is unchanged). On `create_location`, omit `location.build_script`;
+`script_patch` can be sent with the source on create or revise, and each exact replacement
+applies to the copied script. Fields supplied in `location` or `changes` override copied
+fields; placement operations apply to the current head placements. The reply's
+`script_source` names the source `location_id` and content `version`, plus
+`kept_structure_asset_ids` and `dropped_material_overrides` when non-empty; later source
+edits do not alter this copy.
 Every successful revision creates the next Location version and invalidates its dependent
 Shots, so call `build_scene` again to include the current placements and other bindings.
 

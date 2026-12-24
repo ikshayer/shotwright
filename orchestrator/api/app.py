@@ -21,7 +21,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -1265,6 +1265,13 @@ class OperationContext:
                 source_location_id=data.get("script_source_location_id"),
                 source_version=data.get("script_source_version"),
             )
+            explicit_payload = (
+                data["changes"] if data.get("changes") is not None
+                else (data.get("location") or {})
+            )
+            _prepare_revision_script_source(
+                head, source_info, source_fields, explicit_payload,
+            )
             placement_edits = data.get("placement_edits")
             placement_additions = data.get("placement_additions")
             placement_removals = data.get("placement_removals")
@@ -1287,8 +1294,9 @@ class OperationContext:
                 response = _location_revision_response(
                     head, current, token, result, placement_indexes=(),
                 )
-                if source_info is not None:
-                    response["script_source"] = source_info
+                _attach_revision_script_source(
+                    response, source_info, head, current, explicit_payload,
+                )
                 return response
 
             if has_placement_ops:
@@ -1318,8 +1326,9 @@ class OperationContext:
                 response = _location_revision_response(
                     head, current, token, result, placement_indexes=indexes,
                 )
-                if source_info is not None:
-                    response["script_source"] = source_info
+                _attach_revision_script_source(
+                    response, source_info, head, current, explicit_payload,
+                )
                 return response
 
             if data.get("changes") is not None or (
@@ -1343,8 +1352,9 @@ class OperationContext:
                         head, current, replacement="placements" in changes,
                     ),
                 )
-                if source_info is not None:
-                    response["script_source"] = source_info
+                _attach_revision_script_source(
+                    response, source_info, head, current, explicit_payload,
+                )
                 return response
 
             raw_location = {**source_fields, **dict(data["location"])}
@@ -1418,8 +1428,9 @@ class OperationContext:
             response = _location_revision_response(
                 head, current, token, result, placement_indexes=placement_indexes,
             )
-            if source_info is not None:
-                response["script_source"] = source_info
+            _attach_revision_script_source(
+                response, source_info, head, current, explicit_payload,
+            )
             return response
         if operation == "draft_script":
             script = _ScriptDraftPayload.model_validate({"script": data["script"]}).script
@@ -3573,6 +3584,40 @@ def _location_script_source(
         include={"build_script", "structure_asset_ids", "material_overrides"},
     )
     return {"location_id": source.location_id, "version": source.version}, fields
+
+
+def _prepare_revision_script_source(
+    head: Location,
+    source_info: dict[str, Any] | None,
+    source_fields: dict[str, Any],
+    explicit_payload: Mapping[str, Any],
+) -> None:
+    """Keep target-only structure_asset_ids after the source's list unless overridden."""
+    if source_info is None or "structure_asset_ids" in explicit_payload:
+        return
+    source_ids = list(dict.fromkeys(source_fields.get("structure_asset_ids") or ()))
+    seen = set(source_ids)
+    kept = [asset_id for asset_id in head.structure_asset_ids if asset_id not in seen and not seen.add(asset_id)]
+    source_fields["structure_asset_ids"] = [*source_ids, *kept]
+    if kept:
+        source_info["kept_structure_asset_ids"] = kept
+
+
+def _attach_revision_script_source(
+    response: dict[str, Any],
+    source_info: dict[str, Any] | None,
+    head: Location,
+    current: Location,
+    explicit_payload: Mapping[str, Any],
+) -> None:
+    """Attach script_source metadata, naming any target material overrides dropped by the copy."""
+    if source_info is None:
+        return
+    if "material_overrides" not in explicit_payload:
+        dropped = [name for name in head.material_overrides if name not in current.material_overrides]
+        if dropped:
+            source_info["dropped_material_overrides"] = dropped
+    response["script_source"] = source_info
 
 
 def _apply_location_script_patch(script: str, replacements: list[Any]) -> str:

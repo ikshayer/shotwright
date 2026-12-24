@@ -579,7 +579,11 @@ photographs.
 `script_source_version` (current source version when omitted). The source must be another
 Location in the same project. At submission, copy its `build_script`,
 `structure_asset_ids`, and `material_overrides`; validate every bound asset and name any
-missing asset in the error. The response's `script_source` is `{location_id, version}`.
+missing asset in the error. On `revise_location`, target-only `structure_asset_ids` are
+kept after the source's list without duplicates unless `structure_asset_ids` is sent
+explicitly (`create_location` stays unchanged). The response's `script_source` is
+`{location_id, version}`, adding `kept_structure_asset_ids` and
+`dropped_material_overrides` when non-empty.
 On both create and revise, `script_patch` may accompany the source and applies to the
 copied script; each `old_text` must match exactly once. Fields sent in `location` or
 `changes` override copied fields, and placement operations apply to the current head list.
