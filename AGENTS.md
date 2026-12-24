@@ -96,6 +96,7 @@ Shotwright_PRD_v1.2.md    the spec
 references/             REF-001 and the style bible (frames are gitignored, third-party)
 docs/SPIKE_FINDINGS.md  measured findings of every research spike (spike code is in git history)
 docs/filmmaking-knowledge/ filmmaking research: source register, technique cards, execution notes
+docs/SCENE_LESSONS.md   what helped and what wasted time in earlier scene builds; guidance, not rules
 spikes/                 only ignored `_work/` runtimes and assets remain; no tracked files
 .venv/                  orchestrator environment (gitignored)
 ```
