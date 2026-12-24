@@ -143,8 +143,8 @@ or `report_jobs`. You decide whether to keep waiting or stop a job with `cancel_
 | Step | Observed timing | Output |
 |---|---|---|
 | `generate_prop_reference` (Z-Image cold start) | ~3–4 min typical | 768 × 768 image |
-| `generate_prop_mesh` (`standard` detail) | ~7.5 min typical | ~25k faces |
-| `generate_prop_mesh` (`hero` detail) | ~7.7 min typical | ~100k faces, ~13 MB GLB |
+| `generate_prop_mesh` (`standard` detail) | 6–27 min, often ~12 | ~25k faces |
+| `generate_prop_mesh` (`hero` detail) | 6–27 min, often ~12 | ~100k faces, ~13 MB GLB |
 | `render_prop_turntable` | ~20 s typical | four-view sheet |
 | `generate_surface_maps` (MatFuse) | ~1.5 min typical | four 256 px maps |
 
@@ -292,7 +292,22 @@ counts:
 - final renders made from the **reopened** saved scene, not the live session;
 - a receipt (hashes, evidence) and a pass note recorded.
 
-## 8. Keep the generation pipeline running safely
+## 8. What earlier scenes taught (advice, not rules)
+
+- Improve one scene over several rounds. Look at each still at full size, list the few things
+  that still look fake, and make that list the next round.
+- Get light, layout and camera right with simple props before spending time on new ones.
+  Lighting tends to become convincing first; cloth, tiles and clean metal take longest.
+- Generate shapes, and script the parts that must touch, hang or line up. Measure the contact
+  by casting rays on the real mesh: an object can look attached in a wide and still float.
+- Lettering and numbers rarely survive meshing. Print them from the reference image instead.
+- Thin or draped cloth often works better as a cloth simulation than as a generated mesh.
+- Solve a pose or a small clue for every camera that sees it, and check its size in frame.
+- Give wear a cause, such as a leak, a hand or a shoe. Even dirt over everything looks added.
+- Queue meshes while there is other work to do, not in front of a still you are waiting for.
+- Share one script between the states of a room, with a single value that switches the state.
+
+## 9. Keep the generation pipeline running safely
 
 Never relax a guard to get a run through.
 

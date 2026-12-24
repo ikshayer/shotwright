@@ -11,12 +11,12 @@ produces, and you decide what is approved.
 Behind the MCP server is a local FastAPI orchestrator. A resource-aware job queue guards every GPU
 stage, and everything the system produces carries a provenance receipt.
 
-**At a glance:** 5,700+ tests run in CI on every push · 63 design contracts beside the code they
-govern · 32 research spikes with measured findings · about 55,000 lines of Python.
+**At a glance:** 7,500+ tests, run in CI on every push · 56 design contracts beside the code they
+govern · 32 research spikes with measured findings · about 90,000 lines of Python, plus tests.
 
 ## What your AI gets
 
-- **79 tools, generated from the API's route table.** They cover projects, scripts, locations and
+- **About 90 tools, generated from the API's route table.** They cover projects, scripts, locations and
   shots; scene builds and renders; image, sound, speech and footage generation; prop meshes and
   surface materials; licensed asset
   sourcing; analog degradation; cut assembly and review. The tools cannot drift from the API,
@@ -25,7 +25,7 @@ govern · 32 research spikes with measured findings · about 55,000 lines of Pyt
 - **Craft guidance it can read.** Five references are served as MCP resources under
   `shotwright://references/`: horror direction, cinematography, sound design, scene realism and
   preview review. They draw on the filmmaking research in `docs/filmmaking-knowledge`.
-  Field guides for camera profiles, scripts and shots sit beside them, each with its JSON schema.
+  Field guides for camera profiles, scripts, location scripts and shots sit beside them.
 - **Guard rails.** A job starts only when the GPU, RAM and disk it needs are free. Sound is
   licence-checked before it downloads. Approvals stay with you.
 

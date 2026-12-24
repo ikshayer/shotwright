@@ -74,6 +74,8 @@ Cycles enables the iGPU by default).
 
 ## Working rules
 
+- **Before building, improving or briefing a scene, read `docs/SCENE_LESSONS.md`.** It is
+  short, and it is advice from earlier scenes, not a set of rules.
 - **Search before adding an abstraction.** Extend what exists rather than creating a
   parallel one. Do not create a file merely to make files smaller — only at a real
   responsibility boundary.

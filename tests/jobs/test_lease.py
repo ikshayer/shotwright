@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import orchestrator.jobs.lease as lease_module
 from orchestrator.jobs.gpu_slot import GpuExecutionSlot, GpuSlotBusy
 from orchestrator.jobs.lease import (
     GpuLease,
@@ -489,6 +490,9 @@ def test_try_reclaim_hold_transient_permission_error_releases_record_and_slot(
         root, make_settings(), nvml=nvml, worker=FakeWorker(nvml),
         pid_alive=lambda _p: True, clock=clock, execution_slot=slot,
     )
+    # Six faked failures must fit in the retry window even on a loaded machine; the length of
+    # the window itself is not what this test checks.
+    monkeypatch.setattr(lease_module, "_RECLAIM_CLEANUP_RETRY_SECONDS", 30.0)
     fault = inject_lease_permission_error(monkeypatch, root, place, transient_failures=6)
 
     def run_hold() -> None:
